@@ -6,10 +6,13 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.Pattern;
 import java.util.*;
 import org.springframework.http.*;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.annotation.*;
 
 @RestController @RequestMapping("/api/trusted-human/v1/semantic-approval-challenges")
 public class SemanticTrustedHumanApi {
+  private static final List<MediaType> DECISION_MEDIA_TYPES =
+      List.of(MediaType.APPLICATION_JSON, MediaType.parseMediaType("application/*+json"));
   private final GovernanceService governance;private final ChangeGovernanceService changes;private final TrustedActorResolver actors;
   private final ReviewBatchGovernance batches;
   private final com.fasterxml.jackson.databind.ObjectMapper json;
@@ -22,7 +25,7 @@ public class SemanticTrustedHumanApi {
   public record MigrationDecisionRequest(@Pattern(regexp="APPROVED|REJECTED") String decision){}
   @GetMapping("/{id}") Map<String,Object> card(@PathVariable UUID id,HttpServletRequest request){var actor=human(request);actors.require(actor,"ouf.semantic.review");return batches.isBatch(id,()->tenant(request))?batches.card(id):governance.card(id);}
   @PostMapping("/{id}/decision") Map<String,Object> decide(@PathVariable UUID id,HttpServletRequest request,
-      @RequestHeader HttpHeaders headers) throws java.io.IOException,org.springframework.validation.BindException {
+      @RequestHeader HttpHeaders headers) throws java.io.IOException,org.springframework.validation.BindException,HttpMediaTypeNotSupportedException {
     if(batches.isBatch(id,()->tenant(request))) {
       if(request.getContentLengthLong()>61440) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
       byte[] bytes=request.getInputStream().readNBytes(61441);
@@ -41,6 +44,7 @@ public class SemanticTrustedHumanApi {
       if(decision.items().stream().anyMatch(row->!"APPROVED".equals(row.decision()))) actors.require(actor,"ouf.semantic.reject");
       return batches.decide(id,decision,actor.subject(),actor.type(),actors.authorizationDecisionRef(request),correlation(headers));
     }
+    requireSingleDecisionJson(request,headers);
     DecisionRequest body;
     try {
       body=json.readValue(request.getInputStream(),DecisionRequest.class);
@@ -57,6 +61,21 @@ public class SemanticTrustedHumanApi {
     var actor=human(request);
     actors.require(actor,"APPROVED".equals(choice)?"ouf.semantic.approve":"ouf.semantic.reject");
     return governance.decide(id,choice,actor.subject(),actor.type(),actors.authorizationDecisionRef(request),correlation(headers));
+  }
+  private static void requireSingleDecisionJson(HttpServletRequest request,HttpHeaders headers)
+      throws HttpMediaTypeNotSupportedException,java.io.IOException {
+    MediaType type;
+    try {
+      type=headers.getContentType();
+    } catch(InvalidMediaTypeException invalid) {
+      throw new HttpMediaTypeNotSupportedException(invalid.getMessage());
+    }
+    if(type==null) {
+      if(request.getInputStream().read()==-1) return;
+      type=MediaType.APPLICATION_OCTET_STREAM;
+    }
+    for(var supported:DECISION_MEDIA_TYPES) if(supported.includes(type)) return;
+    throw new HttpMediaTypeNotSupportedException(type,DECISION_MEDIA_TYPES,HttpMethod.POST);
   }
   private static String tenant(HttpServletRequest request) {
     return it.comune.trieste.ouf.authorization.OwnerAuthorization.bind(request).principal().tenantId();

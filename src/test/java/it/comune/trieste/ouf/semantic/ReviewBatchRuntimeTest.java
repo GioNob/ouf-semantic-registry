@@ -162,6 +162,28 @@ class ReviewBatchRuntimeTest {
         from ouf_sem.review_batch where review_batch_id=:id
         """).param("id",batch).query().singleRow();
   }
+  @Test void versionPatchAsFirstCommandAfterExpiryClosesEveryChallenge() {
+    String ctx=context();
+    Item edited=draft(),other=draft();
+    UUID batch=add(ctx,edited);
+    add(ctx,other);
+    shortSubmit(batch,"100 milliseconds");
+    waitForExpiry(batch);
+
+    var result=artifacts.patch(edited.revisionId(),"\"0\"",new PatchRevision(null,null,"1.1.0"),actor,"HUMAN","test");
+    assertThat(result).containsEntry("etag","\"1\"");
+    assertThat(db.sql("select state from ouf_sem.review_batch where review_batch_id=:id")
+        .param("id",batch).query(String.class).single()).isEqualTo("EXPIRED");
+    var members=db.sql("""
+        select r.revision_id,r.row_version,r.semantic_version from ouf_sem.review_batch_item i
+        join ouf_sem.approval_challenge c using(challenge_id)
+        join ouf_sem.artifact_revision r on r.revision_id=i.revision_id
+        where i.review_batch_id=:id and c.status='EXPIRED' and r.lifecycle_status='DRAFT' and not i.live
+        """).param("id",batch).query().listOfRows();
+    assertThat(members).containsExactlyInAnyOrder(
+        Map.of("revision_id",edited.revisionId(),"row_version",1L,"semantic_version","1.1.0"),
+        Map.of("revision_id",other.revisionId(),"row_version",0L,"semantic_version","1.0.0"));
+  }
   @Test void expiredBatchReturnsAllDraftsAndCanResubmitOnceWithoutRevalidation() throws Exception {
     String ctx=context();Item one=draft(),two=draft();
     Item stale=draft();UUID batch=add(ctx,one);add(ctx,two);add(ctx,stale);shortSubmit(batch,"100 milliseconds");
@@ -379,7 +401,13 @@ class ReviewBatchRuntimeTest {
       if(position==1) row.set("adoptionProvenance",row.at("/definition_json/adoptionProvenance"));
       if(position==2) ((ObjectNode)row.at("/externalDependencies/0")).put("semanticId",external);
       if(position==3) {
-        ((ObjectNode)row.required("datatypeReview")).put("nome","Coordinate");
+        var singleCard=governance.card(id(base.get("challenge_id")));
+        JsonNode review=json.valueToTree(singleCard.get("datatypeReview"));
+        assertThat(review.required("versionePrecedente").asText()).isEqualTo("1.0.0");
+        assertThat(review.at("/componenti/0/nome").asText()).isEqualTo("lon");
+        assertThat(review.required("differenze").size()).isEqualTo(2);
+        row.set("datatypeReview",review);
+        row.set("validationFindings",json.valueToTree(singleCard.get("validationFindings")));
         var supersedes=(ObjectNode)row.required("supersedes");
         supersedes.put("reviewBatchId",prior.toString()).put("position",1).put("comment","Verificare la definizione");
         var previous=(ObjectNode)supersedes.required("previous");
@@ -432,6 +460,18 @@ class ReviewBatchRuntimeTest {
     assertThat(actual.required("code").asText()).isEqualTo("SEM_REQUEST_INVALID");
     assertThat(actual.at("/violations/0/field").asText()).isEqualTo("decision");
     assertThat(actual).isEqualTo(expected);
+  }
+  @Test void singleDecisionRejectsJsonDeclaredAsPlainText() throws Exception {
+    Item item=draft();
+    var challenge=commands.review(tenant,actor,"HUMAN",key(),item.revisionId(),0,item.validationRunId(),"test");
+    UUID challengeId=id(challenge.get("challengeId"));
+    String path="/api/trusted-human/v1/semantic-approval-challenges/"+challengeId+"/decision";
+    var caps=Set.of("ouf.semantic.approve");
+    http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path)
+        .with(request->{it.comune.trieste.ouf.authorization.TestAuthorization.bind(request,actor,"HUMAN",caps);return request;})
+        .contentType("text/plain").content("{\"decision\":\"APPROVED\"}"))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnsupportedMediaType());
+    assertThat(governance.card(challengeId)).containsEntry("status","OPEN").doesNotContainKey("approvalDecisionId");
   }
   @Test void httpProblemsAreFlatAndEveryRequiredPermissionIsChecked() throws Exception {
     String ctx=context();Item one=draft();UUID batch=add(ctx,one);add(ctx,draft());add(ctx,draft());submit(ctx,batch);

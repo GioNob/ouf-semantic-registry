@@ -74,6 +74,13 @@ public class ReviewBatchCard {
               and not exists(select from selected t where t.artifact_id=dest.artifact_id)
               and not exists(select from ouf_sem.artifact_active_revision x where x.artifact_id=dest.artifact_id)))
         ) as content, j.intent, ar.revision_no active_no,ar.semantic_version active_version,
+          case when a.artifact_type='DATATYPE' then (
+            select jsonb_build_object('semantic_version',prior.semantic_version,'definition_json',prior.definition_json,
+              'label_json',prior.label_json,'description_json',prior.description_json)
+            from ouf_sem.artifact_revision prior where prior.artifact_id=a.artifact_id
+              and prior.revision_no<r.revision_no and prior.published_at is not null
+            order by prior.revision_no desc limit 1
+          ) end previous_datatype,
           ra.snapshot_id, p.position previous_position,p.review_batch_id previous_batch,p.comment previous_comment,
           case when p.position is not null then jsonb_build_object('semantic_id',p.submitted_content->'semantic_id',
             'label_json',p.submitted_content->'label_json','description_json',p.submitted_content->'description_json',
@@ -103,10 +110,10 @@ public class ReviewBatchCard {
                     .put("semanticVersion", rs.getString("active_version"));
               }
               if ("DATATYPE".equals(row.path("artifact_type").asText())) {
-                var review = DatatypeReviewCard.build(row, null);
-                var warnings = json.valueToTree(review.get("avvisi"));
-                row.putObject("datatypeReview").put("nome", row.path("label_json").path("it").asText()).set("avvisi", warnings);
-                row.set("validationFindings", warnings);
+                String previous = rs.getString("previous_datatype");
+                var review = DatatypeReviewCard.build(row, previous == null ? null : json.readTree(previous));
+                row.set("datatypeReview", json.valueToTree(review));
+                row.set("validationFindings", json.valueToTree(review.get("avvisi")));
               }
               if (rs.getObject("previous_batch") != null) {
                 row.putObject("supersedes").put("reviewBatchId", rs.getString("previous_batch"))
