@@ -16,8 +16,15 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.JdbcTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Disposable CI database only: exercise upgrades through V24 using populated schemas. */
+/** Disposable CI database only: exercise upgrades through V26 using populated schemas. */
 class DiscoveryFileMigrationContinuityTest {
+  @Test void predecessorReturnDefaultsIdentifyTheSemantic36Image() throws Exception {
+    var workflow=java.nio.file.Files.readAllLines(java.nio.file.Path.of(".github/workflows/module-ci.yml"));
+    assertThat(workflow).contains(
+        "      PREDECESSOR_COMMIT: ${{ inputs.predecessor || 'f630cc5c92297aaaf1ebc27d15f28122e963d0ee' }}",
+        "      PREDECESSOR_RUN: ${{ inputs.predecessor_run || '45374573617' }}",
+        "      PREDECESSOR_IMAGE_ID: ${{ inputs.predecessor_image_id || 'sha256:292232234f8740a514b8a5cf3eebb4bd7cf12d2b0dc55d4b0f2cfa4c8fc5fab5' }}");
+  }
   @Test void fileReceiptsHistoryAndDiscoveryBudgetsSurviveAdditiveUpgradeAndReconnect() throws Exception {
     String url=Objects.requireNonNull(System.getenv("OUF_SEM_DB_URL"),"isolated PostgreSQL fixture required");
     String user=Objects.requireNonNull(System.getenv("OUF_SEM_DB_USER"));
@@ -172,11 +179,11 @@ class DiscoveryFileMigrationContinuityTest {
         // Reopening the fully upgraded database must preserve the history and all claims.
         var reopened=Flyway.configure().dataSource(dbUrl,user,password).schemas("ouf_sem")
             .defaultSchema("ouf_sem").locations("classpath:db/migration").load();
-        assertThat(reopened.migrate().migrationsExecuted).isEqualTo(6); // V19 through V24
+        assertThat(reopened.migrate().migrationsExecuted).isEqualTo(7); // V19 through V24 and V26
         assertThat(reopened.migrate().migrationsExecuted).isZero();
         reopened.validate();
         try(var connection=DriverManager.getConnection(dbUrl,user,password)) {
-          assertThat(history(connection)).hasSize(24);
+          assertThat(history(connection)).hasSize(25);
           assertThat(value(connection,"select count(*) from ouf_sem.discovery_job_traffic")).isEqualTo("0");
           assertThat(value(connection,published)).isEqualTo(beforeDescriptionUpgrade);
           assertThat(value(connection,"select count(*) from ouf_sem.discovery_request where fetch_denied_count<>0")).isEqualTo("0");

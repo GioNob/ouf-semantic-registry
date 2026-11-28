@@ -794,3 +794,20 @@ La validation della revision 1 di `ouf-lab-netcup-01` ha prodotto:
 - Gateway HTTPS FAIL conseguente.
 
 Questa evidence conferma che, nel laboratorio corrente, la candidate projection deve predisporre anche l'alias interno di `api.ouf-lab.it` verso Caddy prima di rieseguire la validation.
+
+## 22. Lotti di revisione semantica (V26, D-065)
+
+| Proprietà sotto `ouf.semantic.review-batch` | Variabile | Tipo e intervallo inclusivo | Default |
+|---|---|---|---|
+| max-items | OUF_SEM_REVIEW_BATCH_MAX_ITEMS | intero, 2–100 termini per invio | 100 |
+| challenge-ttl | OUF_SEM_REVIEW_BATCH_CHALLENGE_TTL | durata ISO 8601, PT15M–PT60M | PT60M |
+| max-collecting-items | OUF_SEM_REVIEW_BATCH_MAX_COLLECTING_ITEMS | intero, 100–4096 termini in raccolta | 1024 |
+
+Sono impostazioni prive di segreti. Acquisire i valori effettivi nel registro della configurazione insieme alla versione del modulo. Ripristinarli prima di avviare il servizio. Il TTL viene fissato all’invio di ciascun lotto.
+
+| Tabella PostgreSQL | Contenuto e classificazione | Cattura e ripristino |
+|---|---|---|
+| ouf_sem.review_batch | Identità del tenant e degli operatori, contesto opaco, transizioni, scadenza, collegamenti a resto, successore e pubblicazione. Metadati di governance, senza credenziali. | Backup consistente del database insieme alle ricevute dei comandi e agli insiemi pubblicati. Ripristinare nella stessa timeline. |
+| ouf_sem.review_batch_item | Revisione, validazione, ordine, snapshot della scheda, riscontro, riferimenti alla sfida e alla riga ripresentata. Contenuto applicativo e commenti ad accesso controllato. | Stesso backup transazionale con revisioni, validazioni, sfide, decisioni, puntatori attivi e audit. Verificare vincoli, ricevute e scadenze dopo il ripristino. |
+
+La migrazione aggiunge le strutture di lotto e conserva la firma di publish_revision. Il ritorno a Semantic 36 usa il database migrato. Il job predecessor-return riapre le schede delle singole sfide e prova una nuova revisione e il replay. Le istruzioni del flusso e le condizioni di idempotenza sono in [Revisione delle adozioni di un file](../SEMANTIC_REVIEW_BATCH.md).

@@ -18,7 +18,10 @@ public class ProposalCommandApi {
   private final ProposalCommandService service;
   private final TrustedActorResolver actors;
   private final ProposalObservation observations;
-  public ProposalCommandApi(ProposalCommandService service,TrustedActorResolver actors,ProposalObservation observations){
+  private final it.comune.trieste.ouf.semantic.application.ReviewBatchObservation batches;
+  public ProposalCommandApi(ProposalCommandService service,TrustedActorResolver actors,ProposalObservation observations,
+      it.comune.trieste.ouf.semantic.application.ReviewBatchObservation batches){
+    this.batches=batches;
     this.service=service;this.actors=actors;this.observations=observations;
   }
   public record Create(@NotBlank String semanticId,
@@ -69,9 +72,75 @@ public class ProposalCommandApi {
     return service.adopt(OwnerAuthorization.bind(request).principal(),key,body.requestId(),body.candidateId());
   }
   public record Validate(@NotNull UUID revisionId,@NotNull @Min(0) Long expectedRowVersion){}
-  public record Review(@NotNull UUID revisionId,@NotNull @Min(0) Long expectedRowVersion,@NotNull UUID validationRunId){}
-  public record Read(@NotBlank @Pattern(regexp="[A-Za-z0-9_:.-]{1,128}") String commandKey,
-      @Pattern(regexp="[a-f0-9]{64}") String expectedVersion){}
+  @com.fasterxml.jackson.annotation.JsonTypeInfo(use=com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME,
+      include=com.fasterxml.jackson.annotation.JsonTypeInfo.As.EXISTING_PROPERTY,property="batchAction",visible=true,
+      defaultImpl=SingleReview.class)
+  @com.fasterxml.jackson.annotation.JsonSubTypes({
+      @com.fasterxml.jackson.annotation.JsonSubTypes.Type(value=Review.class,names={"ADD","REMOVE","SUBMIT","RESUBMIT"})
+  })
+  public sealed interface ReviewBody permits Review,SingleReview {}
+  public record SingleReview(@NotNull UUID revisionId,@NotNull @Min(0) Long expectedRowVersion,
+      @NotNull UUID validationRunId) implements ReviewBody {
+    @com.fasterxml.jackson.annotation.JsonAnySetter
+    public void unknown(String field,Object value) {
+      if(Set.of("batchAction","reviewContextRef","reviewBatchId","item","itemsOffset").contains(field))
+        throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+    }
+  }
+  public static final class BatchRowVersion extends com.fasterxml.jackson.databind.JsonDeserializer<Long> {
+    @Override public Long deserialize(com.fasterxml.jackson.core.JsonParser parser,com.fasterxml.jackson.databind.DeserializationContext context)
+        throws java.io.IOException {
+      if(!parser.hasToken(com.fasterxml.jackson.core.JsonToken.VALUE_NUMBER_INT))
+        return context.reportInputMismatch(Long.class,"Expected an integer row version.");
+      return parser.getLongValue();
+    }
+  }
+  public record Item(@NotNull UUID revisionId,@Min(0)
+      @com.fasterxml.jackson.databind.annotation.JsonDeserialize(using=BatchRowVersion.class) Long expectedRowVersion,UUID validationRunId) {
+    @com.fasterxml.jackson.annotation.JsonAnySetter
+    public void unknown(String field,Object value){throw new IllegalArgumentException("SEM_REQUEST_INVALID");}
+  }
+  public record Review(UUID revisionId,@Min(0) Long expectedRowVersion,UUID validationRunId,String batchAction,
+      @Pattern(regexp="[a-f0-9]{64}") String reviewContextRef,UUID reviewBatchId,@Valid Item item,
+      @com.fasterxml.jackson.annotation.JsonProperty(access=com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY) String commandKey) implements ReviewBody {
+    public Review(UUID revisionId,Long expectedRowVersion,UUID validationRunId,String batchAction,String reviewContextRef,UUID reviewBatchId,Item item) {
+      this(revisionId,expectedRowVersion,validationRunId,batchAction,reviewContextRef,reviewBatchId,item,null);
+    }
+    @com.fasterxml.jackson.annotation.JsonAnySetter
+    public void unknown(String field,Object value) {
+      if(batchAction!=null && !"analysisId".equals(field)) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+    }
+    public void validateShape() {
+      boolean valid;
+      if(batchAction==null) valid=revisionId!=null && expectedRowVersion!=null && validationRunId!=null &&
+          reviewContextRef==null && reviewBatchId==null && item==null;
+      else valid=revisionId==null && expectedRowVersion==null && validationRunId==null && reviewContextRef!=null && reviewContextRef.matches("[a-f0-9]{64}")
+          && switch(batchAction) {
+            case "ADD" -> reviewBatchId==null && item!=null && item.revisionId()!=null &&
+                item.expectedRowVersion()!=null && item.expectedRowVersion()>=0 && item.validationRunId()!=null;
+            case "REMOVE" -> reviewBatchId==null && item!=null && item.revisionId()!=null &&
+                item.expectedRowVersion()==null && item.validationRunId()==null;
+            case "SUBMIT","RESUBMIT" -> reviewBatchId!=null && item==null;
+            default -> false;
+          };
+      if(!valid) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+    }
+  }
+  public record Read(@Pattern(regexp="[A-Za-z0-9_:.-]{1,128}") String commandKey,
+      @Pattern(regexp="[a-f0-9]{64}") String expectedVersion,Boolean includeState,
+      @Pattern(regexp="[a-f0-9]{64}") String reviewContextRef,UUID reviewBatchId,JsonNode itemsOffset) {
+    @com.fasterxml.jackson.annotation.JsonAnySetter
+    public void unknown(String field,Object value) {
+      if(commandKey==null && !"analysisId".equals(field)) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+    }
+    int offset() {
+      if((commandKey==null?0:1)+(reviewContextRef==null?0:1)+(reviewBatchId==null?0:1)!=1
+          || includeState!=null && commandKey==null || itemsOffset!=null &&
+          (reviewBatchId==null || !itemsOffset.isIntegralNumber() || !itemsOffset.canConvertToInt() ||
+             itemsOffset.intValue()<0 || itemsOffset.intValue()>4095)) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+      return itemsOffset==null?0:itemsOffset.intValue();
+    }
+  }
   @SemanticCapability("ouf.semantic.propose") @PostMapping("/create")
   public Map<String,Object> create(@Valid @RequestBody Create body,
       @RequestHeader("Idempotency-Key") String key,HttpServletRequest request,@RequestHeader HttpHeaders headers){
@@ -89,9 +158,17 @@ public class ProposalCommandApi {
     return withObservation(service.validate(tenant(request),actor.subject(),key,body.revisionId(),body.expectedRowVersion()));
   }
   @SemanticCapability("ouf.semantic.approval.request") @PostMapping("/review")
-  public Map<String,Object> review(@Valid @RequestBody Review body,
+  public Map<String,Object> review(@Valid @RequestBody ReviewBody requestBody,
       @RequestHeader("Idempotency-Key") String key,HttpServletRequest request,@RequestHeader HttpHeaders headers){
-    var actor=actors.actor(request);actors.require(actor,"ouf.semantic.review.prepare");
+    var actor=actors.actor(request);
+    if(requestBody instanceof Review body) {
+      body.validateShape();
+      if(body.commandKey()!=null && !key.equals(body.commandKey())) throw new IllegalArgumentException("PROPOSAL_KEY_INVALID");
+      var receipt=service.reviewBatch(tenant(request),actor.subject(),actor.type(),key,body,correlation(headers));
+      return batches.read(tenant(request),actor.subject(),null,UUID.fromString(receipt.get("reviewBatchId").toString()),0,null);
+    }
+    actors.require(actor,"ouf.semantic.review.prepare");
+    var body=(SingleReview)requestBody;
     var response=withObservation(service.review(tenant(request),actor.subject(),actor.type(),key,body.revisionId(),
         body.expectedRowVersion(),body.validationRunId(),correlation(headers)));
     response.put("expiresAt",response.get("expires_at"));
@@ -102,8 +179,15 @@ public class ProposalCommandApi {
     var actor=actors.actor(request);
     if(!"HUMAN".equals(actor.type()))throw new it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden("SEM_HUMAN_REQUIRED");
     String tenant=tenant(request);
+    int offset=body.offset();
+    if(body.commandKey()==null) {
+      actors.require(actor,"ouf.semantic.approval.request");
+      return batches.read(tenant,actor.subject(),body.reviewContextRef(),body.reviewBatchId(),offset,body.expectedVersion());
+    }
     var receipt=service.receiptIdentity(tenant,actor.subject(),body.commandKey());
     actors.require(actor,switch(receipt.operation()){case "ADOPT"->"ouf.semantic.discovery.adopt";case "VALIDATE"->"ouf.semantic.review.prepare";case "REVIEW"->"ouf.semantic.approval.request";default->"ouf.semantic.propose";});
+    if(receipt.reviewBatchId()!=null)
+      return batches.read(tenant,actor.subject(),null,receipt.reviewBatchId(),0,body.expectedVersion());
     var current=observations.current(receipt.revisionId());
     if(current.get("version").equals(body.expectedVersion())) {
       var unchanged=new LinkedHashMap<String,Object>();

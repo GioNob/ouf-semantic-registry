@@ -37,7 +37,7 @@ public class ProposalObservation {
     State state=State.UNKNOWN;
     if(revision!=null) {
       var row=db.sql("""
-          select r.row_version,r.lifecycle_status,coalesce(c.challenge_id,h.challenge_id) challenge_id,
+          select r.row_version,r.lifecycle_status,coalesce(b.review_batch_id,c.challenge_id,h.challenge_id) challenge_id,
             coalesce(c.expires_at,h.expires_at) expires_at,
             case when c.status='OPEN' and c.expires_at<=statement_timestamp() then 'EXPIRED'
                  else coalesce(c.status,h.status) end challenge_status,
@@ -49,6 +49,8 @@ public class ProposalObservation {
               and status in ('OPEN','APPROVED') and target_content_hash=r.content_hash
             order by created_at desc,challenge_id desc limit 1
           ) c on true
+          left join ouf_sem.review_batch_item bi on bi.challenge_id=c.challenge_id
+          left join ouf_sem.review_batch b on b.review_batch_id=bi.review_batch_id and b.state='UNDER_REVIEW'
           left join lateral (
             select validation_run_id,status from ouf_sem.validation_run
             where r.lifecycle_status='DRAFT' and revision_id=r.revision_id

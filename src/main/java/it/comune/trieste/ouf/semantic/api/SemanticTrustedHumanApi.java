@@ -11,13 +11,61 @@ import org.springframework.web.bind.annotation.*;
 @RestController @RequestMapping("/api/trusted-human/v1/semantic-approval-challenges")
 public class SemanticTrustedHumanApi {
   private final GovernanceService governance;private final ChangeGovernanceService changes;private final TrustedActorResolver actors;
-  public SemanticTrustedHumanApi(GovernanceService governance,ChangeGovernanceService changes,TrustedActorResolver actors){this.governance=governance;this.changes=changes;this.actors=actors;}
+  private final ReviewBatchGovernance batches;
+  private final com.fasterxml.jackson.databind.ObjectMapper json;
+  private final org.springframework.validation.Validator validator;
+  public SemanticTrustedHumanApi(GovernanceService governance,ChangeGovernanceService changes,TrustedActorResolver actors,
+      ReviewBatchGovernance batches,com.fasterxml.jackson.databind.ObjectMapper json,
+      @org.springframework.beans.factory.annotation.Qualifier("mvcValidator") org.springframework.validation.Validator validator){this.validator=validator;this.batches=batches;this.json=json;this.governance=governance;this.changes=changes;this.actors=actors;}
   public record DecisionRequest(@Pattern(regexp="APPROVED|REJECTED") String decision){}
   public record PublishRequest(UUID approvalDecisionId,@Pattern(regexp="[0-9a-f]{64}") String contentHash){}
   public record MigrationDecisionRequest(@Pattern(regexp="APPROVED|REJECTED") String decision){}
-  @GetMapping("/{id}") Map<String,Object> card(@PathVariable UUID id,HttpServletRequest request){var actor=human(request);actors.require(actor,"ouf.semantic.review");return governance.card(id);}
-  @PostMapping("/{id}/decision") Map<String,Object> decide(@PathVariable UUID id,@Valid @RequestBody DecisionRequest body,HttpServletRequest request,@RequestHeader HttpHeaders headers){var actor=human(request);actors.require(actor,"APPROVED".equals(body.decision())?"ouf.semantic.approve":"ouf.semantic.reject");return governance.decide(id,body.decision(),actor.subject(),actor.type(),actors.authorizationDecisionRef(request),correlation(headers));}
-  @PostMapping("/{id}/publish") Map<String,Object> publish(@PathVariable UUID id,@Valid @RequestBody PublishRequest body,@RequestHeader("Idempotency-Key") String key,HttpServletRequest request,@RequestHeader HttpHeaders headers){var actor=human(request);actors.require(actor,"ouf.semantic.publish");Map<String,Object> card=governance.card(id);return governance.publish((UUID)card.get("revision_id"),body.approvalDecisionId(),key,body.contentHash(),actor.subject(),actor.type(),correlation(headers));}
+  @GetMapping("/{id}") Map<String,Object> card(@PathVariable UUID id,HttpServletRequest request){var actor=human(request);actors.require(actor,"ouf.semantic.review");return batches.isBatch(id,()->tenant(request))?batches.card(id):governance.card(id);}
+  @PostMapping("/{id}/decision") Map<String,Object> decide(@PathVariable UUID id,HttpServletRequest request,
+      @RequestHeader HttpHeaders headers) throws java.io.IOException,org.springframework.validation.BindException {
+    if(batches.isBatch(id,()->tenant(request))) {
+      if(request.getContentLengthLong()>61440) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+      byte[] bytes=request.getInputStream().readNBytes(61441);
+      if(bytes.length>61440) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+      com.fasterxml.jackson.databind.JsonNode node;
+      try {
+        node=json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(bytes);
+      } catch(com.fasterxml.jackson.core.JsonProcessingException invalid) {throw new IllegalArgumentException("SEM_REQUEST_INVALID");}
+      if(node==null || !node.isObject()) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+      var decision=batches.parse(node);
+      var actor=human(request);
+      if(decision.items().stream().anyMatch(row->"APPROVED".equals(row.decision()))) {
+        actors.require(actor,"ouf.semantic.approve");actors.require(actor,"ouf.semantic.publish");
+      }
+      if(decision.items().stream().anyMatch(row->!"APPROVED".equals(row.decision()))) actors.require(actor,"ouf.semantic.reject");
+      return batches.decide(id,decision,actor.subject(),actor.type(),actors.authorizationDecisionRef(request),correlation(headers));
+    }
+    DecisionRequest body;
+    try {
+      body=json.readValue(request.getInputStream(),DecisionRequest.class);
+      if(body==null) throw new org.springframework.http.converter.HttpMessageNotReadableException("Required decision body",
+          new org.springframework.http.server.ServletServerHttpRequest(request));
+    } catch(com.fasterxml.jackson.core.JsonProcessingException invalid) {
+      throw new org.springframework.http.converter.HttpMessageNotReadableException("Invalid decision body",invalid,
+          new org.springframework.http.server.ServletServerHttpRequest(request));
+    }
+    var errors=new org.springframework.validation.BeanPropertyBindingResult(body,"decisionRequest");
+    validator.validate(body,errors);
+    if(errors.hasErrors()) throw new org.springframework.validation.BindException(errors);
+    var choice=body.decision();
+    var actor=human(request);
+    actors.require(actor,"APPROVED".equals(choice)?"ouf.semantic.approve":"ouf.semantic.reject");
+    return governance.decide(id,choice,actor.subject(),actor.type(),actors.authorizationDecisionRef(request),correlation(headers));
+  }
+  private static String tenant(HttpServletRequest request) {
+    return it.comune.trieste.ouf.authorization.OwnerAuthorization.bind(request).principal().tenantId();
+  }
+  @PostMapping("/{id}/publish") Map<String,Object> publish(@PathVariable UUID id,@Valid @RequestBody(required=false) PublishRequest body,@RequestHeader(value="Idempotency-Key",required=false) String key,HttpServletRequest request,@RequestHeader HttpHeaders headers){var actor=human(request);actors.require(actor,"ouf.semantic.publish");
+    batches.isBatch(id,()->tenant(request));
+    batches.rejectPublish(id);
+    if(body==null || key==null) throw new IllegalArgumentException("PUBLICATION_INTENT_REQUIRED");
+    Map<String,Object> card=governance.card(id);return governance.publish((UUID)card.get("revision_id"),body.approvalDecisionId(),key,body.contentHash(),actor.subject(),actor.type(),correlation(headers));}
   @PostMapping("/revisions/{id}:deprecate") Map<String,Object> deprecate(@PathVariable UUID id,HttpServletRequest request,@RequestHeader HttpHeaders headers){var actor=human(request);actors.require(actor,"ouf.semantic.deprecate");return governance.lifecycle(id,"DEPRECATED",actor.subject(),actor.type(),actors.authorizationDecisionRef(request),correlation(headers));}
   @PostMapping("/artifacts/{id}:retire") Map<String,Object> retire(@PathVariable UUID id,HttpServletRequest request,@RequestHeader HttpHeaders headers){var actor=human(request);actors.require(actor,"ouf.semantic.deprecate");return governance.lifecycle(governance.retiredRevision(id),"RETIRED",actor.subject(),actor.type(),actors.authorizationDecisionRef(request),correlation(headers));}
   @GetMapping("/migration-proposals/{id}") Map<String,Object> migrationCard(@PathVariable UUID id,HttpServletRequest request){var actor=human(request);actors.require(actor,"ouf.semantic.review");return changes.proposal(id);}
