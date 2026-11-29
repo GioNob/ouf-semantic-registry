@@ -108,6 +108,26 @@ class SchemaGovProviderIntegrationTest {
     }
   }
 
+  @Test void treatsCircledLettersAsWordCharactersBeforeTheSparqlLimit(){
+    String ns="https://w3id.org/italia/onto/CLV/";
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      for(int i=0;i<50;i++){
+        model.createResource(ns+"aSubstring"+i).addProperty(RDFS.label,"x\u24d0school code","en")
+            .addProperty(RDF.type,OWL.DatatypeProperty);
+      }
+      model.createResource(ns+"zWholeWord").addProperty(RDFS.label,"x school code","en")
+          .addProperty(RDF.type,OWL.DatatypeProperty);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+
+      assertThat(provider.search(new Query("PROPERTY","school code",List.of("en"))))
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"zWholeWord");
+    } finally {
+      model.close();
+    }
+  }
+
   @Test void keepsLabelSearchWhenAWordSearchRetainsOnlyOneTerm(){
     String ns="https://w3id.org/italia/onto/CLV/";
     Model model=ModelFactory.createDefaultModel();

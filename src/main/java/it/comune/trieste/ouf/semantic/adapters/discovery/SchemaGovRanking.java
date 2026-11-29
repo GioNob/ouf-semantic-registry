@@ -19,7 +19,9 @@ final class SchemaGovRanking {
 
   private static final String SPACE_RUN="[ \t\n\u000b\f\r\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+";
   private static final String EDGE_SPACES="^[ \u001c-\u001f]+|[ \u001c-\u001f]+$";
-  private static final String NON_WORD="[^\\p{L}\\p{M}\\p{Nl}\\p{Nd}\\p{Pc}\u200c\u200d]";
+  // Include the enclosed Latin letters in Other_Alphabetic to match Java's Unicode \w in SPARQL.
+  private static final String NON_WORD="[^\\p{L}\\p{M}\\p{Nl}\\p{Nd}\\p{Pc}\u200c\u200d"
+      +"\u24b6-\u24e9\ud83c\udd30-\ud83c\udd49\ud83c\udd50-\ud83c\udd69\ud83c\udd70-\ud83c\udd89]";
   private static final Pattern SPACES=Pattern.compile(SPACE_RUN);
   private static final Pattern REGEX_META=Pattern.compile("[\\\\.^$|?*+()\\[\\]{}]");
   private static final Comparator<Match> ORDER=Comparator.comparingDouble(Match::score).reversed()
