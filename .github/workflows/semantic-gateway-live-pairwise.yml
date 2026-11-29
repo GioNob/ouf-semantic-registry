@@ -28,7 +28,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            vendor/authorization-sdk/pom.xml
+            pairwise/gateway-fixture/pom.xml
       - name: Execute bounded live pairwise
+        env:
+          OUF_CI_MAVEN_CACHE: '1'
         run: timeout --signal=TERM --kill-after=30s 30m ./pairwise/run-semantic-gateway-live.sh
       - name: Upload pairwise evidence
         if: always()
