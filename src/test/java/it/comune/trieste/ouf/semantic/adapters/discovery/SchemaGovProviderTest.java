@@ -11,6 +11,7 @@ import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
 import java.net.URI;
 import java.time.*;
 import java.util.List;
+import org.apache.jena.query.QueryFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -234,7 +235,29 @@ class SchemaGovProviderTest {
     assertThat(skipped.getFirst().ontologyProvenance()).isNull();
     verify(transport,times(1)).get(eq(base),eq(ontology),any(Duration.class),eq(4096),anySet(),any(),anyString());
   }
-  @Test void queryIsBoundedAndSelectsOfficialSemanticKinds(){for(var type:List.of("CLASS","PROPERTY","RELATIONSHIP","CONCEPT","VOCABULARY","ONTOLOGY")){String q=SchemaGovProvider.query(new Query(type,"luogo",List.of("it")));assertThat(q).contains("LIMIT 50").contains("SELECT DISTINCT ?resource ?label");}}
-  @Test void propertyIncludesObjectAndDatatypeProperties(){assertThat(SchemaGovProvider.query(new Query("PROPERTY","nome",List.of("it")))).contains("owl:ObjectProperty owl:DatatypeProperty");}
-  @Test void literalCannotBreakOutOfQuery(){String q=SchemaGovProvider.query(new Query("CLASS","x\") } UNION { ?evil ?p ?o } #",List.of()));assertThat(q).contains("LCASE(\"x\\\") } UNION { ?evil ?p ?o } #\")");assertThat(q).endsWith("LIMIT 50");}
+  @Test void queryIsBoundedAndSelectsOfficialSemanticKinds(){
+    for(var type:List.of("CLASS","PROPERTY","RELATIONSHIP","CONCEPT","VOCABULARY","ONTOLOGY")){
+      assertThat(SchemaGovProvider.query(new Query(type,"luogo",List.of("it"))))
+          .contains("SELECT DISTINCT ?resource ?label").endsWith("LIMIT 50");
+    }
+  }
+  @Test void propertyIncludesObjectAndDatatypeProperties(){
+    assertThat(SchemaGovProvider.query("PROPERTY",List.of("nome"))).contains("owl:ObjectProperty owl:DatatypeProperty");
+  }
+  @Test void literalsAreEscapedInBothQueries(){
+    var term="x\\\")}\t";
+    for(var terms:List.of(List.of(term),List.of(term,"scuola"))){
+      var query=SchemaGovProvider.query("CLASS",terms);
+      assertThat(query).contains("\"x\\\\\\\")}").endsWith("LIMIT 50");
+      assertThat(QueryFactory.create(query).getLimit()).isEqualTo(50);
+    }
+  }
+  @Test void searchesForAtMostFiveDistinctSignificantWords(){
+    assertThat(SchemaGovProvider.searchTerms("L'INDIRIZZO completo, completo della scuola and school ID civico"))
+        .containsExactly("indirizzo","completo","scuola","school","id");
+    assertThat(SchemaGovProvider.searchTerms("the code of")).containsExactly("code");
+    assertThat(SchemaGovProvider.searchTerms("of the")).isEmpty();
+    assertThat(SchemaGovProvider.searchTerms("ID")).containsExactly("ID");
+    assertThat(SchemaGovProvider.searchTerms("di")).containsExactly("di");
+  }
 }
