@@ -7,7 +7,6 @@ jobs:
     timeout-minutes: 20
     env:
       AUTHORIZATION_PAIRWISE_ROOT: ${{ github.workspace }}/.pairwise/authorization
-      MAVEN_ARGS: --settings ${{ github.workspace }}/.github/maven-settings.xml
       MAVEN_OPTS: >-
         -Daether.connector.http.retryHandler.count=5
         -Daether.connector.http.retryHandler.interval=5000
@@ -32,7 +31,6 @@ jobs:
           java-version: '21'
           cache: maven
           cache-dependency-path: |
-            .github/maven-settings.xml
             pom.xml
             vendor/authorization-sdk/pom.xml
       - name: Build shared SDK and execute consumer boundary tests
