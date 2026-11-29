@@ -86,6 +86,47 @@ class SchemaGovProviderIntegrationTest {
     }
   }
 
+  @Test void appliesLanguageAndLabelQualityBeforeTheSparqlLimit(){
+    String ns="https://w3id.org/italia/onto/CLV/";
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      for(int i=0;i<50;i++){
+        model.createResource(ns+"aExact"+i).addProperty(RDFS.label,"School code","it")
+            .addProperty(RDF.type,OWL.DatatypeProperty);
+        model.createResource(ns+"bPreferred"+i).addProperty(RDFS.label,"Official school code","en")
+            .addProperty(RDF.type,OWL.DatatypeProperty);
+      }
+      model.createResource(ns+"zBest").addProperty(RDFS.label,"School code","en")
+          .addProperty(RDF.type,OWL.DatatypeProperty);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+
+      assertThat(provider.search(new Query("PROPERTY","school code",List.of("en"))))
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"zBest");
+    } finally {
+      model.close();
+    }
+  }
+
+  @Test void keepsLabelSearchWhenAWordSearchRetainsOnlyOneTerm(){
+    String ns="https://w3id.org/italia/onto/CLV/";
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      model.createResource(ns+"codeOnlyInUri").addProperty(RDF.type,OWL.DatatypeProperty);
+      model.createResource(ns+"referenceId").addProperty(RDFS.label,"Code","en")
+          .addProperty(RDF.type,OWL.DatatypeProperty);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2,2),new ObjectMapper());
+
+      assertThat(provider.search(new Query("PROPERTY","the code of",List.of("en"))))
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"referenceId");
+      assertThat(provider.search(new Query("PROPERTY","code",List.of("en"))))
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"referenceId",ns+"codeOnlyInUri");
+    } finally {
+      model.close();
+    }
+  }
+
   private void serveRdfSearch(Model model){
     gateway.createContext("/sparql",x->{
       try(x){

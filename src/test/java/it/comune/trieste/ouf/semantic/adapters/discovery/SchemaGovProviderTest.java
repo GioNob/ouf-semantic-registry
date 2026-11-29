@@ -242,22 +242,24 @@ class SchemaGovProviderTest {
     }
   }
   @Test void propertyIncludesObjectAndDatatypeProperties(){
-    assertThat(SchemaGovProvider.query("PROPERTY",List.of("nome"))).contains("owl:ObjectProperty owl:DatatypeProperty");
+    assertThat(SchemaGovProvider.query(new Query("PROPERTY","nome",List.of())))
+        .contains("owl:ObjectProperty owl:DatatypeProperty");
   }
   @Test void literalsAreEscapedInBothQueries(){
     var term="x\\\")}\t";
     for(var terms:List.of(List.of(term),List.of(term,"scuola"))){
-      var query=SchemaGovProvider.query("CLASS",terms);
+      var query=SchemaGovProvider.query(new Query("CLASS",String.join(" ",terms),List.of()),
+          new SchemaGovProvider.SearchTerms(terms,terms.size()>1));
       assertThat(query).contains("\"x\\\\\\\")}").endsWith("LIMIT 50");
       assertThat(QueryFactory.create(query).getLimit()).isEqualTo(50);
     }
   }
   @Test void searchesForAtMostFiveDistinctSignificantWords(){
-    assertThat(SchemaGovProvider.searchTerms("L'INDIRIZZO completo, completo della scuola and school ID civico"))
+    assertThat(SchemaGovProvider.searchTerms("L'INDIRIZZO completo, completo della scuola and school ID civico").terms())
         .containsExactly("indirizzo","completo","scuola","school","id");
-    assertThat(SchemaGovProvider.searchTerms("the code of")).containsExactly("code");
-    assertThat(SchemaGovProvider.searchTerms("of the")).isEmpty();
-    assertThat(SchemaGovProvider.searchTerms("ID")).containsExactly("ID");
-    assertThat(SchemaGovProvider.searchTerms("di")).containsExactly("di");
+    assertThat(SchemaGovProvider.searchTerms("the code of").terms()).containsExactly("code");
+    assertThat(SchemaGovProvider.searchTerms("of the").terms()).isEmpty();
+    assertThat(SchemaGovProvider.searchTerms("ID").terms()).containsExactly("ID");
+    assertThat(SchemaGovProvider.searchTerms("di").terms()).containsExactly("di");
   }
 }
