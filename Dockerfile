@@ -9,13 +9,17 @@ COPY src ./src
 COPY contracts ./contracts
 RUN timeout --signal=TERM --kill-after=30s 15m mvn -B -ntp -DskipTests package
 
+# CI supplies its already verified JAR through a named context of the same name.
+FROM scratch AS packaged-app
+COPY --from=build /build/target/semantic-registry-*.jar /application.jar
+
 FROM eclipse-temurin:21-jre
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin ouf
 # The base-image Pebble supervisor is unused by the explicit Java ENTRYPOINT.
 # Remove its separately reported Go executable from this new candidate only.
 RUN rm -f /usr/bin/pebble
 WORKDIR /app
-COPY --from=build /build/target/semantic-registry-*.jar /app/application.jar
+COPY --from=packaged-app /application.jar /app/application.jar
 USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["java","-XX:MaxRAMPercentage=75","-jar","/app/application.jar"]
