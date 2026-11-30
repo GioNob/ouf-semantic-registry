@@ -61,7 +61,9 @@ docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" \
   "$node_image" node /driver/fixture.mjs serve >/dev/null
 
 create_app() {
-  docker create "${shared[@]}" --name "$1" -v "$tmp/fixture:/fixture:ro" \
+  local name="$1" image="$2"
+  shift 2
+  docker create "${shared[@]}" --name "$name" -v "$tmp/fixture:/fixture:ro" \
     -e SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/application.properties \
     -e SPRING_FLYWAY_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_GROUP_CUTOVER_INCLUDE=livenessState,readinessState,db \
     -e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e OUF_SEM_DB_USER=semantic -e OUF_SEM_DB_PASSWORD=ci-only \
@@ -71,7 +73,7 @@ create_app() {
     -e OUF_SCHEMA_GOV_CLIENT_ID=semantic-ci -e OUF_SCHEMA_GOV_CLIENT_SECRET_FILE=/fixture/provider \
     -e OUF_SCHEMA_GOV_WORKLOAD_SCOPE=fixture.invoke \
     -e JAVA_TOOL_OPTIONS='-Djavax.net.ssl.trustStore=/fixture/trust.p12 -Djavax.net.ssl.trustStorePassword=fixture-only' \
-    "$2" >/dev/null
+    "$@" "$image" >/dev/null
 }
 migrate() {
   "$JAVA_HOME_21_X64/bin/javac" -proc:none -cp "$1/lib/*" -d "$1" "$here/Migrate.java"
@@ -91,7 +93,7 @@ exercise() {
 }
 
 create_app "$previous" "$old_id"
-create_app "$candidate" "$new_id"
+create_app "$candidate" "$new_id" -e OUF_SEM_REVIEW_BATCH_ENABLED=true
 migrate "$tmp/old-sql" "$old_id"
 old_history="$(history)"
 [[ -n "$old_history" ]]

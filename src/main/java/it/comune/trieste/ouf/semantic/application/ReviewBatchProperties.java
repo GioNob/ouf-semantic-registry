@@ -6,7 +6,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Configuration;
 
 @ConfigurationProperties("ouf.semantic.review-batch")
-public record ReviewBatchProperties(int maxItems, Duration challengeTtl, int maxCollectingItems) {
+public record ReviewBatchProperties(boolean enabled, int maxItems, Duration challengeTtl, int maxCollectingItems) {
   public ReviewBatchProperties {
     if(maxItems<2 || maxItems>100) throw new IllegalArgumentException("ouf.semantic.review-batch.max-items");
     if(challengeTtl==null || challengeTtl.compareTo(Duration.ofMinutes(15))<0 || challengeTtl.compareTo(Duration.ofHours(1))>0)

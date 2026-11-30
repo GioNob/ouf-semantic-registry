@@ -23,7 +23,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
-@SpringBootTest(properties={"ouf.authorization.ths.public-origin=https://ths.example.org","ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false","ouf.semantic.review-batch.max-collecting-items=4096"})
+@SpringBootTest(properties={"ouf.authorization.ths.public-origin=https://ths.example.org","ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false","OUF_SEM_REVIEW_BATCH_ENABLED=true","ouf.semantic.review-batch.max-collecting-items=4096"})
 @org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 @org.springframework.test.annotation.DirtiesContext
 class ReviewBatchRuntimeTest {

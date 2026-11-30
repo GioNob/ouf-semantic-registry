@@ -26,11 +26,13 @@ public class ProposalCommandService {
   private final CandidateAdoptionService adoption;
   private final ProposalObservation observation;
   private final ReviewBatchService batches;
+  private final ReviewBatchProperties batchProperties;
   private final ReviewBatchLocks batchLocks;
   public ProposalCommandService(JdbcClient db,ObjectMapper json,ArtifactService artifacts,
       ValidationService validation,GovernanceService governance,InterchangeService interchange,CandidateAdoptionService adoption,
-      ReviewBatchService batches,ReviewBatchLocks batchLocks,ProposalObservation observation) {
+      ReviewBatchService batches,ReviewBatchProperties batchProperties,ReviewBatchLocks batchLocks,ProposalObservation observation) {
     this.observation=observation;
+    this.batchProperties=batchProperties;
     this.batches=batches;this.batchLocks=batchLocks;
     this.adoption=adoption;
     this.db=db;this.json=json;this.artifacts=artifacts;this.validation=validation;this.governance=governance;this.interchange=interchange;
@@ -147,6 +149,7 @@ public class ProposalCommandService {
       it.comune.trieste.ouf.semantic.api.ProposalCommandApi.Review request,String correlation) {
     if(!"HUMAN".equals(type)) throw new GovernanceService.Forbidden("SEM_HUMAN_REQUIRED");
     request.validateShape();
+    if(!batchProperties.enabled()) throw new GovernanceService.Forbidden("SEM_REVIEW_BATCH_DISABLED");
     return execute(tenant,actor,key,"REVIEW",request,()->Map.of("reviewBatchId",batches.command(tenant,actor,request,correlation)));
   }
   public record ReceiptIdentity(String operation,UUID revisionId,UUID reviewBatchId) {}
