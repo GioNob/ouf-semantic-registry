@@ -183,7 +183,7 @@ class DiscoveryFileMigrationContinuityTest {
         assertThat(reopened.migrate().migrationsExecuted).isZero();
         reopened.validate();
         try(var connection=DriverManager.getConnection(dbUrl,user,password)) {
-          assertThat(history(connection)).hasSize(25);
+          assertThat(history(connection)).hasSize(26);
           assertThat(value(connection,"select count(*) from ouf_sem.discovery_job_traffic")).isEqualTo("0");
           assertThat(value(connection,published)).isEqualTo(beforeDescriptionUpgrade);
           assertThat(value(connection,"select count(*) from ouf_sem.discovery_request where fetch_denied_count<>0")).isEqualTo("0");
