@@ -22,7 +22,17 @@ jobs:
       run:
         working-directory: pairwise/gateway-fixture
     env:
-      MAVEN_OPTS: -Dmaven.wagon.http.connectionTimeout=10000 -Dmaven.wagon.http.readTimeout=30000
+      MAVEN_OPTS: >-
+        -Dmaven.wagon.http.connectionTimeout=10000
+        -Dmaven.wagon.http.readTimeout=30000
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.intervalMax=3600000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.intervalMax=3600000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,503
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -35,5 +45,5 @@ jobs:
         run: timeout --signal=TERM --kill-after=30s 12m mvn -B -ntp clean verify
       - name: Build and inspect non-root image
         run: |
-          docker build --tag semantic-provider-gateway-fixture:${{ github.sha }} .
+          bash ../../scripts/ci-docker-maven.sh Dockerfile . --tag semantic-provider-gateway-fixture:${{ github.sha }}
           test "$(docker image inspect semantic-provider-gateway-fixture:${{ github.sha }} --format '{{.Config.User}}')" = "10002:10002"

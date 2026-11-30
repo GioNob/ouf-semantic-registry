@@ -50,12 +50,24 @@ jobs:
       OUF_DISCOVERY_WORKER_ENABLED: "false"
       OUF_DISCOVERY_GATEWAY_PAIRWISE_ROOT: ${{ github.workspace }}/.pairwise/discovery-gateway
       OUF_SEMANTIC_GATEWAY_PAIRWISE_ROOT: ${{ github.workspace }}/.pairwise/gateway
+      # CI download profile v1: five retries fit typical rate limits.
+      # Existing timeouts enforce the budget before the Resolver can cap Retry-After.
       MAVEN_OPTS: >-
         -Dmaven.wagon.http.connectionTimeout=10000
         -Dmaven.wagon.http.readTimeout=30000
         -Djava.net.preferIPv4Stack=true
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.intervalMax=3600000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.intervalMax=3600000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,503
     steps:
       - uses: actions/checkout@v4
+      - name: Test Maven Central configuration
+        run: node --test scripts/test-maven-central.mjs
       - uses: actions/checkout@v4
         with:
           repository: GioNob/ouf-api-gateway
@@ -75,6 +87,9 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: maven
+          cache-dependency-path: |
+            pom.xml
+            vendor/authorization-sdk/pom.xml
       - name: Verify frozen source checksums
         run: |
           sha256sum -c evidence/source-checksums.txt
@@ -149,6 +164,8 @@ jobs:
           merge-multiple: true
           path: target/tested-application
       - name: Build production image
+        # Maven runs in java21-postgresql17, which restores its dependency cache.
+        # Package the tested JAR directly to preserve its provenance.
         run: |
           (cd target/tested-application && sha256sum --check --strict SHA256SUMS)
           docker build \

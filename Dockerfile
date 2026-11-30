@@ -1,6 +1,10 @@
+FROM scratch AS maven-repository
 FROM maven:3.9.11-eclipse-temurin-21 AS build
 WORKDIR /build
-ENV MAVEN_OPTS="-Dmaven.wagon.http.connectionTimeout=10000 -Dmaven.wagon.http.readTimeout=30000 -Djava.net.preferIPv4Stack=true"
+ENV MAVEN_OPTS="-Dmaven.wagon.http.connectionTimeout=10000 -Dmaven.wagon.http.readTimeout=30000 -Djava.net.preferIPv4Stack=true \
+    -Daether.connector.http.retryHandler.count=5 -Daether.connector.http.retryHandler.interval=5000 \
+    -Daether.connector.http.retryHandler.intervalMax=3600000 -Daether.connector.http.retryHandler.serviceUnavailable=429,503"
+COPY --from=maven-repository / /root/.m2/repository/
 COPY pom.xml ./
 COPY vendor/authorization-sdk vendor/authorization-sdk
 RUN cd vendor/authorization-sdk && sha256sum -c SOURCE_SHA256SUMS && timeout --signal=TERM --kill-after=30s 10m mvn -B -ntp clean install
@@ -8,6 +12,9 @@ RUN timeout --signal=TERM --kill-after=30s 10m mvn -B -ntp -DskipTests dependenc
 COPY src ./src
 COPY contracts ./contracts
 RUN timeout --signal=TERM --kill-after=30s 15m mvn -B -ntp -DskipTests package
+
+FROM scratch AS maven-repository-export
+COPY --from=build /root/.m2/repository/ /
 
 # CI supplies its already verified JAR through a named context of the same name.
 FROM scratch AS packaged-app
