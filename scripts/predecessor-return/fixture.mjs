@@ -17,12 +17,14 @@ const policy = [
   ['discovery.status', 'READ', 'discovery', 'HUMAN', 'agent'],
   ['discovery.candidates', 'READ', 'discovery', 'HUMAN', 'agent'],
   ['discovery.adopt', 'COMMAND', 'discovery', 'HUMAN', 'agent'],
+  ['proposal.read', 'READ', 'proposal.read', 'HUMAN', 'agent'],
   ['propose', 'COMMAND', 'propose', 'AI_AGENT', 'agent'],
   ['review.prepare', 'COMMAND', 'review.prepare', 'AI_AGENT', 'agent'],
   ['approval.request', 'COMMAND', 'approval.request', 'AI_AGENT', 'agent'],
   ['consultation.read', 'READ', 'read', 'HUMAN', 'agent'],
   ['search', 'READ', 'search', 'HUMAN', 'agent'],
   ['review', 'READ', 'review', 'HUMAN', 'reviewer'],
+  ['reject', 'COMMAND', 'reject', 'HUMAN', 'reviewer'],
   ['approve', 'COMMAND', 'approve', 'HUMAN', 'reviewer'],
   ['publish', 'COMMAND', 'publish', 'HUMAN', 'reviewer'],
 ];
@@ -39,7 +41,7 @@ function initialize() {
   const bundle = JSON.stringify({
     bundleId: 'return-ci', version: 1, publishedAt: new Date(now).toISOString(),
     capabilities: policy.map(([id, operation, scope, actor]) => ({
-      capabilityId: capability(id), operation, requiredScope: capability(scope), allowedActors: [actor],
+      capabilityId: capability(id), operation, requiredScope: capability(scope), allowedActors: id === 'approval.request' ? ['HUMAN', actor] : [actor],
     })),
     grants: policy.map(([id, , , , subjectId]) => ({
       grantId: id, capabilityId: capability(id), tenantId: 'tenant-a', subjectId,
@@ -62,7 +64,7 @@ export function reviewerToken() {
   const now = Math.floor(Date.now() / 1000);
   const payload = encoded({alg: 'RS256', kid: 'ci'}) + '.' + encoded({
     iss: issuer, aud: ['gateway'], sub: 'reviewer', tenant_id: 'tenant-a', ouf_actor_type: 'HUMAN',
-    acr: '1', scope: 'ouf.semantic.review ouf.semantic.approve ouf.semantic.publish', iat: now, exp: now + 60,
+    acr: '1', scope: 'ouf.semantic.review ouf.semantic.approve ouf.semantic.publish ouf.semantic.reject', iat: now, exp: now + 60,
   });
   return payload + '.' + sign('RSA-SHA256', Buffer.from(payload), readFileSync('/private/issuer.pem')).toString('base64url');
 }

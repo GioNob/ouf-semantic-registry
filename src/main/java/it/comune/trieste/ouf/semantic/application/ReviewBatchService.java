@@ -1,0 +1,192 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import it.comune.trieste.ouf.semantic.api.ProposalCommandApi.Review;
+import it.comune.trieste.ouf.semantic.api.ProposalCommandApi.Item;
+import java.util.*;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+
+@Service
+public class ReviewBatchService {
+  static final int MAX_SEMANTIC_ID_CODE_POINTS = 1024;
+  static final int MAX_SEMANTIC_VERSION_CODE_POINTS = 128;
+  private final JdbcClient db;
+  private final ReviewBatchLocks locks;
+  private final ReviewBatchProperties config;
+  private final ReviewBatchCard cards;
+  ReviewBatchService(JdbcClient db,ReviewBatchLocks locks,ReviewBatchProperties config,ReviewBatchCard cards) {
+    this.cards=cards;
+    this.db=db;this.locks=locks;this.config=config;
+  }
+  UUID command(String tenant,String actor,Review request,String correlation) {
+    return switch(request.batchAction()) {
+      case "ADD","REMOVE" -> collect(tenant,actor,request,correlation);
+      case "SUBMIT","RESUBMIT" -> submit(tenant,actor,request,correlation);
+      default -> throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+    };
+  }
+  private UUID collect(String tenant,String actor,Review cmd,String correlation) {
+    var item=cmd.item();
+    UUID revision=item.revisionId();
+    boolean add="ADD".equals(cmd.batchAction());
+    var locked=locks.revision(revision,tenant,actor,cmd.reviewContextRef(),add);
+    UUID id=locked.destination();
+    if(!add) {
+      if(id==null) throw new ReviewBatchProblem("NOT_FOUND",Map.of());
+      locks.remove(id,revision,actor,correlation);
+      return id;
+    }
+    var row=db.sql("""
+        select r.artifact_id,r.created_by_subject,r.lifecycle_status,r.row_version,a.artifact_type,char_length(a.semantic_id) id_length,
+        coalesce(char_length(r.semantic_version),0) version_length,
+        exists(select from ouf_sem.validation_run v where v.validation_run_id=:v and v.revision_id=r.revision_id
+        and v.validated_row_version=r.row_version and v.status='PASS' and v.error_count=0
+        and v.validated_content_hash=encode(public.digest(convert_to(r.label_json::text||r.description_json::text||
+        r.definition_json::text,'UTF8'),'sha256'),'hex')) valid
+        from ouf_sem.artifact_revision r join ouf_sem.semantic_artifact a using(artifact_id) where r.revision_id=:r
+        """).param("r",revision).param("v",item.validationRunId()).query().listOfRows().stream().findFirst();
+    var draft=row.orElseThrow(()->new NoSuchElementException("REVISION_NOT_FOUND"));
+    if(!actor.equals(draft.get("created_by_subject"))) throw new ReviewBatchProblem("ITEM_NOT_OWNED",Map.of());
+    if(locked.member()!=null) {
+      var parent=db.sql("select state,tenant_id,principal_id from ouf_sem.review_batch where review_batch_id=:id")
+          .param("id",locked.member()).query().singleRow();
+      if(!tenant.equals(parent.get("tenant_id")) || !actor.equals(parent.get("principal_id")))
+        throw new ReviewBatchProblem("ITEM_NOT_OWNED",Map.of());
+      if("UNDER_REVIEW".equals(parent.get("state"))) throw new ReviewBatchProblem("ITEM_UNDER_REVIEW",
+          Map.of("revisionId",revision,"reviewBatchId",locked.member()));
+    }
+    if(!"DRAFT".equals(draft.get("lifecycle_status")) || !item.expectedRowVersion().equals(draft.get("row_version")))
+      throw new GovernanceService.Conflict("DRAFT_VERSION_CONFLICT");
+    if(!Boolean.TRUE.equals(draft.get("valid"))) throw new GovernanceService.Conflict("CURRENT_GREEN_VALIDATION_REQUIRED");
+    boolean supported=Set.of("CLASS","PROPERTY","RELATIONSHIP","CONCEPT","VOCABULARY","DATATYPE").contains(draft.get("artifact_type"));
+    String artifactType=(String)draft.get("artifact_type");
+    if(!supported) throw unsupported(item,artifactType,"ARTIFACT_TYPE");
+    if((Integer)draft.get("id_length")>MAX_SEMANTIC_ID_CODE_POINTS)
+      throw unsupported(item,artifactType,"SEMANTIC_ID_TOO_LONG");
+    if((Integer)draft.get("version_length")>MAX_SEMANTIC_VERSION_CODE_POINTS)
+      throw unsupported(item,artifactType,"SEMANTIC_VERSION_TOO_LONG");
+    if(db.sql("""
+        select exists(select from ouf_sem.review_batch_item where review_batch_id=:id and artifact_id=:a and revision_id<>:r)
+        """).param("id",id).param("a",draft.get("artifact_id")).param("r",revision).query(Boolean.class).single())
+      throw new ReviewBatchProblem("ITEM_DUPLICATE_ARTIFACT",Map.of("revisionId",revision,"reviewBatchId",id));
+    if(!id.equals(locked.member())) {
+      if(db.sql("select count(*) from ouf_sem.review_batch_item where review_batch_id=:id").param("id",id)
+          .query(Integer.class).single()>=config.maxCollectingItems())
+        throw new ReviewBatchProblem("COLLECTING_LIMIT",Map.of("reviewBatchId",id,"reviewContextRef",cmd.reviewContextRef()));
+      if(locked.member()!=null) {
+        locks.remove(locked.member(),revision,actor,correlation);
+        db.sql("""
+            insert into ouf_sem.audit_event(event_id,event_type,subject_ref,resource_type,resource_id,correlation_id,detail_json)
+            values(gen_random_uuid(),'SEMANTIC_REVIEW_BATCH_ITEM_MOVED',:a,'REVISION',cast(:r as text),:c,
+              jsonb_build_object('fromBatchId',cast(:old as uuid),'reviewBatchId',cast(:id as uuid)))
+            """).param("a",actor).param("r",revision).param("c",correlation).param("old",locked.member()).param("id",id).update();
+      }
+    }
+    db.sql("""
+        with receipts as (
+          select distinct cast(result_json->>'requestId' as uuid) request_id
+          from ouf_sem.proposal_command_receipt
+          where tenant_id=:t and principal_id=:actor and operation='ADOPT' and result_json->>'revisionId'=cast(:r as text)
+        ), contextual as (
+          select r.request_id from receipts r where exists (
+            select from ouf_sem.review_batch_item linked join ouf_sem.review_batch b using(review_batch_id)
+            where linked.request_id=r.request_id and b.tenant_id=:t and b.principal_id=:actor and b.context_ref=:ctx)
+        ), origin as (
+          select coalesce((select request_id from ouf_sem.review_batch_item where review_batch_id=:id and revision_id=:r),
+            (select (array_agg(request_id))[1] from contextual having count(*)=1),
+            (select (array_agg(request_id))[1] from receipts having count(*)=1)) request_id
+        ), previous as (select review_batch_id from ouf_sem.review_batch where tenant_id=:t and principal_id=:actor
+          and context_ref=:ctx and state='DECIDED' order by decided_at desc,review_batch_id limit 1),
+        matching as (select i.review_batch_id,i.position,i.revision_id=:r same_revision
+          from previous join ouf_sem.review_batch_item i using(review_batch_id)
+          where i.outcome='CHANGES_REQUESTED' and (i.revision_id=:r or i.request_id=(select request_id from origin))),
+        prior as (select review_batch_id,min(position) position from matching
+          where same_revision or not exists(select from matching where same_revision)
+          group by review_batch_id having count(*)=1)
+        insert into ouf_sem.review_batch_item(review_batch_id,revision_id,artifact_id,expected_row_version,validation_run_id,
+          request_id,supersedes_batch_id,supersedes_position)
+        values(:id,:r,:art,:ver,:v,(select request_id from origin),(select review_batch_id from prior),(select position from prior))
+        on conflict(review_batch_id,revision_id) do update set expected_row_version=excluded.expected_row_version,
+          validation_run_id=excluded.validation_run_id,request_id=excluded.request_id,supersedes_batch_id=excluded.supersedes_batch_id,
+          supersedes_position=excluded.supersedes_position
+        """).param("id",id).param("r",revision).param("art",draft.get("artifact_id")).param("ver",item.expectedRowVersion())
+        .param("v",item.validationRunId()).param("t",tenant).param("actor",actor).param("ctx",cmd.reviewContextRef()).update();
+    // Project the upserted links in the command transaction. Rejection also rolls back a move or refresh.
+    if(!cards.fitsAtAdd(id,revision)) throw unsupported(item,artifactType,"CARD_ROW_TOO_LARGE");
+    return id;
+  }
+  private ReviewBatchProblem unsupported(Item item,String artifactType,String reason) {
+    return new ReviewBatchProblem("ITEM_TYPE_UNSUPPORTED",Map.of("revisionId",item.revisionId(),
+        "expectedRowVersion",item.expectedRowVersion(),"validationRunId",item.validationRunId(),
+        "artifactType",artifactType,"reason",reason));
+  }
+  private void transferCollected(UUID expired,UUID successor,ReviewBatchLocks.Resubmission locked,String actor,String correlation) {
+    db.sql("""
+        with moved as (
+          delete from ouf_sem.review_batch_item live using ouf_sem.review_batch_readiness original
+          where original.review_batch_id=:old and original.reason is null and live.review_batch_id in (:collections)
+          and live.revision_id in (:revisions) and live.revision_id=original.revision_id returning live.review_batch_id,live.revision_id)
+        insert into ouf_sem.audit_event(event_id,event_type,subject_ref,resource_type,resource_id,correlation_id,detail_json)
+        select gen_random_uuid(),'SEMANTIC_REVIEW_BATCH_ITEM_REMOVED',:a,'REVISION',revision_id::text,:cor,
+          jsonb_build_object('reviewBatchId',review_batch_id,'toBatchId',cast(:next as uuid)) from moved
+        """).param("old",expired).param("next",successor).param("collections",locked.collections()).param("revisions",locked.revisions())
+        .param("a",actor).param("cor",correlation).update();
+    db.sql("""
+        update ouf_sem.review_batch b set state='DISCARDED' where b.review_batch_id in (:ids) and b.state='COLLECTING'
+        and not exists(select from ouf_sem.review_batch_item i where i.review_batch_id=b.review_batch_id)
+        """).param("ids",locked.collections()).update();
+  }
+  private UUID submit(String tenant,String actor,Review cmd,String correlation) {
+    UUID id=cmd.reviewBatchId();
+    boolean resubmit="RESUBMIT".equals(cmd.batchAction());
+    ReviewBatchLocks.Resubmission locked=null;
+    if(resubmit) {
+      boolean own=db.sql("select exists(select from ouf_sem.review_batch where review_batch_id=:id and tenant_id=:t and principal_id=:a)")
+          .param("id",id).param("t",tenant).param("a",actor).query(Boolean.class).single();
+      if(!own) throw new ReviewBatchProblem("NOT_FOUND",Map.of("reviewBatchId",id));
+      locked=locks.lockResubmission(id,tenant,actor);
+    }
+    var parent=db.sql("""
+        select state,context_ref from ouf_sem.review_batch where review_batch_id=:id and tenant_id=:t and principal_id=:a for update
+        """).param("id",id).param("t",tenant).param("a",actor).query().listOfRows().stream().findFirst()
+        .orElseThrow(()->new ReviewBatchProblem("NOT_FOUND",Map.of("reviewBatchId",cmd.reviewBatchId())));
+    var state=(String)parent.get("state");
+    int memberCount=resubmit?locked.revisions().size():("COLLECTING".equals(state) || "UNDER_REVIEW".equals(state)?locks.lockMembers(id):0);
+    if((!resubmit || locked.expiryDue()) && locks.expire(id)) state="EXPIRED";
+    if(!cmd.reviewContextRef().equals(parent.get("context_ref")) || !(resubmit?"EXPIRED":"COLLECTING").equals(state))
+      throw new ReviewBatchProblem("NOT_COLLECTING",Map.of("reviewBatchId",id,"state",state));
+    if(!resubmit && memberCount==0) throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
+    if(resubmit) {
+      var successor=db.sql("select review_batch_id from ouf_sem.review_batch where resubmitted_from=:id")
+          .param("id",id).query(UUID.class).optional();
+      if(successor.isPresent()) throw new ReviewBatchProblem("ALREADY_RESUBMITTED",Map.of("reviewBatchId",id,"successorBatchId",successor.get()));
+      if(memberCount==0) throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
+      UUID next=db.sql("""
+          insert into ouf_sem.review_batch(tenant_id,principal_id,context_ref,resubmitted_from,resubmission_readiness)
+          select :t,:a,:c,:id,jsonb_object_agg(revision_id::text,jsonb_build_object('rowVersion',row_version,'reason',reason))
+          from ouf_sem.review_batch_readiness where review_batch_id=:id returning review_batch_id
+          """).param("t",tenant).param("a",actor).param("c",cmd.reviewContextRef()).param("id",id).query(UUID.class).single();
+      if(!locked.collections().isEmpty()) transferCollected(id,next,locked,actor,correlation);
+      int n=db.sql("""
+          insert into ouf_sem.review_batch_item(review_batch_id,revision_id,artifact_id,added_at,expected_row_version,
+            validation_run_id,request_id,supersedes_batch_id,supersedes_position)
+          select :next,revision_id,artifact_id,added_at,expected_row_version,validation_run_id,request_id,supersedes_batch_id,supersedes_position
+          from ouf_sem.review_batch_readiness where review_batch_id=:id and revision_id in (:revisions) and reason is null
+          """).param("id",id).param("next",next).param("revisions",locked.revisions()).update();
+      if(n==0) throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
+      id=next;
+    }
+    var prepared=cards.prepare(id,resubmit?100:config.maxItems());
+    var failures=db.sql("""
+        select revision_id as "revisionId",reason,row_version as "rowVersion" from
+        (select * from ouf_sem.review_batch_readiness where review_batch_id=:id order by added_at,revision_id limit :cap) selected
+        where reason is not null order by added_at,revision_id
+        """).param("id",id).param("cap",prepared.size()).query().listOfRows();
+    if(!failures.isEmpty()) throw new ReviewBatchProblem("ITEMS_NOT_READY",Map.of("reviewBatchId",id,
+        "reviewContextRef",cmd.reviewContextRef(),"items",failures));
+    db.sql("select ouf_sem.submit_review_batch(:id,cast(:rows as jsonb),cast(:ttl as interval),:a,:cor)")
+        .param("id",id).param("rows",prepared.rows()).param("ttl",config.challengeTtl().toMillis()+" milliseconds")
+        .param("a",actor).param("cor",correlation).query().singleRow();
+    return id;
+  }
+}

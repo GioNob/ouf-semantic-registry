@@ -26,6 +26,10 @@ server:
   port: ${PORT:8080}
 ouf:
   semantic:
+    review-batch:
+      max-items: ${OUF_SEM_REVIEW_BATCH_MAX_ITEMS:100}
+      challenge-ttl: ${OUF_SEM_REVIEW_BATCH_CHALLENGE_TTL:PT60M}
+      max-collecting-items: ${OUF_SEM_REVIEW_BATCH_MAX_COLLECTING_ITEMS:1024}
     reference-batch:
       max-request-bytes: ${OUF_SEM_REFERENCE_BATCH_MAX_REQUEST_BYTES:262144}
       max-items: ${OUF_SEM_REFERENCE_BATCH_MAX_ITEMS:1024}

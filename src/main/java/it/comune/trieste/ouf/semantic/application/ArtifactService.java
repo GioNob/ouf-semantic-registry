@@ -14,7 +14,10 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ArtifactService {
   private final JdbcClient db; private final ObjectMapper json; private final SemanticReadService reads;
-  public ArtifactService(JdbcClient db,ObjectMapper json,SemanticReadService reads){this.db=db;this.json=json;this.reads=reads;}
+  private final ReviewBatchLocks batchLocks;
+  public ArtifactService(JdbcClient db,ObjectMapper json,SemanticReadService reads,ReviewBatchLocks batchLocks){
+    this.db=db;this.json=json;this.reads=reads;this.batchLocks=batchLocks;
+  }
   private String j(Object o){try{return json.writeValueAsString(o==null?Map.of():o);}catch(JsonProcessingException e){throw new IllegalArgumentException(e);}}
   @Transactional
   public Map<String,Object> create(CreateArtifact c,String actor,String actorType,String correlation){
@@ -63,6 +66,7 @@ public class ArtifactService {
   public List<Map<String,Object>> search(String q,String status,int limit){return search(q,status,limit,null,null,null,null);}
   public List<Map<String,Object>> search(String q,String status,int limit,String type,String namespace,String domain,String range){return reads.search(q,status,limit,type,namespace,domain,range);}
   @Transactional public Map<String,Object> patch(UUID id,String etag,PatchRevision p,String actor,String actorType,String correlation){
+    batchLocks.revision(id,null,actor,null,false);
     final long expected;
     try{expected=Long.parseLong(etag.replace("\"",""));}
     catch(RuntimeException e){throw new IllegalArgumentException("ETAG_INVALID",e);}
