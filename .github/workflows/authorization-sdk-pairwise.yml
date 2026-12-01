@@ -7,6 +7,15 @@ jobs:
     timeout-minutes: 20
     env:
       AUTHORIZATION_PAIRWISE_ROOT: ${{ github.workspace }}/.pairwise/authorization
+      MAVEN_OPTS: >-
+        -Daether.connector.http.retryHandler.count=5
+        -Daether.connector.http.retryHandler.interval=5000
+        -Daether.connector.http.retryHandler.intervalMax=3600000
+        -Daether.connector.http.retryHandler.serviceUnavailable=429,503
+        -Daether.transport.http.retryHandler.count=5
+        -Daether.transport.http.retryHandler.interval=5000
+        -Daether.transport.http.retryHandler.intervalMax=3600000
+        -Daether.transport.http.retryHandler.serviceUnavailable=429,503
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -17,7 +26,13 @@ jobs:
       - name: Verify canonical SDK source mirror
         run: diff -r .pairwise/authorization/authorization-sdk vendor/authorization-sdk
       - uses: actions/setup-java@v4
-        with: {distribution: temurin, java-version: '21', cache: maven}
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            vendor/authorization-sdk/pom.xml
       - name: Build shared SDK and execute consumer boundary tests
         run: |
           bash scripts/install-authorization-sdk.sh

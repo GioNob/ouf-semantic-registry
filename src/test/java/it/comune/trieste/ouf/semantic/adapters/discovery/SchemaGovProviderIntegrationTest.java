@@ -1,14 +1,29 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import static org.assertj.core.api.Assertions.*;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.jena.query.QueryExecutionFactory;
+import org.apache.jena.query.ResultSetFormatter;
+import org.apache.jena.rdf.model.Model;
+import org.apache.jena.rdf.model.ModelFactory;
+import org.apache.jena.riot.Lang;
+import org.apache.jena.riot.RDFParser;
+import org.apache.jena.vocabulary.OWL;
+import org.apache.jena.vocabulary.RDF;
+import org.apache.jena.vocabulary.RDFS;
 import org.junit.jupiter.api.*;
 
 class SchemaGovProviderIntegrationTest {
@@ -29,6 +44,135 @@ class SchemaGovProviderIntegrationTest {
     assertThat(result).hasSize(1);assertThat(fetches).hasValue(1);
     assertThat(result.getFirst().reasons()).containsExactly("label: Città [it]","exact label, preferred language it (score 1.0)");
   }
+
+  @Test void searchesRdfLabelsByWordAndRanksByCoverageLanguageAndScore(){
+    String ns="https://w3id.org/italia/onto/CLV/";
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      RDFParser.fromString("""
+          @prefix : <https://w3id.org/italia/onto/CLV/> .
+          @prefix owl: <http://www.w3.org/2002/07/owl#> .
+          @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+          @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+          :fullAddress a owl:DatatypeProperty ; rdfs:label "Indirizzo completo"@it .
+          :aPartialCode a owl:DatatypeProperty ; rdfs:label "Code"@en .
+          :bExactItalian a owl:DatatypeProperty ; rdfs:label "School code"@it .
+          :cReorderedEnglish a owl:DatatypeProperty ; skos:prefLabel "Official code for school"@en .
+          :dExactEnglish a owl:ObjectProperty ; rdfs:label "School code"@en .
+          :zUnrelated a owl:DatatypeProperty ; rdfs:label "Nome"@it .
+          """).lang(Lang.TURTLE).parse(model);
+      // The full match must make the cutoff even if 50 partial matches have earlier URIs.
+      for(int i=0;i<50;i++){
+        model.createResource(ns+"address"+i).addProperty(RDFS.label,"Indirizzo","it")
+            .addProperty(RDF.type,OWL.DatatypeProperty);
+      }
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2,4),new ObjectMapper());
+
+      var italian=provider.search(new Query("PROPERTY","indirizzo completo",List.of("it")));
+      assertThat(italian).hasSize(4);
+      assertThat(italian.getFirst().canonicalUri()).isEqualTo(ns+"fullAddress");
+      assertThat(italian.getFirst().reasons()).contains("label: Indirizzo completo [it]");
+      assertThat(italian.get(1).score()).isLessThan(italian.getFirst().score());
+
+      var english=provider.search(new Query("PROPERTY","school code",List.of("en")));
+      assertThat(english).extracting(Candidate::canonicalUri).containsExactly(
+          ns+"dExactEnglish",ns+"cReorderedEnglish",ns+"bExactItalian",ns+"aPartialCode");
+      assertThat(english.getFirst().reasons()).contains("label: School code [en]");
+      assertThat(english.get(1).reasons()).contains("label: Official code for school [en]");
+      assertThat(english).extracting(Candidate::score).isSortedAccordingTo(Comparator.reverseOrder());
+    } finally {
+      model.close();
+    }
+  }
+
+  @Test void appliesLanguageAndLabelQualityBeforeTheSparqlLimit(){
+    String ns="https://w3id.org/italia/onto/CLV/";
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      for(int i=0;i<50;i++){
+        model.createResource(ns+"aExact"+i).addProperty(RDFS.label,"School code","it")
+            .addProperty(RDF.type,OWL.DatatypeProperty);
+        model.createResource(ns+"bPreferred"+i).addProperty(RDFS.label,"Official school code","en")
+            .addProperty(RDF.type,OWL.DatatypeProperty);
+      }
+      model.createResource(ns+"zBest").addProperty(RDFS.label,"School code","en")
+          .addProperty(RDF.type,OWL.DatatypeProperty);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+
+      assertThat(provider.search(new Query("PROPERTY","school code",List.of("en"))))
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"zBest");
+    } finally {
+      model.close();
+    }
+  }
+
+  @Test void treatsCircledLettersAsWordCharactersBeforeTheSparqlLimit(){
+    String ns="https://w3id.org/italia/onto/CLV/";
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      for(int i=0;i<50;i++){
+        model.createResource(ns+"aSubstring"+i).addProperty(RDFS.label,"x\u24d0school code","en")
+            .addProperty(RDF.type,OWL.DatatypeProperty);
+      }
+      model.createResource(ns+"zWholeWord").addProperty(RDFS.label,"x school code","en")
+          .addProperty(RDF.type,OWL.DatatypeProperty);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+
+      assertThat(provider.search(new Query("PROPERTY","school code",List.of("en"))))
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"zWholeWord");
+    } finally {
+      model.close();
+    }
+  }
+
+  @Test void keepsLabelSearchWhenAWordSearchRetainsOnlyOneTerm(){
+    String ns="https://w3id.org/italia/onto/CLV/";
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      model.createResource(ns+"codeOnlyInUri").addProperty(RDF.type,OWL.DatatypeProperty);
+      model.createResource(ns+"referenceId").addProperty(RDFS.label,"Code","en")
+          .addProperty(RDF.type,OWL.DatatypeProperty);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2,2),new ObjectMapper());
+
+      assertThat(provider.search(new Query("PROPERTY","the code of",List.of("en"))))
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"referenceId");
+      assertThat(provider.search(new Query("PROPERTY","code",List.of("en"))))
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"referenceId",ns+"codeOnlyInUri");
+    } finally {
+      model.close();
+    }
+  }
+
+  private void serveRdfSearch(Model model){
+    gateway.createContext("/sparql",x->{
+      try(x){
+        String form=new String(x.getRequestBody().readAllBytes(),UTF_8);
+        String query=URLDecoder.decode(form.substring("query=".length(),form.indexOf('&')),UTF_8);
+        try(var execution=QueryExecutionFactory.create(query,model)){
+          var response=new ByteArrayOutputStream();
+          ResultSetFormatter.outputAsJSON(response,execution.execSelect());
+          reply(x,"application/sparql-results+json",response.toByteArray());
+        }
+      }
+    });
+    gateway.createContext("/fetch",x->{
+      try(x){
+        String uri=URLDecoder.decode(x.getRequestURI().getRawQuery().substring("uri=".length()),UTF_8);
+        reply(x,"text/turtle",("<"+uri+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .").getBytes(UTF_8));
+      }
+    });
+  }
+
+  private static void reply(HttpExchange exchange,String mediaType,byte[] body) throws IOException {
+    exchange.getResponseHeaders().add("Content-Type",mediaType);
+    exchange.sendResponseHeaders(200,body.length);
+    exchange.getResponseBody().write(body);
+  }
+
   @Test void transportDoesNotMultiplyOwnerRetries() {
     AtomicInteger calls=new AtomicInteger();gateway.createContext("/sparql",x->{int n=calls.incrementAndGet();if(n==1){x.sendResponseHeaders(503,-1);x.close();return;}byte[] b="{\"results\":{\"bindings\":[]}}".getBytes();x.getResponseHeaders().add("Content-Type","application/sparql-results+json");x.sendResponseHeaders(200,b.length);x.getResponseBody().write(b);x.close();});
     var provider=new SchemaGovProvider(config(2,2),new ObjectMapper());
@@ -36,5 +180,6 @@ class SchemaGovProviderIntegrationTest {
     assertThat(calls).hasValue(1);
     assertThat(provider.search(new Query("CLASS","x",List.of()))).isEmpty();assertThat(calls).hasValue(2);
   }
-  private SchemaGovProperties config(int attempts,int threshold){return new SchemaGovProperties(true,base,"/sparql","/fetch",Duration.ofSeconds(1),Duration.ofSeconds(2),1024*1024,1,attempts,Duration.ofMillis(1),threshold,Duration.ofSeconds(30),List.of("https://w3id.org/italia/onto/"));}
+  private SchemaGovProperties config(int attempts,int threshold){return config(attempts,threshold,1);}
+  private SchemaGovProperties config(int attempts,int threshold,int maxCandidates){return new SchemaGovProperties(true,base,"/sparql","/fetch",Duration.ofSeconds(1),Duration.ofSeconds(2),1024*1024,maxCandidates,attempts,Duration.ofMillis(1),threshold,Duration.ofSeconds(30),List.of("https://w3id.org/italia/onto/"));}
 }
