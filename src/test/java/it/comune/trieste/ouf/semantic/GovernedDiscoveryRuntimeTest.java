@@ -12,7 +12,16 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 @SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+@org.springframework.test.annotation.DirtiesContext
 class GovernedDiscoveryRuntimeTest {
+ private static final IsolatedSemanticDatabase DATABASE=new IsolatedSemanticDatabase();
+ @org.springframework.test.context.DynamicPropertySource
+ static void dedicatedDatabase(org.springframework.test.context.DynamicPropertyRegistry properties) throws java.sql.SQLException {
+  DATABASE.register(properties);
+ }
+ @org.junit.jupiter.api.AfterAll static void releaseDatabase(@Autowired javax.sql.DataSource source) throws java.sql.SQLException {
+  DATABASE.release(source);
+ }
  @Autowired TransactionTemplate publicationTx;
   @Autowired JdbcClient db; @Autowired ObjectMapper json; @Autowired SafeRdfParser parser;
  @Autowired ArtifactService artifacts; @Autowired ValidationService validation; @Autowired GovernanceService governance;

@@ -364,7 +364,7 @@ class DiscoveryProviderLeaseTest {
         .param("tenant-a/subject-a").query(Long.class).single()).isOne();
   }
 
-  @Test @DisplayName("D-080 Semantic 35 claim, attempt, V24 counters and publication with a V25 reservation")
+  @Test @DisplayName("D-080 Semantic 35 claim, attempt, V24 counters and publication with a V27 reservation")
   void predecessorCanFinishWhileSlotOccupied() throws Exception {
     server.createContext("/search",x->respond(x,true,true,200));
     server.createContext("/fetch",x->respond(x,false,false,200));

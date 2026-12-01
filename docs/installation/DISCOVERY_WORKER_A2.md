@@ -71,7 +71,7 @@ Alla scadenza il job passa in `RETRY_WAIT / SEM_DISCOVERY_PROVIDER_SLOT_BUSY`, c
 
 Un cambio di identità di installazione o provider logico, oppure limiti diversi per la stessa versione, produce `DRIFT`. Il job registra `BLOCKED / DISCOVERY_CAPACITY_CONFIG_DRIFT`. L’uscita è `OPERATOR` per verificare il binding e correggere la configurazione delle repliche.
 
-Durante il backoff, il job conserva la titolarità logica della coppia soggetto-provider. Un 429 sulla provenienza facoltativa consente di pubblicare le descrizioni già acquisite e imposta il backoff sulla dipendenza. Un worker Semantic 35 può continuare a usare le funzioni precedenti sullo schema V25. Il tetto condiviso diventa verificabile per l’intera installazione dopo il drenaggio dei worker precedenti e dei loro invii.
+Durante il backoff, il job conserva la titolarità logica della coppia soggetto-provider. Un 429 sulla provenienza facoltativa consente di pubblicare le descrizioni già acquisite e imposta il backoff sulla dipendenza. Un worker Semantic 35 può continuare a usare le funzioni precedenti sullo schema V27. Il tetto condiviso diventa verificabile per l’intera installazione dopo il drenaggio dei worker precedenti e dei loro invii.
 
 Actuator espone `slotOccupancy` (celle occupate, incerte incluse), `slotWaits` (una contesa per intento di invio, incluso il drenaggio), `slotUncertain` (prenotazioni incerte aperte) e `slotAcquisitionSeconds` (tempo medio delle acquisizioni riuscite, dal primo controllo alla concessione, inclusa l’attesa). Sono aggregati del database con il prefisso `ouf.semantic.discovery.`.
 

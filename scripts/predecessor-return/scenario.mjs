@@ -214,6 +214,49 @@ async function publishValueMap() {
   writeFileSync('/state/value-map.json', JSON.stringify({ref, definition, term, vocabulary}));
 }
 
+async function batchCommand(args, commandKey = randomUUID()) {
+  return delegated('proposal', 'review', 'approval.request', cap('approval.request') + ' ' + cap('review.prepare'),
+    {...args, commandKey}, {actor: 'HUMAN', commandKey, operation: 'COMMAND'});
+}
+
+async function collectBatch(context, name) {
+  const namespace = 'https://example.org/batch/';
+  const draft = await proposal('create', {semanticId: namespace + name, artifactType: 'CLASS', namespace,
+    localName: name, ownerRef: 'owner', authorityRef: 'authority', semanticVersion: '1.0.0', labels: {it: name}, definition: {}});
+  const revisionId = draft.revisionId;
+  const run = await proposal('validate', {revisionId, expectedRowVersion: 0});
+  const args = {batchAction: 'ADD', reviewContextRef: context,
+    item: {revisionId, expectedRowVersion: 0, validationRunId: run.validation_run_id}};
+  const key = randomUUID();
+  const batch = await batchCommand(args, key);
+  assert.equal(batch.state, 'COLLECTING');
+  assert.deepEqual(await batchCommand(args, key), batch);
+  return {args, key, id: batch.reviewBatchId};
+}
+
+async function candidateBatches() {
+  const held = await collectBatch(sha256('held'), 'Held');
+  const open = await collectBatch(sha256('open'), 'Open');
+  const path = '/api/trusted-human/v1/semantic-approval-challenges/';
+  const submit = async entry => batchCommand({batchAction: 'SUBMIT', reviewContextRef: entry.args.reviewContextRef, reviewBatchId: entry.id});
+  assert.equal((await submit(open)).state, 'UNDER_REVIEW');
+  const card = await ths(path + open.id);
+  const mixed = await collectBatch(sha256('mixed'), 'Published');
+  await collectBatch(sha256('mixed'), 'Rework');
+  await submit(mixed);
+  const review = await ths(path + mixed.id);
+  const decision = {expectedContentHash: review.target_content_hash, items: review.items.map((item, i) => ({
+    position: item.position, revisionId: item.revision_id, decision: i ? 'CHANGES_REQUESTED' : 'APPROVED',
+    ...(i ? {comment: 'Verificare la definizione'} : {})
+  }))};
+  const result = await ths(path + mixed.id + '/decision', decision);
+  assert.equal(result.counts.published, 1);
+  assert.equal(result.counts.changesRequested, 1);
+  assert.deepEqual(await ths(path + mixed.id + '/decision', decision), result);
+  writeFileSync('/state/batches.json', JSON.stringify({held, challenge: card.items[0].challengeId,
+    revision: open.args.item.revisionId, publication: result.publicationSetId}));
+}
+
 async function readiness() {
   let last = 'connection refused';
   for (let i = 0; i < 90; i++) {
@@ -245,6 +288,7 @@ try {
 console.log(phase + ': release readiness and cutover UP');
 if (phase === 'baseline' || phase === 'candidate') {
   if (phase === 'candidate') {
+    await candidateBatches();
     await publishDatatype();
     await publishValueMap();
   }
@@ -254,6 +298,25 @@ if (phase === 'baseline' || phase === 'candidate') {
   console.log(phase + ': published and resolved ' + record.semanticId + ' revision ' + record.revisionId);
 } else if (phase === 'return') {
   const load = name => JSON.parse(readFileSync('/state/' + name + '.json'));
+  const batches = load('batches');
+  const oldReceipt = await delegated('proposal', 'read', 'proposal.read', cap('proposal.read') + ' ' + cap('approval.request'),
+    {commandKey: batches.held.key}, {actor: 'HUMAN', commandKey: randomUUID()});
+  assert.equal(oldReceipt.state, 'UNKNOWN');
+  const member = await ths('/api/trusted-human/v1/semantic-approval-challenges/' + batches.challenge);
+  assert.equal(member.revision_id, batches.revision);
+  assert.equal(member.status, 'OPEN');
+  const memberPath = '/api/trusted-human/v1/semantic-approval-challenges/' + batches.challenge;
+  assert.equal((await ths(memberPath + '/decision', {decision: 'REJECTED'})).decision, 'REJECTED');
+  const returnedCard = await ths(memberPath);
+  assert.equal(returnedCard.status, 'REJECTED');
+  assert.equal(returnedCard.revisionStatus, 'DRAFT');
+  assert.equal(returnedCard.row_version, 1);
+  const reviewContextRef = batches.held.args.reviewContextRef;
+  for (const args of [
+    batches.held.args,
+    {batchAction: 'REMOVE', reviewContextRef, item: {revisionId: batches.held.args.item.revisionId}},
+    ...['SUBMIT', 'RESUBMIT'].map(batchAction => ({batchAction, reviewContextRef, reviewBatchId: batches.held.id}))
+  ]) await assert.rejects(batchCommand(args), /HTTP 400\b/);
   const candidate = load('candidate');
   const datatype = load('datatype');
   assert.notEqual(datatype.ref.publicationSetId, candidate.publicationSetId);
