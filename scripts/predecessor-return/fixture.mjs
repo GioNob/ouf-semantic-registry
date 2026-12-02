@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 export const issuer = 'https://127.0.0.1:9443';
 export const ontology = 'https://w3id.org/italia/onto/POI';
 export const classes = ['MultiplePointOfInterest', 'PointOfInterest', 'POIState'];
+export const retryAfterIntent = 'retryafterd080';
+export const retryAfterSubject = 'retry-after-agent';
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const encoded = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 export const key = name => readFileSync('/fixture/' + name, 'utf8').trim();
@@ -43,10 +45,12 @@ function initialize() {
     capabilities: policy.map(([id, operation, scope, actor]) => ({
       capabilityId: capability(id), operation, requiredScope: capability(scope), allowedActors: id === 'approval.request' ? ['HUMAN', actor] : [actor],
     })),
-    grants: policy.map(([id, , , , subjectId]) => ({
-      grantId: id, capabilityId: capability(id), tenantId: 'tenant-a', subjectId,
-      validFrom: new Date(now - 60000).toISOString(), validUntil: new Date(now + 3600000).toISOString(),
-    })),
+    grants: policy.flatMap(([id, , , , subjectId]) => {
+      const grant = {grantId: id, capabilityId: capability(id), tenantId: 'tenant-a', subjectId,
+        validFrom: new Date(now - 60000).toISOString(), validUntil: new Date(now + 3600000).toISOString()};
+      return ['discovery', 'discovery.status', 'discovery.candidates'].includes(id)
+        ? [grant, {...grant, grantId: id + '.retry-after', subjectId: retryAfterSubject}] : [grant];
+    }),
   });
   writeFileSync('/fixture/bundle.json', bundle);
   writeFileSync('/fixture/application.properties', [
@@ -111,6 +115,10 @@ function serve() {
     }
     if (req.headers.authorization !== 'Bearer ' + token) return reply(403, {});
     if (req.method === 'POST' && url.pathname === '/search' && form.get('query')?.includes('SELECT')) {
+      if (form.get('query').includes(retryAfterIntent)) {
+        res.writeHead(429, {'retry-after': '9223372036854775807'});
+        return res.end();
+      }
       const bindings = classes.map(name => ({resource: {type: 'uri', value: ontology + '/' + name}}));
       return reply(200, {results: {bindings}}, 'application/sparql-results+json');
     }

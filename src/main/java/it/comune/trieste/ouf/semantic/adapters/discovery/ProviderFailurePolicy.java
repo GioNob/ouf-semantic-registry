@@ -14,9 +14,21 @@ import javax.net.ssl.SSLException;
 
 /** Classification only: never sleeps, retries, grants authority or resets an incident budget. */
 public final class ProviderFailurePolicy {
+  // V27's owner finalizer uses Integer.MAX_VALUE seconds as its finite limit.
+  // The limit is far beyond the 24-hour retry budget, so a larger Retry-After
+  // exhausts automatic retries while both predecessor read queries can subtract the stored timestamp.
+  private static final Duration MAX_RETRY_AFTER=Duration.ofSeconds(Integer.MAX_VALUE);
   private ProviderFailurePolicy() {}
   public enum Kind { TRANSIENT, BLOCKED, CANCELLED }
-  public record Decision(Kind kind, String code, Duration retryAfter) {}
+  public record Decision(Kind kind, String code, Duration retryAfter) {
+    public Decision {
+      retryAfter=boundedRetryAfter(retryAfter);
+    }
+  }
+
+  public static Duration boundedRetryAfter(Duration delay) {
+    return delay.compareTo(MAX_RETRY_AFTER)>0 ? MAX_RETRY_AFTER : delay;
+  }
   private static final Set<String> BLOCKED_CODES=Set.of(
       "PROVIDER_REDIRECT_FORBIDDEN", "PROVIDER_MEDIA_TYPE_REJECTED",
       "PROVIDER_RESPONSE_TOO_LARGE", "GATEWAY_ORIGIN_VIOLATION",
@@ -42,7 +54,7 @@ public final class ProviderFailurePolicy {
         return blocked(status==429?"PROVIDER_HTTP_429_RETRY_AFTER_INVALID":"PROVIDER_RETRY_AFTER_INVALID");
       }
     }
-    // Do not shorten a valid delay to fit a budget. The persistent scheduler decides exhaustion.
+    // The persistent scheduler decides exhaustion against its original budget.
     return new Decision(transientStatus?Kind.TRANSIENT:Kind.BLOCKED,"PROVIDER_HTTP_"+status,delay);
   }
 

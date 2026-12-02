@@ -11,6 +11,7 @@ import it.comune.trieste.ouf.semantic.application.DiscoveryService;
 import it.comune.trieste.ouf.semantic.application.ProviderCapacityProfile;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -307,6 +308,44 @@ class DiscoveryProviderLeaseTest {
     assertThat(count("select count(*) from ouf_sem.discovery_request")).isOne();
     assertThat(count("select count(*) from ouf_sem.discovery_provider_owner")).isZero();
     assertThat(count("select amount from ouf_sem.discovery_job_traffic where metric='http429' and origin='UNKNOWN'")).isOne();
+  }
+
+  @Test
+  void largeRetryAfterExhaustsTheBudgetWithReadableJobAndCandidatePage() {
+    server.createContext("/search",exchange->{
+      try(exchange){
+        searches.incrementAndGet();
+        exchange.getResponseHeaders().set("Retry-After",Long.toString(Long.MAX_VALUE));
+        exchange.sendResponseHeaders(429,-1);
+      }
+    });
+    var provider=new SchemaGovProvider(config,new BoundedGatewayClient(config.connectTimeout()),json,Clock.systemUTC());
+    List<SemanticDiscoveryProvider> providers=List.of(provider);
+    var worker=new DiscoveryService(db,providers,new SafeRdfParser(),json,tx);
+    var jobs=new DiscoveryJobService(db,worker,providers,json);
+    String actor="tenant-a/subject-a", key="large-retry-after-key";
+    var request=jobs.request("CLASS","term",List.of(),actor,key);
+    var id=(UUID)request.get("requestId");
+
+    assertThat(worker.executeOne()).isOne();
+    assertThat(db.sql("""
+        select ceil(extract(epoch from r.next_attempt_at-transaction_timestamp()))::bigint
+        from ouf_sem.discovery_request r join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject
+        where r.request_id=? and d.provider_id='SCHEMA_GOV_IT'
+          and r.next_attempt_at=d.next_attempt_at and isfinite(r.next_attempt_at)
+          and r.next_attempt_at>r.budget_deadline and d.state='PAUSED_EXHAUSTED'
+        """)
+        .param(id).query(Long.class).single()).isBetween((long)Integer.MAX_VALUE-30,(long)Integer.MAX_VALUE);
+    var status=jobs.status(id,actor);
+    assertThat(status).containsEntry("state","PENDING").containsEntry("recoveryState","PAUSED_EXHAUSTED")
+        .containsEntry("errorCode","SEM_DISCOVERY_RATE_LIMITED");
+    assertThat(jobs.request("CLASS","term",List.of(),actor,key)).isEqualTo(status);
+    var page=jobs.candidatePage(id,actor,1,false,null);
+    assertThat(page.recoveryState()).isEqualTo(DiscoveryJobService.RecoveryState.PAUSED_EXHAUSTED);
+    assertThat(page.pollAfterSeconds()).isBetween((long)Integer.MAX_VALUE-30,(long)Integer.MAX_VALUE);
+    assertThat(page.candidates()).isEmpty();
+    assertThat(worker.executeOne()).isZero();
+    assertThat(searches).hasValue(1);
   }
 
   @Test @DisplayName("SEM-55F-01 denied GET consumes no fetch quota")

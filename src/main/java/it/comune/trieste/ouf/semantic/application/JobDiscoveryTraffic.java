@@ -105,18 +105,18 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
         if(retryAfter!=null){
           // A crash between observing a transient response and scheduling the job
           // must not erase its Retry-After. Both clocks share the slot-close commit.
+          var delay=ProviderFailurePolicy.boundedRetryAfter(retryAfter);
           db.sql("""
               with cooldown as (
-                update ouf_sem.discovery_dependency set next_attempt_at=case
-                  when :seconds>2147483647 then 'infinity'::timestamptz
-                  else clock_timestamp()+make_interval(secs=>greatest(cast(:seconds as double precision),
+                update ouf_sem.discovery_dependency set next_attempt_at=
+                  clock_timestamp()+make_interval(secs=>greatest(cast(:seconds as double precision),
                     (case attempts when 1 then 5 when 2 then 15 when 3 then 60 when 4 then 300 else 900 end)
-                    *(1+random()*0.2))) end
+                    *(1+random()*0.2)))
                 where active_request=:job and request_generation=:worker and provider_id=:provider
                 returning next_attempt_at)
               update ouf_sem.discovery_request set next_attempt_at=cooldown.next_attempt_at
               from cooldown where request_id=:job
-              """).param("seconds",retryAfter.getSeconds()+(retryAfter.getNano()==0?0d:1d))
+              """).param("seconds",delay.getSeconds()+(delay.getNano()==0?0d:1d))
               .param("job",job).param("worker",generation).param("provider",provider).update();
         }
         return true;

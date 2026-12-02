@@ -85,29 +85,30 @@ history() {
 }
 exercise() {
   local name="$1" id="$2" phase="$3"
+  shift 3
   [[ "$(docker inspect --format '{{.Image}}' "$name")" == "$id" && "$(db_identity)" == "$database" ]]
   docker start "$name" >/dev/null
   note "$phase started on image $id"
-  docker exec "$fixture" node /driver/scenario.mjs "$phase"
+  docker exec "$fixture" node /driver/scenario.mjs "$phase" "$@"
   note "$phase passed readiness and HTTP scenario"
 }
 
-create_app "$previous" "$old_id"
+create_app "$previous" "$old_id" -e OUF_SEM_REVIEW_BATCH_ENABLED=false
 create_app "$candidate" "$new_id" -e OUF_SEM_REVIEW_BATCH_ENABLED=true
 migrate "$tmp/old-sql" "$old_id"
 old_history="$(history)"
 [[ -n "$old_history" ]]
-if [[ "$(git rev-parse "$PREDECESSOR_COMMIT^{commit}")" == d9f0bf9cc3ed074371a8e337ac6f833e91c2f51b ]]; then
-  [[ "$(tail -1 <<<"$old_history")" == 18:V18__* ]]
-elif [[ "$(git rev-parse "$PREDECESSOR_COMMIT^{commit}")" == 528881d59a018d5fd3ad4ff62b2b3b95a2b62cd3 ]]; then
-  [[ "$(tail -1 <<<"$old_history")" == 19:V19__* ]]
-elif [[ "$(git rev-parse "$PREDECESSOR_COMMIT^{commit}")" == f630cc5c92297aaaf1ebc27d15f28122e963d0ee ]]; then
-  [[ "$(tail -1 <<<"$old_history")" == 24:V24__discovery_traffic.sql:*:true ]]
-fi
+old_last_migration="$(tail -1 <<<"$old_history")"
+case "$(git rev-parse "$PREDECESSOR_COMMIT^{commit}")" in
+  d9f0bf9cc3ed074371a8e337ac6f833e91c2f51b) [[ "$old_last_migration" == 18:V18__* ]] ;;
+  528881d59a018d5fd3ad4ff62b2b3b95a2b62cd3) [[ "$old_last_migration" == 19:V19__* ]] ;;
+  f630cc5c92297aaaf1ebc27d15f28122e963d0ee) [[ "$old_last_migration" == 24:V24__discovery_traffic.sql:*:true ]] ;;
+  ffa81696d91c917e8d81a4762888cc4da3ae8196) [[ "$old_last_migration" == 26:V26__semantic_review_batch.sql:*:true ]] ;;
+esac
 exercise "$previous" "$old_id" baseline
 docker stop "$previous" >/dev/null
 [[ "$(history)" == "$old_history" ]]
-note "Predecessor seeded through $(tail -1 <<<"$old_history")"
+note "Predecessor seeded through $old_last_migration"
 
 migrate "$tmp/new-sql" "$new_id"
 new_history="$(history)"
@@ -128,7 +129,7 @@ docker stop "$candidate" >/dev/null
 [[ "$(history)" == "$new_history" ]]
 
 # Restart the same container. No migration, clean, snapshot restore or SQL repair.
-exercise "$previous" "$old_id" return
+exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
 [[ "$(history)" == "$new_history" && "$(db_identity)" == "$database" ]]
 [[ "$(sql "select count(*) from ouf_sem.approval_challenge where created_by_subject='agent'")" == 10 ]]
 [[ "$(sql "select count(*) from ouf_sem.semantic_artifact a join ouf_sem.artifact_active_revision r using (artifact_id) where a.artifact_type='VALUE_MAP'")" == 1 ]]
