@@ -358,8 +358,13 @@ if (phase === 'baseline' || phase === 'candidate') {
   const memberPath = '/api/trusted-human/v1/semantic-approval-challenges/' + batches.challenge;
   if (batchAware) {
     assert.equal(member.reviewBatchId, batches.openId);
+    assert.equal(member.revisionStatus, 'UNDER_REVIEW');
+    assert.ok(Number.isInteger(member.row_version), 'Expected review revision row_version before rejection');
     await assert.rejects(ths(memberPath + '/decision', {decision: 'REJECTED'}), /HTTP 409 SEM_REVIEW_BATCH_DECISION_REQUIRED\b/);
-    assert.equal((await ths(memberPath)).status, 'OPEN');
+    const returnedCard = await ths(memberPath);
+    assert.equal(returnedCard.status, 'OPEN');
+    assert.equal(returnedCard.revisionStatus, 'UNDER_REVIEW');
+    assert.equal(returnedCard.row_version, member.row_version);
   } else {
     assert.equal((await ths(memberPath + '/decision', {decision: 'REJECTED'})).decision, 'REJECTED');
     const returnedCard = await ths(memberPath);

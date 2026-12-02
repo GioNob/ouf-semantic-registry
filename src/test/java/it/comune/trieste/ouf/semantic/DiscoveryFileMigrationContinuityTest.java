@@ -18,12 +18,13 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Disposable CI database only: exercise upgrades through V27 using populated schemas. */
 class DiscoveryFileMigrationContinuityTest {
-  @Test void predecessorReturnDefaultsIdentifyTheSemantic36Image() throws Exception {
+  @Test void predecessorReturnDefaultsIdentifyThePr75V26Image() throws Exception {
     var workflow=java.nio.file.Files.readAllLines(java.nio.file.Path.of(".github/workflows/module-ci.yml"));
     assertThat(workflow).contains(
-        "      PREDECESSOR_COMMIT: ${{ inputs.predecessor || 'f630cc5c92297aaaf1ebc27d15f28122e963d0ee' }}",
-        "      PREDECESSOR_RUN: ${{ inputs.predecessor_run || '45374573617' }}",
-        "      PREDECESSOR_IMAGE_ID: ${{ inputs.predecessor_image_id || 'sha256:292232234f8740a514b8a5cf3eebb4bd7cf12d2b0dc55d4b0f2cfa4c8fc5fab5' }}");
+        "      PREDECESSOR_COMMIT: ${{ inputs.predecessor || 'ffa81696d91c917e8d81a4762888cc4da3ae8196' }}",
+        "      PREDECESSOR_RUN: ${{ inputs.predecessor_run || '46394630601' }}",
+        "      PREDECESSOR_IMAGE_ID: ${{ inputs.predecessor_image_id || 'sha256:6fdacf8def465ee7188b636c4c74967cfe5de7d19f143d18395c6b7648dba025' }}",
+        "      PREDECESSOR_DEPLOYED_IMAGE_ID: ${{ (inputs.predecessor_run || '46394630601') == '46394630601' && 'sha256:c204472a477d8f09893ffb88c45176938929b52a9d8e894720e23f69c0ebfa65' || '' }}");
   }
   @Test void fileReceiptsHistoryAndDiscoveryBudgetsSurviveAdditiveUpgradeAndReconnect() throws Exception {
     String url=Objects.requireNonNull(System.getenv("OUF_SEM_DB_URL"),"isolated PostgreSQL fixture required");
