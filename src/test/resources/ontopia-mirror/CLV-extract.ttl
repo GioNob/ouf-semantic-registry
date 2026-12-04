@@ -1,0 +1,17 @@
+# OntoPiA, commit 696a5b505bb03ae7518e5586350ba0f5713359a8,
+# Ontologie/CLV/latest/CLV-AP_IT.ttl, selected statements, CC BY 4.0.
+@prefix : <https://w3id.org/italia/onto/CLV/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+:hasAddress a owl:ObjectProperty ;
+    owl:inverseOf :isAddressFor ;
+    rdfs:range :Address ;
+    rdfs:isDefinedBy <https://w3id.org/italia/onto/CLV> ;
+    rdfs:label "ha indirizzo attuale"@it , "has current address"@en .
+
+:City a owl:Class ;
+    rdfs:subClassOf :AdminUnitComponent ,
+        [ a owl:Restriction ; owl:onProperty :hasDirectLowerRank ; owl:allValuesFrom :District ] ;
+    rdfs:isDefinedBy <https://w3id.org/italia/onto/CLV> ;
+    rdfs:label "Comune"@it , "City"@en .
