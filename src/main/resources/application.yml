@@ -41,6 +41,14 @@ ouf:
       max-request-bytes: ${OUF_SEM_PUBLISHED_BATCH_MAX_REQUEST_BYTES:65536}
       max-response-bytes: ${OUF_SEM_PUBLISHED_BATCH_MAX_RESPONSE_BYTES:262144}
     providers:
+      source-policy: ${OUF_SEM_DISCOVERY_SOURCE_POLICY:NATIONAL_THEN_MIRROR}
+      ontopia-mirror:
+        enabled: ${OUF_ONTOPIA_MIRROR_ENABLED:false}
+        snapshot-directory: ${OUF_ONTOPIA_SNAPSHOT_DIRECTORY:}
+        manifest-sha256: ${OUF_ONTOPIA_MANIFEST_SHA256:}
+        provenance-base-url: ${OUF_ONTOPIA_PROVENANCE_BASE_URL:}
+        namespace-prefixes: "${OUF_ONTOPIA_NAMESPACE_PREFIXES:https://w3id.org/italia/onto/,https://w3id.org/italia/controlled-vocabulary/}"
+        max-candidates: ${OUF_ONTOPIA_MAX_CANDIDATES:10}
       schema-gov:
         enabled: ${OUF_SCHEMA_GOV_ENABLED:false}
         namespace-prefixes: "${OUF_SCHEMA_GOV_NAMESPACE_PREFIXES:https://w3id.org/italia/onto/}"

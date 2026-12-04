@@ -105,6 +105,7 @@ public class SemanticDiscoveryMcpApi {
     response.put("requestId",id);
     response.put("state",page.state());
     response.put("candidateCount",page.candidateCount());
+    if(!page.sourceProviderIds().isEmpty())response.put("sourceProviderIds",page.sourceProviderIds());
     response.put("candidates",items);
     if(options.includeState()) {
       response.put("recoveryState",page.recoveryState());
