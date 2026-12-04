@@ -148,7 +148,7 @@ class DiscoveryTrafficRuntimeTest {
     // Advance the uncertainty horizon as well as the retry clock.
     db.sql("update ouf_sem.discovery_provider_slot set expires_at=now(),reconcile_at=now() where request_id=? and outcome='UNCERTAIN'")
         .param(id).update();
-    db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now() where scope_subject=?").param(actor).update();
+    db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now(),retry_not_before=now() where scope_subject=?").param(actor).update();
     db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
     var successor=worker();
     assertThat(successor.executeOne()).isOne();

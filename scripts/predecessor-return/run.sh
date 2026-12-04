@@ -122,7 +122,8 @@ grep -Eq '^24:V24__discovery_traffic\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^25:V25__discovery_candidate_pages\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^26:V26__semantic_review_batch\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^27:V27__discovery_provider_slots\.sql:-?[0-9]+:true$' <<<"$new_history"
-[[ "$(cut -d: -f1 <<<"$new_history" | paste -sd,)" == "$(seq -s, 1 27)" ]]
+grep -Eq '^28:V28__governed_discovery_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
+[[ "$(cut -d: -f1 <<<"$new_history" | paste -sd,)" == "$(seq -s, 1 28)" ]]
 exercise "$candidate" "$new_id" candidate
 [[ "$(sql "select string_agg(state,',' order by state) from ouf_sem.review_batch")" == COLLECTING,DECIDED,UNDER_REVIEW ]]
 docker stop "$candidate" >/dev/null

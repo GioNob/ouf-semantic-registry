@@ -114,7 +114,7 @@ class DiscoveryProviderLeaseTest {
     try(exchange){
       (search?searches:fetches).incrementAndGet();
       if(hold){arrivals.countDown();await(release);}
-      if(status==429)exchange.getResponseHeaders().set("Retry-After","3600");
+      if(status==429)exchange.getResponseHeaders().set("Retry-After","1800");
       exchange.getResponseHeaders().set("Content-Type",search?"application/json":"text/turtle");
       String body=search?searchResponse:"<"+java.net.URLDecoder.decode(exchange.getRequestURI().getRawQuery().substring(4),UTF_8)
           +"> a <urn:fixture:Class> .";
@@ -291,7 +291,7 @@ class DiscoveryProviderLeaseTest {
     UUID id=queue(worker,"tenant-a/subject-a");
     assertThat(worker.executeOne()).isOne();
     assertThat(db.sql("""
-        select r.next_attempt_at >= a.started_at+interval '1 hour' and r.next_attempt_at=d.next_attempt_at
+        select r.next_attempt_at >= a.started_at+interval '30 minutes' and r.next_attempt_at=d.next_attempt_at and d.retry_not_before<=d.next_attempt_at
           and r.lease_until is null and d.busy_until is null and r.recovery_state='RETRY_WAIT'
         from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
         join ouf_sem.discovery_dependency d using(scope_subject,provider_id) where r.request_id=?
@@ -302,7 +302,7 @@ class DiscoveryProviderLeaseTest {
     assertThat(successor.executeOne()).isZero();
     assertThat(db.sql("select count(*) from ouf_sem.discovery_provider_owner where request_id=?")
         .param(id).query(Long.class).single()).isOne();
-    advance(3601);
+    advance(1801);
     assertThat(successor.executeOne()).isOne();
     assertThat(state(id)).isEqualTo("SUCCEEDED");
     assertThat(count("select count(*) from ouf_sem.discovery_request")).isOne();
@@ -329,20 +329,17 @@ class DiscoveryProviderLeaseTest {
 
     assertThat(worker.executeOne()).isOne();
     assertThat(db.sql("""
-        select ceil(extract(epoch from r.next_attempt_at-transaction_timestamp()))::bigint
+        select r.recovery_state='PAUSED_EXHAUSTED' and isfinite(r.next_attempt_at)
+          and d.state='PAUSED_EXHAUSTED' and d.next_attempt_at is null and not isfinite(d.retry_not_before)
         from ouf_sem.discovery_request r join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject
         where r.request_id=? and d.provider_id='SCHEMA_GOV_IT'
-          and r.next_attempt_at=d.next_attempt_at and isfinite(r.next_attempt_at)
-          and r.next_attempt_at>r.budget_deadline and d.state='PAUSED_EXHAUSTED'
-        """)
-        .param(id).query(Long.class).single()).isBetween((long)Integer.MAX_VALUE-30,(long)Integer.MAX_VALUE);
+        """).param(id).query(Boolean.class).single()).isTrue();
     var status=jobs.status(id,actor);
     assertThat(status).containsEntry("state","PENDING").containsEntry("recoveryState","PAUSED_EXHAUSTED")
         .containsEntry("errorCode","SEM_DISCOVERY_RATE_LIMITED");
     assertThat(jobs.request("CLASS","term",List.of(),actor,key)).isEqualTo(status);
     var page=jobs.candidatePage(id,actor,1,false,null);
     assertThat(page.recoveryState()).isEqualTo(DiscoveryJobService.RecoveryState.PAUSED_EXHAUSTED);
-    assertThat(page.pollAfterSeconds()).isBetween((long)Integer.MAX_VALUE-30,(long)Integer.MAX_VALUE);
     assertThat(page.candidates()).isEmpty();
     assertThat(worker.executeOne()).isZero();
     assertThat(searches).hasValue(1);

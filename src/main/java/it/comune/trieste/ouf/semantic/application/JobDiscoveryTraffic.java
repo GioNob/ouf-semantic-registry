@@ -18,14 +18,15 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
   private final JdbcClient db;
   private final TransactionTemplate transactions;
   private final ProviderCapacityProfile profile;
+  private final DiscoveryRecoveryPolicy recovery;
   private final UUID job;
   private final long generation, token;
   private final String provider;
   private ProviderFailurePolicy.Decision optionalFailure;
 
   JobDiscoveryTraffic(JdbcClient db, TransactionTemplate transactions, ProviderCapacityProfile profile,
-      UUID job, long generation, String provider, long token) {
-    this.db=db;this.transactions=transactions;this.profile=profile;this.job=job;
+      DiscoveryRecoveryPolicy recovery,UUID job, long generation, String provider, long token) {
+    this.db=db;this.transactions=transactions;this.profile=profile;this.recovery=recovery;this.job=job;
     this.generation=generation;this.provider=provider;this.token=token;
   }
 
@@ -105,19 +106,24 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
         if(retryAfter!=null){
           // A crash between observing a transient response and scheduling the job
           // must not erase its Retry-After. Both clocks share the slot-close commit.
-          var delay=ProviderFailurePolicy.boundedRetryAfter(retryAfter);
           db.sql("""
-              with cooldown as (
-                update ouf_sem.discovery_dependency set next_attempt_at=
-                  clock_timestamp()+make_interval(secs=>greatest(cast(:seconds as double precision),
-                    (case attempts when 1 then 5 when 2 then 15 when 3 then 60 when 4 then 300 else 900 end)
-                    *(1+random()*0.2)))
+              with observed as (
+                select clock_timestamp() as observed_at
+              ), cooldown as (
+                update ouf_sem.discovery_dependency d set
+                  retry_not_before=greatest(d.retry_not_before,ouf_sem.discovery_retry_at(observed_at,:seconds)),
+                  next_attempt_at=greatest(d.next_attempt_at,ouf_sem.discovery_retry_at(observed_at,:seconds),
+                    observed_at+make_interval(secs=>ouf_sem.discovery_backoff(d.attempts,:steps,:cap,:jitter)))
+                from observed
                 where active_request=:job and request_generation=:worker and provider_id=:provider
-                returning next_attempt_at)
-              update ouf_sem.discovery_request set next_attempt_at=cooldown.next_attempt_at
+                returning d.next_attempt_at
+              )
+              update ouf_sem.discovery_request r set next_attempt_at=
+                case when isfinite(cooldown.next_attempt_at) then cooldown.next_attempt_at else r.budget_deadline end
               from cooldown where request_id=:job
-              """).param("seconds",delay.getSeconds()+(delay.getNano()==0?0d:1d))
-              .param("job",job).param("worker",generation).param("provider",provider).update();
+              """).param("seconds",ProviderFailurePolicy.retrySeconds(retryAfter))
+              .param("steps",recovery.backoffSeconds()).param("cap",recovery.backoffCap().getSeconds())
+              .param("jitter",recovery.jitter()).param("job",job).param("worker",generation).param("provider",provider).update();
         }
         return true;
       }));

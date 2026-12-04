@@ -410,6 +410,62 @@ paths:
     post: {operationId: adoptSemanticCandidate, responses: {'200': {description: Candidate adopted as draft}}}
   /api/semantic/v1/discovery/providers:
     get: {operationId: listSemanticProviders, responses: {'200': {description: Provider status}}}
+  /api/semantic/v1/operations/discovery:
+    get:
+      operationId: readSemanticDiscoveryOperations
+      x-ouf-required-capability: ouf.semantic.discovery.operations.read
+      description: Requires the configured installation operations tenant. Blocked and exhausted dependencies appear first.
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1}, description: Bounded by installation configuration.}
+      responses:
+        '200':
+          description: Snapshot of observed dependencies and their open incidents, with explicit truncation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dependencies, truncated]
+                properties:
+                  dependencies:
+                    type: array
+                    items: {$ref: '#/components/schemas/DiscoveryOperationalDependency'}
+                  truncated: {type: boolean}
+        '403': {$ref: '#/components/responses/Problem'}
+  /api/semantic/v1/operations/discovery/incidents/{id}:resume:
+    post:
+      operationId: resumeSemanticDiscoveryDependency
+      x-ouf-required-capability: ouf.semantic.discovery.operations.resume
+      description: >
+        Requires a HUMAN with the configured installation operator role and tenant.
+        Identical replays by the same principal return the persisted receipt. The open incident
+        is resolved by a subsequent successful provider response.
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedGeneration, reason]
+              properties:
+                expectedGeneration: {type: integer, format: int64, minimum: 0}
+                reason: {type: string, minLength: 1, maxLength: 512}
+      responses:
+        '200':
+          description: Durable recovery session receipt.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [incidentId, expectedGeneration, sessionId]
+                properties:
+                  incidentId: {type: string, format: uuid}
+                  expectedGeneration: {type: integer, format: int64}
+                  sessionId: {type: string, format: uuid}
+        '400': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
   /api/semantic/v1/imports:
     post: {operationId: importSemanticArtifact, responses: {'200': {description: RDF imported}}}
   /api/semantic/v1/publication-sets/{setId}/artifacts/{artifactId}:
@@ -462,6 +518,30 @@ components:
       description: State-dependent action. Commands still require authorization and current owner preconditions. NONE is returned by itself.
       type: string
       enum: [POLL_DISCOVERY, LIST_CANDIDATES, ADOPT_CANDIDATE, PREPARE_REVIEW, REQUEST_APPROVAL, WAIT_HUMAN_DECISION, REVISE_PROPOSAL, NONE]
+    DiscoveryOperationalDependency:
+      type: object
+      required: [dependencyId, providerId, state, generation, attempts, cumulativeAttempts, retryHoldIndefinite]
+      properties:
+        dependencyId: {type: string, format: uuid}
+        providerId: {type: string}
+        state: {type: string, enum: [HEALTHY, ACTIVE, RETRY_WAIT, PAUSED_EXHAUSTED, BLOCKED]}
+        generation: {type: integer, format: int64}
+        attempts: {type: integer}
+        cumulativeAttempts: {type: integer, format: int64}
+        nextAttemptAt: {type: [string, 'null'], format: date-time}
+        budgetDeadline: {type: [string, 'null'], format: date-time}
+        retryNotBefore: {type: [string, 'null'], format: date-time}
+        retryHoldIndefinite: {type: boolean}
+        openIncident:
+          type: [object, 'null']
+          required: [incidentId, code, firstSeenAt, lastSeenAt, attempts, operatorRecoveryAllowed]
+          properties:
+            incidentId: {type: string, format: uuid}
+            code: {type: string}
+            firstSeenAt: {type: string, format: date-time}
+            lastSeenAt: {type: string, format: date-time}
+            attempts: {type: integer}
+            operatorRecoveryAllowed: {type: boolean}
     DiscoveryObservation:
       description: >
         PENDING and RUNNING with ACTIVE or RETRY_WAIT advertise POLL_DISCOVERY.
@@ -494,7 +574,11 @@ components:
           description: >
             SEM_DISCOVERY_RATE_LIMITED reports HTTP 429 with unattested origin.
             While retrying, nextAttemptAt respects both Retry-After and the durable backoff.
-            Provider timeouts and HTTP 5xx use SEM_DISCOVERY_PROVIDER_FAILED.
+            Provider timeouts and transient HTTP 5xx use SEM_DISCOVERY_PROVIDER_FAILED.
+            SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED reports a blocked request that needs operator action.
+        errorMessage:
+          type: string
+          description: User-facing message for a blocked provider request that needs operator action.
         allowedActions:
           type: array
           minItems: 1

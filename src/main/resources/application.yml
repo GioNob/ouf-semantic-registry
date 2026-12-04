@@ -90,3 +90,14 @@ ouf:
     discovery-worker:
       enabled: ${OUF_DISCOVERY_WORKER_ENABLED:true}
       fixed-delay: ${OUF_DISCOVERY_WORKER_DELAY:2s}
+
+    discovery-recovery:
+      budget: ${OUF_SEM_DISCOVERY_RECOVERY_BUDGET:1h}
+      max-attempts: ${OUF_SEM_DISCOVERY_RECOVERY_MAX_ATTEMPTS:128}
+      backoff-steps: ${OUF_SEM_DISCOVERY_RECOVERY_BACKOFF_STEPS:5s,15s,60s,300s,900s}
+      backoff-cap: ${OUF_SEM_DISCOVERY_RECOVERY_BACKOFF_CAP:15m}
+      jitter: ${OUF_SEM_DISCOVERY_RECOVERY_JITTER:0.2}
+      worker-lease: ${OUF_SEM_DISCOVERY_RECOVERY_WORKER_LEASE:120s}
+      slot-retry: ${OUF_SEM_DISCOVERY_RECOVERY_SLOT_RETRY:1s}
+      operations-tenant: ${OUF_SEM_DISCOVERY_OPERATIONS_TENANT:}
+      operator-role: ${OUF_SEM_DISCOVERY_OPERATOR_ROLE:}
