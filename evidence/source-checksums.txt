@@ -77,7 +77,7 @@ b0e095893fdc5476fbeecd771f9be035f7648ca78365d92ba459f73647a4d170  src/main/java/
 8611ea19d74cb7d1c0771f000c18a056ac063c34e64f1a48a808fce2f3ccf5dc  src/main/java/it/comune/trieste/ouf/semantic/application/ChangeGovernanceService.java
 0536ce00aaba56b42950a1a21667a94de1a11ec4fd1814ea6d5ffd07f892f5bf  src/main/java/it/comune/trieste/ouf/semantic/application/DatatypeReviewCard.java
 a7fbebc421c203cda43bee11276fce6709307c897664cbab80434843ebf4886c  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryJobService.java
-05f35b3fd189306096812142f7b081672aa9feac063d04152b9a7cd917f47fee  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryService.java
+c357c5ede078f38d4dff6267883ce18aae6c13039d5941e1f7a44bfea346b330  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryService.java
 d3b77edfaf079b9ede8ecabf96ddda87c6de7fba6a1b44825b878f1e6fff3e01  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryWorker.java
 0e97e69ca900738b3f98383d258b63f10ef08a713e6ad28efec5ea9f7c0d112b  src/main/java/it/comune/trieste/ouf/semantic/application/GovernanceService.java
 af244a337e248824e7db8d324a8ef3426a0f7c7daa2e7190a45efdf50a8bbb48  src/main/java/it/comune/trieste/ouf/semantic/application/InterchangeService.java
