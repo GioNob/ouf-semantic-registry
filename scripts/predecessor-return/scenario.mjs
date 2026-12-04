@@ -83,8 +83,9 @@ async function seedRetryAfter() {
   for (let i = 0; i < 60; i++) {
     const status = await retryAfterDiscovery('status', 'discovery.status', {requestId});
     if (status.recoveryState === 'PAUSED_EXHAUSTED') {
-      await checkRetryAfter(args, status, true);
-      writeFileSync('/state/retry-after.json', JSON.stringify({args, requestId, nextAttemptAt: status.nextAttemptAt}));
+      assert.equal(status.requestId, requestId);
+      await checkRetryAfter(args, status, 28);
+      writeFileSync('/state/retry-after.json', JSON.stringify({args, requestId, budgetDeadline: status.budgetDeadline}));
       return;
     }
     assert.equal(status.recoveryState, 'ACTIVE');
@@ -93,23 +94,36 @@ async function seedRetryAfter() {
   throw new Error('Retry-After job did not exhaust its budget');
 }
 
-async function checkRetryAfter(args, status, paged) {
+const millis = value => typeof value === 'number' ? value : Date.parse(value);
+
+async function checkRetryAfter(args, status, schema) {
   const {requestId, nextAttemptAt, budgetDeadline} = status;
   assert.equal(status.state, 'PENDING');
   assert.equal(status.recoveryState, 'PAUSED_EXHAUSTED');
-  assert.equal(status.errorCode, 'SEM_DISCOVERY_RATE_LIMITED');
+  assert.equal(status.errorCode, schema >= 24 ? 'SEM_DISCOVERY_RATE_LIMITED' : 'SEM_DISCOVERY_PROVIDER_FAILED');
   assert.equal(status.attemptCount, 1);
-  const millis = value => typeof value === 'number' ? value : Date.parse(value);
-  assert.ok(Number.isFinite(millis(budgetDeadline)) && millis(nextAttemptAt) > millis(budgetDeadline));
-  assert.ok(millis(nextAttemptAt) <= millis(budgetDeadline) + 2147483647 * 1000);
+  assert.equal(status.candidateCount, 0);
+  assert.ok(Number.isFinite(millis(budgetDeadline)), 'Expected a finite discovery budget deadline');
+  assert.ok(!Object.hasOwn(status, 'pollAfterSeconds'), 'An exhausted job must not invite polling');
+  if (schema >= 24) assert.deepEqual(status.allowedActions, ['NONE']);
+  if (schema >= 28) {
+    assert.equal(nextAttemptAt, null);
+  } else {
+    // V28 keeps a finite compatibility value for the predecessor's status SQL.
+    assert.equal(millis(nextAttemptAt), millis(budgetDeadline));
+  }
   assert.deepEqual(await retryAfterDiscovery('request', 'discovery', args, 'COMMAND'), status);
   const page = await retryAfterDiscovery('candidates', 'discovery.candidates',
-    {requestId, includeState: true, ...(paged ? {limit: 1} : {})});
-  assert.equal(page.requestId, requestId);
-  assert.equal(page.state, status.state);
-  assert.equal(page.recoveryState, status.recoveryState);
-  assert.equal(page.candidateCount, 0);
-  assert.deepEqual(page.candidates, []);
+    {requestId, ...(schema >= 24 ? {includeState: true} : {}), ...(schema >= 25 ? {limit: 1} : {})});
+  if (schema >= 24) {
+    assert.equal(page.requestId, requestId);
+    assert.equal(page.state, status.state);
+    assert.equal(page.recoveryState, status.recoveryState);
+    assert.equal(page.candidateCount, 0);
+    assert.deepEqual(page.allowedActions, ['NONE']);
+    assert.ok(!Object.hasOwn(page, 'pollAfterSeconds'));
+  }
+  assert.deepEqual(schema >= 24 ? page.candidates : page, []);
 }
 
 function ths(path, body, headers) {
@@ -343,8 +357,9 @@ if (phase === 'baseline' || phase === 'candidate') {
   const load = name => JSON.parse(readFileSync('/state/' + name + '.json'));
   const limited = load('retry-after');
   const status = await retryAfterDiscovery('status', 'discovery.status', {requestId: limited.requestId});
-  assert.equal(status.nextAttemptAt, limited.nextAttemptAt);
-  await checkRetryAfter(limited.args, status, predecessorSchema >= 25);
+  assert.equal(status.requestId, limited.requestId);
+  assert.equal(millis(status.budgetDeadline), millis(limited.budgetDeadline));
+  await checkRetryAfter(limited.args, status, predecessorSchema);
   console.log('return: exhausted Retry-After job remains readable and replayable');
   const batches = load('batches');
   const batchAware = predecessorSchema >= 26;
