@@ -6,23 +6,25 @@ import java.time.Clock;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class ProviderFailurePolicyTest {
   @ParameterizedTest
-  @ValueSource(longs={2147483647L,2147483648L,Long.MAX_VALUE})
-  void capsLargeValidRetryAfterWithoutChangingTransientClassification(long seconds) {
-    var decision=ProviderFailurePolicy.http(429,Long.toString(seconds),Clock.systemUTC());
+  @CsvSource({"2147483647,2147483647", "2147483648,2147483648",
+      "9223372036854775807,9223372036854775807", "9223372036854775808,9223372036854775807"})
+  void preservesLargeRetryAfterAndSaturatesOverflowWithoutChangingClassification(String header,long seconds) {
+    var decision=ProviderFailurePolicy.http(429,header,Clock.systemUTC());
     assertThat(decision.kind()).isEqualTo(ProviderFailurePolicy.Kind.TRANSIENT);
     assertThat(decision.code()).isEqualTo("PROVIDER_HTTP_429");
-    assertThat(decision.retryAfter()).isEqualTo(Duration.ofSeconds(Integer.MAX_VALUE));
+    assertThat(decision.retryAfter()).isEqualTo(Duration.ofSeconds(seconds));
+    assertThat(decision.retrySeconds()).isEqualTo(seconds);
   }
 
   @Test
-  void capsBeforeRoundingAndPreservesOrdinaryRetryAfter() {
-    var limit=Duration.ofSeconds(Integer.MAX_VALUE);
-    assertThat(ProviderFailurePolicy.boundedRetryAfter(limit.plusNanos(1))).isEqualTo(limit);
+  void roundsFractionalSecondsUpWithoutOverflow() {
+    var limit=Duration.ofSeconds(Long.MAX_VALUE);
+    assertThat(ProviderFailurePolicy.retrySeconds(limit.plusNanos(1))).isEqualTo(Long.MAX_VALUE);
     var ordinary=Duration.ofSeconds(3600).plusNanos(1);
-    assertThat(ProviderFailurePolicy.boundedRetryAfter(ordinary)).isEqualTo(ordinary);
+    assertThat(ProviderFailurePolicy.retrySeconds(ordinary)).isEqualTo(3601);
   }
 }

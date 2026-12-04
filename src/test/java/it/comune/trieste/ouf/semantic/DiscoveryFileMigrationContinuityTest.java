@@ -180,13 +180,16 @@ class DiscoveryFileMigrationContinuityTest {
         assertThat(v27.migrate().migrationsExecuted).isOne();
         List<String> t2History;
         String legacyHold;
+        String crashHold;
         try(var connection=DriverManager.getConnection(dbUrl,user,password)){
           t2History=history(connection);
           assertThat(t2History).hasSize(27);
           assertThat(t2History.subList(0,26)).isEqualTo(mainHistory);
           seedV13Block(connection,"D400","PROVIDER_HTTP_400");
           seedV13Block(connection,"D429","PROVIDER_HTTP_400");
-          legacyHold=seedV27RetryAfter(connection);
+          seedV13Block(connection,"D429CRASH","PROVIDER_HTTP_400");
+          legacyHold=seedV27RetryAfter(connection,"D429",true);
+          crashHold=seedV27RetryAfter(connection,"D429CRASH",false);
         }
         // Location reopening adds only V28 on the applied T2 schema.
         var reopened=Flyway.configure().dataSource(dbUrl,user,password).schemas("ouf_sem")
@@ -210,7 +213,7 @@ class DiscoveryFileMigrationContinuityTest {
           assertThat(value(connection,"select ouf_sem.publish_discovery_candidates('"+legacy+"',1,'[]',1,2)::text")).isEqualTo("true");
           assertThat(value(connection,"select rdf_invalid_count||':'||rdf_bound_count||':'||fetch_denied_count from ouf_sem.discovery_request where request_id='"+legacy+"'")).isEqualTo("1:2:0");
           assertThat(value(connection,"select amount from ouf_sem.discovery_job_traffic where request_id='"+legacy+"' and metric='searchSent'")).isEqualTo("1");
-          verifyGovernedUpgrade(connection,legacyHold);
+          verifyGovernedUpgrade(connection,legacyHold,crashHold);
           assertThat(value(connection,"select state from ouf_sem.discovery_incident where provider_id='D078'")).isEqualTo("OPEN");
           assertThat(value(connection,"select count(*) from ouf_sem.claim_discovery_version_probe('new',array['D078'])")).isEqualTo("0");
           assertThat(history(connection).subList(0,10)).isEqualTo(oldHistory);
@@ -239,20 +242,35 @@ class DiscoveryFileMigrationContinuityTest {
       }
     }
   }
-  private static String seedV27RetryAfter(Connection c) throws SQLException {
-    String request=value(c,"select request_id from ouf_sem.claim_discovery_version_probe('probe',array['D429'])");
+  private static String seedV27RetryAfter(Connection c,String provider,boolean workerFinishes) throws SQLException {
+    String request=value(c,"select request_id from ouf_sem.claim_discovery_version_probe('probe',array['"+provider+"'])");
     String generation=value(c,"select worker_generation from ouf_sem.discovery_request where request_id='"+request+"'");
-    assertThat(value(c,"select ouf_sem.bind_discovery_owner('"+request+"','D429','D429')::text")).isEqualTo("true");
-    String token=value(c,"select ouf_sem.reserve_owner_dependency('"+request+"',"+generation+",'D429','probe')->>'generation'");
-    assertThat(value(c,"select ouf_sem.finish_owner_dependency('"+request+"',"+generation+
-        ",'D429',"+token+",'TRANSIENT','PROVIDER_HTTP_429',7200)::text")).isEqualTo("true");
-    assertThat(value(c,"select ouf_sem.finish_discovery_job('"+request+"',"+generation+
-        ",'BLOCKED','PROVIDER_HTTP_429','[]',null)::text")).isEqualTo("true");
-    assertThat(value(c,"select state from ouf_sem.discovery_dependency where provider_id='D429'")).isEqualTo("BLOCKED");
-    return value(c,"select next_attempt_at::text from ouf_sem.discovery_dependency where provider_id='D429'");
+    assertThat(value(c,"select ouf_sem.bind_discovery_owner('"+request+"','"+provider+"','"+provider+"')::text")).isEqualTo("true");
+    String token=value(c,"select ouf_sem.reserve_owner_dependency('"+request+"',"+generation+",'"+provider+"','probe')->>'generation'");
+    if(workerFinishes){
+      assertThat(value(c,"select ouf_sem.finish_owner_dependency('"+request+"',"+generation+
+          ",'"+provider+"',"+token+",'TRANSIENT','PROVIDER_HTTP_429',7200)::text")).isEqualTo("true");
+      assertThat(value(c,"select ouf_sem.finish_discovery_job('"+request+"',"+generation+
+          ",'BLOCKED','PROVIDER_HTTP_429','[]',null)::text")).isEqualTo("true");
+    }else{
+      // Reproduce the committed V27 slot-close cooldown without a worker outcome.
+      try(var statement=c.createStatement()){
+        assertThat(statement.executeUpdate("""
+            with cooldown as (
+              update ouf_sem.discovery_dependency set next_attempt_at=clock_timestamp()+interval '2 hours'
+              where active_request='%s' and request_generation=%s and provider_id='%s' and generation=%s
+              returning next_attempt_at
+            )
+            update ouf_sem.discovery_request r set next_attempt_at=cooldown.next_attempt_at
+            from cooldown where r.request_id='%s'
+            """.formatted(request,generation,provider,token,request))).isOne();
+      }
+    }
+    assertThat(value(c,"select state from ouf_sem.discovery_dependency where provider_id='"+provider+"'")).isEqualTo("BLOCKED");
+    return value(c,"select next_attempt_at::text from ouf_sem.discovery_dependency where provider_id='"+provider+"'");
   }
 
-  private static void verifyGovernedUpgrade(Connection c,String legacyHold) throws SQLException {
+  private static void verifyGovernedUpgrade(Connection c,String legacyHold,String crashHold) throws SQLException {
     assertThat(value(c,"""
         select d.state||':'||i.state||':'||i.code from ouf_sem.discovery_dependency d
         join ouf_sem.discovery_incident i using(incident_id)
@@ -261,11 +279,23 @@ class DiscoveryFileMigrationContinuityTest {
         """)).isEqualTo("BLOCKED:OPEN:PROVIDER_HTTP_400");
     assertThat(value(c,"select retry_not_before::text from ouf_sem.discovery_dependency where provider_id='D429'"))
         .isEqualTo(legacyHold);
+    assertThat(value(c,"""
+        select d.retry_not_before::text from ouf_sem.discovery_dependency d
+        join ouf_sem.discovery_attempt a using(scope_subject,provider_id,generation)
+        join ouf_sem.discovery_incident i on i.incident_id=d.incident_id
+        where d.provider_id='D429CRASH' and d.state='BLOCKED' and d.next_attempt_at is null
+          and a.version_probe and a.outcome='LEASE_EXPIRED' and i.state='OPEN' and i.code='PROVIDER_HTTP_400'
+        """)).isEqualTo(crashHold);
     String resume="""
         select ouf_sem.resume_discovery_dependency(d.incident_id,d.generation,'operator','tenant','fixture',
           'decision','Adapter repaired',3600,128)::text from ouf_sem.discovery_dependency d where provider_id=
         """.stripTrailing();
     assertThat(value(c,resume+"'D429'")).isNull();
+    assertThat(value(c,resume+"'D429CRASH'")).isNull();
+    try(var statement=c.createStatement()){
+      statement.executeUpdate("update ouf_sem.discovery_dependency set retry_not_before=now()-interval '1 second' where provider_id='D429CRASH'");
+    }
+    assertThat(value(c,resume+"'D429CRASH'")).isNotBlank();
     assertThat(value(c,resume+"'D400'")).isNotBlank();
 
     UUID job=UUID.randomUUID();

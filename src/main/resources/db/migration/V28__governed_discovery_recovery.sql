@@ -27,15 +27,10 @@ ALTER TABLE ouf_sem.discovery_dependency
  ALTER COLUMN next_attempt_at DROP NOT NULL;
 ALTER TABLE ouf_sem.discovery_incident ADD COLUMN blocked_budget_deadline timestamptz;
 
--- V15 stored the probe cooldown in next_attempt_at even when its incident
--- still carried the original 400. That timestamp is the lower bound we have.
+-- Preserve the pending cooldown of retryable episodes. Blocked and exhausted
+-- episodes transfer it when their scheduling fields are retired below.
 UPDATE ouf_sem.discovery_dependency d SET retry_not_before=d.next_attempt_at
- WHERE d.next_attempt_at>clock_timestamp() AND (
-  d.state IN ('ACTIVE','RETRY_WAIT','PAUSED_EXHAUSTED') OR EXISTS (
-   SELECT FROM ouf_sem.discovery_attempt a
-   WHERE (a.scope_subject,a.provider_id,a.generation)=(d.scope_subject,d.provider_id,d.generation)
-     AND a.outcome='TRANSIENT'
-  ));
+ WHERE d.next_attempt_at>clock_timestamp() AND d.state IN ('ACTIVE','RETRY_WAIT');
 CREATE INDEX discovery_active_budget_deadline ON ouf_sem.discovery_dependency(budget_deadline)
  WHERE state IN ('ACTIVE','RETRY_WAIT');
 
@@ -56,8 +51,11 @@ UPDATE ouf_sem.discovery_incident i SET blocked_budget_deadline=d.budget_deadlin
  FROM ouf_sem.discovery_dependency d
  WHERE (i.scope_subject,i.provider_id)=(d.scope_subject,d.provider_id) AND i.state='OPEN' AND d.state='BLOCKED';
 
+-- A T2 slot can persist Retry-After before its BLOCKED probe records an outcome.
+-- Carry that lower bound into the operator gate as we retire next_attempt_at.
 UPDATE ouf_sem.discovery_dependency d SET
  incident_id=i.incident_id,next_attempt_at=NULL,
+ retry_not_before=greatest(d.retry_not_before,CASE WHEN d.next_attempt_at>clock_timestamp() THEN d.next_attempt_at END),
  budget_deadline=CASE WHEN d.state='BLOCKED' THEN NULL ELSE d.budget_deadline END,
  busy_until=NULL,active_request=NULL,request_generation=NULL
  FROM ouf_sem.discovery_incident i
