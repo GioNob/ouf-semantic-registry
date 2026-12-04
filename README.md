@@ -26,6 +26,10 @@ Il campo `status` di `references:resolve` indica lo stato corrente della revisio
 
 Nei vincoli dei componenti, `minInclusive` e `maxInclusive` sono stringhe JSON canoniche del tipo integer, decimal, date o datetime. Per esempio, un limite intero si scrive `"9007199254740993"`. Per string, `maxLength` è un intero JSON non negativo. Per concept, `vocabularyRef` è l’IRI assoluto di un vocabolario pubblicato. La validazione segnala un vincolo non valido con il codice `DT-CONSTRAINT`.
 
+## Mirror OntoPiA per la discovery
+
+Il registro può usare `ONTOPIA_MIRROR` come fonte locale versionata. Il mirror è disabilitato per default. [Costruzione e configurazione](docs/ONTOPIA_MIRROR.md) · [Prova SUAP R-070](evidence/ontopia-mirror-r070-20261204.md)
+
 ## CI gates
 
 `.github/workflows/module-ci.yml` is the authoritative single-module gate. It

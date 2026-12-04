@@ -22,6 +22,7 @@ import org.springframework.stereotype.Component;
 @Component
 @EnableConfigurationProperties({SchemaGovProperties.class,GatewayOAuthProperties.class})
 public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
+  public static final String ID="SCHEMA_GOV_IT";
   private static final Set<String> JSON=Set.of("application/json","application/sparql-results+json");
   private static final Set<String> RDF=Set.of("text/turtle","application/ld+json","application/rdf+xml");
   // During a required GET these statuses can describe the supplied resource or URI.
@@ -30,13 +31,6 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
   // A denied URI does not use a candidate slot; total fetch attempts stay bounded.
   private static final int MAX_ATTEMPT_FACTOR=3;
   private static final Pattern WORD=Pattern.compile("[\\p{L}\\p{Nd}][\\p{L}\\p{M}\\p{Nd}_]*");
-  private static final Set<String> STOP_WORDS=Set.of(
-      "a","ad","ai","agli","al","all","alla","alle","allo","anche","che","con","d","da","dai","dagli",
-      "dal","dall","dalla","dalle","dallo","dei","degli","del","dell","della","delle","dello","di",
-      "e","ed","fra","gli","i","il","l","la","le","lo","nei","negli","nel","nell","nella","nelle","nello",
-      "o","od","per","su","sul","sull","sulla","sulle","sullo","tra","un","una","uno",
-      "an","and","are","as","at","be","by","for","from","in","is","it","of","on","or","s",
-      "that","the","this","to","was","were","with");
   private final SchemaGovProperties cfg;private final BoundedGatewayClient client;private final ObjectMapper json;private final Clock clock;
   public SchemaGovProvider(SchemaGovProperties cfg,ObjectMapper json,GatewayOAuthProperties auth){
     this(cfg,json,auth,Optional.empty());
@@ -55,7 +49,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
     return new BoundedGatewayClient(cfg.connectTimeout());
   }
   SchemaGovProvider(SchemaGovProperties cfg,BoundedGatewayClient client,ObjectMapper json,Clock clock){this.cfg=cfg;this.client=client;this.json=json;this.clock=clock;}
-  public String providerId(){return "SCHEMA_GOV_IT";}
+  public String providerId(){return ID;}
   @Override public boolean enabled(){return cfg.enabled();}
   @Override public FilteredResult searchWithNamespaceFilter(Query q){
     return searchWithNamespaceFilter(q,DiscoveryTraffic.NONE);
@@ -133,7 +127,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
     // Preserve the literal for single-word lookups, including punctuation and short identifiers.
     if(words.size()<=1)return new SearchTerms(List.of(intent.replace('\n',' ').replace('\r',' ')),false);
     var terms=words.stream().map(word->word.toLowerCase(Locale.ROOT))
-        .filter(word->!STOP_WORDS.contains(word)).distinct().limit(5).toList();
+        .filter(word->!DiscoveryStopWords.WORDS.contains(word)).distinct().limit(5).toList();
     return new SearchTerms(terms,true);
   }
 

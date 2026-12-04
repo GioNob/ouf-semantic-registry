@@ -1,0 +1,11 @@
+# OntoPiA, commit 696a5b505bb03ae7518e5586350ba0f5713359a8,
+# Ontologie/COV/latest/COV-AP_IT.ttl, selected statements, CC BY 4.0.
+@prefix : <https://w3id.org/italia/onto/COV/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+:taxCode a owl:DatatypeProperty ;
+    rdfs:domain :Organization ;
+    rdfs:isDefinedBy <https://w3id.org/italia/onto/COV> ;
+    rdfs:comment "This property represents the tax code of an organization."@en ;
+    rdfs:label "codice fiscale organizzazione"@it , "tax code"@en .
