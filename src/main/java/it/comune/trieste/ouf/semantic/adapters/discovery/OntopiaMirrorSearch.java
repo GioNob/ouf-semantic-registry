@@ -15,6 +15,7 @@ public final class OntopiaMirrorSearch {
       throw new IllegalArgumentException("Usage: OntopiaMirrorSearch <snapshot-dir> <type> <intent> [<type> <intent> ...]");
     }
     var config = new OntopiaMirrorProperties(true, Path.of(args[0]), System.getProperty("ontopia.manifestSha256"),
+        System.getProperty("ontopia.provenanceBaseUrl"),
         List.of(OntopiaSnapshot.ONTO, OntopiaSnapshot.CV), 5);
     var provider = new OntopiaMirrorProvider(config);
     var output = new ArrayList<Object>();

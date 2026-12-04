@@ -53,6 +53,7 @@ public final class OntopiaSnapshotBuilder {
   private static final int MAX_TURTLE_BYTES = 64 * 1024 * 1024;
   private static final String POI_ALIGNMENT_SHA256 = "da21af742fe1e3733274b308335fb959768b871251ab6eeb5c7e5068d26f913c";
   private static final String POI_EXCLUSION = "UNPARSEABLE_LEGACY_ALIGNMENT_OUTSIDE_SCOPE";
+  private static final String PARSER_BASE = "https://ontopia-checkout.invalid/";
 
   private OntopiaSnapshotBuilder() {}
 
@@ -151,15 +152,16 @@ public final class OntopiaSnapshotBuilder {
     var staging = Files.createTempDirectory(parent, ".ontopia-");
     try {
       var digest = sha256Digest();
-      try (var output = new DigestOutputStream(Files.newOutputStream(staging.resolve(ARTIFACT)), digest);
-           var generator = JSON.createGenerator(output)) {
+      try (var artifact = new DigestOutputStream(Files.newOutputStream(staging.resolve(ARTIFACT)), digest);
+           var generator = JSON.createGenerator(artifact)) {
         JSON.writeValue(generator, build.definitions());
         generator.writeRaw('\n');
       }
-      var manifest = new Manifest(VERSION, REPOSITORY, build.commit(), build.date(), HexFormat.of().formatHex(digest.digest()),
+      var manifest = new Manifest(VERSION, build.commit(), build.date(), HexFormat.of().formatHex(digest.digest()),
           build.files(), counts(build.definitions()), build.exclusions());
-      Files.write(staging.resolve(MANIFEST), jsonBytes(manifest));
-      OntopiaSnapshot.read(staging, null);
+      byte[] manifestBytes = jsonBytes(manifest);
+      Files.write(staging.resolve(MANIFEST), manifestBytes);
+      OntopiaSnapshot.read(staging, sha256(manifestBytes));
       Files.move(staging, output, StandardCopyOption.ATOMIC_MOVE);
     } finally {
       if (Files.exists(staging)) {
@@ -179,7 +181,7 @@ public final class OntopiaSnapshotBuilder {
     var model = ModelFactory.createDefaultModel();
     try {
       RDFParser.create().source(new ByteArrayInputStream(bytes)).lang(Lang.TURTLE)
-          .base(OntopiaMirrorProvider.sourceLocation(commit, path)).labelToNode(LabelToNode.createIncremental())
+          .base(sourceLocation(PARSER_BASE, commit, path)).labelToNode(LabelToNode.createIncremental())
           .parse(model);
       var ontologies = model.listSubjectsWithProperty(RDF.type, OWL.Ontology).toList().stream()
           .filter(Resource::isURIResource).map(Resource::getURI).sorted().toList();

@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -7,6 +8,7 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,7 +23,6 @@ import java.util.Map;
 import java.util.TreeMap;
 
 final class OntopiaSnapshot {
-  static final String REPOSITORY = "https://github.com/italia/daf-ontologie-vocabolari-controllati";
   static final String ONTO = "https://w3id.org/italia/onto/";
   static final String CV = "https://w3id.org/italia/controlled-vocabulary/";
   static final String MANIFEST = "manifest.json";
@@ -36,7 +37,8 @@ final class OntopiaSnapshot {
 
   enum Kind { CLASS, PROPERTY, RELATIONSHIP, VOCABULARY, CONCEPT, ONTOLOGY }
 
-  record Manifest(int formatVersion, String repository, String commit, String date, String artifactSha256,
+  @JsonIgnoreProperties("repository")
+  record Manifest(int formatVersion, String commit, String date, String artifactSha256,
                   Map<String, String> files, Map<Kind, Integer> counts, Map<String, String> excludedFiles) {
     Manifest {
       if (excludedFiles == null) excludedFiles = Map.of();
@@ -48,14 +50,15 @@ final class OntopiaSnapshot {
   record Verified(Manifest manifest, String manifestSha256, List<Definition> definitions) {}
 
   static Verified read(Path directory, String pin) throws IOException {
+    if (!validPin(pin)) throw new IOException("Missing or invalid manifest SHA-256");
     if (directory == null || directory.toString().isBlank()) throw new IOException("Missing snapshot directory");
     var manifestBytes = bounded(directory.resolve(MANIFEST), MAX_MANIFEST_BYTES);
     String manifestHash = sha256(manifestBytes);
-    if (pin != null && !pin.isBlank() && !manifestHash.equalsIgnoreCase(pin.strip())) {
+    if (!manifestHash.equalsIgnoreCase(pin.strip())) {
       throw new IOException("Manifest digest mismatch");
     }
     var manifest = JSON.readValue(manifestBytes, Manifest.class);
-    if (manifest == null || manifest.formatVersion() != VERSION || !REPOSITORY.equals(manifest.repository())
+    if (manifest == null || manifest.formatVersion() != VERSION
         || manifest.commit() == null || !manifest.commit().matches("[0-9a-f]{40}")
         || manifest.files() == null || manifest.files().isEmpty()
         || manifest.files().entrySet().stream().anyMatch(e -> !sourcePath(e.getKey()) || !digest(e.getValue()))
@@ -120,6 +123,15 @@ final class OntopiaSnapshot {
         && java.util.Arrays.stream(path.split("/")).noneMatch(p -> p.isEmpty() || p.equals(".") || p.equals(".."));
   }
 
+  static String sourceLocation(String base, String commit, String file) {
+    try {
+      String path = new URI(null, null, "/" + file, null).toASCIIString();
+      return base == null ? "urn:ouf:ontopia:checkout:" + commit + path : base + commit + path;
+    } catch (URISyntaxException invalid) {
+      throw new IllegalArgumentException("Invalid snapshot source path", invalid);
+    }
+  }
+
   private static byte[] bounded(Path path, int maxBytes) throws IOException {
     if (!Files.isRegularFile(path) || Files.size(path) > maxBytes) throw new IOException("Invalid snapshot file");
     try (var input = Files.newInputStream(path)) {
@@ -131,6 +143,10 @@ final class OntopiaSnapshot {
 
   private static boolean digest(String value) {
     return value != null && value.matches("[0-9a-f]{64}");
+  }
+
+  static boolean validPin(String value) {
+    return value != null && value.strip().matches("[0-9a-fA-F]{64}");
   }
 
   static String sha256(byte[] bytes) {

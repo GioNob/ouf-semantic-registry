@@ -49,7 +49,7 @@ class DiscoveryWorkerFetchRecoveryTest {
   @Test void nationalOutageFallsBackAndRecoveryPreservesTheExistingCircuit() throws Exception {
     var directory=mirrorFixture.resolve("snapshot");
     OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
-    var mirror=OntopiaMirrorProviderTest.provider(directory,null,NAMESPACE);
+    var mirror=OntopiaMirrorProviderTest.provider(directory,OntopiaMirrorProviderTest.manifestPin(directory),NAMESPACE);
     var nationalCalls=new AtomicInteger();
     var national=new SemanticDiscoveryProvider(){
       public String providerId(){return SchemaGovProvider.ID;}
@@ -93,7 +93,7 @@ class DiscoveryWorkerFetchRecoveryTest {
   @Test void blockedNationalDoesNotFallBackAndExplicitMirrorOnlyDoesNotCallNational() throws Exception {
     var directory=mirrorFixture.resolve("snapshot");
     OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
-    var mirror=OntopiaMirrorProviderTest.provider(directory,null,NAMESPACE);
+    var mirror=OntopiaMirrorProviderTest.provider(directory,OntopiaMirrorProviderTest.manifestPin(directory),NAMESPACE);
     var nationalCalls=new AtomicInteger();
     var national=new SemanticDiscoveryProvider(){
       public String providerId(){return SchemaGovProvider.ID;}

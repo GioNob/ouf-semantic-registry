@@ -46,6 +46,7 @@ ouf:
         enabled: ${OUF_ONTOPIA_MIRROR_ENABLED:false}
         snapshot-directory: ${OUF_ONTOPIA_SNAPSHOT_DIRECTORY:}
         manifest-sha256: ${OUF_ONTOPIA_MANIFEST_SHA256:}
+        provenance-base-url: ${OUF_ONTOPIA_PROVENANCE_BASE_URL:}
         namespace-prefixes: "${OUF_ONTOPIA_NAMESPACE_PREFIXES:https://w3id.org/italia/onto/,https://w3id.org/italia/controlled-vocabulary/}"
         max-candidates: ${OUF_ONTOPIA_MAX_CANDIDATES:10}
       schema-gov:
