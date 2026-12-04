@@ -167,7 +167,7 @@ public class DiscoveryService {
             .filter(String.class::isInstance).map(String.class::cast).filter(value->!value.isBlank()).findFirst().orElse(term));
     var truncated=new ArrayList<String>();
     out.put("candidateId",row.get("candidate_id"));
-    out.put("providerId",row.get("provider_id"));
+    if("ONTOPIA_MIRROR".equals(row.get("provider_id")))out.put("providerId",row.get("provider_id"));  // fonte dichiarata solo per il mirror: contratto invariato a mirror spento
     out.put("canonicalUri",uri);
     out.put("term",shortText(term,"term",truncated));
     out.put("label",shortText(label,"label",truncated));
