@@ -36,7 +36,7 @@ class DiscoveryDurableRecoveryRuntimeTest {
   boolean done(UUID id,long generation,String provider,long token,String kind,String code,double delay){return db.sql("select ouf_sem.finish_discovery_dependency(:r,:g,:p,:t,:k,:c,:d)").param("r",id).param("g",generation).param("p",provider).param("t",token).param("k",kind).param("c",code).param("d",delay).query(Boolean.class).single();}
   boolean finish(UUID id,long generation,String outcome,String bytes){return db.sql("select ouf_sem.finish_discovery_job(:r,:g,:o,null,cast(:b as jsonb),null)").param("r",id).param("g",generation).param("o",outcome).param("b",bytes).query(Boolean.class).single();}
   Map<String,Object> dependency(String provider){return db.sql("select * from ouf_sem.discovery_dependency where scope_subject=:a and provider_id=:p").param("a",actor).param("p",provider).query().singleRow();}
-  void ready(String provider){db.sql("update ouf_sem.discovery_dependency set next_attempt_at=clock_timestamp()-interval '1 second' where scope_subject=:a and provider_id=:p").param("a",actor).param("p",provider).update();}
+  void ready(String provider){db.sql("update ouf_sem.discovery_dependency set next_attempt_at=clock_timestamp()-interval '1 second',retry_not_before=clock_timestamp()-interval '1 second' where scope_subject=:a and provider_id=:p").param("a",actor).param("p",provider).update();}
   String candidate(){return "[{\"provider\":\"TEST\",\"uri\":\"urn:theatre\",\"source\":\"urn:fixture\",\"type\":\"CLASS\",\"trust\":\"HIGH\",\"score\":1,\"reasons\":[],\"gaps\":[],\"hash\":\""+"a".repeat(64)+"\",\"mediaType\":\"text/turtle\",\"bytes\":\"eA==\"}]";}
   @Test void staleGenerationAndExpiredLeaseCannotPublishOrComplete(){
     UUID id=request(true);assertThat(finish(id,0,"SUCCESS",candidate())).isFalse();
@@ -59,8 +59,8 @@ class DiscoveryDurableRecoveryRuntimeTest {
   }
   @Test void sameScopeJobsShareOneIncidentAndRetryAfterCannotBeShortened(){
     UUID a=request(true),b=request(true);long t=token(reserve(a,1,"TEST"));
-    assertThat(done(a,1,"TEST",t,"TRANSIENT","PROVIDER_HTTP_503",7200)).isTrue();
-    assertThat(db.sql("select next_attempt_at>=clock_timestamp()+interval '7199 seconds' from ouf_sem.discovery_dependency where scope_subject=:a and provider_id='TEST'").param("a",actor).query(Boolean.class).single()).isTrue();
+    assertThat(done(a,1,"TEST",t,"TRANSIENT","PROVIDER_HTTP_503",1200)).isTrue();
+    assertThat(db.sql("select next_attempt_at>=clock_timestamp()+interval '1199 seconds' from ouf_sem.discovery_dependency where scope_subject=:a and provider_id='TEST'").param("a",actor).query(Boolean.class).single()).isTrue();
     assertThat(reserve(b,1,"TEST")).containsEntry("state","RETRY_WAIT");ready("TEST");
     t=token(reserve(b,1,"TEST"));assertThat(done(b,1,"TEST",t,"TRANSIENT","PROVIDER_HTTP_503",0)).isTrue();
     assertThat(db.sql("select count(*) from ouf_sem.discovery_incident where scope_subject=:a").param("a",actor).query(Long.class).single()).isEqualTo(1);
@@ -98,7 +98,7 @@ class DiscoveryDurableRecoveryRuntimeTest {
     assertThat(db.sql("select outcome from ouf_sem.discovery_attempt where scope_subject=:a and provider_id='TEST' and generation=:t").param("a",actor).param("t",old).query(String.class).single()).isEqualTo("LEASE_EXPIRED");
   }
   @Test void hoursLongIncidentRecoversWithHistoryAndNewFaultGetsNewEpisode(){
-    UUID a=request(true);long t=token(reserve(a,1,"TEST"));done(a,1,"TEST",t,"TRANSIENT","PROVIDER_TIMEOUT",7200);
+    UUID a=request(true);long t=token(reserve(a,1,"TEST"));done(a,1,"TEST",t,"TRANSIENT","PROVIDER_TIMEOUT",1200);
     Object incident=dependency("TEST").get("incident_id");
     db.sql("update ouf_sem.discovery_incident set first_seen_at=clock_timestamp()-interval '3 hours' where incident_id=:i").param("i",incident).update();
     ready("TEST");t=token(reserve(a,1,"TEST"));assertThat(done(a,1,"TEST",t,"SUCCESS",null,0)).isTrue();
@@ -156,36 +156,16 @@ class DiscoveryDurableRecoveryRuntimeTest {
   }
   @Test void unversionedCompletionIsDenied(){UUID id=request(true);assertThatThrownBy(()->db.sql("select ouf_sem.complete_discovery_job(:r,true,null)").param("r",id).query().singleRow()).isInstanceOf(org.springframework.dao.DataAccessException.class);}
 
-  @Test void versionProbeIsOneShotAcrossConcurrentWorkersRestartsAndRollbacks() throws Exception {
+  @Test void versionProbeSignaturesKeepBlocksAcrossWorkerReplacement() throws Exception {
     UUID first=request(true), other=request(true);
     long initial=token(reserve(first,"TEST","v1"));
-    assertThat(done(first,1,"TEST",initial,"BLOCKED","PROVIDER_UNKNOWN",0)).isTrue();
-    ready("TEST");
-    assertThat(reserve(first,"TEST","v1")).containsEntry("state","BLOCKED");
-    var start=new CyclicBarrier(2);
-    try(var pool=Executors.newFixedThreadPool(2)){
-      var one=pool.submit(()->{start.await(5,TimeUnit.SECONDS);return reserve(first,"TEST","v2");});
-      var two=pool.submit(()->{start.await(5,TimeUnit.SECONDS);return reserve(other,"TEST","v2");});
-      var left=one.get(10,TimeUnit.SECONDS);var right=two.get(10,TimeUnit.SECONDS);
-      assertThat(List.of(left.get("admitted"),right.get("admitted"))).containsExactlyInAnyOrder(true,false);
-    }
-    var active=dependency("TEST");
-    assertThat(active).containsEntry("state","BLOCKED").containsEntry("cumulative_attempts",2L);
-    db.sql("update ouf_sem.discovery_dependency set busy_until=clock_timestamp()-interval '1 second' where scope_subject=:a")
-        .param("a",actor).update();
-    assertThat(reserve(first,"TEST","v2")).containsEntry("state","BLOCKED");
-    assertThat(reserve(first,1,"TEST")).containsEntry("state","BLOCKED");
-    long next=token(reserve(other,"TEST","v3"));
-    assertThat(done((UUID)active.get("active_request"),1,"TEST",2,"SUCCESS",null,0)).isFalse();
-    assertThat(done(other,1,"TEST",next,"BLOCKED","PROVIDER_UNKNOWN",0)).isTrue();
-    ready("TEST");
-    for(String used:List.of("v1","v2","v3"))assertThat(reserve(first,"TEST",used)).containsEntry("state","BLOCKED");
-    assertThat(done(first,1,"TEST",token(reserve(first,"TEST","v4")),"SUCCESS",null,0)).isTrue();
-    assertThat(dependency("TEST")).containsEntry("state","HEALTHY").containsEntry("cumulative_attempts",4L);
-    assertThat(db.sql("select opened_worker_version from ouf_sem.discovery_incident where scope_subject=:a and state='RESOLVED'")
-        .param("a",actor).query(String.class).single()).isEqualTo("v1");
-    assertThat(db.sql("select attempts from ouf_sem.discovery_incident where scope_subject=:a")
-        .param("a",actor).query(Integer.class).single()).isEqualTo(4);
+    assertThat(done(first,1,"TEST",initial,"BLOCKED","PROVIDER_HTTP_400",0)).isTrue();
+    assertThat(reserve(other,"TEST","v2")).containsEntry("state","BLOCKED")
+        .containsEntry("admitted",false).containsEntry("code","PROVIDER_REQUEST_REJECTED");
+    assertThat(db.sql("select count(*) from ouf_sem.claim_discovery_version_probe('v2',array['TEST'])")
+        .query(Long.class).single()).isZero();
+    assertThat(dependency("TEST")).containsEntry("attempts",1).containsEntry("cumulative_attempts",1L)
+        .containsEntry("next_attempt_at",null).containsEntry("budget_deadline",null);
   }
   @Test void securityAndUnrecognizedCodesStayBlockedOnUpgrade() throws Exception {
     UUID id=request(true);
@@ -201,48 +181,25 @@ class DiscoveryDurableRecoveryRuntimeTest {
       assertThat(reserve(id,code,"v2")).as(code).containsEntry("state","PAUSED_EXHAUSTED").containsEntry("admitted",false);
     }
   }
-  @Test void transientProbeFailureKeepsTheOriginalBlockAndRespectsRetryAfter() throws Exception {
-    UUID id=request(true);
-    assertThat(done(id,1,"TEST",token(reserve(id,"TEST","v1")),"BLOCKED","SCHEMA_GOV_SPARQL_RESULT_INVALID",0)).isTrue();
-    ready("TEST");
-    assertThat(done(id,1,"TEST",token(reserve(id,"TEST","v2")),"TRANSIENT","PROVIDER_HTTP_503",7200)).isTrue();
-    assertThat(dependency("TEST")).containsEntry("state","BLOCKED");
-    assertThat(reserve(id,"TEST","v2")).containsEntry("state","BLOCKED");
-    assertThat(reserve(id,"TEST","v3")).containsEntry("state","RETRY_WAIT").containsEntry("admitted",false);
-    ready("TEST");
-    assertThat(done(id,1,"TEST",token(reserve(id,"TEST","v3")),"SUCCESS",null,0)).isTrue();
-  }
-  @Test void exhaustedCorrectableIncidentHonorsRetryAfterAndAllowsOnlyAnUnusedVersion() throws Exception {
-    UUID id=request(true),fresh=request(true);
-    assertThat(done(id,1,"TEST",token(reserve(id,"TEST","v1")),"BLOCKED","PROVIDER_UNKNOWN",0)).isTrue();
-    ready("TEST");
-    assertThat(done(id,1,"TEST",token(reserve(id,"TEST","v2")),"TRANSIENT","PROVIDER_HTTP_503",90000)).isTrue();
+  @Test void exhaustionPreservesProviderWaitUntilGovernedRecovery(){
+    UUID first=request(true), fresh=request(true);
+    long initial=token(reserve(first,1,"TEST"));
+    assertThat(done(first,1,"TEST",initial,"TRANSIENT","PROVIDER_HTTP_429",7200)).isTrue();
     var exhausted=dependency("TEST");
     assertThat(exhausted).containsEntry("state","PAUSED_EXHAUSTED");
-    assertThat(reserve(fresh,"TEST","v3")).containsEntry("state","RETRY_WAIT").containsEntry("admitted",false);
+    assertThat(reserve(fresh,1,"TEST")).containsEntry("state","PAUSED_EXHAUSTED");
+    assertThat(resume(exhausted)).isEmpty();
     ready("TEST");
-    for(String used:List.of("v1","v2"))
-      assertThat(reserve(fresh,"TEST",used)).containsEntry("state","PAUSED_EXHAUSTED").containsEntry("admitted",false);
-    assertThat(dependency("TEST")).containsEntry("budget_deadline",exhausted.get("budget_deadline")).containsEntry("cumulative_attempts",2L);
-    long probe=token(reserve(fresh,"TEST","v3"));
-    assertThat(dependency("TEST")).containsEntry("attempts",1).containsEntry("cumulative_attempts",3L)
-        .containsEntry("incident_id",exhausted.get("incident_id"));
-    assertThat(done(fresh,1,"TEST",probe,"SUCCESS",null,0)).isTrue();
-    assertThat(dependency("TEST")).containsEntry("state","HEALTHY");
+    assertThat(resume(exhausted)).isPresent();
+    long current=token(reserve(fresh,1,"TEST"));
+    assertThat(current).isGreaterThan(initial);
+    assertThat(done(first,1,"TEST",initial,"SUCCESS",null,0)).isFalse();
+    assertThat(done(fresh,1,"TEST",current,"SUCCESS",null,0)).isTrue();
+    assertThat(dependency("TEST")).containsEntry("state","HEALTHY").containsEntry("cumulative_attempts",2L);
   }
-  @Test void correctableBlockOnLastAttemptCanOpenANewEpisodeBeforeDeadline() throws Exception {
-    UUID old=request(true),fresh=request(true);
-    assertThat(done(old,1,"TEST",token(reserve(old,"TEST","v1")),"TRANSIENT","PROVIDER_TIMEOUT",0)).isTrue();
-    // Advance the fixture to the last available attempt, keeping the time budget live.
-    db.sql("update ouf_sem.discovery_dependency set attempts=127,cumulative_attempts=127,next_attempt_at=now() where scope_subject=:a")
-        .param("a",actor).update();
-    assertThat(done(old,1,"TEST",token(reserve(old,"TEST","v1")),"BLOCKED","PROVIDER_UNKNOWN",0)).isTrue();
-    ready("TEST");
-    long probe=token(reserve(fresh,"TEST","v2"));
-    assertThat(dependency("TEST")).containsEntry("attempts",1).containsEntry("cumulative_attempts",129L);
-    assertThat(done(fresh,1,"TEST",probe,"SUCCESS",null,0)).isTrue();
-    assertThat(db.sql("select attempts from ouf_sem.discovery_incident where scope_subject=:a and state='RESOLVED'")
-        .param("a",actor).query(Integer.class).single()).isEqualTo(129);
+  private Optional<UUID> resume(Map<String,Object> dependency){
+    return db.sql("select ouf_sem.resume_discovery_dependency(?,?,'operator','tenant','fixture','decision','Reviewed provider',3600,128)")
+        .param(dependency.get("incident_id")).param(dependency.get("generation")).query(UUID.class).optional();
   }
   @Test void invalidCandidateIsExcludedAndProviderSucceeds(){checkCandidateExclusions(true);}
   @Test void allExcludedCandidatesLeaveSuccessfulEmptyJobWithTypedCounts(){checkCandidateExclusions(false);}

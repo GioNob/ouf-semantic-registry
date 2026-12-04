@@ -16,7 +16,16 @@ import javax.net.ssl.SSLException;
 public final class ProviderFailurePolicy {
   private ProviderFailurePolicy() {}
   public enum Kind { TRANSIENT, BLOCKED, CANCELLED }
-  public record Decision(Kind kind, String code, Duration retryAfter) {}
+  public record Decision(Kind kind, String code, Duration retryAfter) {
+    public long retrySeconds() {
+      return ProviderFailurePolicy.retrySeconds(retryAfter);
+    }
+  }
+
+  public static long retrySeconds(Duration delay) {
+    long seconds=delay.getSeconds();
+    return delay.getNano()==0 || seconds==Long.MAX_VALUE ? seconds : seconds+1;
+  }
   private static final Set<String> BLOCKED_CODES=Set.of(
       "PROVIDER_REDIRECT_FORBIDDEN", "PROVIDER_MEDIA_TYPE_REJECTED",
       "PROVIDER_RESPONSE_TOO_LARGE", "GATEWAY_ORIGIN_VIOLATION",
@@ -24,7 +33,7 @@ public final class ProviderFailurePolicy {
       "GATEWAY_TOKEN_INVALID", "GATEWAY_TOKEN_UNAVAILABLE", "GATEWAY_AUTH_CONFIGURATION_INVALID",
       "GATEWAY_CREDENTIAL_FILE_INVALID", "SCHEMA_GOV_CIRCUIT_OPEN",
       "SCHEMA_GOV_SPARQL_RESULT_INVALID", "PROVIDER_TLS_UNPROVEN",
-      "PROVIDER_RETRY_AFTER_INVALID", "PROVIDER_HTTP_429_RETRY_AFTER_INVALID", "PROVIDER_UNKNOWN");
+      "PROVIDER_RETRY_AFTER_INVALID", "PROVIDER_HTTP_429_RETRY_AFTER_INVALID", "ONTOPIA_SNAPSHOT_REJECTED", "PROVIDER_REQUEST_REJECTED", "PROVIDER_UNKNOWN");
 
   public static Decision http(int status, String retryAfter, Clock clock) {
     if(status<100 || status>599)return blocked("PROVIDER_UNKNOWN");
@@ -34,7 +43,10 @@ public final class ProviderFailurePolicy {
       try {
         String value=retryAfter.trim();
         if(value.isEmpty() || value.length()>128)throw new IllegalArgumentException();
-        if(value.matches("[0-9]+"))delay=Duration.ofSeconds(Long.parseLong(value));
+        if(value.matches("[0-9]+")) {
+          try { delay=Duration.ofSeconds(Long.parseLong(value)); }
+          catch(NumberFormatException beyondRange) { delay=Duration.ofSeconds(Long.MAX_VALUE); }
+        }
         else delay=Duration.between(clock.instant(),
             ZonedDateTime.parse(value,DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
         if(delay.isNegative())delay=Duration.ZERO;
@@ -42,7 +54,7 @@ public final class ProviderFailurePolicy {
         return blocked(status==429?"PROVIDER_HTTP_429_RETRY_AFTER_INVALID":"PROVIDER_RETRY_AFTER_INVALID");
       }
     }
-    // Do not shorten a valid delay to fit a budget. The persistent scheduler decides exhaustion.
+    // The persistent scheduler decides exhaustion against its original budget.
     return new Decision(transientStatus?Kind.TRANSIENT:Kind.BLOCKED,"PROVIDER_HTTP_"+status,delay);
   }
 

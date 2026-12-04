@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 from zipfile import ZipFile
 
 
@@ -16,6 +17,18 @@ def output(*args):
 def require(condition, message):
     if not condition:
         raise SystemExit(message)
+
+
+def verify_deployed_image(archive, digest, config_id):
+    require(re.fullmatch(r"sha256:[a-f0-9]{64}", digest), "Invalid deployed OCI manifest digest")
+    with tarfile.open(archive, "r:gz") as image:
+        with image.extractfile("index.json") as index:
+            require(any(entry["digest"] == digest for entry in json.load(index)["manifests"]),
+                    "Deployed OCI manifest digest missing from image index")
+        with image.extractfile("blobs/sha256/" + digest.removeprefix("sha256:")) as blob:
+            manifest = blob.read()
+    require("sha256:" + hashlib.sha256(manifest).hexdigest() == digest and
+            json.loads(manifest)["config"]["digest"] == config_id, "Deployed OCI manifest identity mismatch")
 
 
 def prepare(directory, destination, predecessor):
@@ -39,6 +52,8 @@ def prepare(directory, destination, predecessor):
     with archive.open("rb") as stream:
         require(hashlib.file_digest(stream, "sha256").hexdigest() == manifest["archiveSha256"],
                 "Image archive checksum mismatch")
+    if predecessor and (deployed_image := os.getenv("PREDECESSOR_DEPLOYED_IMAGE_ID")):
+        verify_deployed_image(archive, deployed_image, image)
     subprocess.run(["docker", "load", "-i", archive], check=True, stdout=sys.stderr)
     label = output("docker", "image", "inspect", image, "--format",
                    '{{index .Config.Labels "org.opencontainers.image.revision"}}')

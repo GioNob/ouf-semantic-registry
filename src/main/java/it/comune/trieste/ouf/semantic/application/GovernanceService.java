@@ -12,17 +12,25 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class GovernanceService {
   private final JdbcClient db;private final ObjectMapper json;private final String thsOrigin;
-  public GovernanceService(JdbcClient db,ObjectMapper json,@org.springframework.beans.factory.annotation.Value("${ouf.authorization.ths.public-origin:}") String origin){
-    this.db=db;this.json=json;this.thsOrigin=origin.replaceAll("/+$", "");
+  private final ReviewBatchLocks batchLocks;
+  public GovernanceService(JdbcClient db,ObjectMapper json,ReviewBatchLocks batchLocks,@org.springframework.beans.factory.annotation.Value("${ouf.authorization.ths.public-origin:}") String origin){
+    this.batchLocks=batchLocks;this.db=db;this.json=json;this.thsOrigin=origin.replaceAll("/+$", "");
     if(!thsOrigin.isBlank()) {
       var uri=java.net.URI.create(thsOrigin);
-      if(!"https".equals(uri.getScheme())||uri.getHost()==null||uri.getUserInfo()!=null||uri.getQuery()!=null||uri.getFragment()!=null||!uri.getPath().isEmpty())
+      if(!"https".equals(uri.getScheme())||uri.getHost()==null||uri.getUserInfo()!=null||uri.getQuery()!=null||uri.getFragment()!=null||!uri.getPath().isEmpty()
+          ||buildReviewUrl(new UUID(0,0)).length()>2000)
         throw new IllegalArgumentException("SEM_THS_PUBLIC_ORIGIN_INVALID");
     }
   }
   private static void human(String type){if(!"HUMAN".equals(type))throw new Forbidden("HUMAN_IDENTITY_REQUIRED");}
 
   @Transactional public Map<String,Object> challenge(UUID revision,String hash,Duration ttl,String actor,String type,String correlation) {
+    var member=batchLocks.revision(revision,null,actor,null,false).member();
+    if(member!=null) {
+      if(db.sql("select state from ouf_sem.review_batch where review_batch_id=:id").param("id",member)
+          .query(String.class).single().equals("COLLECTING")) batchLocks.remove(member,revision,actor,correlation);
+      else throw new ReviewBatchProblem("DECISION_REQUIRED",Map.of("reviewBatchId",member));
+    }
     UUID id=UUID.randomUUID();
     try {
       int changed=db.sql("""
@@ -55,6 +63,10 @@ public class GovernanceService {
   @Transactional public Map<String,Object> decide(UUID challenge,String decision,String actor,String type,String authorizationDecisionRef,String correlation){
     human(type);
     if(!Set.of("APPROVED","REJECTED").contains(decision))throw new IllegalArgumentException("APPROVAL_DECISION_INVALID");
+    var target=db.sql("select revision_id from ouf_sem.approval_challenge where challenge_id=:id")
+        .param("id",challenge).query(UUID.class).optional();
+    if(target.isPresent()) batchLocks.revision(target.get(),null,actor,null,false);
+    rejectBatchChallenge(challenge);
     // Same lock order as expiry. Sample the clock after acquiring the revision fence.
     var revision=db.sql("""
         select r.revision_id from ouf_sem.artifact_revision r join ouf_sem.approval_challenge c using(revision_id)
@@ -82,6 +94,12 @@ public class GovernanceService {
   @Transactional public Map<String,Object> publish(UUID revision,UUID decision,String key,String hash,String actor,String type,String correlation) {
     human(type);
     if(revision==null||decision==null||hash==null)throw new IllegalArgumentException("PUBLICATION_INTENT_REQUIRED");
+    UUID member=batchLocks.revision(revision,null,actor,null,false).member();
+    if(member!=null && db.sql("select state='UNDER_REVIEW' from ouf_sem.review_batch where review_batch_id=:id")
+        .param("id",member).query(Boolean.class).single())
+      throw new ReviewBatchProblem("DECISION_REQUIRED",Map.of("reviewBatchId",member));
+    db.sql("select challenge_id from ouf_sem.approval_decision where decision_id=:id").param("id",decision)
+        .query(UUID.class).optional().ifPresent(this::rejectBatchChallenge);
     UUID set;
     try {
       set=db.sql("select ouf_sem.publish_revision(:r,:d,:k,:h,:a,:c)").param("r",revision).param("d",decision)
@@ -99,6 +117,12 @@ public class GovernanceService {
   }
   @Transactional public Map<String,Object> lifecycle(UUID revision,String target,String actor,String type,String authorizationDecisionRef,String correlation){human(type);String state=db.sql("select ouf_sem.govern_revision_lifecycle(:r,:s,:a,:x,:c)").param("r",revision).param("s",target).param("a",actor).param("x",authorizationDecisionRef).param("c",correlation).query(String.class).single();return Map.of("revisionId",revision,"status",state);}
   public UUID retiredRevision(UUID artifact){return db.sql("select revision_id from ouf_sem.artifact_revision where artifact_id=:a and lifecycle_status='DEPRECATED' order by revision_no desc limit 1").param("a",artifact).query(UUID.class).list().stream().findFirst().orElseThrow(()->new Conflict("DEPRECATED_REVISION_NOT_FOUND"));}
+  void rejectBatchChallenge(UUID challenge) {
+    db.sql("select review_batch_id from ouf_sem.review_batch_item where challenge_id=:id")
+        .param("id",challenge).query(UUID.class).optional().ifPresent(id->{
+          throw new ReviewBatchProblem("DECISION_REQUIRED",Map.of("reviewBatchId",id));
+        });
+  }
   public Map<String,Object> card(UUID challenge) {
     return card(challenge,true);
   }
@@ -106,6 +130,8 @@ public class GovernanceService {
     Map<String,Object> row=db.sql("select c.challenge_id,c.revision_id,c.target_content_hash,case when c.status='OPEN' and c.expires_at<=clock_timestamp() then 'EXPIRED' else c.status end status,c.expires_at,c.created_at,a.artifact_id,a.semantic_id,a.artifact_type,a.namespace,a.local_name,a.owner_ref,a.authority_ref,r.revision_no,r.semantic_version,r.row_version,r.lifecycle_status revision_status,r.label_json::text label_json,r.description_json::text description_json,r.definition_json::text definition_json from ouf_sem.approval_challenge c join ouf_sem.artifact_revision r on r.revision_id=c.revision_id join ouf_sem.semantic_artifact a on a.artifact_id=r.artifact_id where c.challenge_id=:i")
         .param("i",challenge).query().listOfRows().stream().findFirst().orElseThrow(()->new NoSuchElementException("APPROVAL_CHALLENGE_NOT_FOUND"));
     Map<String,Object> out=new LinkedHashMap<>(row);
+    db.sql("select review_batch_id from ouf_sem.review_batch_item where challenge_id=:id")
+        .param("id",challenge).query(UUID.class).optional().ifPresent(id->out.put("reviewBatchId",id));
     for(String field:List.of("label_json","description_json","definition_json"))try{out.put(field,json.readValue(String.valueOf(row.get(field)),Object.class));}catch(Exception e){throw new IllegalStateException("SEMANTIC_CARD_DECODE_FAILED",e);}
     if(out.get("definition_json") instanceof Map<?,?> definition && definition.containsKey("adoptionProvenance") && db.sql(
         "select exists(select 1 from ouf_sem.revision_adoption where revision_id=:r)")
@@ -158,7 +184,10 @@ public class GovernanceService {
     out.put("humanAuthorityRequired",true);return out;
   }
   Optional<String> reviewUrl(UUID challenge) {
-    return thsOrigin.isBlank()?Optional.empty():Optional.of(thsOrigin+"/trusted-human/semantic/?challenge="+challenge);
+    return thsOrigin.isBlank()?Optional.empty():Optional.of(buildReviewUrl(challenge));
+  }
+  private String buildReviewUrl(UUID challenge) {
+    return thsOrigin+"/trusted-human/semantic/?challenge="+challenge;
   }
   private Map<String,String> valueMapLabels(JsonNode definition) {
     var labels=new HashMap<String,String>();

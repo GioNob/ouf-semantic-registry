@@ -26,6 +26,11 @@ server:
   port: ${PORT:8080}
 ouf:
   semantic:
+    review-batch:
+      enabled: ${OUF_SEM_REVIEW_BATCH_ENABLED:false}
+      max-items: ${OUF_SEM_REVIEW_BATCH_MAX_ITEMS:100}
+      challenge-ttl: ${OUF_SEM_REVIEW_BATCH_CHALLENGE_TTL:PT60M}
+      max-collecting-items: ${OUF_SEM_REVIEW_BATCH_MAX_COLLECTING_ITEMS:1024}
     reference-batch:
       max-request-bytes: ${OUF_SEM_REFERENCE_BATCH_MAX_REQUEST_BYTES:262144}
       max-items: ${OUF_SEM_REFERENCE_BATCH_MAX_ITEMS:1024}
@@ -36,6 +41,14 @@ ouf:
       max-request-bytes: ${OUF_SEM_PUBLISHED_BATCH_MAX_REQUEST_BYTES:65536}
       max-response-bytes: ${OUF_SEM_PUBLISHED_BATCH_MAX_RESPONSE_BYTES:262144}
     providers:
+      source-policy: ${OUF_SEM_DISCOVERY_SOURCE_POLICY:NATIONAL_THEN_MIRROR}
+      ontopia-mirror:
+        enabled: ${OUF_ONTOPIA_MIRROR_ENABLED:false}
+        snapshot-directory: ${OUF_ONTOPIA_SNAPSHOT_DIRECTORY:}
+        manifest-sha256: ${OUF_ONTOPIA_MANIFEST_SHA256:}
+        provenance-base-url: ${OUF_ONTOPIA_PROVENANCE_BASE_URL:}
+        namespace-prefixes: "${OUF_ONTOPIA_NAMESPACE_PREFIXES:https://w3id.org/italia/onto/,https://w3id.org/italia/controlled-vocabulary/}"
+        max-candidates: ${OUF_ONTOPIA_MAX_CANDIDATES:10}
       schema-gov:
         enabled: ${OUF_SCHEMA_GOV_ENABLED:false}
         namespace-prefixes: "${OUF_SCHEMA_GOV_NAMESPACE_PREFIXES:https://w3id.org/italia/onto/}"
@@ -44,6 +57,10 @@ ouf:
         # No undocumented public endpoint is hard-coded in this module.
         search-path: ${OUF_SCHEMA_GOV_SEARCH_PATH:/semantic-providers/schema-gov/sparql}
         fetch-path: ${OUF_SCHEMA_GOV_FETCH_PATH:/semantic-providers/schema-gov/fetch}
+        origin-attestation:
+          public-key: ${OUF_SCHEMA_GOV_429_PUBLIC_KEY:}
+          installation-id: ${OUF_SCHEMA_GOV_429_INSTALLATION_ID:}
+          clock-skew-seconds: ${OUF_SCHEMA_GOV_429_CLOCK_SKEW_SECONDS:0}
         gateway-auth:
           enabled: ${OUF_SCHEMA_GOV_GATEWAY_AUTH_ENABLED:false}
           token-endpoint: ${OUF_SCHEMA_GOV_TOKEN_ENDPOINT:}
@@ -61,6 +78,26 @@ ouf:
         retry-backoff: 100ms
         circuit-failure-threshold: 3
         circuit-open-duration: 30s
+    discovery-capacity:
+      installation-id: ${OUF_DISCOVERY_INSTALLATION_ID:default}
+      logical-provider-id: ${OUF_DISCOVERY_LOGICAL_PROVIDER_ID:SCHEMA_GOV_IT}
+      profile-version: ${OUF_DISCOVERY_CAPACITY_VERSION:1}
+      provider-slots: 1
+      installation-provider-in-flight: ${OUF_DISCOVERY_INSTALLATION_PROVIDER_IN_FLIGHT:1}
+      slot-max-seconds: ${OUF_DISCOVERY_SLOT_MAX_SECONDS:60}
+      slot-wait-max-seconds: ${OUF_DISCOVERY_SLOT_WAIT_MAX_SECONDS:30}
+      reconciliation-timeout-seconds: ${OUF_DISCOVERY_RECONCILIATION_TIMEOUT_SECONDS:300}
     discovery-worker:
       enabled: ${OUF_DISCOVERY_WORKER_ENABLED:true}
       fixed-delay: ${OUF_DISCOVERY_WORKER_DELAY:2s}
+
+    discovery-recovery:
+      budget: ${OUF_SEM_DISCOVERY_RECOVERY_BUDGET:1h}
+      max-attempts: ${OUF_SEM_DISCOVERY_RECOVERY_MAX_ATTEMPTS:128}
+      backoff-steps: ${OUF_SEM_DISCOVERY_RECOVERY_BACKOFF_STEPS:5s,15s,60s,300s,900s}
+      backoff-cap: ${OUF_SEM_DISCOVERY_RECOVERY_BACKOFF_CAP:15m}
+      jitter: ${OUF_SEM_DISCOVERY_RECOVERY_JITTER:0.2}
+      worker-lease: ${OUF_SEM_DISCOVERY_RECOVERY_WORKER_LEASE:120s}
+      slot-retry: ${OUF_SEM_DISCOVERY_RECOVERY_SLOT_RETRY:1s}
+      operations-tenant: ${OUF_SEM_DISCOVERY_OPERATIONS_TENANT:}
+      operator-role: ${OUF_SEM_DISCOVERY_OPERATOR_ROLE:}

@@ -463,6 +463,23 @@ L'identificatore dell'evento coincide con quello del job. Status e candidates co
 leggono questa evidenza per chiave primaria. I job completati dal predecessore possono quindi omettere
 `completedCandidateCount`.
 
+### 14.2 Registro D-065 per l'origine dei 429 del provider (D-091 T2)
+
+Il profilo d'installazione distribuisce a Semantic la chiave pubblica Ed25519 del Gateway 55l e
+lo stesso identificativo usato dal firmatario. Coordinare la rotazione della chiave con il Gateway.
+Le proprietà seguenti hanno prefisso `ouf.semantic.providers.schema-gov.origin-attestation`.
+
+| Proprietà | Variabile d'ambiente | Valori | Default |
+|---|---|---|---|
+| `public-key` | `OUF_SCHEMA_GOV_429_PUBLIC_KEY` | 32 byte in base64url o 64 cifre esadecimali | Vuoto. I 429 sono conteggiati con origine `UNKNOWN`. |
+| `installation-id` | `OUF_SCHEMA_GOV_429_INSTALLATION_ID` | ASCII visibile, sensibile alle maiuscole, obbligatorio con chiave | Vuoto |
+| `clock-skew-seconds` | `OUF_SCHEMA_GOV_429_CLOCK_SKEW_SECONDS` | Secondi interi da 0 a 30 | 0 |
+
+Con la chiave configurata, Semantic verifica l'autorità HTTPS di `gateway-base-url`,
+le rotte `search-path` (POST) e `fetch-path` (GET) e la firma del singolo scambio.
+Con tolleranza zero vale `iat <= now < exp`. Una tolleranza esplicita di S secondi
+ammette `iat - S <= now < exp + S`. La durata firmata deve sempre essere compresa tra 1 e 30 secondi.
+
 ## 15. Esempio laboratorio — lifecycle InstallationConfiguration
 
 Nel laboratorio Netcup la futura revisione di installazione deve rappresentare, come esempio concreto e non come default di prodotto:
@@ -794,3 +811,20 @@ La validation della revision 1 di `ouf-lab-netcup-01` ha prodotto:
 - Gateway HTTPS FAIL conseguente.
 
 Questa evidence conferma che, nel laboratorio corrente, la candidate projection deve predisporre anche l'alias interno di `api.ouf-lab.it` verso Caddy prima di rieseguire la validation.
+
+## 22. Lotti di revisione semantica (V26, D-065)
+
+| Proprietà sotto `ouf.semantic.review-batch` | Variabile | Tipo e intervallo inclusivo | Default |
+|---|---|---|---|
+| max-items | OUF_SEM_REVIEW_BATCH_MAX_ITEMS | intero, 2–100 termini per invio | 100 |
+| challenge-ttl | OUF_SEM_REVIEW_BATCH_CHALLENGE_TTL | durata ISO 8601, PT15M–PT60M | PT60M |
+| max-collecting-items | OUF_SEM_REVIEW_BATCH_MAX_COLLECTING_ITEMS | intero, 100–4096 termini in raccolta | 1024 |
+
+Sono impostazioni prive di segreti. Acquisire i valori effettivi nel registro della configurazione insieme alla versione del modulo. Ripristinarli prima di avviare il servizio. Il TTL viene fissato all’invio di ciascun lotto.
+
+| Tabella PostgreSQL | Contenuto e classificazione | Cattura e ripristino |
+|---|---|---|
+| ouf_sem.review_batch | Identità del tenant e degli operatori, contesto opaco, transizioni, scadenza, collegamenti a resto, successore e pubblicazione. Metadati di governance, senza credenziali. | Backup consistente del database insieme alle ricevute dei comandi e agli insiemi pubblicati. Ripristinare nella stessa timeline. |
+| ouf_sem.review_batch_item | Revisione, validazione, ordine, snapshot della scheda, riscontro, riferimenti alla sfida e alla riga ripresentata. Contenuto applicativo e commenti ad accesso controllato. | Stesso backup transazionale con revisioni, validazioni, sfide, decisioni, puntatori attivi e audit. Verificare vincoli, ricevute e scadenze dopo il ripristino. |
+
+La migrazione aggiunge le strutture di lotto e conserva la firma di publish_revision. Il ritorno a Semantic 36 usa il database migrato. Il job predecessor-return riapre le schede delle singole sfide e prova una nuova revisione e il replay. Le istruzioni del flusso e le condizioni di idempotenza sono in [Revisione delle adozioni di un file](../SEMANTIC_REVIEW_BATCH.md).

@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 export const issuer = 'https://127.0.0.1:9443';
 export const ontology = 'https://w3id.org/italia/onto/POI';
 export const classes = ['MultiplePointOfInterest', 'PointOfInterest', 'POIState'];
+export const retryAfterIntent = 'retryafterd080';
+export const retryAfterSubject = 'retry-after-agent';
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const encoded = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 export const key = name => readFileSync('/fixture/' + name, 'utf8').trim();
@@ -17,12 +19,14 @@ const policy = [
   ['discovery.status', 'READ', 'discovery', 'HUMAN', 'agent'],
   ['discovery.candidates', 'READ', 'discovery', 'HUMAN', 'agent'],
   ['discovery.adopt', 'COMMAND', 'discovery', 'HUMAN', 'agent'],
+  ['proposal.read', 'READ', 'proposal.read', 'HUMAN', 'agent'],
   ['propose', 'COMMAND', 'propose', 'AI_AGENT', 'agent'],
   ['review.prepare', 'COMMAND', 'review.prepare', 'AI_AGENT', 'agent'],
   ['approval.request', 'COMMAND', 'approval.request', 'AI_AGENT', 'agent'],
   ['consultation.read', 'READ', 'read', 'HUMAN', 'agent'],
   ['search', 'READ', 'search', 'HUMAN', 'agent'],
   ['review', 'READ', 'review', 'HUMAN', 'reviewer'],
+  ['reject', 'COMMAND', 'reject', 'HUMAN', 'reviewer'],
   ['approve', 'COMMAND', 'approve', 'HUMAN', 'reviewer'],
   ['publish', 'COMMAND', 'publish', 'HUMAN', 'reviewer'],
 ];
@@ -39,12 +43,14 @@ function initialize() {
   const bundle = JSON.stringify({
     bundleId: 'return-ci', version: 1, publishedAt: new Date(now).toISOString(),
     capabilities: policy.map(([id, operation, scope, actor]) => ({
-      capabilityId: capability(id), operation, requiredScope: capability(scope), allowedActors: [actor],
+      capabilityId: capability(id), operation, requiredScope: capability(scope), allowedActors: id === 'approval.request' ? ['HUMAN', actor] : [actor],
     })),
-    grants: policy.map(([id, , , , subjectId]) => ({
-      grantId: id, capabilityId: capability(id), tenantId: 'tenant-a', subjectId,
-      validFrom: new Date(now - 60000).toISOString(), validUntil: new Date(now + 3600000).toISOString(),
-    })),
+    grants: policy.flatMap(([id, , , , subjectId]) => {
+      const grant = {grantId: id, capabilityId: capability(id), tenantId: 'tenant-a', subjectId,
+        validFrom: new Date(now - 60000).toISOString(), validUntil: new Date(now + 3600000).toISOString()};
+      return ['discovery', 'discovery.status', 'discovery.candidates'].includes(id)
+        ? [grant, {...grant, grantId: id + '.retry-after', subjectId: retryAfterSubject}] : [grant];
+    }),
   });
   writeFileSync('/fixture/bundle.json', bundle);
   writeFileSync('/fixture/application.properties', [
@@ -62,7 +68,7 @@ export function reviewerToken() {
   const now = Math.floor(Date.now() / 1000);
   const payload = encoded({alg: 'RS256', kid: 'ci'}) + '.' + encoded({
     iss: issuer, aud: ['gateway'], sub: 'reviewer', tenant_id: 'tenant-a', ouf_actor_type: 'HUMAN',
-    acr: '1', scope: 'ouf.semantic.review ouf.semantic.approve ouf.semantic.publish', iat: now, exp: now + 60,
+    acr: '1', scope: 'ouf.semantic.review ouf.semantic.approve ouf.semantic.publish ouf.semantic.reject', iat: now, exp: now + 60,
   });
   return payload + '.' + sign('RSA-SHA256', Buffer.from(payload), readFileSync('/private/issuer.pem')).toString('base64url');
 }
@@ -109,6 +115,10 @@ function serve() {
     }
     if (req.headers.authorization !== 'Bearer ' + token) return reply(403, {});
     if (req.method === 'POST' && url.pathname === '/search' && form.get('query')?.includes('SELECT')) {
+      if (form.get('query').includes(retryAfterIntent)) {
+        res.writeHead(429, {'retry-after': '9223372036854775807'});
+        return res.end();
+      }
       const bindings = classes.map(name => ({resource: {type: 'uri', value: ontology + '/' + name}}));
       return reply(200, {results: {bindings}}, 'application/sparql-results+json');
     }

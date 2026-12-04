@@ -28,10 +28,14 @@ jobs:
           ref: 4f8fb581916075a539bda4428be7bd8af073a569
           persist-credentials: false
           path: source
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-${{ runner.arch }}-maven-composed-candidate-${{ hashFiles('source/pom.xml', 'source/vendor/authorization-sdk/pom.xml') }}
       - name: Build qualified exact source with recorded digest-resolved bases
         run: |
           python3 publisher/scripts/package-discovery-candidate.py build --source source \
-            --commit 4f8fb581916075a539bda4428be7bd8af073a569 --module semantic --output package
+            --commit 4f8fb581916075a539bda4428be7bd8af073a569 --module semantic --output package --cache-maven
       - name: Scan exact candidate against current vulnerability databases
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:

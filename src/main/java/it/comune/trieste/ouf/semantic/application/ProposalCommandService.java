@@ -24,8 +24,16 @@ public class ProposalCommandService {
   private final GovernanceService governance;
   private final InterchangeService interchange;
   private final CandidateAdoptionService adoption;
+  private final ProposalObservation observation;
+  private final ReviewBatchService batches;
+  private final ReviewBatchProperties batchProperties;
+  private final ReviewBatchLocks batchLocks;
   public ProposalCommandService(JdbcClient db,ObjectMapper json,ArtifactService artifacts,
-      ValidationService validation,GovernanceService governance,InterchangeService interchange,CandidateAdoptionService adoption) {
+      ValidationService validation,GovernanceService governance,InterchangeService interchange,CandidateAdoptionService adoption,
+      ReviewBatchService batches,ReviewBatchProperties batchProperties,ReviewBatchLocks batchLocks,ProposalObservation observation) {
+    this.observation=observation;
+    this.batchProperties=batchProperties;
+    this.batches=batches;this.batchLocks=batchLocks;
     this.adoption=adoption;
     this.db=db;this.json=json;this.artifacts=artifacts;this.validation=validation;this.governance=governance;this.interchange=interchange;
   }
@@ -36,8 +44,8 @@ public class ProposalCommandService {
     String jobSubject=SemanticDiscoveryDelegation.jobSubject(principal,json);
     return execute(principal.tenantId(),principal.subjectId(),key,"ADOPT",
         Map.of("requestId",requestId,"candidateId",candidateId,"jobSubject",jobSubject),
-        ()->adoption.adopt(requestId,candidateId,jobSubject,principal.subjectId()),stored->{
-          var current=adoption.reference(requestId,candidateId,jobSubject,UUID.fromString((String)stored.get("artifactId")),true);
+        ()->resolveAdoptionChallenge(adoption.adopt(requestId,candidateId,jobSubject,principal.subjectId())),stored->{
+          var current=resolveAdoptionChallenge(adoption.reference(requestId,candidateId,jobSubject,UUID.fromString((String)stored.get("artifactId")),true));
           current.put("receiptSemantics",stored.get("receiptSemantics"));
           current.put("runtimeAuthorityIssued",false);
           current.put("notReleaseAcceptance",true);
@@ -45,6 +53,16 @@ public class ProposalCommandService {
           if(!projection.equals(stored))projection.put("receiptSemantics","CURRENT_ADOPTION_REFERENCE");
           return projection;
         });
+  }
+  private Map<String,Object> resolveAdoptionChallenge(Map<String,Object> result) {
+    if(result.get("challengeId") instanceof UUID member &&
+        observation.current((UUID)result.get("revisionId")).get("currentChallenge") instanceof Map<?,?> current &&
+        current.get("challengeId") instanceof UUID batch && !member.equals(batch)) {
+      result.put("challengeId",batch);
+      result.put("trustedApprovalRef","ths://semantic-approval-challenges/"+batch);
+      if(current.containsKey("reviewUrl")) result.put("reviewUrl",current.get("reviewUrl"));
+    }
+    return result;
   }
   @Transactional(timeout=10) public Map<String,Object> createImported(String tenant,String principal,String type,String key,
       CreateArtifact command,String turtle,String mediaType,String correlation) {
@@ -126,15 +144,23 @@ public class ProposalCommandService {
     if(rows.size()!=1)throw new NoSuchElementException("PROPOSAL_RECEIPT_NOT_FOUND");
     return Map.of("operation",rows.get(0).get("operation"),"result",decode(rows.get(0).get("result")),"historicalSnapshot",true,"ownerStateMustBeRechecked",true);
   }
-  public record ReceiptIdentity(String operation,UUID revisionId) {}
+  @Transactional(timeout=10)
+  public Map<String,Object> reviewBatch(String tenant,String actor,String type,String key,
+      it.comune.trieste.ouf.semantic.api.ProposalCommandApi.Review request,String correlation) {
+    if(!"HUMAN".equals(type)) throw new GovernanceService.Forbidden("SEM_HUMAN_REQUIRED");
+    request.validateShape();
+    if(!batchProperties.enabled()) throw new GovernanceService.Forbidden("SEM_REVIEW_BATCH_DISABLED");
+    return execute(tenant,actor,key,"REVIEW",request,()->Map.of("reviewBatchId",batches.command(tenant,actor,request,correlation)));
+  }
+  public record ReceiptIdentity(String operation,UUID revisionId,UUID reviewBatchId) {}
   public ReceiptIdentity receiptIdentity(String tenant,String principal,String key) {
     validKey(key);
     return db.sql("""
-        select operation,coalesce(result_json->>'revisionId',result_json->>'revision_id') revision
+        select operation,coalesce(result_json->>'revisionId',result_json->>'revision_id') revision,result_json->>'reviewBatchId' batch
         from ouf_sem.proposal_command_receipt
         where tenant_id=:t and principal_id=:p and idempotency_key=:k and result_json is not null
         """).param("t",tenant).param("p",principal).param("k",key)
-        .query((rs,n)->new ReceiptIdentity(rs.getString("operation"),receiptRevision(rs.getString("revision"))))
+        .query((rs,n)->new ReceiptIdentity(rs.getString("operation"),receiptRevision(rs.getString("revision")),receiptRevision(rs.getString("batch"))))
         .optional().orElseThrow(()->new NoSuchElementException("PROPOSAL_RECEIPT_NOT_FOUND"));
   }
 
@@ -147,6 +173,7 @@ public class ProposalCommandService {
     return null;
   }
   private Map<String,Object> lockDraft(UUID revision,long expected,String actor) {
+    var locked=batchLocks.revision(revision,null,actor,null,false);
     var rows=db.sql("select row_version,lifecycle_status,encode(public.digest("+
         "convert_to(label_json::text||description_json::text||definition_json::text,'UTF8'),'sha256'),'hex') current_hash "
         +"from ouf_sem.artifact_revision where revision_id=:r for update")
@@ -156,7 +183,7 @@ public class ProposalCommandService {
     if(((Number)row.get("row_version")).longValue()!=expected)throw new GovernanceService.Conflict("DRAFT_VERSION_CONFLICT");
     if("DRAFT".equals(row.get("lifecycle_status")))return row;
     if("UNDER_REVIEW".equals(row.get("lifecycle_status"))
-        && governance.expireReview(revision,expected,actor)) {
+        && locked.member()==null && governance.expireReview(revision,expected,actor)) {
       row.put("row_version",expected+1);
       row.put("lifecycle_status","DRAFT");
       return row;
@@ -183,7 +210,17 @@ public class ProposalCommandService {
       if(!operation.equals(row.get("operation"))||!hash.equals(row.get("request_hash")))
         throw new GovernanceService.Conflict("IDEMPOTENCY_KEY_REUSE");
       if(row.get("result")==null)throw new GovernanceService.Conflict("PROPOSAL_RECONCILE_REQUIRED");
-      return replay.apply(decode(row.get("result")));
+      var stored=decode(row.get("result"));
+      UUID batch=receiptRevision(stored.get("reviewBatchId"));
+      if(batch!=null) batchLocks.touchExpired(batch);
+      else {
+        UUID revision=receiptRevision(stored.getOrDefault("revisionId",stored.get("revision_id")));
+        if(revision!=null) {
+          var member=batchLocks.membership(revision);
+          if(member!=null) batchLocks.touchExpired(member);
+        }
+      }
+      return replay.apply(stored);
     }
     Map<String,Object> result=new LinkedHashMap<>(effects.get());
     result.put("receiptSemantics","DURABLE_COMMAND_RESULT_NOT_CURRENT_STATE");

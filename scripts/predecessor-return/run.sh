@@ -61,7 +61,9 @@ docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" \
   "$node_image" node /driver/fixture.mjs serve >/dev/null
 
 create_app() {
-  docker create "${shared[@]}" --name "$1" -v "$tmp/fixture:/fixture:ro" \
+  local name="$1" image="$2"
+  shift 2
+  docker create "${shared[@]}" --name "$name" -v "$tmp/fixture:/fixture:ro" \
     -e SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/application.properties \
     -e SPRING_FLYWAY_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_GROUP_CUTOVER_INCLUDE=livenessState,readinessState,db \
     -e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e OUF_SEM_DB_USER=semantic -e OUF_SEM_DB_PASSWORD=ci-only \
@@ -71,7 +73,7 @@ create_app() {
     -e OUF_SCHEMA_GOV_CLIENT_ID=semantic-ci -e OUF_SCHEMA_GOV_CLIENT_SECRET_FILE=/fixture/provider \
     -e OUF_SCHEMA_GOV_WORKLOAD_SCOPE=fixture.invoke \
     -e JAVA_TOOL_OPTIONS='-Djavax.net.ssl.trustStore=/fixture/trust.p12 -Djavax.net.ssl.trustStorePassword=fixture-only' \
-    "$2" >/dev/null
+    "$@" "$image" >/dev/null
 }
 migrate() {
   "$JAVA_HOME_21_X64/bin/javac" -proc:none -cp "$1/lib/*" -d "$1" "$here/Migrate.java"
@@ -81,29 +83,45 @@ migrate() {
 history() {
   sql "select version || ':' || script || ':' || checksum || ':' || success from ouf_sem.flyway_schema_history where type='SQL' order by installed_rank"
 }
+exhausted_retry_after() {
+  # V28 stores the provider hold separately from the finite value read by old images.
+  sql "select i.incident_id,d.generation,r.budget_deadline
+    from ouf_sem.discovery_request r
+    join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id='SCHEMA_GOV_IT'
+    join ouf_sem.discovery_incident i using (incident_id)
+    where r.request_id='$retry_after_request' and r.state='PENDING'
+      and r.recovery_state='PAUSED_EXHAUSTED' and r.attempt_count=1 and r.lease_until is null
+      and isfinite(r.next_attempt_at) and r.next_attempt_at=r.budget_deadline
+      and d.state='PAUSED_EXHAUSTED' and d.attempts=1 and d.cumulative_attempts=1
+      and d.next_attempt_at is null and d.retry_not_before='infinity'::timestamptz
+      and i.state='OPEN' and i.code='PROVIDER_HTTP_429'"
+}
 exercise() {
   local name="$1" id="$2" phase="$3"
+  shift 3
   [[ "$(docker inspect --format '{{.Image}}' "$name")" == "$id" && "$(db_identity)" == "$database" ]]
   docker start "$name" >/dev/null
   note "$phase started on image $id"
-  docker exec "$fixture" node /driver/scenario.mjs "$phase"
+  docker exec "$fixture" node /driver/scenario.mjs "$phase" "$@"
   note "$phase passed readiness and HTTP scenario"
 }
 
-create_app "$previous" "$old_id"
-create_app "$candidate" "$new_id"
+create_app "$previous" "$old_id" -e OUF_SEM_REVIEW_BATCH_ENABLED=false
+create_app "$candidate" "$new_id" -e OUF_SEM_REVIEW_BATCH_ENABLED=true
 migrate "$tmp/old-sql" "$old_id"
 old_history="$(history)"
 [[ -n "$old_history" ]]
-if [[ "$(git rev-parse "$PREDECESSOR_COMMIT^{commit}")" == d9f0bf9cc3ed074371a8e337ac6f833e91c2f51b ]]; then
-  [[ "$(tail -1 <<<"$old_history")" == 18:V18__* ]]
-elif [[ "$(git rev-parse "$PREDECESSOR_COMMIT^{commit}")" == 528881d59a018d5fd3ad4ff62b2b3b95a2b62cd3 ]]; then
-  [[ "$(tail -1 <<<"$old_history")" == 19:V19__* ]]
-fi
+old_last_migration="$(tail -1 <<<"$old_history")"
+case "$(git rev-parse "$PREDECESSOR_COMMIT^{commit}")" in
+  d9f0bf9cc3ed074371a8e337ac6f833e91c2f51b) [[ "$old_last_migration" == 18:V18__* ]] ;;
+  528881d59a018d5fd3ad4ff62b2b3b95a2b62cd3) [[ "$old_last_migration" == 19:V19__* ]] ;;
+  f630cc5c92297aaaf1ebc27d15f28122e963d0ee) [[ "$old_last_migration" == 24:V24__discovery_traffic.sql:*:true ]] ;;
+  ffa81696d91c917e8d81a4762888cc4da3ae8196) [[ "$old_last_migration" == 26:V26__semantic_review_batch.sql:*:true ]] ;;
+esac
 exercise "$previous" "$old_id" baseline
 docker stop "$previous" >/dev/null
 [[ "$(history)" == "$old_history" ]]
-note "Predecessor seeded through $(tail -1 <<<"$old_history")"
+note "Predecessor seeded through $old_last_migration"
 
 migrate "$tmp/new-sql" "$new_id"
 new_history="$(history)"
@@ -114,14 +132,28 @@ grep -Eq '^21:V21__published_component_vocabulary.sql:-?[0-9]+:true$' <<<"$new_h
 grep -Eq '^22:V22__published_value_maps.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^23:V23__published_batch_terms.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^24:V24__discovery_traffic\.sql:-?[0-9]+:true$' <<<"$new_history"
+grep -Eq '^25:V25__discovery_candidate_pages\.sql:-?[0-9]+:true$' <<<"$new_history"
+grep -Eq '^26:V26__semantic_review_batch\.sql:-?[0-9]+:true$' <<<"$new_history"
+grep -Eq '^27:V27__discovery_provider_slots\.sql:-?[0-9]+:true$' <<<"$new_history"
+grep -Eq '^28:V28__governed_discovery_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
+[[ "$(cut -d: -f1 <<<"$new_history" | paste -sd,)" == "$(seq -s, 1 28)" ]]
 exercise "$candidate" "$new_id" candidate
+retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-after.json').requestId")"
+[[ "$retry_after_request" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+retry_after_checkpoint="$(exhausted_retry_after)"
+[[ -n "$retry_after_checkpoint" ]] || { echo "::error::V28 did not persist the exhausted Retry-After hold"; exit 1; }
+[[ "$(sql "select string_agg(state,',' order by state) from ouf_sem.review_batch")" == COLLECTING,DECIDED,UNDER_REVIEW ]]
 docker stop "$candidate" >/dev/null
 [[ "$(history)" == "$new_history" ]]
 
 # Restart the same container. No migration, clean, snapshot restore or SQL repair.
-exercise "$previous" "$old_id" return
+exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
 [[ "$(history)" == "$new_history" && "$(db_identity)" == "$database" ]]
-[[ "$(sql "select count(*) from ouf_sem.approval_challenge where created_by_subject='agent'")" == 7 ]]
+[[ "$(exhausted_retry_after)" == "$retry_after_checkpoint" ]] || {
+  echo "::error::The exhausted Retry-After hold changed after predecessor return"
+  exit 1
+}
+[[ "$(sql "select count(*) from ouf_sem.approval_challenge where created_by_subject='agent'")" == 10 ]]
 [[ "$(sql "select count(*) from ouf_sem.semantic_artifact a join ouf_sem.artifact_active_revision r using (artifact_id) where a.artifact_type='VALUE_MAP'")" == 1 ]]
 [[ "$(sql "select count(*) from ouf_sem.value_map_proposal_source s join ouf_sem.artifact_active_revision r using (revision_id) where s.field_name='codice_servizio' and s.source_id='source-1'")" == 1 ]]
 [[ "$(sql "select count(*) from ouf_sem.proposal_command_receipt where tenant_id='tenant-a' and principal_id='agent' and operation='ADOPT'")" == 3 ]]
@@ -131,4 +163,4 @@ exercise "$previous" "$old_id" return
   join ouf_sem.revision_batch_term t using (revision_id)
   where a.local_name='POIState' and r.lifecycle_status='UNDER_REVIEW'
     and t.kind='LOCAL' and t.term=convert_to('poistate','UTF8')")" == 1 ]]
-note "D-080 passed through $(tail -1 <<<"$new_history") with three adoptions, four native publications and seven review challenges."
+note "D-080 passed through $(tail -1 <<<"$new_history") with three adoptions, four native publications, ten review challenges including three batch rows, and the same exhausted Retry-After hold."
