@@ -59,6 +59,15 @@
         "string",
         "null"
       ]
+    },
+    "sourceProviderIds": {
+      "description": "Providers that completed the discovery search, including searches with zero candidates. Present when recorded by the owner.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
     }
   },
   "additionalProperties": true,

@@ -36,10 +36,13 @@ public class DiscoveryJobService {
     if(key==null)return status(discovery.request(type,intent,languages,actor),actor);
     if(!key.matches("[A-Za-z0-9._:-]{16,128}"))throw new IllegalArgumentException("SEM_DISCOVERY_IDEMPOTENCY_KEY_INVALID");
     String keyHash=hash(key);
-    String fingerprint=hash(write(List.of(type,intent,languages,providers.stream().map(SemanticDiscoveryProvider::providerId).sorted().toList())));
+    var selected=discovery.sourceProviders(providers);
+    String fingerprint=hash(write(List.of(type,intent,languages,selected.stream()
+        .filter(p->!DiscoverySourcePolicy.mirror(p) || p.enabled())
+        .map(SemanticDiscoveryProvider::providerId).sorted().toList())));
     var previous=existing(actor,keyHash);
     if(!previous.isEmpty())return replay(previous.getFirst(),fingerprint,actor);
-    if(providers.stream().noneMatch(SemanticDiscoveryProvider::enabled))throw new DiscoveryService.ProviderUnavailable();
+    if(selected.stream().noneMatch(SemanticDiscoveryProvider::enabled))throw new DiscoveryService.ProviderUnavailable();
     UUID id=UUID.randomUUID();
     var inserted=db.sql("insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,preferred_languages,state,created_by_subject,idempotency_key_hash,request_fingerprint) values(:id,:type,:intent,:languages,'PENDING',:actor,:key,:fingerprint) on conflict(created_by_subject,idempotency_key_hash) where idempotency_key_hash is not null do nothing returning request_id")
       .param("id",id).param("type",type).param("intent",intent).param("languages",languages.toArray(String[]::new))
@@ -59,6 +62,7 @@ public class DiscoveryJobService {
         select r.request_id,r.state,r.attempt_count,r.recovery_state,r.next_attempt_at,r.budget_deadline,
           r.created_at,r.completed_at,r.last_error_code,r.rdf_invalid_count,r.rdf_bound_count,r.fetch_denied_count,
           (e.detail_json->>'completedCandidateCount')::integer as completed_candidate_count,
+          (e.detail_json->'sourceProviderIds')::text as source_provider_ids,
           coalesce((r.provider_policy->>'namespaceExcluded')::integer,0) as namespace_excluded_count,
           (select count(*) from ouf_sem.discovery_candidate c
            where c.request_id=r.request_id and c.expires_at>transaction_timestamp()) as candidate_count,
@@ -74,18 +78,30 @@ public class DiscoveryJobService {
     if(rows.isEmpty())throw new NoSuchElementException("SEM_DISCOVERY_REQUEST_NOT_FOUND");
     var row=rows.getFirst();var out=new LinkedHashMap<String,Object>();
     out.put("requestId",row.get("request_id"));out.put("state",row.get("state"));out.put("attemptCount",row.get("attempt_count"));
-    out.put("recoveryState",row.get("recovery_state"));out.put("nextAttemptAt",row.get("next_attempt_at"));out.put("budgetDeadline",row.get("budget_deadline"));
+    out.put("recoveryState",row.get("recovery_state"));
+    boolean paused=List.of("BLOCKED","PAUSED_EXHAUSTED").contains(row.get("recovery_state"));
+    out.put("nextAttemptAt",paused?null:row.get("next_attempt_at"));out.put("budgetDeadline",row.get("budget_deadline"));
     out.put("createdAt",row.get("created_at"));out.put("completedAt",row.get("completed_at"));out.put("candidateCount",row.get("candidate_count"));
     if(row.get("completed_candidate_count")!=null)out.put("completedCandidateCount",row.get("completed_candidate_count"));
+    if(row.get("source_provider_ids") instanceof String ids)out.put("sourceProviderIds",DiscoveryService.sourceProviderIds(json,ids));
     out.put("excludedCandidates",Map.of("CANDIDATE_RDF_INVALID",row.get("rdf_invalid_count"),
         "CANDIDATE_RDF_BOUND",row.get("rdf_bound_count"),"CANDIDATE_FETCH_DENIED",row.get("fetch_denied_count"),
         "CANDIDATE_NAMESPACE_EXCLUDED",row.get("namespace_excluded_count")));
     // Provider exception text may contain endpoint/credential details; never expose it.
-    if(row.get("last_error_code") instanceof String code)out.put("errorCode",switch(code){
-      case "SEM_DISCOVERY_NO_ENABLED_PROVIDER","SEM_DISCOVERY_PROVIDER_SLOT_BUSY","DISCOVERY_CAPACITY_CONFIG_DRIFT" -> code;
-      case "PROVIDER_HTTP_429","PROVIDER_HTTP_429_RETRY_AFTER_INVALID" -> "SEM_DISCOVERY_RATE_LIMITED";
-      default -> "SEM_DISCOVERY_PROVIDER_FAILED";
-    });
+    if(row.get("last_error_code") instanceof String code){
+      String publicCode=switch(code){
+        case "SEM_DISCOVERY_NO_ENABLED_PROVIDER","SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",
+             "SEM_DISCOVERY_DEPENDENCY_PAUSED","SEM_DISCOVERY_PROVIDER_SLOT_BUSY",
+             "DISCOVERY_CAPACITY_CONFIG_DRIFT" -> code;
+        case "PROVIDER_HTTP_400","PROVIDER_REQUEST_REJECTED","SCHEMA_GOV_SPARQL_RESULT_INVALID",
+             "GATEWAY_AUTH_CONFIGURATION_INVALID","PROVIDER_HTTP_506","PROVIDER_HTTP_511" -> "SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED";
+        case "PROVIDER_HTTP_429","PROVIDER_HTTP_429_RETRY_AFTER_INVALID" -> "SEM_DISCOVERY_RATE_LIMITED";
+        default -> "SEM_DISCOVERY_PROVIDER_FAILED";
+      };
+      out.put("errorCode",publicCode);
+      if("SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED".equals(publicCode))
+        out.put("errorMessage","Ricerca respinta dal provider di OUF per un errore di configurazione. Serve l’intervento dell’operatore.");
+    }
     var state=State.valueOf((String)row.get("state"));
     var recovery=RecoveryState.valueOf((String)row.get("recovery_state"));
     WorkflowAction action=switch(state) {

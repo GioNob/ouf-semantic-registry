@@ -83,6 +83,19 @@ migrate() {
 history() {
   sql "select version || ':' || script || ':' || checksum || ':' || success from ouf_sem.flyway_schema_history where type='SQL' order by installed_rank"
 }
+exhausted_retry_after() {
+  # V28 stores the provider hold separately from the finite value read by old images.
+  sql "select i.incident_id,d.generation,r.budget_deadline
+    from ouf_sem.discovery_request r
+    join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id='SCHEMA_GOV_IT'
+    join ouf_sem.discovery_incident i using (incident_id)
+    where r.request_id='$retry_after_request' and r.state='PENDING'
+      and r.recovery_state='PAUSED_EXHAUSTED' and r.attempt_count=1 and r.lease_until is null
+      and isfinite(r.next_attempt_at) and r.next_attempt_at=r.budget_deadline
+      and d.state='PAUSED_EXHAUSTED' and d.attempts=1 and d.cumulative_attempts=1
+      and d.next_attempt_at is null and d.retry_not_before='infinity'::timestamptz
+      and i.state='OPEN' and i.code='PROVIDER_HTTP_429'"
+}
 exercise() {
   local name="$1" id="$2" phase="$3"
   shift 3
@@ -122,8 +135,13 @@ grep -Eq '^24:V24__discovery_traffic\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^25:V25__discovery_candidate_pages\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^26:V26__semantic_review_batch\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^27:V27__discovery_provider_slots\.sql:-?[0-9]+:true$' <<<"$new_history"
-[[ "$(cut -d: -f1 <<<"$new_history" | paste -sd,)" == "$(seq -s, 1 27)" ]]
+grep -Eq '^28:V28__governed_discovery_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
+[[ "$(cut -d: -f1 <<<"$new_history" | paste -sd,)" == "$(seq -s, 1 28)" ]]
 exercise "$candidate" "$new_id" candidate
+retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-after.json').requestId")"
+[[ "$retry_after_request" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
+retry_after_checkpoint="$(exhausted_retry_after)"
+[[ -n "$retry_after_checkpoint" ]] || { echo "::error::V28 did not persist the exhausted Retry-After hold"; exit 1; }
 [[ "$(sql "select string_agg(state,',' order by state) from ouf_sem.review_batch")" == COLLECTING,DECIDED,UNDER_REVIEW ]]
 docker stop "$candidate" >/dev/null
 [[ "$(history)" == "$new_history" ]]
@@ -131,6 +149,10 @@ docker stop "$candidate" >/dev/null
 # Restart the same container. No migration, clean, snapshot restore or SQL repair.
 exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
 [[ "$(history)" == "$new_history" && "$(db_identity)" == "$database" ]]
+[[ "$(exhausted_retry_after)" == "$retry_after_checkpoint" ]] || {
+  echo "::error::The exhausted Retry-After hold changed after predecessor return"
+  exit 1
+}
 [[ "$(sql "select count(*) from ouf_sem.approval_challenge where created_by_subject='agent'")" == 10 ]]
 [[ "$(sql "select count(*) from ouf_sem.semantic_artifact a join ouf_sem.artifact_active_revision r using (artifact_id) where a.artifact_type='VALUE_MAP'")" == 1 ]]
 [[ "$(sql "select count(*) from ouf_sem.value_map_proposal_source s join ouf_sem.artifact_active_revision r using (revision_id) where s.field_name='codice_servizio' and s.source_id='source-1'")" == 1 ]]
@@ -141,4 +163,4 @@ exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
   join ouf_sem.revision_batch_term t using (revision_id)
   where a.local_name='POIState' and r.lifecycle_status='UNDER_REVIEW'
     and t.kind='LOCAL' and t.term=convert_to('poistate','UTF8')")" == 1 ]]
-note "D-080 passed through $(tail -1 <<<"$new_history") with three adoptions, four native publications and ten review challenges including three batch rows."
+note "D-080 passed through $(tail -1 <<<"$new_history") with three adoptions, four native publications, ten review challenges including three batch rows, and the same exhausted Retry-After hold."

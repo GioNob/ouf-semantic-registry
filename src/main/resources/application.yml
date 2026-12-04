@@ -41,6 +41,14 @@ ouf:
       max-request-bytes: ${OUF_SEM_PUBLISHED_BATCH_MAX_REQUEST_BYTES:65536}
       max-response-bytes: ${OUF_SEM_PUBLISHED_BATCH_MAX_RESPONSE_BYTES:262144}
     providers:
+      source-policy: ${OUF_SEM_DISCOVERY_SOURCE_POLICY:NATIONAL_THEN_MIRROR}
+      ontopia-mirror:
+        enabled: ${OUF_ONTOPIA_MIRROR_ENABLED:false}
+        snapshot-directory: ${OUF_ONTOPIA_SNAPSHOT_DIRECTORY:}
+        manifest-sha256: ${OUF_ONTOPIA_MANIFEST_SHA256:}
+        provenance-base-url: ${OUF_ONTOPIA_PROVENANCE_BASE_URL:}
+        namespace-prefixes: "${OUF_ONTOPIA_NAMESPACE_PREFIXES:https://w3id.org/italia/onto/,https://w3id.org/italia/controlled-vocabulary/}"
+        max-candidates: ${OUF_ONTOPIA_MAX_CANDIDATES:10}
       schema-gov:
         enabled: ${OUF_SCHEMA_GOV_ENABLED:false}
         namespace-prefixes: "${OUF_SCHEMA_GOV_NAMESPACE_PREFIXES:https://w3id.org/italia/onto/}"
@@ -82,3 +90,14 @@ ouf:
     discovery-worker:
       enabled: ${OUF_DISCOVERY_WORKER_ENABLED:true}
       fixed-delay: ${OUF_DISCOVERY_WORKER_DELAY:2s}
+
+    discovery-recovery:
+      budget: ${OUF_SEM_DISCOVERY_RECOVERY_BUDGET:1h}
+      max-attempts: ${OUF_SEM_DISCOVERY_RECOVERY_MAX_ATTEMPTS:128}
+      backoff-steps: ${OUF_SEM_DISCOVERY_RECOVERY_BACKOFF_STEPS:5s,15s,60s,300s,900s}
+      backoff-cap: ${OUF_SEM_DISCOVERY_RECOVERY_BACKOFF_CAP:15m}
+      jitter: ${OUF_SEM_DISCOVERY_RECOVERY_JITTER:0.2}
+      worker-lease: ${OUF_SEM_DISCOVERY_RECOVERY_WORKER_LEASE:120s}
+      slot-retry: ${OUF_SEM_DISCOVERY_RECOVERY_SLOT_RETRY:1s}
+      operations-tenant: ${OUF_SEM_DISCOVERY_OPERATIONS_TENANT:}
+      operator-role: ${OUF_SEM_DISCOVERY_OPERATOR_ROLE:}
