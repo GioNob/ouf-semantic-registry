@@ -14,18 +14,24 @@ import it.comune.trieste.ouf.semantic.adapters.discovery.ProviderFailurePolicy;
 import it.comune.trieste.ouf.semantic.application.*;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.util.*;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.sql.DataSource;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -41,7 +47,9 @@ import org.springframework.transaction.support.TransactionTemplate;
     "ouf.semantic.discovery-recovery.backoff-cap=5s"
 })
 @AutoConfigureMockMvc
+@DirtiesContext
 class DiscoveryOperationsRuntimeTest {
+  private static final IsolatedSemanticDatabase DATABASE=new IsolatedSemanticDatabase();
   private static final String PATH="/api/semantic/v1/operations/discovery";
   private static final String READ="ouf.semantic.discovery.operations.read";
   private static final String RESUME="ouf.semantic.discovery.operations.resume";
@@ -53,6 +61,15 @@ class DiscoveryOperationsRuntimeTest {
   @Autowired TransactionTemplate tx;
   @Autowired DiscoveryRecoveryPolicy policy;
   @Autowired ProviderCapacityProfile capacity;
+
+  @DynamicPropertySource
+  static void dedicatedDatabase(DynamicPropertyRegistry properties) throws SQLException {
+    DATABASE.register(properties);
+  }
+
+  @AfterAll static void releaseDatabase(@Autowired DataSource source) throws SQLException {
+    DATABASE.release(source);
+  }
 
   @AfterEach void cancelUnfinishedJobs() {
     db.sql("update ouf_sem.discovery_request set state='CANCELLED',lease_until=null where created_by_subject=:caller and state in ('PENDING','RUNNING')")
@@ -151,9 +168,12 @@ class DiscoveryOperationsRuntimeTest {
     assertThat(worker(provider).executeOne()).isZero();
     assertThat(calls).hasValue(4);
     assertThat(db.sql("""
-        select floor(extract(epoch from budget_deadline-budget_started_at))::bigint
+        select state,recovery_state,attempt_count,
+          floor(extract(epoch from budget_deadline-budget_started_at))::bigint as budget_seconds
         from ouf_sem.discovery_request where request_id=:r
-        """).param("r",request).query(Long.class).single()).isEqualTo(70L);
+        """).param("r",request).query().singleRow())
+        .containsEntry("state","PENDING").containsEntry("recovery_state","PAUSED_EXHAUSTED")
+        .containsEntry("attempt_count",4).containsEntry("budget_seconds",70L);
   }
 
   @Test void simultaneousOperatorCommandsGrantOnlyOneBudget() throws Exception {
@@ -183,9 +203,13 @@ class DiscoveryOperationsRuntimeTest {
   }
 
   @Test void workerCrashAfterResumeExhaustsNewBudgetWithoutReusingThe400() throws Exception {
+    var calls=new AtomicInteger();
     var provider=new SemanticDiscoveryProvider(){
       public String providerId(){return "OPS_TEST";}
-      public List<Candidate> search(Query query){throw new ProviderFailure("PROVIDER_HTTP_400");}
+      public List<Candidate> search(Query query){
+        calls.incrementAndGet();
+        throw new ProviderFailure("PROVIDER_HTTP_400");
+      }
     };
     var worker=worker(provider);
     enqueue(worker);
@@ -199,18 +223,26 @@ class DiscoveryOperationsRuntimeTest {
     http.perform(post(command).contentType("application/json").content(body).with(operator)).andExpect(status().isOk());
 
     UUID job=enqueue(worker);
-    db.sql("select request_id from ouf_sem.claim_discovery_owner_job(array['OPS_TEST'],70,70,4)")
-        .query(UUID.class).single();
+    assertThat(db.sql("select request_id from ouf_sem.claim_discovery_owner_job(array['OPS_TEST'],?,?,?)")
+        .param(policy.workerLease().getSeconds()).param(policy.budget().getSeconds()).param(policy.maxAttempts())
+        .query(UUID.class).single()).isEqualTo(job);
     long workerGeneration=db.sql("select worker_generation from ouf_sem.discovery_request where request_id=?")
         .param(job).query(Long.class).single();
     assertThat(db.sql("select ouf_sem.bind_discovery_owner(?,?,'OPS_TEST')")
         .param(job).param(caller).query(Boolean.class).single()).isTrue();
-    assertThat(db.sql("select (ouf_sem.reserve_owner_dependency(?,?,'OPS_TEST','fixture')->>'admitted')::boolean")
-        .param(job).param(workerGeneration).query(Boolean.class).single()).isTrue();
+    assertThat(db.sql("select (ouf_sem.reserve_owner_dependency(?,?,'OPS_TEST','fixture',?,?)->>'admitted')::boolean")
+        .param(job).param(workerGeneration).param(policy.budget().getSeconds()).param(policy.maxAttempts())
+        .query(Boolean.class).single()).isTrue();
     db.sql("update ouf_sem.discovery_request set lease_until=now(),budget_deadline=now() where request_id=?").param(job).update();
     db.sql("update ouf_sem.discovery_dependency set busy_until=now(),budget_deadline=now() where scope_subject=?").param(caller).update();
 
     assertThat(worker(provider).executeOne()).isZero();
+    assertThat(calls).hasValue(1);
+    assertThat(db.sql("select state,recovery_state,attempt_count,worker_generation from ouf_sem.discovery_request where request_id=?")
+        .param(job).query().singleRow()).containsEntry("state","PENDING").containsEntry("recovery_state","PAUSED_EXHAUSTED")
+        .containsEntry("attempt_count",1).containsEntry("worker_generation",workerGeneration+1);
+    assertThat(db.sql("select outcome,code from ouf_sem.discovery_attempt where request_id=?")
+        .param(job).query().singleRow()).containsEntry("outcome","LEASE_EXPIRED").containsEntry("code","PROVIDER_RESULT_UNPROVEN");
     var exhausted=dependency();
     assertThat(exhausted).containsEntry("state","PAUSED_EXHAUSTED").containsEntry("incident_id",incident);
     assertThat(db.sql("select code from ouf_sem.discovery_incident where incident_id=?")
@@ -227,10 +259,7 @@ class DiscoveryOperationsRuntimeTest {
   }
 
   private UUID enqueue(DiscoveryService worker) {
-    UUID request=worker.request("CLASS","fixture query",List.of("it"),caller);
-    db.sql("update ouf_sem.discovery_request set created_at=timestamp '1700-01-01' where request_id=:r")
-        .param("r",request).update();
-    return request;
+    return worker.request("CLASS","fixture query",List.of("it"),caller);
   }
 
   private Map<String,Object> dependency() {
