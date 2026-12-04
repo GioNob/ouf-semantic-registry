@@ -42,7 +42,36 @@ Il worker prosegue con gli altri URI. Un 4xx sul GET facoltativo di un’ontolog
 
 Un 429 sulla search o sul GET obbligatorio produce `SEM_DISCOVERY_RATE_LIMITED`. Durante `RETRY_WAIT`, `nextAttemptAt` rispetta il massimo tra il backoff con jitter e il `Retry-After` valido, in secondi o come data HTTP. Un header malformato conserva il blocco del recupero automatico. Un 429 sulla sola provenienza facoltativa lascia un gap sul candidato. I 5xx e i timeout su operazioni obbligatorie espongono `SEM_DISCOVERY_PROVIDER_FAILED`.
 
-Gli errori della ricerca e i guasti del canale durante i fetch obbligatori seguono la politica di recupero del provider, inclusi 401/403, errori del token, 408/429, 5xx, timeout, limiti di trasporto e risposte malformate. Per un incidente `OPEN` con codice `PROVIDER_HTTP_400` aperto dalla 1.0.2, la 1.0.3 è eleggibile al sondaggio V15. Un tentativo ammesso e concluso con successo risolve l’incidente e riporta la dipendenza a `HEALTHY`. La migrazione V18 aggiunge il contatore inizializzato a zero e conserva la funzione di pubblicazione usata dalla 1.0.2.
+Gli errori della ricerca e i guasti del canale durante i fetch obbligatori seguono la politica di recupero del provider. Timeout, indisponibilità, 408, 429 e 5xx transitori consumano il budget. Il 501 e il 505 indicano incompatibilità del protocollo. Gli errori di autorizzazione, custodia, integrità e classe ignota restano bloccanti. Il 400 che raggiunge il worker apre un incidente `PROVIDER_REQUEST_REJECTED` e la richiesta espone `SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED` con il messaggio per l’utente. Il 400 limitato alla descrizione di un singolo candidato conserva l’esclusione di quel candidato.
+
+## Recupero operativo V28
+
+Il profilo `ouf.semantic.discovery-recovery` usa un budget predefinito di un’ora per job e per episodio di dipendenza. Il limite operativo più breve riduce il tempo di attesa davanti a un servizio di ricerca interattivo. Durata del tentativo e tempo trascorso durante i riavvii consumano lo stesso budget.
+
+| Proprietà | Default | Uso |
+|---|---|---|
+| `budget` | `1h` | Durata per job e per episodio, fino a 24 h |
+| `max-attempts` | `128` | Tentativi per job e per episodio, fino a 128 |
+| `backoff-steps` | `5s,15s,60s,300s,900s` | Sequenza crescente, con ripetizione dell’ultimo valore |
+| `backoff-cap` | `15m` | Limite dell’attesa locale, comprensivo di jitter |
+| `jitter` | `0.2` | Jitter positivo, da 0 a 0,2 |
+| `worker-lease` | `2m` | Durata massima per claim, ulteriormente limitata dal budget residuo |
+| `operations-tenant` | vuoto | Tenant IAM degli operatori di installazione, impostabile con `OUF_SEM_DISCOVERY_OPERATIONS_TENANT` |
+| `operator-role` | vuoto | Ruolo IAM esterno autorizzato alla ripresa, impostabile con `OUF_SEM_DISCOVERY_OPERATOR_ROLE` |
+| `operations-max-rows` | `100` | Limite del riepilogo operativo |
+
+Le durate del profilo sono secondi interi positivi. `Retry-After` prevale sul cap locale e rimane un vincolo anche per la ripresa operatore. Se l’attesa eccede il budget, la dipendenza va in `PAUSED_EXHAUSTED` senza programmare un altro tentativo. I budget già iniziati conservano le scadenze. Da V27 i limiti tentativi assegnati restano persistiti. Un blocco deterministico richiede una decisione senza un timer di sblocco.
+
+### Contratto Semantic per MCP
+
+- `GET /api/semantic/v1/operations/discovery?limit=N` richiede la capability IAM `ouf.semantic.discovery.operations.read`. Restituisce `{dependencies, truncated}` con una fotografia delle dipendenze osservate e degli eventuali incidenti aperti per dipendenza. L’ordine privilegia `BLOCKED`, `PAUSED_EXHAUSTED` e gli altri incidenti aperti. Ogni riga include `dependencyId`, `providerId`, `state`, `generation`, tentativi e tempi. `openIncident` include `incidentId`, codice sicuro, tempi, tentativi e `operatorRecoveryAllowed`. `retryNotBefore` espone l’eventuale vincolo del provider e `retryHoldIndefinite` segnala un valore oltre l’orizzonte rappresentato. Il read model è per gli operatori dell’installazione e omette subject del chiamante, intento, credenziali, risposte del provider e motivazioni delle decisioni. Una lista troncata o un errore del produttore va esposto come copertura parziale nell’aggregato.
+- `POST /api/semantic/v1/operations/discovery/incidents/{id}:resume` richiede `ouf.semantic.discovery.operations.resume`, un principal IAM `HUMAN` e il ruolo esterno configurato. Il corpo contiene `expectedGeneration` dalla riga del riepilogo e `reason` testuale da 1 a 512 caratteri dopo validazione. Usare una motivazione operativa priva di segreti. La risposta 200 contiene `incidentId`, `expectedGeneration` e `sessionId`. Lo stesso principal con gli stessi argomenti ottiene la stessa ricevuta. Un conflitto di generazione, una decisione concorrente diversa, un incidente non recuperabile o un vincolo `Retry-After` ancora attivo restituiscono 409. L’assenza di autorità restituisce 403.
+- La decisione registra autore, issuer, tenant, riferimento IAM, richiesta precedente se disponibile, motivazione, vecchi tentativi/scadenza e nuovi limiti. Incrementa la generazione e riporta la dipendenza a `HEALTHY` con tentativi a zero e scadenza vuota. Il primo nuovo tentativo avvia il budget approvato. L’incidente resta aperto fino a una risposta riuscita del provider. Una nuova versione del worker da sola conserva il blocco. Per verificare la ripresa si invia una nuova discovery con una nuova chiave di idempotenza e si consulta il suo esito. Le richieste terminali restano consultabili con le chiavi originali.
+- L’integrazione MCP passa da Gateway e deve sottoporre a THS l’identità dell’incidente, la generazione attesa, la motivazione e l’effetto sul budget. Dopo conferma usa il principal HUMAN della decisione e il grant corrente. La futura integrazione deve legare una prova THS verificabile al comando e al relativo audit. Il POST attuale è il comando nativo HUMAN di Semantic e accetta solo un’identità e un grant verificati lato owner. L’aggregazione MCP, la consegna alert e i checkpoint di consultazione sono fuori da questo contratto.
+
+V28 conserva ID di incidente, tentativi, ricevute e storico V12–V26. Ripulisce i timer dei blocchi esistenti, archivia la scadenza precedente e conserva il codice storico `PROVIDER_HTTP_400` leggibile con lo stesso messaggio esplicito delle nuove richieste. Coordinare migrazione e worker V27. I worker precedenti chiamano firme di recupero rimosse e vanno fermati prima dell’upgrade. Dopo il rollout verificare i grant, lo snapshot operativo e un recupero end-to-end con Gateway, MCP e THS.
+
+La verifica locale ha compilato i sorgenti applicativi con Java 21 e controllato binding della configurazione, classificazione e parsing di `Retry-After`. Le regressioni PostgreSQL coprono migrazione di un 400 storico, budget, attese, cancellazione e ripresa concorrente e autorizzata. L’esecuzione della suite e la prova integrata di installazione restano da qualificare.
 
 ### Misure della quota
 
@@ -55,3 +84,5 @@ Actuator espone le misure con il prefisso `ouf.semantic.discovery.`. Ogni replic
 | `getUseful` | Prima descrizione accettata dal parser o prima proiezione di provenienza utilizzabile e non vuota per la risorsa nel job. |
 | `getRepeated` | Ogni GET dopo il primo per la stessa risorsa nello stesso job. Un retry riuscito può aumentare anche `getUseful`. |
 | `http429` | Risposta 429 osservata, anche sulla provenienza facoltativa. Le etichette sono `route=search\|fetch` e `origin=APISIX\|UPSTREAM\|UNKNOWN`. In assenza di una verifica autenticata del salto produttore, l'origine è `UNKNOWN`. |
+
+> Numerazione: la V27 (`discovery_provider_slots`) appartiene al ramo di rilascio T2 ed è già applicata nel database in esercizio; questa migrazione è quindi la V28. Il rilascio di Semantic che la porta in esercizio deve includere anche i byte originali della V27.

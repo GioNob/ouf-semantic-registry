@@ -2,7 +2,6 @@ package it.comune.trieste.ouf.semantic;
 
 import static org.assertj.core.api.Assertions.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
@@ -16,7 +15,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.JdbcTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Disposable CI database only: exercise upgrades through V26 using populated schemas. */
+/** Disposable CI database only: exercise upgrades through V28 using populated schemas. */
 class DiscoveryFileMigrationContinuityTest {
   @Test void predecessorReturnDefaultsIdentifyTheSemantic36Image() throws Exception {
     var workflow=java.nio.file.Files.readAllLines(java.nio.file.Path.of(".github/workflows/module-ci.yml"));
@@ -91,6 +90,7 @@ class DiscoveryFileMigrationContinuityTest {
           }
           seedV13Block(connection,"D078","PROVIDER_UNKNOWN");
           seedV13Block(connection,"TLS","PROVIDER_TLS_UNPROVEN");
+          seedV13Block(connection,"LEGACY_400","PROVIDER_HTTP_400");
         }
         // Seed a real V13 publication and historical claims for the V16 reconciliation.
         String legacySet;
@@ -148,7 +148,7 @@ class DiscoveryFileMigrationContinuityTest {
         assertThat(v15.migrate().migrationsExecuted).isOne();
         try(var connection=DriverManager.getConnection(dbUrl,user,password)) {
           assertThat(history(connection)).hasSize(15);
-          assertThat(value(connection,"select count(*) from ouf_sem.discovery_incident where state='OPEN' and opened_worker_version is null")).isEqualTo("2");
+          assertThat(value(connection,"select count(*) from ouf_sem.discovery_incident where state='OPEN' and opened_worker_version is null")).isEqualTo("3");
           assertThat(value(connection,"select count(*) from ouf_sem.claim_discovery_version_probe('new',array['TLS'])")).isEqualTo("0");
           try(var s=connection.createStatement()) {
             s.executeUpdate("""
@@ -173,17 +173,19 @@ class DiscoveryFileMigrationContinuityTest {
         assertThat(v18.migrate().migrationsExecuted).isOne();
         String published="select to_jsonb(r)::text from ouf_sem.artifact_revision r where lifecycle_status='ACTIVE'";
         String beforeDescriptionUpgrade;
+        String legacyIncident;
         try(var connection=DriverManager.getConnection(dbUrl,user,password)){
           beforeDescriptionUpgrade=value(connection,published);
+          legacyIncident=value(connection,"select incident_id::text from ouf_sem.discovery_incident where provider_id='LEGACY_400'");
         }
         // Reopening the fully upgraded database must preserve the history and all claims.
         var reopened=Flyway.configure().dataSource(dbUrl,user,password).schemas("ouf_sem")
             .defaultSchema("ouf_sem").locations("classpath:db/migration").load();
-        assertThat(reopened.migrate().migrationsExecuted).isEqualTo(8); // V19 through V26
+        assertThat(reopened.migrate().migrationsExecuted).isEqualTo(9); // V19 through V26 and V28 (V27 belongs to the T2 release branch)
         assertThat(reopened.migrate().migrationsExecuted).isZero();
         reopened.validate();
         try(var connection=DriverManager.getConnection(dbUrl,user,password)) {
-          assertThat(history(connection)).hasSize(26);
+          assertThat(history(connection)).hasSize(27);
           assertThat(value(connection,"select count(*) from ouf_sem.discovery_job_traffic")).isEqualTo("0");
           assertThat(value(connection,published)).isEqualTo(beforeDescriptionUpgrade);
           assertThat(value(connection,"select count(*) from ouf_sem.discovery_request where fetch_denied_count<>0")).isEqualTo("0");
@@ -196,24 +198,41 @@ class DiscoveryFileMigrationContinuityTest {
           assertThat(value(connection,"select ouf_sem.publish_discovery_candidates('"+legacy+"',1,'[]',1,2)::text")).isEqualTo("true");
           assertThat(value(connection,"select rdf_invalid_count||':'||rdf_bound_count||':'||fetch_denied_count from ouf_sem.discovery_request where request_id='"+legacy+"'")).isEqualTo("1:2:0");
           assertThat(value(connection,"select amount from ouf_sem.discovery_job_traffic where request_id='"+legacy+"' and metric='searchSent'")).isEqualTo("1");
+          var calls=new AtomicInteger();
           SemanticDiscoveryProvider provider=new SemanticDiscoveryProvider(){
-            public String providerId(){return "D078";}
-            public List<Candidate> search(Query query){return List.of();}
+            public String providerId(){return "LEGACY_400";}
+            public List<Candidate> search(Query query){calls.incrementAndGet();return List.of();}
           };
           var release=new Properties();release.setProperty("version","new");
           var source=reopened.getConfiguration().getDataSource();
           var publicationTx=new TransactionTemplate(new JdbcTransactionManager(source));
-          var worker=new DiscoveryService(JdbcClient.create(source),List.of(provider),
-              new SafeRdfParser(),new ObjectMapper(),publicationTx,new BuildProperties(release));
-          assertThat(worker.executeOne()).isOne();
+          var db=JdbcClient.create(source);
+          var worker=new DiscoveryService(db,List.of(provider),new SafeRdfParser(),new ObjectMapper(),publicationTx,new BuildProperties(release));
+          assertThat(value(connection,"""
+              select d.state||':'||i.state||':'||i.code from ouf_sem.discovery_dependency d
+              join ouf_sem.discovery_incident i using(incident_id)
+              where d.provider_id='LEGACY_400' and d.budget_deadline is null and d.next_attempt_at is null
+                and i.blocked_budget_deadline>i.first_seen_at
+              """)).isEqualTo("BLOCKED:OPEN:PROVIDER_HTTP_400");
+          assertThat(value(connection,"select incident_id::text from ouf_sem.discovery_dependency where provider_id='LEGACY_400'"))
+              .isEqualTo(legacyIncident);
           assertThat(worker.executeOne()).isZero();
-          assertThat(value(connection,"select state||':'||attempt_count from ouf_sem.discovery_request where created_by_subject='D078'")).isEqualTo("SUCCEEDED:2");
-          assertThat(value(connection,"select state from ouf_sem.discovery_incident where provider_id='D078'")).isEqualTo("RESOLVED");
-          assertThat(value(connection,"select state||':'||cumulative_attempts from ouf_sem.discovery_dependency where provider_id='D078'")).isEqualTo("HEALTHY:2");
+          assertThat(calls).hasValue(0);
+          db.sql("""
+              select ouf_sem.resume_discovery_dependency(d.incident_id,d.generation,'operator','tenant','issuer','fixture',
+                'Adapter repaired',3600,128) from ouf_sem.discovery_dependency d where d.provider_id='LEGACY_400'
+              """).query(UUID.class).single();
+          UUID fresh=worker.request("CLASS","poi",List.of("it"),"LEGACY_400");
+          assertThat(worker.executeOne()).isOne();
+          assertThat(calls).hasValue(1);
+          assertThat(value(connection,"select state from ouf_sem.discovery_request where request_id='"+fresh+"'")).isEqualTo("SUCCEEDED");
+          assertThat(value(connection,"select state::text from ouf_sem.discovery_request where created_by_subject='LEGACY_400' and request_id<>'"+fresh+"'"))
+              .isEqualTo("FAILED");
+          assertThat(value(connection,"select state from ouf_sem.discovery_incident where provider_id='LEGACY_400'")).isEqualTo("RESOLVED");
+          assertThat(value(connection,"select state from ouf_sem.discovery_incident where provider_id='D078'")).isEqualTo("OPEN");
           assertThat(history(connection).subList(0,10)).isEqualTo(oldHistory);
           assertThat(value(connection,"select attempt_count::text||':'||recovery_state from ouf_sem.discovery_request where idempotency_key_hash=repeat('b',64)")).isEqualTo("128:PAUSED_EXHAUSTED");
           assertThat(value(connection,"select cumulative_attempts::text||':'||state from ouf_sem.discovery_dependency where scope_subject='composed-caller'")).isEqualTo("128:PAUSED_EXHAUSTED");
-          verifyFreshRequestAfterExpiry(JdbcClient.create(source),publicationTx);
           assertThat(value(connection,"select count(*) from ouf_sem.immutable_semantic_snapshot where ontology_rdf is not null")).isEqualTo("0");
           assertThat(legacyPublish(connection,"v13-bound")).isEqualTo(legacySet);
           assertThatThrownBy(()->legacyPublish(connection,"v13-incomplete"))
@@ -236,58 +255,6 @@ class DiscoveryFileMigrationContinuityTest {
         try(var statement=control.createStatement()){statement.execute("DROP DATABASE "+database+" WITH (FORCE)");}
       }
     }
-  }
-  private static void verifyFreshRequestAfterExpiry(JdbcClient db,TransactionTemplate publicationTx) {
-    var calls=new AtomicInteger();
-    String actor="mcp-discovery-v1:"+"d".repeat(64);
-    SemanticDiscoveryProvider provider=new SemanticDiscoveryProvider(){
-      public String providerId(){return "FRESH";}
-      public List<Candidate> search(Query query){
-        if(calls.incrementAndGet()==1)throw new IllegalStateException("fixture");
-        assertThat(db.sql("""
-            select d.attempts=1 and d.cumulative_attempts=2 and a.version_probe
-              and a.previous_episode_attempts=1 and a.previous_budget_deadline<a.started_at
-              and d.budget_deadline between a.started_at+interval '24 hours' and clock_timestamp()+interval '24 hours'
-              and d.busy_until>clock_timestamp() and d.busy_until<=r.lease_until
-              and i.state='OPEN' and i.code='PROVIDER_UNKNOWN'
-            from ouf_sem.discovery_dependency d join ouf_sem.discovery_attempt a using(scope_subject,provider_id,generation,incident_id)
-            join ouf_sem.discovery_incident i using(incident_id) join ouf_sem.discovery_request r on r.request_id=a.request_id
-            where d.scope_subject=:actor and d.provider_id='FRESH'
-            """).param("actor",actor).query(Boolean.class).single()).isTrue();
-        return List.of();
-      }
-    };
-    var json=new ObjectMapper();
-    var release=new Properties();
-    release.setProperty("version","v1");
-    var original=new DiscoveryService(db,List.of(provider),new SafeRdfParser(),json,publicationTx,new BuildProperties(release));
-    var jobs=new DiscoveryJobService(db,original,List.of(provider),json);
-    UUID old=(UUID)jobs.request("CLASS","poi",List.of("it"),actor,"discovery-request-01").get("requestId");
-    assertThat(original.executeOne()).isOne();
-    assertThat(jobs.status(old,actor)).containsEntry("state","FAILED").containsEntry("attemptCount",1);
-    db.sql("update ouf_sem.discovery_request set budget_deadline=now()-interval '1 hour' where request_id=:r").param("r",old).update();
-    var failedReceipt=jobs.status(old,actor);
-    db.sql("update ouf_sem.discovery_dependency set budget_deadline=now()-interval '1 hour',next_attempt_at=now() where scope_subject=:a")
-        .param("a",actor).update();
-    UUID same=(UUID)jobs.request("CLASS","poi",List.of("it"),actor,"discovery-request-02").get("requestId");
-    assertThat(original.executeOne()).isOne();
-    assertThat(jobs.status(same,actor)).containsEntry("state","FAILED");
-    assertThat(calls).hasValue(1);
-    release.setProperty("version","v2");
-    var upgraded=new DiscoveryService(db,List.of(provider),new SafeRdfParser(),json,publicationTx,new BuildProperties(release));
-    assertThat(upgraded.executeOne()).isZero();
-    var newJobs=new DiscoveryJobService(db,upgraded,List.of(provider),json);
-    UUID fresh=(UUID)newJobs.request("CLASS","poi",List.of("it"),actor,"discovery-request-03").get("requestId");
-    assertThat(fresh).isNotEqualTo(old);
-    assertThat(upgraded.executeOne()).isOne();
-    assertThat(calls).hasValue(2);
-    assertThat(newJobs.status(fresh,actor)).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",1);
-    assertThat(newJobs.request("CLASS","poi",List.of("it"),actor,"discovery-request-01")).isEqualTo(failedReceipt);
-    assertThat(newJobs.providerStatus("FRESH",true,actor)).containsEntry("recoveryState","HEALTHY").containsEntry("cumulative_attempts",2L);
-    assertThat(db.sql("""
-        select a.outcome from ouf_sem.discovery_attempt a join ouf_sem.discovery_incident i using(incident_id)
-        where i.scope_subject=:actor and i.state='RESOLVED' and i.attempts=2 order by a.generation
-        """).param("actor",actor).query(String.class).list()).containsExactly("BLOCKED","SUCCESS");
   }
   private static void seedV13Block(Connection c,String provider,String code) throws SQLException {
     UUID job=UUID.randomUUID();

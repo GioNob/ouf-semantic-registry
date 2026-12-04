@@ -185,48 +185,41 @@ class DiscoveryWorkerFetchRecoveryTest {
         .containsEntry("errorCode","SEM_DISCOVERY_RATE_LIMITED").doesNotContainKey("pollAfterSeconds");
   }
 
-  @Test void releaseProbeResolvesThe102IncidentAndSubsequentPropertyDiscoverySucceeds(){
-    // Reproduce the 1.0.2 adapter outcome at the provider boundary.
+  @Test void governedRecoveryAllowsPropertyDiscoveryAfterThe400(){
     var legacyProvider=new SemanticDiscoveryProvider(){
       public String providerId(){return "SCHEMA_GOV_IT";}
       public List<Candidate> search(Query query){throw new BoundedGatewayClient.ProviderFailure("PROVIDER_HTTP_400");}
     };
-    var oldBuild=new Properties();
-    oldBuild.setProperty("version","1.0.2");
-    var old=new DiscoveryService(db,List.of(legacyProvider),parser,json,publicationTx,new BuildProperties(oldBuild));
+    var old=new DiscoveryService(db,List.of(legacyProvider),parser,json,publicationTx);
     UUID failed=queueProperty(old);
     assertThat(old.executeOne()).isOne();
-    assertThat(db.sql("select state,last_error_code from ouf_sem.discovery_request where request_id=?")
-        .param(failed).query().singleRow()).containsEntry("state","FAILED").containsEntry("last_error_code","PROVIDER_HTTP_400");
-    UUID incident=db.sql("""
-        select incident_id from ouf_sem.discovery_incident where scope_subject=? and provider_id='SCHEMA_GOV_IT'
-          and state='OPEN' and code='PROVIDER_HTTP_400' and opened_worker_version='1.0.2'
-        """).param(actor).query(UUID.class).single();
-    db.sql("update ouf_sem.discovery_dependency set next_attempt_at=clock_timestamp() where incident_id=?")
-        .param(incident).update();
-
-    assertThat(release.getVersion()).isEqualTo("1.0.3");
+    var blocked=db.sql("""
+        select incident_id,generation,budget_deadline,next_attempt_at from ouf_sem.discovery_dependency
+        where scope_subject=:actor and provider_id='SCHEMA_GOV_IT'
+        """).param("actor",actor).query().singleRow();
+    assertThat(blocked).containsEntry("budget_deadline",null).containsEntry("next_attempt_at",null);
     var gateway=new SchemaGovFetchFixture(2,DENIED,REMOTE_DENIAL,VALID);
     gateway.reject(REMOTE_DENIAL,"PROVIDER_HTTP_400");
     gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx,release);
     var jobs=new DiscoveryJobService(db,worker,List.of(gateway.provider),json);
-    // A fresh request can exercise the V15 probe even after the original job expires.
-    for(boolean probe:List.of(true,false)){
-      UUID request=queueProperty(worker);
-      assertThat(worker.executeOne()).isOne();
-      assertThat(jobs.status(request,actor)).containsEntry("state","SUCCEEDED").containsEntry("candidateCount",1L)
-          .containsEntry("excludedCandidates",Map.of("CANDIDATE_FETCH_DENIED",1,"CANDIDATE_NAMESPACE_EXCLUDED",1,"CANDIDATE_RDF_INVALID",0,"CANDIDATE_RDF_BOUND",0))
-          .doesNotContainKey("errorCode");
-      assertThat(worker.candidates(request)).singleElement().satisfies(row->
-          assertThat(row).containsEntry("canonical_uri",VALID).containsEntry("artifact_type","PROPERTY"));
-      assertThat(db.sql("select outcome,version_probe,worker_version,incident_id from ouf_sem.discovery_attempt where request_id=?")
-          .param(request).query().singleRow()).containsEntry("outcome","SUCCESS").containsEntry("version_probe",probe)
-          .containsEntry("worker_version",release.getVersion()).containsEntry("incident_id",probe?incident:null);
-      assertThat(jobs.providerStatus("SCHEMA_GOV_IT",true,actor)).containsEntry("recoveryState","HEALTHY");
-      assertThat(db.sql("select state from ouf_sem.discovery_incident where scope_subject=? and provider_id='SCHEMA_GOV_IT'")
-          .param(actor).query(String.class).list()).containsExactly("RESOLVED");
-    }
+    UUID follower=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    for(var id:List.of(failed,follower))
+      assertThat(jobs.status(id,actor)).containsEntry("state","FAILED").containsEntry("recoveryState","BLOCKED")
+          .containsEntry("errorCode","SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED").containsKey("errorMessage");
+    db.sql("""
+        select ouf_sem.resume_discovery_dependency(:incident,:generation,'operator','tenant','issuer','fixture','Adapter corrected',3600,128)
+        """).param("incident",blocked.get("incident_id")).param("generation",blocked.get("generation")).query(UUID.class).single();
+    UUID request=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    assertThat(jobs.status(request,actor)).containsEntry("state","SUCCEEDED").containsEntry("candidateCount",1L)
+        .containsEntry("excludedCandidates",Map.of("CANDIDATE_FETCH_DENIED",1,"CANDIDATE_NAMESPACE_EXCLUDED",1,"CANDIDATE_RDF_INVALID",0,"CANDIDATE_RDF_BOUND",0))
+        .doesNotContainKey("errorCode");
+    assertThat(worker.candidates(request)).singleElement().satisfies(row->
+        assertThat(row).containsEntry("canonical_uri",VALID).containsEntry("artifact_type","PROPERTY"));
+    assertThat(db.sql("select state from ouf_sem.discovery_incident where incident_id=:id")
+        .param("id",blocked.get("incident_id")).query(String.class).single()).isEqualTo("RESOLVED");
   }
 
   private UUID queueProperty(DiscoveryService worker){

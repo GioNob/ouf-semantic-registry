@@ -77,3 +77,6 @@ ouf:
     discovery-worker:
       enabled: ${OUF_DISCOVERY_WORKER_ENABLED:true}
       fixed-delay: ${OUF_DISCOVERY_WORKER_DELAY:2s}
+    discovery-recovery:
+      operations-tenant: ${OUF_SEM_DISCOVERY_OPERATIONS_TENANT:}
+      operator-role: ${OUF_SEM_DISCOVERY_OPERATOR_ROLE:}

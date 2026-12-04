@@ -46,7 +46,7 @@ class DatabaseConcurrencyRuntimeTest {
           (request_id,requested_artifact_type,intent,state,attempt_count,lease_until,created_by_subject)
         values(:r,'CLASS','recover','RUNNING',1,transaction_timestamp()-interval '1 second','tester')
         """).param("r",request).update();
-    UUID claimed=db.sql("select request_id from ouf_sem.claim_discovery_job('recovery-worker',30)")
+    UUID claimed=db.sql("select request_id from ouf_sem.claim_discovery_job('recovery-worker',30,3600,128)")
         .query(UUID.class).single();
     assertThat(claimed).isEqualTo(request);
     assertThat(db.sql("select attempt_count from ouf_sem.discovery_request where request_id=:r")
@@ -139,7 +139,7 @@ class DatabaseConcurrencyRuntimeTest {
   }
 
   private static UUID claim(Connection c,String worker) throws SQLException {
-    try(PreparedStatement p=c.prepareStatement("select request_id from ouf_sem.claim_discovery_job(?,30)")){
+    try(PreparedStatement p=c.prepareStatement("select request_id from ouf_sem.claim_discovery_job(?,30,3600,128)")){
       p.setString(1,worker);
       try(ResultSet r=p.executeQuery()){
         assertThat(r.next()).isTrue();

@@ -28,6 +28,7 @@ public class DiscoveryService {
   private final String workerVersion;
   private final TransactionTemplate transactions;
   private final DiscoverySourcePolicy sourcePolicy;
+  private final DiscoveryRecoveryPolicy recovery;
   private final JdbcClient db;private final List<SemanticDiscoveryProvider> providers;private final SafeRdfParser parser;private final ObjectMapper json;
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions){
@@ -37,15 +38,20 @@ public class DiscoveryService {
       TransactionTemplate transactions,BuildProperties build){
     this(db,providers,parser,json,transactions,build,DiscoverySourcePolicy.NATIONAL_THEN_MIRROR);
   }
+  public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
+      TransactionTemplate transactions,BuildProperties build,DiscoverySourcePolicy sourcePolicy){
+    this(db,providers,parser,json,transactions,build,sourcePolicy,DiscoveryRecoveryPolicy.defaults());
+  }
   @Autowired
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions,BuildProperties build,
-      @Value("${ouf.semantic.providers.source-policy:NATIONAL_THEN_MIRROR}") DiscoverySourcePolicy sourcePolicy){
+      @Value("${ouf.semantic.providers.source-policy:NATIONAL_THEN_MIRROR}") DiscoverySourcePolicy sourcePolicy,
+      DiscoveryRecoveryPolicy recovery){
     String workerVersion=build==null?null:build.getVersion();
     if(build!=null && (workerVersion==null || !workerVersion.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")))
       throw new IllegalArgumentException("DISCOVERY_WORKER_VERSION_INVALID");
     this.db=db;this.providers=List.copyOf(providers);this.parser=parser;this.json=json;this.workerVersion=workerVersion;
-    this.transactions=transactions;this.sourcePolicy=sourcePolicy;
+    this.transactions=transactions;this.sourcePolicy=sourcePolicy;this.recovery=recovery;
   }
   List<SemanticDiscoveryProvider> sourceProviders(List<SemanticDiscoveryProvider> configured){
     return sourcePolicy.select(configured);
@@ -224,32 +230,31 @@ public class DiscoveryService {
   /** Remote I/O is outside a DB transaction. Only the final generation CAS publishes bytes. */
   public int executeOne(){
     var enabled=sourceProviders(providers).stream().filter(SemanticDiscoveryProvider::enabled).toList();
-    var jobs=db.sql("select * from ouf_sem.claim_discovery_job('semantic-discovery-worker',120)").query().listOfRows();
-    if(jobs.isEmpty() && workerVersion!=null && !enabled.isEmpty()){
-      jobs=db.sql("select * from ouf_sem.claim_discovery_version_probe(:v,:providers)")
-          .param("v",workerVersion).param("providers",enabled.stream().map(SemanticDiscoveryProvider::providerId).toArray(String[]::new))
-          .query().listOfRows();
-    }
+    var jobs=db.sql("select * from ouf_sem.claim_discovery_job('semantic-discovery-worker',:lease,:budget,:limit)")
+        .param("lease",recovery.workerLease().getSeconds()).param("budget",recovery.budget().getSeconds())
+        .param("limit",recovery.maxAttempts()).query().listOfRows();
     if(jobs.isEmpty())return 0;
     var job=jobs.getFirst();UUID id=(UUID)job.get("request_id");long generation=((Number)job.get("worker_generation")).longValue();
     var candidates=new ArrayList<Map<String,Object>>();
     var sources=new ArrayList<String>();
     int invalid=0, bound=0, fetchDenied=0, namespaceExcluded=0;
-    if(enabled.isEmpty()){finish(id,generation,"BLOCKED","SEM_DISCOVERY_NO_ENABLED_PROVIDER",List.of(),null);return 1;}
+    if(enabled.isEmpty()){finish(id,generation,"BLOCKED","SEM_DISCOVERY_NO_ENABLED_PROVIDER",null);return 1;}
     // Provider identity must be unique: sharing tokens between adapters is unsafe.
     if(enabled.stream().map(SemanticDiscoveryProvider::providerId).distinct().count()!=enabled.size()){
-      finish(id,generation,"BLOCKED","SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",List.of(),null);return 1;
+      finish(id,generation,"BLOCKED","SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",null);return 1;
     }
     for(var p:enabled){
-      if(Thread.currentThread().isInterrupted()){finish(id,generation,"CANCELLED","PROVIDER_INTERRUPTED",List.of(),null);return 1;}
+      if(Thread.currentThread().isInterrupted()){finish(id,generation,"CANCELLED","PROVIDER_INTERRUPTED",null);return 1;}
       if(DiscoverySourcePolicy.mirror(p) && sources.contains(SchemaGovProvider.ID))continue;
       boolean fallback=sourcePolicy.canFallback(p,enabled);
-      var admission=read(db.sql("select ouf_sem.reserve_discovery_dependency(:r,:g,:p,:v)::text")
-        .param("r",id).param("g",generation).param("p",p.providerId()).param("v",workerVersion).query(String.class).single());
+      var admission=read(db.sql("select ouf_sem.reserve_discovery_dependency(:r,:g,:p,:v,:budget,:limit)::text")
+        .param("r",id).param("g",generation).param("p",p.providerId()).param("v",workerVersion)
+        .param("budget",recovery.budget().getSeconds()).param("limit",recovery.maxAttempts()).query(String.class).single());
       if(!Boolean.TRUE.equals(admission.get("admitted"))){
         String state=admission.get("state").toString();
         if(fallback && coolingDownAfterTransientFailure(job,p,state))continue;
-        if(!"STALE".equals(state))finish(id,generation,state,"SEM_DISCOVERY_DEPENDENCY_PAUSED",List.of(),admission.get("next"));
+        if(!"STALE".equals(state))finish(id,generation,state,
+            admission.get("code") instanceof String code ? code : "SEM_DISCOVERY_DEPENDENCY_PAUSED",admission.get("next"));
         return 1;
       }
       long token=((Number)admission.get("generation")).longValue();
@@ -258,7 +263,7 @@ public class DiscoveryService {
         var remaining=db.sql("select floor(extract(epoch from (busy_until-clock_timestamp()))*1000)::bigint from ouf_sem.discovery_dependency where scope_subject=:a and provider_id=:p and generation=:g")
             .param("a",job.get("created_by_subject")).param("p",p.providerId()).param("g",token)
             .query(Long.class).optional();
-        if(remaining.isEmpty())return 1;
+        if(remaining.isEmpty() || remaining.get()<=0)return 1;
         var query=new SemanticDiscoveryProvider.Query(job.get("requested_artifact_type").toString(),job.get("intent").toString(),
             languages(job.get("preferred_languages")),started.plusMillis(remaining.get()));
         SemanticDiscoveryProvider.SearchResult result;
@@ -294,16 +299,21 @@ public class DiscoveryService {
         var decision=ProviderFailurePolicy.exception(error);
         if("PROVIDER_UNKNOWN".equals(decision.code()))logUnknown(error);
         if(decision.kind()==ProviderFailurePolicy.Kind.CANCELLED)Thread.currentThread().interrupt();
+        String code="PROVIDER_HTTP_400".equals(decision.code())?"PROVIDER_REQUEST_REJECTED":decision.code();
         var delay=decision.retryAfter();
         long seconds=delay.getSeconds()+(delay.getNano()==0?0:1);
-        if(!providerFinished(id,generation,p.providerId(),token,decision.kind().name(),decision.code(),seconds))return 1;
-        var dependency=db.sql("select state,next_attempt_at from ouf_sem.discovery_dependency where scope_subject=:a and provider_id=:p")
-          .param("a",job.get("created_by_subject")).param("p",p.providerId()).query().singleRow();
-        String state=decision.kind()==ProviderFailurePolicy.Kind.CANCELLED?"CANCELLED":dependency.get("state").toString();
-        if(fallback && DiscoverySourcePolicy.allowsFallback(decision) && coolingDownAfterTransientFailure(job,p,state))continue;
-        finish(id,generation,state,decision.code(),List.of(),dependency.get("next_attempt_at"));return 1;
+        var useFallback=transactions.execute(tx->{
+          var outcome=providerFinished(id,generation,p.providerId(),token,decision.kind().name(),code,seconds);
+          if(outcome.isEmpty())return false;
+          String state=decision.kind()==ProviderFailurePolicy.Kind.CANCELLED?"CANCELLED":outcome.get().get("state").toString();
+          if(fallback && DiscoverySourcePolicy.allowsFallback(decision) && coolingDownAfterTransientFailure(job,p,state))return true;
+          finish(id,generation,state,code,outcome.get().get("next"));
+          return false;
+        });
+        if(Boolean.TRUE.equals(useFallback))continue;
+        return 1;
       }
-      if(!providerFinished(id,generation,p.providerId(),token,"SUCCESS",null,0))return 1;
+      if(providerFinished(id,generation,p.providerId(),token,"SUCCESS",null,0).isEmpty())return 1;
       sources.add(p.providerId());
     }
     publish(id,generation,(String)job.get("created_by_subject"),candidates,invalid,bound,fetchDenied,namespaceExcluded,sources);
@@ -359,14 +369,16 @@ public class DiscoveryService {
     }
     log.warn("Unclassified discovery exception type={} frame={}",innermost.getClass().getName(),location);
   }
-  private boolean providerFinished(UUID id,long generation,String provider,long token,String kind,String code,long delay){
-    return db.sql("select ouf_sem.finish_discovery_dependency(:r,:g,:p,:t,:k,:c,:d)")
-      .param("r",id).param("g",generation).param("p",provider).param("t",token).param("k",kind).param("c",code).param("d",(double)delay).query(Boolean.class).single();
+  private Optional<Map<String,Object>> providerFinished(UUID id,long generation,String provider,long token,String kind,String code,long delay){
+    return db.sql("select ouf_sem.finish_discovery_dependency(:r,:g,:p,:t,:k,:c,:d,:steps,:cap,:jitter)::text")
+      .param("r",id).param("g",generation).param("p",provider).param("t",token).param("k",kind).param("c",code)
+      .param("d",delay).param("steps",recovery.backoffSeconds()).param("cap",recovery.backoffCap().getSeconds())
+      .param("jitter",recovery.jitter()).query(String.class).optional().map(this::read);
   }
-  private boolean finish(UUID id,long generation,String outcome,String code,List<Map<String,Object>> candidates,Object next){
-    OffsetDateTime nextAt=next==null?null:next instanceof OffsetDateTime value?value:next instanceof java.sql.Timestamp value?value.toInstant().atOffset(java.time.ZoneOffset.UTC):OffsetDateTime.parse(next.toString());
-    return db.sql("select ouf_sem.finish_discovery_job(:r,:g,:o,:c,cast(:b as jsonb),:n)")
-      .param("r",id).param("g",generation).param("o",outcome).param("c",code).param("b",write(candidates)).param("n",nextAt).query(Boolean.class).single();
+  private boolean finish(UUID id,long generation,String outcome,String code,Object next){
+    OffsetDateTime nextAt=next==null?null:OffsetDateTime.parse(next.toString());
+    return db.sql("select ouf_sem.pause_discovery_job(:r,:g,:o,:c,:n)")
+      .param("r",id).param("g",generation).param("o",outcome).param("c",code).param("n",nextAt).query(Boolean.class).single();
   }
   private Map<String,Object> read(String value){try{return json.readValue(value,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){});}catch(Exception e){throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID");}}
   private static List<String> languages(Object value){if(value instanceof String[] a)return List.of(a);if(value instanceof java.sql.Array a){try{return List.of((String[])a.getArray());}catch(Exception ignored){return List.of();}}return List.of();}
