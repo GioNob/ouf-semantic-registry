@@ -329,6 +329,7 @@ public class DiscoveryService {
     var candidates=new ArrayList<Map<String,Object>>();
     var results=new LinkedHashMap<String,ProviderFailurePolicy.Decision>();
     var sources=new ArrayList<String>();
+    var excludedNamespaces=new LinkedHashMap<String,Integer>();
     boolean nationalSucceeded=false;
     int invalid=0, bound=0, fetchDenied=0, namespaceExcluded=0;
     for(var p:enabled){
@@ -337,7 +338,7 @@ public class DiscoveryService {
         if(!optionalMirror || !DiscoverySourcePolicy.mirror(p) || nationalSucceeded)continue;
         var admission=transactions.execute(tx->reserve(job,id,generation,p.providerId()));
         if(!Boolean.TRUE.equals(admission.get("admitted"))){
-          complete(claim,results,sources,p.providerId(),false,admission,List.of(),0,0,0,0);
+          complete(claim,results,sources,p.providerId(),false,admission,List.of(),0,0,0,Map.of());
           return 1;
         }
         token=((Number)admission.get("generation")).longValue();
@@ -359,6 +360,8 @@ public class DiscoveryService {
           var response=filtered.searchWithNamespaceFilter(query,traffic);
           results.put(p.providerId(),traffic.optionalFailure());
           namespaceExcluded=Math.addExact(namespaceExcluded,response.namespaceExcluded());
+          response.excludedNamespaces().forEach((namespace,count)->
+              NamespaceFilteredDiscoveryProvider.countNamespace(excludedNamespaces,namespace,count));
           result=response.fetched();
         }else{
           result=p.searchWithExclusions(query);
@@ -390,7 +393,7 @@ public class DiscoveryService {
       }catch(JobDiscoveryTraffic.Stale stale){
         return 1;
       }catch(JobDiscoveryTraffic.SlotWaitExpired timeout){
-        complete(claim,results,sources,p.providerId(),true,null,List.of(),0,0,0,0);
+        complete(claim,results,sources,p.providerId(),true,null,List.of(),0,0,0,Map.of());
         return 1;
       }catch(RuntimeException error){
         var decision=error instanceof JobDiscoveryTraffic.ProfileDrift
@@ -400,16 +403,19 @@ public class DiscoveryService {
         if(decision.kind()==ProviderFailurePolicy.Kind.CANCELLED)Thread.currentThread().interrupt();
         results.put(p.providerId(),decision);
         if(sourcePolicy.canFallback(p,enabled) && DiscoverySourcePolicy.allowsFallback(decision))continue;
-        complete(claim,results,sources,p.providerId(),false,null,List.of(),0,0,0,0);
+        complete(claim,results,sources,p.providerId(),false,null,List.of(),0,0,0,Map.of());
         return 1;
       }
     }
-    complete(claim,results,sources,null,false,null,candidates,invalid,bound,fetchDenied,namespaceExcluded);
+    Map<String,Object> namespaceDiagnostics=namespaceExcluded==0?Map.of():
+        Map.of("namespaceExcluded",namespaceExcluded,"excludedNamespaces",excludedNamespaces);
+    complete(claim,results,sources,null,false,null,candidates,invalid,bound,fetchDenied,namespaceDiagnostics);
     return 1;
   }
 
   private void complete(Claim claim,Map<String,ProviderFailurePolicy.Decision> results,List<String> sources,String failed,
-      boolean busy,Map<String,Object> admission,List<Map<String,Object>> candidates,int invalid,int bound,int denied,int namespaceExcluded){
+      boolean busy,Map<String,Object> admission,List<Map<String,Object>> candidates,int invalid,int bound,int denied,
+      Map<String,Object> namespaceDiagnostics){
     UUID id=(UUID)claim.job().get("request_id");
     long generation=((Number)claim.job().get("worker_generation")).longValue();
     String actor=(String)claim.job().get("created_by_subject");
@@ -438,7 +444,7 @@ public class DiscoveryService {
         }
       }
       boolean finished=failed==null
-          ?publish(id,generation,actor,payload,candidates.size(),invalid,bound,denied,namespaceExcluded,sourceProviderIds)
+          ?publish(id,generation,actor,payload,candidates.size(),invalid,bound,denied,namespaceDiagnostics,sourceProviderIds)
           :admission!=null ? finishAdmission(id,generation,admission)
           :finishUnpublished(id,generation,busy,results.get(failed),failureOutcome);
       if(!finished){tx.setRollbackOnly();return;}
@@ -489,7 +495,7 @@ public class DiscoveryService {
   }
 
   private boolean publish(UUID id,long generation,String actor,String payload,int count,
-      int invalid,int bound,int denied,int namespaceExcluded,String sourceProviderIds){
+      int invalid,int bound,int denied,Map<String,Object> namespaceDiagnostics,String sourceProviderIds){
       int completed=db.sql("""
           insert into ouf_sem.audit_event(event_id,event_type,subject_ref,resource_type,resource_id,detail_json)
           select :r,'DISCOVERY_COMPLETED',:actor,'DISCOVERY_REQUEST',cast(:r as text),
@@ -499,12 +505,12 @@ public class DiscoveryService {
           """)
           .param("r",id).param("g",generation).param("b",payload).param("invalid",invalid).param("bound",bound)
           .param("denied",denied).param("actor",actor).param("count",count).param("sources",sourceProviderIds).update();
-      if(completed==1 && namespaceExcluded>0){
+      if(completed==1 && !namespaceDiagnostics.isEmpty()){
         db.sql("""
             update ouf_sem.discovery_request
-            set provider_policy=jsonb_set(provider_policy,'{namespaceExcluded}',to_jsonb(cast(:count as integer)))
+            set provider_policy=provider_policy || cast(:diagnostics as jsonb)
             where request_id=:r
-            """).param("count",namespaceExcluded).param("r",id).update();
+            """).param("diagnostics",write(namespaceDiagnostics)).param("r",id).update();
       }
       return completed==1;
   }

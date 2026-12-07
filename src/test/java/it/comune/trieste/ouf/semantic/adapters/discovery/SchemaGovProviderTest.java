@@ -6,23 +6,28 @@ import static org.mockito.Mockito.*;
 import static it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovFetchFixture.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
 import java.net.URI;
 import java.time.*;
 import java.util.List;
+import java.util.Map;
 import org.apache.jena.query.QueryFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class SchemaGovProviderTest {
+  static final String THEATRE_INTENT = "Classe OntoPiA per rappresentare un teatro o luogo di spettacolo pubblico "
+      + "del Comune (sede culturale con indirizzo e capienza).";
   private final Query property=new Query("PROPERTY","latitudine",List.of("it"));
 
-  private static void label(ArrayNode rows,String uri,String text,String language){
+  private static ObjectNode label(ArrayNode rows,String uri,String text,String language){
     var row=rows.addObject();
     row.putObject("resource").put("type","uri").put("value",uri);
     row.putObject("label").put("value",text).put("xml:lang",language);
+    return row;
   }
 
   @Test void filtersDistinctUrisBeforeFetchAndPreservesScoresOrderAndProvenance(){
@@ -41,6 +46,8 @@ class SchemaGovProviderTest {
 
     var result=gateway.provider.searchWithNamespaceFilter(property);
     assertThat(result.namespaceExcluded()).isEqualTo(2); // One description and one shared ontology.
+    assertThat(result.excludedNamespaces()).containsExactlyEntriesOf(Map.of(
+        "https://w3id.org/italia/env/onto/place/",1));
     assertThat(result.fetched().fetchDenied()).isZero();
     var candidates=result.fetched().candidates();
     assertThat(candidates).extracting(Candidate::canonicalUri).containsExactly(VALID,other);
@@ -64,6 +71,26 @@ class SchemaGovProviderTest {
     assertThat(result.namespaceExcluded()).isEqualTo(4);
     assertThat(result.fetched().candidates()).extracting(Candidate::canonicalUri).containsExactly(VALID);
     for(int i=0;i<4;i++)gateway.verifyFetches(DENIED+i,0);
+  }
+
+  @Test void countsUniqueDeniedCandidatesAcrossTenNamespacesWithoutRecordingPrivateUriParts(){
+    var rows=new ObjectMapper().createArrayNode();
+    String root="https://outside.example.test/";
+    for(int i=10;i<22;i++)label(rows,root+i+"#term","latitudine","it");
+    label(rows,root+"10#other","latitudine","it");
+    label(rows,root+"10#term","latitudine","en");
+    label(rows,"https://gateway.invalid/discovery/private/term","latitudine","it");
+    label(rows,"https://person@outside.example.test/private/term","latitudine","it");
+    label(rows,"https://outside.example.test/private/term?query=private","latitudine","it");
+    label(rows,VALID,"latitudine","it");
+    var gateway=new SchemaGovFetchFixture(1,rows);
+    gateway.describe(VALID,"<urn:s> <urn:p> <urn:o> .");
+
+    var result=gateway.provider.searchWithNamespaceFilter(property);
+    assertThat(result.fetched().candidates()).extracting(Candidate::canonicalUri).containsExactly(VALID);
+    assertThat(result.namespaceExcluded()).isEqualTo(16);
+    assertThat(result.excludedNamespaces()).hasSize(10).containsEntry(root+"10#",2).containsEntry(root+"19#",1)
+        .doesNotContainKeys(root+"20#",root+"21#","https://gateway.invalid/discovery/private/",root+"private/");
   }
 
   @Test void exactIdentifierBeyondTheUriCutoffIsFetchedOnceUsingItsBestLabel(){
@@ -254,12 +281,57 @@ class SchemaGovProviderTest {
       assertThat(QueryFactory.create(query).getLimit()).isEqualTo(50);
     }
   }
-  @Test void searchesForAtMostFiveDistinctSignificantWords(){
+  @Test void appliesTheConfiguredLimitToDistinctSignificantWords(){
     assertThat(SchemaGovProvider.searchTerms("L'INDIRIZZO completo, completo della scuola and school ID civico").terms())
-        .containsExactly("indirizzo","completo","scuola","school","id");
+        .containsExactly("indirizzo","completo","scuola","school","id","civico");
+    var overridden=SchemaGovProvider.searchTerms(THEATRE_INTENT,3,3);
+    assertThat(overridden.terms()).containsExactly("teatro","luogo","spettacolo");
+    assertThat(overridden.minMatchedWords()).isEqualTo(3);
     assertThat(SchemaGovProvider.searchTerms("the code of").terms()).containsExactly("code");
     assertThat(SchemaGovProvider.searchTerms("of the").terms()).isEmpty();
     assertThat(SchemaGovProvider.searchTerms("ID").terms()).containsExactly("ID");
     assertThat(SchemaGovProvider.searchTerms("di").terms()).containsExactly("di");
+    assertThat(SchemaGovProvider.searchTerms("Classe").terms()).isEmpty();
+    assertThat(SchemaGovProvider.searchTerms("classi proprietà property concept ontology vocabulary represent model schema").terms()).isEmpty();
+  }
+
+  @Test void theatreIntentQueriesOnlyDomainWordsWithWeightedDescriptionAndThresholdBeforeLimit(){
+    var search=SchemaGovProvider.searchTerms(THEATRE_INTENT);
+    assertThat(search.terms()).containsExactly("teatro","luogo","spettacolo","pubblico","comune","sede","culturale","indirizzo");
+    var query=SchemaGovProvider.query(new Query("CLASS",THEATRE_INTENT,List.of("it")));
+    assertThat(query).contains("?resource a owl:Class","rdfs:comment|skos:definition",
+        "CONTAINS(?searchLabel,\"teatro\")","CONTAINS(?searchLabel,\"indirizzo\")","FILTER(?matchCount >= 2)",
+        "ORDER BY DESC(?matchCount) DESC(?labelMatchCount)","STRLEN(?searchLabel) ?resource")
+        .doesNotContain("classe","ontopia","rappresentare","capienza").endsWith("LIMIT 50");
+    assertThat(QueryFactory.create(query).getLimit()).isEqualTo(50);
+  }
+
+  @Test void filtersWeakRowsBeforeFetchAndRanksEqualCoverageByEvidenceAndDeterministicTies(){
+    var rows=new ObjectMapper().createArrayNode();
+    String weak=TEST_NAMESPACE+"weak";
+    String description=TEST_NAMESPACE+"description";
+    String first=TEST_NAMESPACE+"a";
+    String second=TEST_NAMESPACE+"b";
+    label(rows,second,"teatro spettacolo","it");
+    label(rows,weak,"teatro","it");
+    label(rows,description,"teatro","it")
+        .putObject("descriptionMatchCount").put("value","1");
+    label(rows,first,"teatro spettacolo","it");
+    var gateway=new SchemaGovFetchFixture(4,rows);
+    for(String uri:List.of(first,second,description))gateway.describe(uri,"<urn:s> <urn:p> <urn:o> .");
+    var query=new Query("CLASS",THEATRE_INTENT,List.of("it"));
+
+    var candidates=gateway.provider.search(query);
+    assertThat(candidates).extracting(Candidate::canonicalUri).containsExactly(first,second,description);
+    assertThat(candidates.getFirst().score()).isGreaterThan(candidates.getLast().score());
+    assertThat(candidates.getLast().reasons().getLast()).contains("matched 2 of 8 search words","1 from description");
+    assertThat(candidates).allSatisfy(candidate->assertThat(candidate.score()).isBetween(0.0,1.0));
+    gateway.verifyFetches(weak,0);
+
+    var onlyWeak=new ObjectMapper().createArrayNode();
+    label(onlyWeak,weak,"teatro","it");
+    var emptyGateway=new SchemaGovFetchFixture(4,onlyWeak);
+    assertThat(emptyGateway.provider.search(query)).isEmpty();
+    emptyGateway.verifyFetches(weak,0);
   }
 }

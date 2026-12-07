@@ -74,6 +74,8 @@ ouf:
         request-timeout: 5s
         max-response-bytes: 8388608
         max-candidates: 10
+        max-search-words: ${OUF_SCHEMA_GOV_MAX_SEARCH_WORDS:8}
+        min-matched-words: ${OUF_SCHEMA_GOV_MIN_MATCHED_WORDS:2}
         max-attempts: 2
         retry-backoff: 100ms
         circuit-failure-threshold: 3

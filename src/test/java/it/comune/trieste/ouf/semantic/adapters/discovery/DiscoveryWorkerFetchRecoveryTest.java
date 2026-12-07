@@ -145,6 +145,10 @@ class DiscoveryWorkerFetchRecoveryTest {
             "CANDIDATE_RDF_BOUND",0,"CANDIDATE_NAMESPACE_EXCLUDED",1));
     assertThat(db.sql("select provider_policy->>'fixture' from ouf_sem.discovery_request where request_id=?")
         .param(request).query(String.class).single()).isEqualTo("true");
+    assertThat(db.sql("""
+        select (provider_policy->'excludedNamespaces'->>'https://w3id.org/italia/env/onto/place/')::integer
+        from ouf_sem.discovery_request where request_id=?
+        """).param(request).query(Integer.class).single()).isOne();
     gateway.verifyFetches(DENIED,0);
   }
 

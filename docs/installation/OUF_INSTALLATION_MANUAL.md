@@ -480,6 +480,28 @@ le rotte `search-path` (POST) e `fetch-path` (GET) e la firma del singolo scambi
 Con tolleranza zero vale `iat <= now < exp`. Una tolleranza esplicita di S secondi
 ammette `iat - S <= now < exp + S`. La durata firmata deve sempre essere compresa tra 1 e 30 secondi.
 
+### 14.3 Registro D-065 per la qualità della discovery nazionale (sprint-03 T2)
+
+Le proprietà hanno prefisso `ouf.semantic.providers.schema-gov` e si applicano al provider
+`SCHEMA_GOV_IT`.
+
+| Proprietà | Variabile d'ambiente | Intervallo | Default |
+|---|---|---|---|
+| `max-search-words` | `OUF_SCHEMA_GOV_MAX_SEARCH_WORDS` | Interi da 1 a 16 | 8 |
+| `min-matched-words` | `OUF_SCHEMA_GOV_MIN_MATCHED_WORDS` | Interi da 1 a 16 | 2 |
+
+Il limite si applica ai termini distinti rimasti dopo la rimozione delle stopword. Per una o due
+parole la soglia effettiva è 1. Da tre parole in su è il minore tra il valore configurato e il
+numero di termini. A parità di copertura, un termine trovato nella label pesa più di quello
+trovato solo in una descrizione. Una ricerca senza riscontri sopra soglia è valida e può completarsi
+con zero candidati. A livello DEBUG il provider espone `SCHEMA_GOV_NO_SEARCH_WORDS` o
+`SCHEMA_GOV_NO_MATCH` con i soli conteggi pertinenti.
+
+`provider_policy.excludedNamespaces` contiene fino a dieci prefissi delle risorse candidate
+nazionali escluse dalla policy, con un conteggio di URI distinti per prefisso. Il totale
+`namespaceExcluded` comprende anche le esclusioni prive di un prefisso registrabile e le
+esclusioni relative al mirror o alla provenienza.
+
 ## 15. Esempio laboratorio — lifecycle InstallationConfiguration
 
 Nel laboratorio Netcup la futura revisione di installazione deve rappresentare, come esempio concreto e non come default di prodotto:

@@ -22,11 +22,23 @@ class SchemaGovPropertiesTest {
   @Test void bindsBothDelimitersAndMatchesLiteralNonEmptySuffix(){
     context.withPropertyValues(PROPERTY+"https://a.example.test/è/,https://b.example.test/v#").run(ctx->{
       var cfg=ctx.getBean(SchemaGovProperties.class);
+      assertThat(cfg.maxSearchWords()).isEqualTo(8);
+      assertThat(cfg.minMatchedWords()).isEqualTo(2);
       assertThat(cfg.admits("https://a.example.test/è/term")).isTrue();
       assertThat(cfg.admits("https://b.example.test/v#term")).isTrue();
       assertThat(cfg.admits("https://b.example.test/v#")).isFalse();
       assertThat(cfg.admits("https://b.example.test/v/term")).isFalse();
       assertThat(cfg.admits("https://A.example.test/è/term")).isFalse();
+    });
+  }
+
+  @Test void bindsWordLimitAndThresholdOverrides(){
+    context.withPropertyValues(PROPERTY+"https://example.test/",
+        "ouf.semantic.providers.schema-gov.max-search-words=3",
+        "ouf.semantic.providers.schema-gov.min-matched-words=1").run(ctx->{
+      var cfg=ctx.getBean(SchemaGovProperties.class);
+      assertThat(cfg.maxSearchWords()).isEqualTo(3);
+      assertThat(cfg.minMatchedWords()).isOne();
     });
   }
 

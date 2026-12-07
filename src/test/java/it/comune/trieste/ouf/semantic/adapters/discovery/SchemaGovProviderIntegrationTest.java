@@ -108,6 +108,53 @@ class SchemaGovProviderIntegrationTest {
     }
   }
 
+  @Test void shorterLabelsBreakSemanticTiesBeforeUriAndLimit(){
+    String ns="https://w3id.org/italia/onto/CLV/";
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      for(int i=0;i<50;i++){
+        model.createResource(ns+"aLong"+i).addProperty(RDFS.label,"Official school code used in reports","en")
+            .addProperty(RDF.type,OWL.DatatypeProperty);
+      }
+      model.createResource(ns+"zShort").addProperty(RDFS.label,"Local school code","en")
+          .addProperty(RDF.type,OWL.DatatypeProperty);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+
+      assertThat(provider.search(new Query("PROPERTY","school code",List.of("en"))))
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"zShort");
+    } finally {
+      model.close();
+    }
+  }
+
+  @Test void theatreSearchCombinesDistinctDescriptionTermsAndRejectsMetaAndOneWordMatches(){
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      RDFParser.fromString("""
+          @prefix : <https://w3id.org/italia/onto/CLV/> .
+          @prefix owl: <http://www.w3.org/2002/07/owl#> .
+          @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+          @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+          :byLabel a owl:Class ; rdfs:label "Teatro di spettacolo"@it .
+          :byDescription a owl:Class ; rdfs:label "Feature"@en ;
+              rdfs:comment "Teatro"@it ; skos:definition "Luogo destinato alla musica"@it .
+          :repeated a owl:Class ; rdfs:label "Teatro"@it ;
+              rdfs:comment "Teatro"@it ; skos:definition "Teatro"@it .
+          :meta a owl:Class ; rdfs:label "Classe OntoPiA"@it ; rdfs:comment "Rappresentare"@it .
+          """).lang(Lang.TURTLE).parse(model);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2,4),new ObjectMapper());
+
+      var candidates=provider.search(new Query("CLASS",SchemaGovProviderTest.THEATRE_INTENT,List.of("it")));
+      assertThat(candidates).extracting(Candidate::canonicalUri).containsExactly(
+          "https://w3id.org/italia/onto/CLV/byLabel","https://w3id.org/italia/onto/CLV/byDescription");
+      assertThat(candidates.getLast().reasons().getLast()).contains("matched 2 of 8 search words","2 from description");
+    } finally {
+      model.close();
+    }
+  }
+
   @Test void treatsCircledLettersAsWordCharactersBeforeTheSparqlLimit(){
     String ns="https://w3id.org/italia/onto/CLV/";
     Model model=ModelFactory.createDefaultModel();

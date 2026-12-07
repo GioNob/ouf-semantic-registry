@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
+import java.text.Normalizer;
 import java.util.Set;
 
 final class DiscoveryStopWords {
@@ -10,6 +11,19 @@ final class DiscoveryStopWords {
       "o","od","per","su","sul","sull","sulla","sulle","sullo","tra","un","una","uno",
       "an","and","are","as","at","be","by","for","from","in","is","it","of","on","or","s",
       "that","the","this","to","was","were","with");
+  private static final Set<String> METALANGUAGE = Set.of(
+      "classe","classi","class","classes","proprietà","proprieta","property","properties",
+      "concetto","concetti","concept","concepts","ontologia","ontologie","ontology","ontologies",
+      "ontopia","vocabolario","vocabolari","vocabulary","vocabularies","rappresentare","represent",
+      "modellare","model","schema","schemas");
+
+  static boolean ignored(String word) {
+    return WORDS.contains(word) || metalinguistic(word);
+  }
+
+  static boolean metalinguistic(String word) {
+    return METALANGUAGE.contains(Normalizer.normalize(word,Normalizer.Form.NFC));
+  }
 
   private DiscoveryStopWords() {}
 }

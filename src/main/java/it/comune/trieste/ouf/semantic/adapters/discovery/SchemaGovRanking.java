@@ -25,31 +25,35 @@ final class SchemaGovRanking {
   private static final Pattern SPACES=Pattern.compile(SPACE_RUN);
   private static final Pattern REGEX_META=Pattern.compile("[\\\\.^$|?*+()\\[\\]{}]");
   private static final Comparator<Match> ORDER=Comparator.comparingDouble(Match::score).reversed()
+      .thenComparingInt(match->match.label().codePointCount(0,match.label().length()))
       .thenComparing(Match::uri).thenComparing(Match::label).thenComparing(Match::language);
 
-  static String sparqlOrder(Query query,List<String> terms){
-    String intent=rankingIntent(query,terms);
+  static String sparqlOrder(Query query,SearchTerms search){
+    String intent=rankingIntent(search);
     String languagePoints="0";
     var languages=query.preferredLanguages();
     for(int i=Math.min(languages.size(),MAX_LANGUAGE_POINTS)-1;i>=0;i--){
-      languagePoints="IF(LCASE(LANG(?label))="+sparqlLiteral(languages.get(i))+","
+      languagePoints="IF(LCASE(COALESCE(LANG(?label),\"\"))="+sparqlLiteral(languages.get(i))+","
           +(MAX_LANGUAGE_POINTS-i)+","+languagePoints+")";
     }
     String quality="IF(REPLACE(?normalizedLabel,\" \",\"\")="+sparqlLiteral(intent.replace(" ",""))+",95,"
         +"IF(STRSTARTS(?normalizedLabel,"+sparqlLiteral(intent)+"),80,"
         +"IF(REGEX(?normalizedLabel,"+sparqlLiteral(wordPattern(intent))+"),65,"
         +"IF(CONTAINS(?normalizedLabel,"+sparqlLiteral(intent)+"),50,20))))";
+    String relevanceOrder=search.byWords()
+        ?"DESC(?matchCount) DESC(?labelMatchCount) DESC(?languagePoints) DESC(?labelQuality)"
+        :"DESC(?labelMatchCount) DESC(?labelQuality) DESC(?languagePoints)";
     // Apply the same ranking dimensions before the endpoint truncates the result set.
     return " BIND(REPLACE(REPLACE(?searchLabel,"+sparqlLiteral(SPACE_RUN)+",\" \"),"
         +sparqlLiteral(EDGE_SPACES)+",\"\") AS ?normalizedLabel)"
         +" BIND("+languagePoints+" AS ?languagePoints) BIND("+quality+" AS ?labelQuality)"
-        +" } ORDER BY DESC(?matchCount) DESC(?languagePoints) DESC(?labelQuality) ?resource ?label LIMIT 50";
+        +" } ORDER BY "+relevanceOrder+" STRLEN(?searchLabel) ?resource ?label LIMIT 50";
   }
 
   static List<Match> rank(JsonNode rows,Query query,SearchTerms search){
     if(rows.size()>50)throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
     var terms=search.terms();
-    String intent=rankingIntent(query,terms);
+    String intent=rankingIntent(search);
     String compactIntent=intent.replace(" ","");
     Pattern word=Pattern.compile(search.byWords()?wordPattern(intent):"(?U)(?<!\\w)"+Pattern.quote(intent)+"(?!\\w)");
     var matches=new ArrayList<Match>();
@@ -60,9 +64,15 @@ final class SchemaGovRanking {
       String label=binding.path("value").asText("");
       String language=binding.path("xml:lang").asText("").toLowerCase(Locale.ROOT);
       String normalized=normalize(label);
+      var descriptionBinding=row.get("descriptionMatchCount");
+      int described=descriptionBinding==null?0:descriptionBinding.path("value").asInt(-1);
+      if(described<0 || described>terms.size()){
+        throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
+      }
       int points;
       String reason;
-      if(normalized.isEmpty()){points=20;reason="URI match";}
+      if(!search.byWords() && described>0){points=10;reason="description match (lower weight)";}
+      else if(normalized.isEmpty()){points=20;reason=search.byWords()?"provider match":"URI match";}
       else if(normalized.replace(" ","").equals(compactIntent)){points=95;reason="exact label";}
       else if(normalized.startsWith(intent)){points=80;reason="label prefix";}
       else if(word.matcher(normalized).find()){points=65;reason="whole word in label";}
@@ -71,25 +81,33 @@ final class SchemaGovRanking {
       // Requests accept at most five ordered language preferences.
       int index=query.preferredLanguages().indexOf(language);
       int languagePoints=0;
-      if(index>=0 && index<MAX_LANGUAGE_POINTS && !normalized.isEmpty()){
+      if(index>=0 && index<MAX_LANGUAGE_POINTS && !normalized.isEmpty() && (search.byWords() || described==0)){
         languagePoints=MAX_LANGUAGE_POINTS-index;
         reason+=", preferred language "+language;
       }
       double score=(points+languagePoints)/100.0;
       if(search.byWords()){
-        int matchedWords=(int)terms.stream().filter(normalized::contains).count();
-        // Keep score in [0,1] and preserve coverage, language and quality order after storage.
-        score=(matchedWords+(languagePoints+score)/(MAX_LANGUAGE_POINTS+1))/(terms.size()+1);
+        String searchLabel=label.toLowerCase(Locale.ROOT);
+        int labelMatches=(int)terms.stream().filter(searchLabel::contains).count();
+        int matchedWords=labelMatches+described;
+        if(matchedWords>terms.size()){
+          throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
+        }
+        if(matchedWords<search.minMatchedWords())continue;
+        // Coverage comes first, then matches in the label, then language and label quality.
+        double quality=(languagePoints+score)/(MAX_LANGUAGE_POINTS+1);
+        score=(matchedWords+(labelMatches+quality)/(matchedWords+1))/(terms.size()+1);
         score=Math.round(score*100_000)/100_000.0;
         reason="matched "+matchedWords+" of "+terms.size()+" search words, "+reason;
+        if(described>0)reason+=", "+described+" from description (lower weight)";
       }
       matches.add(new Match(uri,score,label,language,reason));
     }
     return matches.stream().sorted(ORDER).toList();
   }
 
-  private static String rankingIntent(Query query,List<String> terms){
-    return normalize(terms.size()==1?terms.getFirst():query.intent());
+  private static String rankingIntent(SearchTerms search){
+    return normalize(String.join(" ",search.terms()));
   }
 
   private static String wordPattern(String intent){
