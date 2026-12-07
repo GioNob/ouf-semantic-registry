@@ -2,22 +2,19 @@ package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import static org.assertj.core.api.Assertions.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static it.comune.trieste.ouf.semantic.adapters.discovery.JenaSparqlFixture.reply;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.apache.jena.query.QueryExecutionFactory;
 import org.apache.jena.query.DatasetFactory;
-import org.apache.jena.query.ResultSetFormatter;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.riot.Lang;
@@ -34,6 +31,29 @@ class SchemaGovProviderIntegrationTest {
     base=URI.create("http://127.0.0.1:"+gateway.getAddress().getPort());gateway.start();
   }
   @AfterEach void stop(){gateway.stop(0);}
+
+  @Test void fallsBackToContainsAfterVirtuosoSparqlError400(){
+    var queries=new CopyOnWriteArrayList<String>();
+    gateway.createContext("/sparql",exchange->{
+      try(exchange){
+        String query=JenaSparqlFixture.readQuery(exchange);
+        queries.add(query);
+        if(queries.size()==1){
+          reply(exchange,400,"text/plain; charset=UTF-8",
+              "Virtuoso 37000 Error SP030: SPARQL compiler, line 1: syntax error".getBytes(UTF_8));
+          return;
+        }
+        reply(exchange,200,"application/sparql-results+json","{\"results\":{\"bindings\":[]}}".getBytes(UTF_8));
+      }
+    });
+    var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+
+    assertThat(provider.search(new Query("CLASS","Address",List.of("en")))).isEmpty();
+    assertThat(queries).hasSize(2);
+    assertThat(queries.getFirst()).contains("bif:contains","OPTION (score");
+    assertThat(queries.getLast()).contains("CONTAINS(").doesNotContain("bif:contains");
+  }
+
   @Test void searchesThroughGatewayDeduplicatesBoundsAndFetchesRdf() {
     gateway.createContext("/sparql",x->{byte[] b=("{\"results\":{\"bindings\":["+
       "{\"resource\":{\"value\":\"https://w3id.org/italia/onto/CLV/City\"},\"label\":{\"value\":\"Città\",\"xml:lang\":\"it\"}},"+
@@ -226,30 +246,13 @@ class SchemaGovProviderIntegrationTest {
   private void serveRdfSearch(Model model){
     var dataset=DatasetFactory.create();
     dataset.addNamedModel(SchemaGovProperties.HLazy.DEFAULT.graph().toString(),model);
-    gateway.createContext("/sparql",x->{
-      try(x){
-        String form=new String(x.getRequestBody().readAllBytes(),UTF_8);
-        String query=URLDecoder.decode(form.substring("query=".length(),form.indexOf('&')),UTF_8);
-        if(query.contains(" bif:contains ")){x.sendResponseHeaders(400,-1);return;}
-        try(var execution=QueryExecutionFactory.create(query,dataset)){
-          var response=new ByteArrayOutputStream();
-          ResultSetFormatter.outputAsJSON(response,execution.execSelect());
-          reply(x,"application/sparql-results+json",response.toByteArray());
-        }
-      }
-    });
+    gateway.createContext("/sparql",x->JenaSparqlFixture.select(x,dataset));
     gateway.createContext("/fetch",x->{
       try(x){
         String uri=URLDecoder.decode(x.getRequestURI().getRawQuery().substring("uri=".length()),UTF_8);
-        reply(x,"text/turtle",("<"+uri+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .").getBytes(UTF_8));
+        reply(x,200,"text/turtle",("<"+uri+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .").getBytes(UTF_8));
       }
     });
-  }
-
-  private static void reply(HttpExchange exchange,String mediaType,byte[] body) throws IOException {
-    exchange.getResponseHeaders().add("Content-Type",mediaType);
-    exchange.sendResponseHeaders(200,body.length);
-    exchange.getResponseBody().write(body);
   }
 
   @Test void transportDoesNotMultiplyOwnerRetries() {

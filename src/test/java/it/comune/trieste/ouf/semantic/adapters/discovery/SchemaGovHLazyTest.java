@@ -8,10 +8,13 @@ import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.*;
 import java.io.ByteArrayOutputStream;
+import java.net.ConnectException;
 import java.net.URI;
 import java.net.URLDecoder;
+import java.net.http.HttpTimeoutException;
 import java.time.*;
 import java.util.*;
+import java.util.stream.Stream;
 import org.apache.jena.query.Dataset;
 import org.apache.jena.query.DatasetFactory;
 import org.apache.jena.query.QueryExecutionFactory;
@@ -183,12 +186,26 @@ class SchemaGovHLazyTest {
     assertThat(result.diagnostics().code()).isEqualTo("SPARQL_QUERY_BUDGET_EXHAUSTED");
   }
 
-  @Test void transientFailureNeverSwitchesDialectOrRunsMoreQueries(){
-    var failure=new BoundedGatewayClient.ProviderFailure(
-        ProviderFailurePolicy.http(429,"900",Clock.systemUTC()));
+  static Stream<ProviderFailurePolicy.Decision> failuresWithoutDialectFallback(){
+    var clock=Clock.systemUTC();
+    return Stream.of(
+        ProviderFailurePolicy.exception(new ConnectException()),
+        ProviderFailurePolicy.exception(new HttpTimeoutException("fixture timeout")),
+        ProviderFailurePolicy.http(500,null,clock),
+        ProviderFailurePolicy.http(501,null,clock),
+        ProviderFailurePolicy.http(502,null,clock),
+        ProviderFailurePolicy.http(503,"60",clock),
+        ProviderFailurePolicy.http(504,null,clock),
+        ProviderFailurePolicy.http(429,"900",clock));
+  }
+
+  @ParameterizedTest @MethodSource("failuresWithoutDialectFallback")
+  void transportFailureNeverSwitchesDialectOrRunsMoreQueries(ProviderFailurePolicy.Decision decision){
+    var failure=new BoundedGatewayClient.ProviderFailure(decision);
     doThrow(failure).when(client).postForm(any(),any(),anyString(),any(),anyInt(),anySet(),any());
     assertThatThrownBy(()->provider.search(new Query("CLASS","Address",List.of("en")))).isSameAs(failure);
     verify(client).postForm(any(),any(),anyString(),any(),anyInt(),anySet(),any());
+    verifyNoMoreInteractions(client);
   }
 
   @Test void aTwoHourProfileOutageLeavesNoPartialCacheOrFetch(){
