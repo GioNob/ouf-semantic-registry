@@ -14,6 +14,7 @@ import java.util.function.Function;
 import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.apache.jena.graph.NodeFactory;
 import org.apache.jena.riot.out.NodeFmtLib;
 import org.slf4j.Logger;
@@ -287,17 +288,25 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
       // Join only matching descriptions and keep the coverage calculation scalar.
       return prefix+" BIND(IF(CONTAINS(LCASE(STR(COALESCE(?label,?resource))),"+term+"),1,0) AS ?labelMatchCount)"
           +" OPTIONAL { ?resource rdfs:comment|skos:definition ?description ."
-          +" FILTER("+containsDescription(term)+") }"
+          +" FILTER(isLiteral(?description) && CONTAINS(LCASE(STR(?description)),"+term+")) }"
           +" BIND(IF(?labelMatchCount=0 && BOUND(?description),1,0) AS ?descriptionMatchCount)"
           +legacyCoverage("?labelMatchCount + ?descriptionMatchCount >= 1",expanded);
     }
-    String labelCount=terms.stream().map(SchemaGovProvider::sparqlLiteral)
+    var literals=terms.stream().map(SchemaGovProvider::sparqlLiteral).toList();
+    String labelCount=literals.stream()
         .map(term->"IF(CONTAINS(?searchLabel,"+term+"),1,0)")
         .collect(Collectors.joining(" + "));
-    String descriptionCount=terms.stream().map(SchemaGovProvider::sparqlLiteral)
-        .map(term->"IF(!CONTAINS(?searchLabel,"+term+") && "+descriptionMatches(term)+",1,0)")
+    // Virtuoso rejects EXISTS inside BIND. Aggregate once per resource, then score each label separately.
+    String descriptionHits=IntStream.range(0,literals.size())
+        .mapToObj(i->"(MAX(IF(CONTAINS(?searchDescription,"+literals.get(i)+"),1,0)) AS ?descriptionHit"+i+")")
+        .collect(Collectors.joining(" "));
+    String descriptionCount=IntStream.range(0,literals.size())
+        .mapToObj(i->"IF(CONTAINS(?searchLabel,"+literals.get(i)+"),0,COALESCE(?descriptionHit"+i+",0))")
         .collect(Collectors.joining(" + "));
     return prefix+" BIND("+labelCount+" AS ?labelMatchCount)"
+        +" OPTIONAL { SELECT ?resource "+descriptionHits+" WHERE { "+pattern+scope
+        +" ?resource rdfs:comment|skos:definition ?description . FILTER(isLiteral(?description))"
+        +" BIND(LCASE(STR(?description)) AS ?searchDescription) } GROUP BY ?resource }"
         +" BIND("+descriptionCount+" AS ?descriptionMatchCount)"
         +" BIND(?labelMatchCount + ?descriptionMatchCount AS ?matchCount)"
         +legacyCoverage("?matchCount >= "+search.minMatchedWords(),expanded);
@@ -317,15 +326,6 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
       case "ONTOLOGY"->"?resource a owl:Ontology .";
       default->throw new IllegalArgumentException("unsupported artifact type");
     };
-  }
-
-  private static String descriptionMatches(String term){
-    return "EXISTS { ?resource rdfs:comment|skos:definition ?description ."
-        +" FILTER("+containsDescription(term)+") }";
-  }
-
-  private static String containsDescription(String term){
-    return "isLiteral(?description) && CONTAINS(LCASE(STR(?description)),"+term+")";
   }
 
   static String sparqlLiteral(String term){

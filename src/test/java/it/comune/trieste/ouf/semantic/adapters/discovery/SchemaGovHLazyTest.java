@@ -56,6 +56,7 @@ class SchemaGovHLazyTest {
         .thenAnswer(invocation->{
           String form=invocation.getArgument(2);
           String query=URLDecoder.decode(form.substring("query=".length(),form.indexOf('&')),UTF_8);
+          SchemaGovGeneratedQueriesTest.assertNoExists(query);
           queries.add(query);
           if(query.contains(" bif:contains "))throw new BoundedGatewayClient.ProviderFailure("PROVIDER_HTTP_400");
           if(classProfileUnavailable && query.contains("SELECT ?k "))

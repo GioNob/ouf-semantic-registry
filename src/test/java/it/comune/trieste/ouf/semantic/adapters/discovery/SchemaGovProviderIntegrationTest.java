@@ -159,7 +159,8 @@ class SchemaGovProviderIntegrationTest {
           @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
           :byLabel a owl:Class ; rdfs:label "Teatro di spettacolo"@it .
           :byDescription a owl:Class ; rdfs:label "Feature"@en ;
-              rdfs:comment "Teatro"@it ; skos:definition "Luogo destinato alla musica"@it .
+              rdfs:comment "Teatro"@it ;
+              skos:definition "Teatro"@it, "Luogo destinato alla musica"@it .
           :repeated a owl:Class ; rdfs:label "Teatro"@it ;
               rdfs:comment "Teatro"@it ; skos:definition "Teatro"@it .
           :meta a owl:Class ; rdfs:label "Classe OntoPiA"@it ; rdfs:comment "Rappresentare"@it .

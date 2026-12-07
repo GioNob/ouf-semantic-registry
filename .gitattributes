@@ -1,2 +1,3 @@
 contracts/ouf-value-types-v1.json -text
 contracts/ouf-value-maps-v1.json -text
+src/test/resources/discovery/generated-queries/*.rq text eol=lf
