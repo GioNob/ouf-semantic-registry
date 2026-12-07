@@ -6,9 +6,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
 import java.io.*;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.time.*;
 import java.util.*;
+import org.apache.jena.query.QueryExecutionFactory;
+import org.apache.jena.query.ResultSetFormatter;
 import org.apache.jena.rdf.model.*;
 import org.apache.jena.riot.*;
 
@@ -33,16 +36,12 @@ public final class OntopiaGatewayFixture {
     try(var original=resource("POI-AP_IT.ttl");var fetched=resource("fetched/PointOfInterest.ttl")){
       RDFDataMgr.read(ontology,original,Lang.TURTLE);
       poiBytes=fetched.readAllBytes();
-      var bindings=json.createArrayNode();
       for(String name:List.of("MultiplePointOfInterest","POINameInTime","POIState","PointOfInterest","PointOfInterestCategory")){
         String uri=ONTOLOGY+"/"+name;
-        bindings.addObject().putObject("resource").put("type","uri").put("value",uri);
         serve(uri,uri.equals(POI)?poiBytes:description(ontology,uri));
       }
-      var result=json.createObjectNode();
-      result.putObject("results").set("bindings",bindings);
       when(gateway.postForm(eq(base),eq(base.resolve("/search")),contains("SELECT"),any(Duration.class),eq(maxBytes),anySet(),any()))
-          .thenReturn(new BoundedGatewayClient.Response(json.writeValueAsBytes(result),"application/sparql-results+json"));
+          .thenAnswer(call->search(call.getArgument(2)));
       var header=new BoundedGatewayClient.Response(description(ontology,ONTOLOGY),"text/turtle");
       when(gateway.get(eq(base),eq(fetch(ONTOLOGY)),any(Duration.class),eq(maxBytes),anySet(),any(),anyString())).thenAnswer(call->{
         if(!available)throw new BoundedGatewayClient.ProviderFailure("PROVIDER_HTTP_503");
@@ -61,6 +60,18 @@ public final class OntopiaGatewayFixture {
     verify(gateway,times(count)).get(eq(base),eq(fetch(ONTOLOGY)),any(Duration.class),eq(maxBytes),anySet(),any(),anyString());
   }
   public void serveChangedOntology(){changedOntology=true;}
+  private BoundedGatewayClient.Response search(String form) throws IOException {
+    String query=URLDecoder.decode(form.substring("query=".length(),form.indexOf('&')),UTF_8);
+    Model ontology=ModelFactory.createDefaultModel();
+    try(var original=resource("POI-AP_IT.ttl")){
+      RDFDataMgr.read(ontology,original,Lang.TURTLE);
+      try(var execution=QueryExecutionFactory.create(query,ontology)){
+        var out=new ByteArrayOutputStream();
+        ResultSetFormatter.outputAsJSON(out,execution.execSelect());
+        return new BoundedGatewayClient.Response(out.toByteArray(),"application/sparql-results+json");
+      }
+    } finally {ontology.close();}
+  }
   private InputStream resource(String file){
     return Objects.requireNonNull(getClass().getResourceAsStream("/discovery/ontopia/"+file),file);
   }
