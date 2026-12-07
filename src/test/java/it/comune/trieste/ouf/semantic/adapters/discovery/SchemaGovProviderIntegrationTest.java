@@ -16,6 +16,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.jena.query.QueryExecutionFactory;
+import org.apache.jena.query.DatasetFactory;
 import org.apache.jena.query.ResultSetFormatter;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
@@ -223,11 +224,14 @@ class SchemaGovProviderIntegrationTest {
   }
 
   private void serveRdfSearch(Model model){
+    var dataset=DatasetFactory.create();
+    dataset.addNamedModel(SchemaGovProperties.HLazy.DEFAULT.graph().toString(),model);
     gateway.createContext("/sparql",x->{
       try(x){
         String form=new String(x.getRequestBody().readAllBytes(),UTF_8);
         String query=URLDecoder.decode(form.substring("query=".length(),form.indexOf('&')),UTF_8);
-        try(var execution=QueryExecutionFactory.create(query,model)){
+        if(query.contains(" bif:contains ")){x.sendResponseHeaders(400,-1);return;}
+        try(var execution=QueryExecutionFactory.create(query,dataset)){
           var response=new ByteArrayOutputStream();
           ResultSetFormatter.outputAsJSON(response,execution.execSelect());
           reply(x,"application/sparql-results+json",response.toByteArray());

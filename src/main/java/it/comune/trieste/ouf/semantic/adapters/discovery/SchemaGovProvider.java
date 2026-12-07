@@ -10,6 +10,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.function.Function;
 import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -35,6 +36,9 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
   private static final int MAX_ATTEMPT_FACTOR=3;
   private static final Pattern WORD=Pattern.compile("[\\p{L}\\p{Nd}][\\p{L}\\p{M}\\p{Nd}_]*");
   private final SchemaGovProperties cfg;private final BoundedGatewayClient client;private final ObjectMapper json;private final Clock clock;
+  private final SchemaGovSparql sparql;
+  private final SchemaGovHLazy hLazy;
+  private volatile boolean portableFullText;
   public SchemaGovProvider(SchemaGovProperties cfg,ObjectMapper json,GatewayOAuthProperties auth){
     this(cfg,json,auth,Optional.empty());
   }
@@ -51,7 +55,11 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
     if(base==null || !Set.of("127.0.0.1","localhost").contains(base.getHost()))throw new BoundedGatewayClient.ProviderFailure("GATEWAY_AUTH_REQUIRED");
     return new BoundedGatewayClient(cfg.connectTimeout());
   }
-  SchemaGovProvider(SchemaGovProperties cfg,BoundedGatewayClient client,ObjectMapper json,Clock clock){this.cfg=cfg;this.client=client;this.json=json;this.clock=clock;}
+  SchemaGovProvider(SchemaGovProperties cfg,BoundedGatewayClient client,ObjectMapper json,Clock clock){
+    this.cfg=cfg;this.client=client;this.json=json;this.clock=clock;
+    this.sparql=new SchemaGovSparql(cfg);
+    this.hLazy=new SchemaGovHLazy(cfg,sparql,clock);
+  }
   public String providerId(){return ID;}
   @Override public boolean enabled(){return cfg.enabled();}
   @Override public FilteredResult searchWithNamespaceFilter(Query q){
@@ -59,26 +67,34 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
   }
   @Override public FilteredResult searchWithNamespaceFilter(Query q,DiscoveryTraffic traffic){
     if(!cfg.enabled())return new FilteredResult(new SearchResult(List.of(),0),0);
-    var search=searchTerms(q.intent(),cfg.maxSearchWords(),cfg.minMatchedWords());
-    if(search.terms().isEmpty()){
-      LOG.debug("SCHEMA_GOV_NO_SEARCH_WORDS");
-      return new FilteredResult(new SearchResult(List.of(),0),0);
-    }
-    URI endpoint=underGateway(cfg.searchPath());
-    String form="query="+enc(query(q,search))+"&format="+enc("application/sparql-results+json");
-    var response=client.postForm(cfg.gatewayBaseUrl(),endpoint,form,timeout(q.deadline()),cfg.maxResponseBytes(),JSON,traffic);
-    JsonNode root;
-    try {root=json.readTree(response.body());}
-    catch(java.io.IOException e){throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID",e);}
-    if(root==null || !root.path("results").path("bindings").isArray())
-      throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
-    var matches=SchemaGovRanking.rank(root.path("results").path("bindings"),q,search);
-    if(matches.isEmpty()){
-      LOG.debug("SCHEMA_GOV_NO_MATCH queryWords={} minMatchedWords={}",search.terms().size(),search.minMatchedWords());
+    var calls=new QueryCalls(q.deadline(),traffic);
+    List<SchemaGovRanking.Match> matches;
+    SearchDiagnostics diagnostics=null;
+    if(q.context().present()){
+      var result=hLazy.search(q,calls);
+      matches=result.matches();
+      diagnostics=result.diagnostics();
+    }else{
+      var search=searchTerms(q.intent(),cfg.maxSearchWords(),cfg.minMatchedWords());
+      if(search.terms().isEmpty()){
+        LOG.debug("SCHEMA_GOV_NO_SEARCH_WORDS");
+        return new FilteredResult(new SearchResult(List.of(),0),0);
+      }
+      try{
+        var groups=ItalianDiscoveryText.groups(q.intent(),cfg.maxSearchWords());
+        matches=SchemaGovRanking.rank(calls.fullText(bif->standaloneQuery(q,search,groups,bif)),q,search,groups,cfg.hLazy());
+      }catch(SchemaGovHLazy.QueryLimit exhausted){
+        return new FilteredResult(new SearchResult(List.of(),0,0,0,new SearchDiagnostics(
+            "SPARQL_QUERY_BUDGET_EXHAUSTED","Raggiunto il limite di interrogazioni SPARQL.",calls.sent(),List.of())),0);
+      }
+      if(matches.isEmpty()){
+        LOG.debug("SCHEMA_GOV_NO_MATCH queryWords={} minMatchedWords={}",search.terms().size(),search.minMatchedWords());
+      }
     }
     // Fetch required descriptions first so optional metadata cannot starve a later candidate.
     record Fetched(SchemaGovRanking.Match match,BoundedGatewayClient.Response body,OntologyProvenance.Description description){}
     var descriptions=new ArrayList<Fetched>();
+    boolean dataColumn=SchemaGovHLazy.dataColumn(q);
     var evidence=new OntologyProvenance(Math.min(cfg.maxResponseBytes(),65536),cfg::admits,traffic);
     var seen=new HashSet<String>();
     var excludedNamespaces=new LinkedHashMap<String,Integer>();
@@ -86,7 +102,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
     for(var match:matches){
       String uri=match.uri();
       if(!seen.add(uri))continue;
-      if(!cfg.admits(uri)){
+      if(!hLazy.admits(uri,dataColumn)){
         namespaceExcluded++;
         String namespace=diagnosticNamespace(uri);
         if(namespace!=null)NamespaceFilteredDiscoveryProvider.countNamespace(excludedNamespaces,namespace,1);
@@ -117,11 +133,74 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
       if(Thread.currentThread().isInterrupted())throw new BoundedGatewayClient.ProviderFailure("PROVIDER_INTERRUPTED");
       var metadata=clock.instant().isBefore(cutoff)?evidence.read(entry.description(),link->fetch(link,cutoff,traffic)):
           new OntologyProvenance.Evidence(null,entry.description().labels(),List.of("ONTOLOGY_PROVENANCE_UNAVAILABLE"));
-      candidates.add(new Candidate(match.uri(),match.uri(),q.artifactType(),"HIGH",match.score(),match.reasons(),metadata.gaps(),
+      String artifactType=match.artifactType()==null?q.artifactType():match.artifactType();
+      candidates.add(new Candidate(match.uri(),match.uri(),artifactType,"HIGH",match.score(),match.reasons(),metadata.gaps(),
           body.body(),body.mediaType(),metadata.triples(),metadata.labels()));
     }
-    return new FilteredResult(new SearchResult(candidates,denied,invalid,bound),
+    return new FilteredResult(new SearchResult(candidates,denied,invalid,bound,diagnostics),
         namespaceExcluded+evidence.namespaceExcluded(),excludedNamespaces);
+  }
+
+  private final class QueryCalls implements SchemaGovHLazy.Queries {
+    private final Instant deadline;
+    private final DiscoveryTraffic traffic;
+    private int sent;
+
+    QueryCalls(Instant deadline,DiscoveryTraffic traffic){this.deadline=deadline;this.traffic=traffic;}
+
+    @Override public int remaining(){return cfg.hLazy().maxQueries()-sent;}
+    @Override public int sent(){return sent;}
+
+    @Override public JsonNode fullText(Function<Boolean,String> query){
+      if(portableFullText)return select(query.apply(false));
+      String nativeQuery=query.apply(true);
+      try{
+        return select(nativeQuery);
+      }catch(BoundedGatewayClient.ProviderFailure failure){
+        // A syntax/feature rejection can select the portable dialect. The transport
+        // still owns 429, Retry-After, timeouts, admission and every physical send.
+        if(!nativeQuery.contains(" bif:contains ") || !Set.of("PROVIDER_HTTP_400","PROVIDER_HTTP_422")
+            .contains(failure.decision().code()))throw failure;
+        var result=select(query.apply(false));
+        portableFullText=true;
+        return result;
+      }
+    }
+
+    @Override public JsonNode select(String query){
+      if(remaining()==0)throw new SchemaGovHLazy.QueryLimit();
+      sent++;
+      URI endpoint=underGateway(cfg.searchPath());
+      String form="query="+enc(query)+"&format="+enc("application/sparql-results+json");
+      var response=client.postForm(cfg.gatewayBaseUrl(),endpoint,form,timeout(deadline),cfg.maxResponseBytes(),JSON,traffic);
+      try {
+        JsonNode root=json.readTree(response.body());
+        if(root!=null && root.path("results").path("bindings").isArray())return root.path("results").path("bindings");
+      }catch(java.io.IOException invalid){
+        throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID",invalid);
+      }
+      throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
+    }
+  }
+
+  private String standaloneQuery(Query q,SearchTerms search,List<ItalianDiscoveryText.Group> groups,boolean bif){
+    String scope=sparql.scope("?resource",SchemaGovHLazy.dataColumn(q));
+    String body=standaloneBody(q,search," ?legacyMatch ?matchedComment ?score FROM "+sparql.graph(),scope,true);
+    String relevance="";
+    if(!groups.isEmpty()){
+      relevance=" OPTIONAL { SELECT ?resource (MAX(?fullTextScore) AS ?providerScore)"
+          +" (GROUP_CONCAT(DISTINCT IF(?p IN (rdfs:comment,skos:definition),STR(?searchLiteral),\"\");separator=\" \" )"
+          +" AS ?matchedComment) WHERE { "+artifactPattern(q.artifactType())+" "
+          +"?resource ?p ?searchLiteral . FILTER(isLiteral(?searchLiteral))"
+          +" FILTER(?p IN (rdfs:label, rdfs:comment, skos:prefLabel, skos:definition)) "
+          +scope+" "
+          +SchemaGovSparql.fullText("?searchLiteral",ItalianDiscoveryText.searchAlternatives(groups),bif,"?fullTextScore",true)
+          +" } GROUP BY ?resource }";
+    }
+    String rankEvidence=relevance+(groups.isEmpty()?" BIND(0 AS ?score) FILTER(?legacyMatch)":
+        " BIND(IF(?legacyMatch,1,0) + COALESCE(?providerScore/(1+?providerScore),0) AS ?score)"
+            +" FILTER(?legacyMatch || BOUND(?providerScore))");
+    return body+SchemaGovRanking.sparqlOrder(q,search,rankEvidence,"DESC(?score) ");
   }
 
   private String diagnosticNamespace(String resource){
@@ -188,22 +267,19 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
   }
 
   static String query(Query q,SearchTerms search){
+    String body=standaloneBody(q,search,"","",false);
+    return search.terms().isEmpty()?body+" FILTER(false) } LIMIT 50":body+SchemaGovRanking.sparqlOrder(q,search);
+  }
+
+  private static String standaloneBody(Query q,SearchTerms search,String selectTail,String scope,boolean expanded){
     var terms=search.terms();
-    String pattern=switch(q.artifactType()){
-      case "CLASS"->"?resource a owl:Class .";
-      case "PROPERTY"->"VALUES ?kind { owl:ObjectProperty owl:DatatypeProperty } ?resource a ?kind .";
-      case "RELATIONSHIP"->"?resource a owl:ObjectProperty .";
-      case "CONCEPT"->"?resource a skos:Concept .";
-      case "VOCABULARY"->"?resource a skos:ConceptScheme .";
-      case "ONTOLOGY"->"?resource a owl:Ontology .";
-      default->throw new IllegalArgumentException("unsupported artifact type");
-    };
+    String pattern=artifactPattern(q.artifactType());
     String prefix="PREFIX owl: <http://www.w3.org/2002/07/owl#>\n"
         +"PREFIX skos: <http://www.w3.org/2004/02/skos/core#>\n"
         +"PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n"
-        +"SELECT DISTINCT ?resource ?label ?descriptionMatchCount WHERE { "+pattern
+        +"SELECT DISTINCT ?resource ?label ?descriptionMatchCount"+selectTail+" WHERE { "+pattern+scope
         +" FILTER(isIRI(?resource))";
-    if(terms.isEmpty())return prefix+" FILTER(false) } LIMIT 50";
+    if(terms.isEmpty())return prefix;
     prefix+=" OPTIONAL { ?resource rdfs:label|skos:prefLabel ?label }"
         +" BIND(LCASE(STR(COALESCE(?label,\"\"))) AS ?searchLabel)";
     if(!search.byWords()){
@@ -213,8 +289,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
           +" OPTIONAL { ?resource rdfs:comment|skos:definition ?description ."
           +" FILTER("+containsDescription(term)+") }"
           +" BIND(IF(?labelMatchCount=0 && BOUND(?description),1,0) AS ?descriptionMatchCount)"
-          +" FILTER(?labelMatchCount + ?descriptionMatchCount >= 1)"
-          +SchemaGovRanking.sparqlOrder(q,search);
+          +legacyCoverage("?labelMatchCount + ?descriptionMatchCount >= 1",expanded);
     }
     String labelCount=terms.stream().map(SchemaGovProvider::sparqlLiteral)
         .map(term->"IF(CONTAINS(?searchLabel,"+term+"),1,0)")
@@ -225,8 +300,23 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
     return prefix+" BIND("+labelCount+" AS ?labelMatchCount)"
         +" BIND("+descriptionCount+" AS ?descriptionMatchCount)"
         +" BIND(?labelMatchCount + ?descriptionMatchCount AS ?matchCount)"
-        +" FILTER(?matchCount >= "+search.minMatchedWords()+")"
-        +SchemaGovRanking.sparqlOrder(q,search);
+        +legacyCoverage("?matchCount >= "+search.minMatchedWords(),expanded);
+  }
+
+  private static String legacyCoverage(String expression,boolean expanded){
+    return expanded?" BIND("+expression+" AS ?legacyMatch)":" FILTER("+expression+")";
+  }
+
+  private static String artifactPattern(String type){
+    return switch(type){
+      case "CLASS"->"?resource a owl:Class .";
+      case "PROPERTY"->"VALUES ?kind { owl:ObjectProperty owl:DatatypeProperty } ?resource a ?kind .";
+      case "RELATIONSHIP"->"?resource a owl:ObjectProperty .";
+      case "CONCEPT"->"?resource a skos:Concept .";
+      case "VOCABULARY"->"?resource a skos:ConceptScheme .";
+      case "ONTOLOGY"->"?resource a owl:Ontology .";
+      default->throw new IllegalArgumentException("unsupported artifact type");
+    };
   }
 
   private static String descriptionMatches(String term){

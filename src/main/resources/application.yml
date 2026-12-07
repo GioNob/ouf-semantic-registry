@@ -76,6 +76,13 @@ ouf:
         max-candidates: 10
         max-search-words: ${OUF_SCHEMA_GOV_MAX_SEARCH_WORDS:8}
         min-matched-words: ${OUF_SCHEMA_GOV_MIN_MATCHED_WORDS:2}
+        h-lazy:
+          graph: ${OUF_SCHEMA_GOV_GRAPH:https://github.com/italia/daf-ontologie-vocabolari-controllati}
+          profile-ttl: ${OUF_SCHEMA_GOV_PROFILE_TTL:24h}
+          max-queries: ${OUF_SCHEMA_GOV_MAX_QUERIES:6}
+          metadata-prefixes: "${OUF_SCHEMA_GOV_METADATA_PREFIXES:https://w3id.org/italia/onto/ADMS/,https://w3id.org/italia/onto/NDC/,https://w3id.org/italia/onto/dcatapit/,http://dati.gov.it/onto/dcatapit#}"
+          accept-threshold: ${OUF_SCHEMA_GOV_T_ACCEPT:4.5}
+          local-threshold: ${OUF_SCHEMA_GOV_T_LOCAL_OK:5.0}
         max-attempts: 2
         retry-backoff: 100ms
         circuit-failure-threshold: 3

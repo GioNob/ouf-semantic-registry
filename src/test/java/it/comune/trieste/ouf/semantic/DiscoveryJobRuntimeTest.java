@@ -56,6 +56,19 @@ class DiscoveryJobRuntimeTest {
     assertThatThrownBy(()->jobs.request("CLASS","cinema",List.of("it"),actor,key)).isInstanceOf(ArtifactService.Conflict.class);
     assertThat(id(jobs.request("CLASS","teatro",List.of("it"),unique(),key))).isNotEqualTo(first);
   }
+  @Test void contextUsesExistingPolicyJsonAndParticipatesInIdempotency() throws Exception {
+    String actor=unique(),key=unique();
+    var jobs=service(true);
+    var context=new SemanticDiscoveryProvider.Context("Istituzione Scolastica",List.of("statale","paritaria"));
+    UUID request=id(jobs.request("PROPERTY","gestione",List.of("it"),actor,key,context));
+    var stored=db.sql("select (provider_policy->'discoveryContext')::text from ouf_sem.discovery_request where request_id=:id")
+        .param("id",request).query(String.class).single();
+    assertThat(json.readValue(stored,SemanticDiscoveryProvider.Context.class)).isEqualTo(context);
+    assertThat(jobs.request("PROPERTY","gestione",List.of("IT"),actor,key,context))
+        .containsEntry("requestId",request).doesNotContainKey("discoveryContext");
+    assertThatThrownBy(()->jobs.request("PROPERTY","gestione",List.of("it"),actor,key))
+        .isInstanceOf(ArtifactService.Conflict.class);
+  }
   @Test void replayReturnsActualStateEvenIfProviderIsNowDisabled(){
     String actor=unique(),key=unique();UUID request=id(service(true).request("CLASS","teatro",List.of(),actor,key));
     db.sql("update ouf_sem.discovery_request set state='SUCCEEDED',completed_at=transaction_timestamp() where request_id=:id").param("id",request).update();

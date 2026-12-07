@@ -129,6 +129,11 @@ function serve() {
       if (!query.includes('?resource a owl:Class') ||
           !(query.includes('"punto di interesse"') || (query.includes('"punto"') && query.includes('"interesse"'))))
         return reply(400, {error: 'Unexpected D-080 search query'});
+      if (query.includes('?legacyMatch') &&
+          (!query.includes('FROM <https://github.com/italia/daf-ontologie-vocabolari-controllati>') ||
+           !query.includes('STRSTARTS(STR(?resource), "https://w3id.org/italia/onto/")') ||
+           !query.includes('ORDER BY DESC(?score)')))
+        return reply(400, {error: 'Unexpected scoped D-080 search query'});
       const vars = ['resource', 'label'];
       const withDescriptions = query.includes('?descriptionMatchCount');
       if (withDescriptions) vars.push('descriptionMatchCount');

@@ -1,8 +1,10 @@
 package it.comune.trieste.ouf.semantic.ports;
 
 import java.time.Instant;
+import java.net.URI;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 public interface SemanticDiscoveryProvider {
   String providerId();
@@ -12,14 +14,52 @@ public interface SemanticDiscoveryProvider {
   default SearchResult searchWithExclusions(Query query){
     return new SearchResult(search(query),0);
   }
-  record SearchResult(List<Candidate> candidates,int fetchDenied,int rdfInvalid,int rdfBound){
+  record SearchResult(List<Candidate> candidates,int fetchDenied,int rdfInvalid,int rdfBound,SearchDiagnostics diagnostics){
+    public SearchResult(List<Candidate> candidates,int fetchDenied,int rdfInvalid,int rdfBound){
+      this(candidates,fetchDenied,rdfInvalid,rdfBound,null);
+    }
     public SearchResult(List<Candidate> candidates,int fetchDenied){this(candidates,fetchDenied,0,0);}
     public SearchResult {
       candidates=List.copyOf(candidates);
       if(fetchDenied<0 || rdfInvalid<0 || rdfBound<0)throw new IllegalArgumentException("negative exclusion count");
     }
   }
-  record Query(String artifactType,String intent,List<String> preferredLanguages,Instant deadline){
+  record SearchDiagnostics(String code,String explanation,int sparqlQueries,List<LowConfidence> lowConfidence){
+    public SearchDiagnostics { lowConfidence=List.copyOf(lowConfidence); }
+  }
+  record LowConfidence(String uri,double score,String confidence){}
+
+  record Context(String rowClass,List<String> sampleValues){
+    public static final Context EMPTY=new Context(null,List.of());
+    public Context {
+      if(rowClass!=null && (rowClass.isBlank() || rowClass.length()>512
+          || rowClass.codePoints().anyMatch(Character::isISOControl)))throw invalid();
+      if(sampleValues!=null && (sampleValues.size()>8 || sampleValues.stream().anyMatch(value->
+          value==null || value.length()>128 || value.codePoints().anyMatch(Character::isISOControl))))throw invalid();
+      rowClass=rowClass==null?null:rowClass.strip();
+      sampleValues=sampleValues==null?List.of():sampleValues.stream().map(String::strip)
+          .filter(value->!value.isEmpty()).distinct().toList();
+      if(rowClass!=null && rowClass.matches("(?s)^[A-Za-z][A-Za-z0-9+.-]*:.*") && rowClassUri(rowClass)==null)
+        throw invalid();
+    }
+    public boolean present(){return rowClass!=null || !sampleValues.isEmpty();}
+    public URI rowClassUri(){return rowClassUri(rowClass);}
+    private static URI rowClassUri(String value){
+      if(value==null)return null;
+      try{
+        var uri=URI.create(value);
+        if(("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+            && uri.getHost()!=null && uri.getRawUserInfo()==null && uri.getRawQuery()==null)return uri;
+      }catch(IllegalArgumentException ignored){}
+      return null;
+    }
+    private static IllegalArgumentException invalid(){return new IllegalArgumentException("SEM_DISCOVERY_CONTEXT_INVALID");}
+  }
+  record Query(String artifactType,String intent,List<String> preferredLanguages,Instant deadline,Context context){
+    public Query {context=Objects.requireNonNullElse(context,Context.EMPTY);}
+    public Query(String artifactType,String intent,List<String> preferredLanguages,Instant deadline){
+      this(artifactType,intent,preferredLanguages,deadline,Context.EMPTY);
+    }
     public Query(String type,String intent,List<String> languages){
       this(type,intent,languages,Instant.now().plusSeconds(120));
     }

@@ -42,6 +42,23 @@ class SchemaGovPropertiesTest {
     });
   }
 
+  @Test void bindsInstallationGraphCacheQuotaAndScoring(){
+    String h="ouf.semantic.providers.schema-gov.h-lazy.";
+    context.withPropertyValues(PROPERTY+"https://example.test/",
+        h+"graph=https://example.test/graph",h+"profile-ttl=12h",h+"max-queries=4",
+        h+"metadata-prefixes=https://example.test/metadata#",h+"accept-threshold=5.1",
+        h+"local-threshold=6.0",h+"scoring.label-coverage=4.0").run(ctx->{
+      var config=ctx.getBean(SchemaGovProperties.class).hLazy();
+      assertThat(config.graph()).hasToString("https://example.test/graph");
+      assertThat(config.profileTtl()).isEqualTo(java.time.Duration.ofHours(12));
+      assertThat(config.maxQueries()).isEqualTo(4);
+      assertThat(config.metadataPrefixes()).containsExactly("https://example.test/metadata#");
+      assertThat(config.acceptThreshold()).isEqualTo(5.1);
+      assertThat(config.localThreshold()).isEqualTo(6);
+      assertThat(config.scoring().labelCoverage()).isEqualTo(4);
+    });
+  }
+
   static Stream<String> invalidSettings(){
     String prefix="https://example.test/";
     return Stream.concat(Stream.of("",prefix+","+prefix,"relative/",prefix+"missing-delimiter",

@@ -17,4 +17,9 @@ class SchemaGovProxyTest {
   @Test void rejectsArbitraryHostAndCredentials(){assertThatThrownBy(()->proxy.fetch("https://evil.example/x","x")).hasMessage("GATEWAY_TARGET_FORBIDDEN");assertThatThrownBy(()->proxy.fetch("https://user:pass@schema.gov.it/x","x")).hasMessage("GATEWAY_TARGET_INVALID");}
   @Test void rejectsRedirectWrongMediaAndOversize(){upstream.createContext("/sparql",x->{try{x.getResponseHeaders().add("Location","/other");x.sendResponseHeaders(302,-1);x.close();}catch(Exception e){throw new RuntimeException(e);}});assertThatThrownBy(()->proxy.sparql("query=x".getBytes(),"x")).hasMessage("GATEWAY_UPSTREAM_REDIRECT");}
   @Test void rejectsOversizeRequest(){assertThatThrownBy(()->proxy.sparql(new byte[65],"x")).hasMessage("GATEWAY_REQUEST_TOO_LARGE");}
+  @Test void preservesUpstreamSparqlRejectionsForPortableFallback(){
+    upstream.createContext("/sparql",x->{try(x){x.sendResponseHeaders(400,-1);}});
+    assertThatThrownBy(()->proxy.sparql("query=SELECT".getBytes(),"trace"))
+        .isInstanceOfSatisfying(SchemaGovProxy.GatewayFailure.class,e->assertThat(e.status).isEqualTo(400));
+  }
 }

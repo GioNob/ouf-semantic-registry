@@ -7,6 +7,7 @@ import it.comune.trieste.ouf.semantic.api.*;
 import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService.CandidatePage;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService.CandidatePosition;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context;
 import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
 import it.comune.trieste.ouf.authorization.LocalAuthorization;
 import it.comune.trieste.ouf.authorization.PrincipalContext;
@@ -125,6 +126,29 @@ class SemanticDiscoveryMcpTest {
     var badId=request(shortId,cap,"status",Set.of(cap));
     assertThatThrownBy(()->api.status(shortId,badId)).isInstanceOf(IllegalArgumentException.class);
     verifyNoInteractions(jobs);
+  }
+  @Test void signedRequestMaySupplyEitherContextFieldAndEnforcesItsShape() throws Exception {
+    var jobs=mock(DiscoveryJobService.class);
+    var api=new SemanticDiscoveryMcpApi(verifier(),jobs,json);
+    String cap="ouf.semantic.discovery",key="discovery-test-0001";
+    var args=new LinkedHashMap<String,Object>(Map.of("requestedArtifactType","PROPERTY","intent","gestione",
+        "preferredLanguages",List.of("it"),"idempotencyKey",key));
+    args.put("rowClass","https://w3id.org/italia/onto/School/IstituzioneScolastica");
+    args.put("sampleValues",List.of("statale","paritaria"));
+    byte[] both=body(cap,"COMMAND",args);
+    api.create(both,request(both,cap,"request",Set.of(cap)));
+    verify(jobs).request(eq("PROPERTY"),eq("gestione"),eq(List.of("it")),anyString(),eq(key),
+        eq(new Context((String)args.get("rowClass"),List.of("statale","paritaria"))));
+    args.remove("rowClass");
+    byte[] samplesOnly=body(cap,"COMMAND",args);
+    api.create(samplesOnly,request(samplesOnly,cap,"request",Set.of(cap)));
+    verify(jobs).request(eq("PROPERTY"),eq("gestione"),eq(List.of("it")),anyString(),eq(key),
+        eq(new Context(null,List.of("statale","paritaria"))));
+    args.put("sampleValues",List.of(42));
+    byte[] invalid=body(cap,"COMMAND",args);
+    assertThatThrownBy(()->api.create(invalid,request(invalid,cap,"request",Set.of(cap))))
+        .hasMessage("SEM_DISCOVERY_ARGUMENTS_INVALID");
+    verifyNoMoreInteractions(jobs);
   }
   @Test void signedCandidatesCanOptIntoJobStateWithoutChangingLegacyArray() throws Exception {
     var jobs=mock(DiscoveryJobService.class);

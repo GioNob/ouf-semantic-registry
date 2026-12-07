@@ -1,0 +1,59 @@
+
+@prefix school: <https://w3id.org/italia/onto/School/> .
+@prefix clv: <https://w3id.org/italia/onto/CLV/> .
+@prefix cov: <https://w3id.org/italia/onto/COV/> .
+@prefix sm: <https://w3id.org/italia/onto/SM/> .
+@prefix adms: <https://w3id.org/italia/onto/ADMS/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+
+# Minimal School-AP_IT profile, with labels and edges exercised by the spike.
+school:IstituzioneScolastica a owl:Class ; rdfs:subClassOf cov:Organization ;
+    rdfs:label "Istituzione Scolastica"@it, "Educational Institution"@en .
+school:ScuolaPrimaria a owl:Class ; rdfs:subClassOf school:IstituzioneScolastica ;
+    rdfs:label "Scuola Primaria"@it, "Primary School"@en ;
+    rdfs:comment "Istituzione scolastica appartenente al primo ciclo di istruzione."@it .
+school:ScuolaSecondariaDiPrimoGrado a owl:Class ; rdfs:subClassOf school:IstituzioneScolastica ;
+    rdfs:label "Scuola Secondaria Di Primo Grado"@it, "Lower Secondary School"@en .
+school:ScuolaParitaria a owl:Class ; rdfs:subClassOf school:IstituzioneScolastica ;
+    rdfs:label "Scuola Paritaria"@it, "Equalized Private School"@en .
+
+cov:legalName a owl:DatatypeProperty ; rdfs:domain cov:Organization ;
+    rdfs:label "nome legale"@it, "legal name"@en ;
+    rdfs:comment "Questa proprietà rappresenta il nome primario o il nome legale dell'organizzazione."@it .
+
+clv:Address a owl:Class ; rdfs:label "Address"@en, "Indirizzo"@it .
+clv:hasAddress a owl:ObjectProperty ; rdfs:domain owl:Thing ; rdfs:range clv:Address ;
+    rdfs:label "ha indirizzo attuale"@it, "has current address"@en .
+clv:fullAddress a owl:DatatypeProperty ; rdfs:domain clv:Address ;
+    rdfs:label "indirizzo completo"@it, "full address"@en ;
+    rdfs:comment "L'indirizzo completo scritto come una stringa."@it .
+clv:postCode a owl:DatatypeProperty ; rdfs:domain clv:Address ;
+    rdfs:label "CAP"@it, "Codice Avviamento Postale"@it, "post code"@en ;
+    rdfs:comment "Questa proprietà rappresenta il CAP in un indirizzo."@it .
+clv:hasCity a owl:ObjectProperty ; rdfs:domain clv:Address ; rdfs:range clv:City ;
+    rdfs:label "ha città"@it, "ha comune"@it, "has city"@en, "has municipality"@en ;
+    rdfs:comment "Questa proprietà è usata per collegare l'indirizzo al comune dello stesso."@it .
+clv:identifierType a owl:DatatypeProperty ; rdfs:domain clv:Address ;
+    rdfs:label "tipo identificativo"@it, "identifier type"@en ;
+    rdfs:comment "La proprietà consente di modellare il tipo di identificativo, per esempio un codice ISTAT."@it .
+clv:coordinateSystem a owl:DatatypeProperty ; rdfs:domain clv:Address ;
+    rdfs:label "sistema di coordinate di riferimento"@it, "coordinate system of reference"@en .
+
+sm:hasOnlineContactPoint a owl:ObjectProperty ; rdfs:domain owl:Thing ; rdfs:range sm:OnlineContactPoint .
+sm:hasEmail a owl:ObjectProperty ; rdfs:domain sm:OnlineContactPoint ; rdfs:range sm:Email ;
+    rdfs:label "ha email"@it, "has email"@en ;
+    rdfs:comment "Questa proprietà collega un punto di contatto online con uno o più indirizzi email di vario tipo."@it .
+sm:hasCertifiedEmail a owl:ObjectProperty ; rdfs:subPropertyOf sm:hasEmail .
+sm:hasWebSite a owl:ObjectProperty ; rdfs:domain owl:Thing ; rdfs:range sm:WebSite ;
+    rdfs:label "ha pagina Web"@it, "has Web site"@en ;
+    rdfs:comment "Relazione tra una qualsiasi entità e la sua pagina Web."@it .
+
+<https://w3id.org/italia/controlled-vocabulary/territorial-classifications/cities/032006> a clv:City, skos:Concept ;
+    skos:prefLabel "Trieste"@it ; skos:notation "032006" ;
+    skos:inScheme <https://w3id.org/italia/controlled-vocabulary/territorial-classifications/cities> .
+
+# Deliberate metadato hit that would otherwise outrank the real class-value evidence.
+adms:fixtureGestione a owl:DatatypeProperty ; rdfs:domain owl:Thing ;
+    rdfs:label "Gestione"@it ; rdfs:comment "Gestione amministrativa."@it .

@@ -70,8 +70,31 @@ public class DiscoveryService {
     public ProviderUnavailable(){super("SEM_DISCOVERY_NO_ENABLED_PROVIDER");}
   }
   @Transactional public UUID request(String type,String intent,List<String> languages,String actor){
+    return request(type,intent,languages,actor,SemanticDiscoveryProvider.Context.EMPTY);
+  }
+  @Transactional public UUID request(String type,String intent,List<String> languages,String actor,
+      SemanticDiscoveryProvider.Context context){
     if(sourceProviders(providers).stream().noneMatch(SemanticDiscoveryProvider::enabled))throw new ProviderUnavailable();
-    UUID id=UUID.randomUUID();db.sql("insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,preferred_languages,state,created_by_subject) values(:i,:t,:n,:l,'PENDING',:a)").param("i",id).param("t",type).param("n",intent).param("l",languages.toArray(String[]::new)).param("a",actor).update();return id;
+    UUID id=UUID.randomUUID();
+    db.sql("""
+        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,preferred_languages,state,
+          created_by_subject,provider_policy)
+        values(:i,:t,:n,:l,'PENDING',:a,cast(:policy as jsonb))
+        """).param("i",id).param("t",type).param("n",intent).param("l",languages.toArray(String[]::new))
+        .param("a",actor).param("policy",contextPolicy(context)).update();
+    return id;
+  }
+  String contextPolicy(SemanticDiscoveryProvider.Context context){
+    return context.present()?write(Map.of("discoveryContext",context)):"{}";
+  }
+  private SemanticDiscoveryProvider.Context discoveryContext(Object policy){
+    if(policy==null)return SemanticDiscoveryProvider.Context.EMPTY;
+    try{
+      var context=json.readTree(policy.toString()).get("discoveryContext");
+      return context==null?SemanticDiscoveryProvider.Context.EMPTY:json.treeToValue(context,SemanticDiscoveryProvider.Context.class);
+    }catch(JsonProcessingException invalid){
+      throw new IllegalStateException("SEM_DISCOVERY_CONTEXT_INVALID",invalid);
+    }
   }
   public List<Map<String,Object>> candidates(UUID request){return candidates(request,false);}
   List<Map<String,Object>> candidates(UUID request,boolean includeAdoption){return db.sql("""
@@ -330,6 +353,7 @@ public class DiscoveryService {
     var results=new LinkedHashMap<String,ProviderFailurePolicy.Decision>();
     var sources=new ArrayList<String>();
     var excludedNamespaces=new LinkedHashMap<String,Integer>();
+    var searchDiagnostics=new LinkedHashMap<String,SemanticDiscoveryProvider.SearchDiagnostics>();
     boolean nationalSucceeded=false;
     int invalid=0, bound=0, fetchDenied=0, namespaceExcluded=0;
     for(var p:enabled){
@@ -353,7 +377,7 @@ public class DiscoveryService {
             .query(Long.class).optional();
         if(remaining.isEmpty() || remaining.get()<=0)return 1;
         var query=new SemanticDiscoveryProvider.Query(job.get("requested_artifact_type").toString(),job.get("intent").toString(),
-            languages(job.get("preferred_languages")),started.plusMillis(remaining.get()));
+            languages(job.get("preferred_languages")),started.plusMillis(remaining.get()),discoveryContext(job.get("provider_policy")));
         SemanticDiscoveryProvider.SearchResult result;
         if(p instanceof NamespaceFilteredDiscoveryProvider filtered){
           var traffic=new JobDiscoveryTraffic(db,transactions,capacity,recovery,id,generation,p.providerId(),token);
@@ -368,6 +392,7 @@ public class DiscoveryService {
           results.put(p.providerId(),null);
         }
         long attempted=(long)result.candidates().size()+result.fetchDenied()+result.rdfInvalid()+result.rdfBound();
+        if(result.diagnostics()!=null)searchDiagnostics.put(p.providerId(),result.diagnostics());
         if(attempted>64 || candidates.size()+invalid+bound+fetchDenied+attempted>256)throw new IllegalArgumentException("candidate bound");
         fetchDenied+=result.fetchDenied();
         invalid+=result.rdfInvalid();
@@ -407,9 +432,13 @@ public class DiscoveryService {
         return 1;
       }
     }
-    Map<String,Object> namespaceDiagnostics=namespaceExcluded==0?Map.of():
-        Map.of("namespaceExcluded",namespaceExcluded,"excludedNamespaces",excludedNamespaces);
-    complete(claim,results,sources,null,false,null,candidates,invalid,bound,fetchDenied,namespaceDiagnostics);
+    var diagnostics=new LinkedHashMap<String,Object>();
+    if(namespaceExcluded>0){
+      diagnostics.put("namespaceExcluded",namespaceExcluded);
+      diagnostics.put("excludedNamespaces",excludedNamespaces);
+    }
+    if(!searchDiagnostics.isEmpty())diagnostics.put("searchDiagnostics",searchDiagnostics);
+    complete(claim,results,sources,null,false,null,candidates,invalid,bound,fetchDenied,diagnostics);
     return 1;
   }
 

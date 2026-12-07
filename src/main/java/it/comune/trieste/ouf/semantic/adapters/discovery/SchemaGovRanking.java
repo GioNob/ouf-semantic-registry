@@ -10,7 +10,10 @@ import java.util.regex.Pattern;
 final class SchemaGovRanking {
   private static final int MAX_LANGUAGE_POINTS=5;
 
-  record Match(String uri,double score,String label,String language,String reason) {
+  record Match(String uri,double score,String label,String language,String reason,String artifactType) {
+    Match(String uri,double score,String label,String language,String reason){
+      this(uri,score,label,language,reason,null);
+    }
     List<String> reasons(){
       String source=label.isEmpty()?"schema.gov.it SPARQL match":"label: "+label+(language.isEmpty()?"":" ["+language+"]");
       return List.of(source,reason+" (score "+score+")");
@@ -29,6 +32,10 @@ final class SchemaGovRanking {
       .thenComparing(Match::uri).thenComparing(Match::label).thenComparing(Match::language);
 
   static String sparqlOrder(Query query,SearchTerms search){
+    return sparqlOrder(query,search,"","");
+  }
+
+  static String sparqlOrder(Query query,SearchTerms search,String evidence,String orderPrefix){
     String intent=rankingIntent(search);
     String languagePoints="0";
     var languages=query.preferredLanguages();
@@ -47,10 +54,11 @@ final class SchemaGovRanking {
     return " BIND(REPLACE(REPLACE(?searchLabel,"+sparqlLiteral(SPACE_RUN)+",\" \"),"
         +sparqlLiteral(EDGE_SPACES)+",\"\") AS ?normalizedLabel)"
         +" BIND("+languagePoints+" AS ?languagePoints) BIND("+quality+" AS ?labelQuality)"
-        +" } ORDER BY "+relevanceOrder+" STRLEN(?searchLabel) ?resource ?label LIMIT 50";
+        +evidence+" } ORDER BY "+orderPrefix+relevanceOrder+" STRLEN(?searchLabel) ?resource ?label LIMIT 50";
   }
 
-  static List<Match> rank(JsonNode rows,Query query,SearchTerms search){
+  static List<Match> rank(JsonNode rows,Query query,SearchTerms search,List<ItalianDiscoveryText.Group> groups,
+      SchemaGovProperties.HLazy settings){
     if(rows.size()>50)throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
     var terms=search.terms();
     String intent=rankingIntent(search);
@@ -63,6 +71,17 @@ final class SchemaGovRanking {
       var binding=row.path("label");
       String label=binding.path("value").asText("");
       String language=binding.path("xml:lang").asText("").toLowerCase(Locale.ROOT);
+      if("false".equals(row.path("legacyMatch").path("value").asText())){
+        String comment=row.path("matchedComment").path("value").asText("");
+        long covered=ItalianDiscoveryText.coveredGroups(groups,label,comment);
+        int minimum=groups.size()<3?1:Math.min(search.minMatchedWords(),groups.size());
+        if(covered>=minimum){
+          double raw=ItalianDiscoveryText.score(groups,label.isEmpty()?List.of():List.of(label),comment,uri,settings.scoring()).raw();
+          matches.add(new Match(uri,raw/(raw+settings.acceptThreshold()),label,language,
+              "corrispondenza normalizzata su "+covered+" termini"));
+        }
+        continue;
+      }
       String normalized=normalize(label);
       var descriptionBinding=row.get("descriptionMatchCount");
       int described=descriptionBinding==null?0:descriptionBinding.path("value").asInt(-1);

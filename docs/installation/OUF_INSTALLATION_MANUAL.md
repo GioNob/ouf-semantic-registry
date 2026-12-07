@@ -489,18 +489,66 @@ Le proprietà hanno prefisso `ouf.semantic.providers.schema-gov` e si applicano 
 |---|---|---|---|
 | `max-search-words` | `OUF_SCHEMA_GOV_MAX_SEARCH_WORDS` | Interi da 1 a 16 | 8 |
 | `min-matched-words` | `OUF_SCHEMA_GOV_MIN_MATCHED_WORDS` | Interi da 1 a 16 | 2 |
+| `namespace-prefixes` | `OUF_SCHEMA_GOV_NAMESPACE_PREFIXES` | Lista di prefissi IRI terminati da `/` o `#`, allineata al southbound | `https://w3id.org/italia/onto/` |
+| `h-lazy.graph` | `OUF_SCHEMA_GOV_GRAPH` | IRI assoluto del grafo pubblicato dall'endpoint | `https://github.com/italia/daf-ontologie-vocabolari-controllati` |
+| `h-lazy.profile-ttl` | `OUF_SCHEMA_GOV_PROFILE_TTL` | Da `0s` (cache disattivata) a `7d` | `24h` |
+| `h-lazy.max-queries` | `OUF_SCHEMA_GOV_MAX_QUERIES` | Da 1 a 6 POST SPARQL per esecuzione del job, incluso il ripiego | 6 |
+| `h-lazy.metadata-prefixes` | `OUF_SCHEMA_GOV_METADATA_PREFIXES` | Lista YAML o prefissi separati da virgola | `https://w3id.org/italia/onto/ADMS/`, `https://w3id.org/italia/onto/NDC/`, `https://w3id.org/italia/onto/dcatapit/`, `http://dati.gov.it/onto/dcatapit#` |
+| `h-lazy.accept-threshold` | `OUF_SCHEMA_GOV_T_ACCEPT` | Numero finito maggiore di 0 e minore o uguale a 100 | 4,5 |
+| `h-lazy.local-threshold` | `OUF_SCHEMA_GOV_T_LOCAL_OK` | Almeno pari alla soglia di accettazione, massimo 100 | 5,0 |
 
-Il limite si applica ai termini distinti rimasti dopo la rimozione delle stopword. Per una o due
-parole la soglia effettiva è 1. Da tre parole in su è il minore tra il valore configurato e il
-numero di termini. A parità di copertura, un termine trovato nella label pesa più di quello
-trovato solo in una descrizione. Una ricerca senza riscontri sopra soglia è valida e può completarsi
-con zero candidati. A livello DEBUG il provider espone `SCHEMA_GOV_NO_SEARCH_WORDS` o
-`SCHEMA_GOV_NO_MATCH` con i soli conteggi pertinenti.
+La ricerca autonoma mantiene la soglia di copertura e l'ordinamento dei riscontri letterali.
+I riscontri aggiuntivi usano normalizzazione italiana, sinonimi, label e commenti (C/D).
+Le query applicano il grafo e l'allowlist prima dell'ordinamento e del limite. Il ripiego da
+`bif:contains` a `CONTAINS` si attiva su rifiuto HTTP 400 o 422 della variante nativa.
+Se la variante portabile riesce, il provider la riusa per la durata del processo. La configurazione
+dei namespace può includere Cultural-ON dopo la decisione di governance e l'allineamento
+del Gateway. Il prefisso Cultural-ON è escluso dai default.
+
+Nel comando MCP `ouf.semantic.discovery`, `Arguments.rowClass` accetta un IRI HTTP(S) canonico
+oppure la denominazione da cercare, fino a 512 caratteri. `Arguments.sampleValues` accetta fino
+a otto stringhe di 128 caratteri ciascuna. I due campi sono facoltativi e partecipano al fingerprint
+di idempotenza quando valorizzati. Il provider esclude i prefissi di metadati per `PROPERTY` e
+`RELATIONSHIP`. Per `PROPERTY` può restituire un candidato `CLASS` quando la colonna rappresenta
+una classe-valore. Gli esempi testuali passano al provider nazionale via Gateway. Le stringhe
+numeriche possono corrispondere a una notazione SKOS con zeri iniziali.
+
+Il profilo usa due query e una cache in memoria limitata a 32 profili. La cache conserva soltanto
+profili completi ed è locale all'istanza. H_lazy interroga i valori quando applicabile, poi cerca
+globalmente se il miglior punteggio locale è sotto soglia. Il punteggio H_lazy esposto è
+`max(0, raw) / (max(0, raw) + T_ACCEPT)`. Le motivazioni includono componenti del punteggio,
+riscontro sulla testa, correzioni tipo/profilo ed evidenza valori. I pesi si configurano sotto
+`h-lazy.scoring`. I default principali sono `label-coverage=3`, `label-precision=1.5`,
+`local-name=1.5`, `comment=1`, `missing-head-factor=0.5`, `direct-domain-bonus=1`,
+`related-domain-bonus=0.8`, `thing-domain-bonus=0.6` e `outside-profile-penalty=0.8`.
+
+Lo status espone `searchDiagnostics.SCHEMA_GOV_IT` con il numero di query e, in caso di
+astensione, il codice `NO_ADEQUATE_TERM` e una spiegazione. Fino a tre URI sotto soglia compaiono
+nella diagnostica `lowConfidence`, salvo evidenza dai valori. L'esaurimento del limite SPARQL
+ha il codice `SPARQL_QUERY_BUDGET_EXHAUSTED` e segnala che la ricerca è parziale.
 
 `provider_policy.excludedNamespaces` contiene fino a dieci prefissi delle risorse candidate
 nazionali escluse dalla policy, con un conteggio di URI distinti per prefisso. Il totale
 `namespaceExcluded` comprende anche le esclusioni prive di un prefisso registrabile e le
 esclusioni relative al mirror o alla provenienza.
+
+**D-058.** La diagnostica e i log applicativi espongono codici, conteggi, punteggi e URI
+semantici. I campioni restano nel JSONB del job e nel corpo della richiesta autorizzata al
+provider. Usare campioni condivisibili con il catalogo nazionale.
+
+**D-080.** Questo intervento introduce zero migrazioni. `provider_policy.discoveryContext` e
+`provider_policy.searchDiagnostics` sono chiavi additive nel JSONB esistente. Il fingerprint
+delle richieste senza contesto conserva il formato precedente. La prova di ritorno qualifica
+il predecessore con richieste senza contesto. Una richiesta contestuale in sospeso può essere
+interpretata dal predecessore come una ricerca autonoma.
+
+**D-082 · PET SEM-02 (§160.4).** Ogni POST acquisisce il controllo di traffico esistente. I 429 e
+`Retry-After` seguono la pausa durevole del worker. Il limite SPARQL è per esecuzione, mentre
+tentativi e cooldown mantengono il proprio budget durevole. Dopo una pausa o un riavvio è
+possibile ripetere le letture SPARQL su cache fredda. Le fixture coprono la selezione lazy e il
+ripiego. Restano da qualificare la pipeline Java/PostgreSQL, il ritorno al predecessore e il
+pairwise con il provider effettivo. Il rilascio richiede un binding southbound che ammetta i
+quattro template in sola lettura, i rispettivi limiti di risposta e i rifiuti 400/422 di ricerca.
 
 ## 15. Esempio laboratorio — lifecycle InstallationConfiguration
 
