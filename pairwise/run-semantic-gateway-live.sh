@@ -4,7 +4,7 @@ set -euo pipefail
 repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
 evidence_dir="$repo_dir/pairwise/evidence/semantic-gateway-live-v1"
 mkdir -p "$evidence_dir"
-rm -f "$evidence_dir"/{results.tap,summary.json,gateway.log,semantic.log,postgres.log,live-probe.json}
+rm -f "$evidence_dir"/{results.tap,summary.json,gateway.log,semantic.log,postgres.log,live-probe.json,discovery-status.json}
 
 postgres_name=ouf-pairwise-postgres
 gateway_name=ouf-pairwise-gateway
@@ -138,14 +138,35 @@ request_json=$(curl --fail --silent --show-error --max-time 10 \
   http://127.0.0.1:18080/api/semantic/v1/discovery-requests)
 request_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["requestId"])' <<<"$request_json")
 
-candidates='[]'
+discovery_url="http://127.0.0.1:18080/api/semantic/v1/discovery-requests/$request_id"
+status_file="$evidence_dir/discovery-status.json"
 for _ in $(seq 1 90); do
-  candidates=$(curl --fail --silent --show-error --max-time 5 -H "Authorization: Bearer $OUF_PAIRWISE_TOKEN" \
-    "http://127.0.0.1:18080/api/semantic/v1/discovery-requests/$request_id/candidates")
-  python3 -c 'import json,sys; raise SystemExit(0 if json.load(sys.stdin) else 1)' <<<"$candidates" && break
-  sleep 1
+  status_json=$(curl --fail --silent --show-error --max-time 5 -H "Authorization: Bearer $OUF_PAIRWISE_TOKEN" \
+    "$discovery_url")
+  printf '%s\n' "$status_json" >"$status_file"
+  read -r state recovery < <(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["state"], d["recoveryState"])' <"$status_file")
+  case "$state/$recovery" in
+    SUCCEEDED/*) break ;;
+    PENDING/ACTIVE|PENDING/RETRY_WAIT|RUNNING/ACTIVE) sleep 1 ;;
+    *) break ;;
+  esac
 done
-candidate_id=$(python3 -c 'import json,sys; a=json.load(sys.stdin); x=next(v for v in a if v["canonical_uri"]=="https://w3id.org/italia/onto/CLV/Address" and v["provider_id"]=="SCHEMA_GOV_IT"); print(x["candidate_id"])' <<<"$candidates")
+if [[ "$state" != SUCCEEDED ]]; then
+  echo "Discovery of CLV/Address did not succeed (state=$state, recovery=$recovery). See discovery-status.json and gateway.log." >&2
+  exit 1
+fi
+candidates=$(curl --fail --silent --show-error --max-time 5 -H "Authorization: Bearer $OUF_PAIRWISE_TOKEN" \
+  "$discovery_url/candidates")
+candidate_id=$(python3 -c '
+import json, sys
+rows = json.load(sys.stdin)
+for row in rows:
+    if row["canonical_uri"] == "https://w3id.org/italia/onto/CLV/Address" and row["provider_id"] == "SCHEMA_GOV_IT":
+        print(row["candidate_id"])
+        break
+else:
+    sys.exit(f"Discovery succeeded with {len(rows)} candidates but SCHEMA_GOV_IT did not return CLV/Address. See discovery-status.json.")
+' <<<"$candidates")
 
 adoption=$(curl --fail --silent --show-error --max-time 10 \
   -H 'Content-Type: application/json' -H "Authorization: Bearer $OUF_PAIRWISE_TOKEN" \

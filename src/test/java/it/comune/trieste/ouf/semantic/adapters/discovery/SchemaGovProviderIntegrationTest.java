@@ -194,6 +194,34 @@ class SchemaGovProviderIntegrationTest {
     }
   }
 
+  @Test void singleTermKeepsExactLabelAheadOfUriAndDescriptionMatches(){
+    var model=ModelFactory.createDefaultModel();
+    try {
+      String ns="https://w3id.org/italia/onto/CLV/";
+      RDFParser.fromString("""
+          @prefix : <https://w3id.org/italia/onto/CLV/> .
+          @prefix owl: <http://www.w3.org/2002/07/owl#> .
+          @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+          @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+          :Address a owl:Class ; rdfs:label "Address"@en, "Indirizzo"@it .
+          :AddressIdentifier a owl:Class .
+          :Contact a owl:Class ; rdfs:label "Contact"@en ;
+              rdfs:comment "Contact address"@en ; skos:definition "Postal address"@en .
+          :Unrelated a owl:Class ; rdfs:label "Unrelated"@en .
+          """).lang(Lang.TURTLE).parse(model);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2,4),new ObjectMapper());
+
+      var candidates=provider.search(new Query("CLASS","Address",List.of("en","it")));
+      assertThat(candidates).extracting(Candidate::canonicalUri)
+          .containsExactly(ns+"Address",ns+"AddressIdentifier",ns+"Contact");
+      assertThat(candidates.getFirst().reasons()).contains("label: Address [en]");
+      assertThat(candidates.getLast().reasons().getLast()).contains("description match (lower weight)");
+    } finally {
+      model.close();
+    }
+  }
+
   private void serveRdfSearch(Model model){
     gateway.createContext("/sparql",x->{
       try(x){

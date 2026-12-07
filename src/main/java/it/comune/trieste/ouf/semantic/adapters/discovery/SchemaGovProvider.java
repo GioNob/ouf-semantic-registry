@@ -208,8 +208,11 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
         +" BIND(LCASE(STR(COALESCE(?label,\"\"))) AS ?searchLabel)";
     if(!search.byWords()){
       String term="LCASE("+sparqlLiteral(terms.getFirst())+")";
+      // Join only matching descriptions and keep the coverage calculation scalar.
       return prefix+" BIND(IF(CONTAINS(LCASE(STR(COALESCE(?label,?resource))),"+term+"),1,0) AS ?labelMatchCount)"
-          +" BIND(IF(?labelMatchCount=0 && "+descriptionMatches(term)+",1,0) AS ?descriptionMatchCount)"
+          +" OPTIONAL { ?resource rdfs:comment|skos:definition ?description ."
+          +" FILTER("+containsDescription(term)+") }"
+          +" BIND(IF(?labelMatchCount=0 && BOUND(?description),1,0) AS ?descriptionMatchCount)"
           +" FILTER(?labelMatchCount + ?descriptionMatchCount >= 1)"
           +SchemaGovRanking.sparqlOrder(q,search);
     }
@@ -228,7 +231,11 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
 
   private static String descriptionMatches(String term){
     return "EXISTS { ?resource rdfs:comment|skos:definition ?description ."
-        +" FILTER(isLiteral(?description) && CONTAINS(LCASE(STR(?description)),"+term+")) }";
+        +" FILTER("+containsDescription(term)+") }";
+  }
+
+  private static String containsDescription(String term){
+    return "isLiteral(?description) && CONTAINS(LCASE(STR(?description)),"+term+")";
   }
 
   static String sparqlLiteral(String term){

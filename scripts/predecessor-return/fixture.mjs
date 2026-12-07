@@ -5,7 +5,13 @@ import { pathToFileURL } from 'node:url';
 
 export const issuer = 'https://127.0.0.1:9443';
 export const ontology = 'https://w3id.org/italia/onto/POI';
-export const classes = ['MultiplePointOfInterest', 'PointOfInterest', 'POIState'];
+// Italian rdfs:labels from POI-AP_IT.ttl for the D-080 search «punto di interesse».
+const classLabels = {
+  MultiplePointOfInterest: 'Punto di Interesse Multiplo',
+  PointOfInterest: 'Punto di Interesse',
+  POIState: 'Stato del Punto di Interesse',
+};
+export const classes = Object.keys(classLabels);
 export const retryAfterIntent = 'retryafterd080';
 export const retryAfterSubject = 'retry-after-agent';
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -114,13 +120,26 @@ function serve() {
       return reply(200, {access_token: token, token_type: 'Bearer', expires_in: 120, scope: 'fixture.invoke'});
     }
     if (req.headers.authorization !== 'Bearer ' + token) return reply(403, {});
-    if (req.method === 'POST' && url.pathname === '/search' && form.get('query')?.includes('SELECT')) {
-      if (form.get('query').includes(retryAfterIntent)) {
+    const query = form.get('query');
+    if (req.method === 'POST' && url.pathname === '/search' && query?.includes('SELECT')) {
+      if (query.includes(retryAfterIntent)) {
         res.writeHead(429, {'retry-after': '9223372036854775807'});
         return res.end();
       }
-      const bindings = classes.map(name => ({resource: {type: 'uri', value: ontology + '/' + name}}));
-      return reply(200, {results: {bindings}}, 'application/sparql-results+json');
+      if (!query.includes('?resource a owl:Class') ||
+          !(query.includes('"punto di interesse"') || (query.includes('"punto"') && query.includes('"interesse"'))))
+        return reply(400, {error: 'Unexpected D-080 search query'});
+      const vars = ['resource', 'label'];
+      const withDescriptions = query.includes('?descriptionMatchCount');
+      if (withDescriptions) vars.push('descriptionMatchCount');
+      const bindings = classes.map(name => ({
+        resource: {type: 'uri', value: ontology + '/' + name},
+        label: {type: 'literal', 'xml:lang': 'it', value: classLabels[name]},
+        ...(withDescriptions ? {descriptionMatchCount: {
+          type: 'literal', datatype: 'http://www.w3.org/2001/XMLSchema#integer', value: '0',
+        }} : {}),
+      }));
+      return reply(200, {head: {vars}, results: {bindings}}, 'application/sparql-results+json');
     }
     if (req.method === 'GET' && url.pathname === '/fetch' && rdf.has(url.searchParams.get('uri')))
       return reply(200, rdf.get(url.searchParams.get('uri')), 'text/turtle');
