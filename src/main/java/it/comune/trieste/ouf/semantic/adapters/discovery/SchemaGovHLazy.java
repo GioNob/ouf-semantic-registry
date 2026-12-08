@@ -78,7 +78,8 @@ final class SchemaGovHLazy {
         if(!profileKnown)evidence.classes().forEach(pool::putIfAbsent);
       }
       var local=rank(query,groups,pool,evidence,profileKnown);
-      if(!queryGroups.isEmpty() && (local.isEmpty() || local.getFirst().raw()<settings.localThreshold())){
+      if(!queryGroups.isEmpty() && (local.isEmpty() || !adequate(local.getFirst())
+          || local.getFirst().raw()<settings.localThreshold())){
         var global=readText(calls.fullText(bif->sparql.text(queryGroups,types(query),dataColumn,bif)),dataColumn);
         global.forEach(pool::putIfAbsent);
       }

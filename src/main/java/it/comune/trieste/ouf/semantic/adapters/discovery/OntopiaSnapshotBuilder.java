@@ -73,7 +73,7 @@ public final class OntopiaSnapshotBuilder {
 
   record Build(String commit, String date, Map<String, String> files, Map<String, String> exclusions,
                List<Definition> definitions) {}
-  private record Sourced(Definition definition, boolean declaresOwner, List<String> topConcepts) {}
+  private record Sourced(Definition definition, boolean declaresOwner) {}
 
   @FunctionalInterface interface ReadSource { byte[] read(String path) throws IOException; }
 
@@ -81,6 +81,7 @@ public final class OntopiaSnapshotBuilder {
     var files = new TreeMap<String, String>();
     var exclusions = new TreeMap<String, String>();
     var definitions = new HashMap<Key, Sourced>();
+    var topConceptOf = new HashMap<String, Set<String>>();
     for (var entry : new TreeMap<>(blobs).entrySet()) {
       String path = entry.getKey();
       byte[] bytes = source.read(path);
@@ -96,15 +97,10 @@ public final class OntopiaSnapshotBuilder {
         exclusions.put(path, POI_EXCLUSION);
         continue;
       }
-      extract(definitions, commit, path, digest, bytes);
+      extract(definitions, topConceptOf, commit, path, digest, bytes);
     }
     if (files.isEmpty() || definitions.isEmpty()) throw new IOException("Checkout has no OntoPiA definitions");
-    var topConceptOf = new HashMap<String, Set<String>>();
-    for (var entry : definitions.values()) {
-      for (String concept : entry.topConcepts()) {
-        topConceptOf.computeIfAbsent(concept, ignored -> new TreeSet<>()).add(entry.definition().uri());
-      }
-    }
+    // Materialize the collected links for every indexed concept before marking them preserved.
     var sorted = definitions.values().stream().map(Sourced::definition)
         .map(definition -> withTopConceptOf(definition, topConceptOf.get(definition.uri())))
         .sorted(Comparator.comparing(Definition::uri).thenComparing(Definition::type)).toList();
@@ -185,13 +181,20 @@ public final class OntopiaSnapshotBuilder {
     return (JSON.writeValueAsString(value) + "\n").getBytes(StandardCharsets.UTF_8);
   }
 
-  private static void extract(Map<Key, Sourced> definitions, String commit, String path, String digest,
-                              byte[] bytes) throws IOException {
+  private static void extract(Map<Key, Sourced> definitions, Map<String, Set<String>> topConceptOf,
+                              String commit, String path, String digest, byte[] bytes) throws IOException {
     var model = ModelFactory.createDefaultModel();
     try {
       RDFParser.create().source(new ByteArrayInputStream(bytes)).lang(Lang.TURTLE)
           .base(sourceLocation(PARSER_BASE, commit, path)).labelToNode(LabelToNode.createIncremental())
           .parse(model);
+      model.listStatements(null, SKOS.hasTopConcept, (RDFNode) null).forEachRemaining(statement -> {
+        var scheme = statement.getSubject();
+        var concept = statement.getObject();
+        if (scheme.isURIResource() && concept.isURIResource() && admits(concept.asResource().getURI())) {
+          topConceptOf.computeIfAbsent(concept.asResource().getURI(), ignored -> new TreeSet<>()).add(scheme.getURI());
+        }
+      });
       var ontologies = model.listSubjectsWithProperty(RDF.type, OWL.Ontology).toList().stream()
           .filter(Resource::isURIResource).map(Resource::getURI).sorted().toList();
       var schemes = model.listSubjectsWithProperty(RDF.type, SKOS.ConceptScheme).toList().stream()
@@ -210,8 +213,7 @@ public final class OntopiaSnapshotBuilder {
         String companion = ontologyMetadata(model, subject, ontology, ownerMetadata);
         for (var kind : kinds) {
           var definition = new Definition(uri, kind, labels, comments, ontology, path, digest, rdf, companion);
-          var topConcepts = kind == Kind.VOCABULARY ? namedObjects(subject, SKOS.hasTopConcept) : List.<String>of();
-          definitions.merge(new Key(uri, kind), new Sourced(definition, declaresOwner, topConcepts), OntopiaSnapshotBuilder::preferred);
+          definitions.merge(new Key(uri, kind), new Sourced(definition, declaresOwner), OntopiaSnapshotBuilder::preferred);
         }
       }
     } catch (RuntimeException error) {
@@ -306,12 +308,6 @@ public final class OntopiaSnapshotBuilder {
     var queue = new ArrayDeque<Resource>();
     var seen = new HashSet<Resource>();
     var lines = new TreeSet<String>();
-    if (subject.hasProperty(RDF.type, SKOS.Concept)) {
-      var model = subject.getModel();
-      model.listSubjectsWithProperty(SKOS.hasTopConcept, subject).forEachRemaining(scheme -> {
-        if (scheme.isURIResource()) lines.add(line(model.createStatement(subject, SKOS.topConceptOf, scheme)));
-      });
-    }
     queue.add(subject);
     while (!queue.isEmpty()) {
       var resource = queue.removeFirst();

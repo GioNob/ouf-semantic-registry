@@ -170,6 +170,34 @@ class SchemaGovHLazyTest {
     assertThat(queries).hasSize(4);
   }
 
+  @Test void searchesGloballyWhenTheBestProfilePropertyLacksTheHeadAndValueEvidence(){
+    var graph=dataset.getNamedModel(GRAPH.toString());
+    var datatype=graph.createResource(SchemaGovSparql.OWL+"DatatypeProperty");
+    String profileUri=NS+"School/distanzaSuperficiePerimetroDiametro";
+    String globalUri=NS+"Measurements/altitudineDistanzaSuperficiePerimetroDiametro";
+    String secondary="distanza superficie perimetro diametro";
+    graph.createResource(profileUri).addProperty(org.apache.jena.vocabulary.RDF.type,datatype)
+        .addProperty(org.apache.jena.vocabulary.RDFS.domain,graph.createResource(SCHOOL))
+        .addProperty(org.apache.jena.vocabulary.RDFS.label,secondary,"it")
+        .addProperty(org.apache.jena.vocabulary.RDFS.comment,secondary,"it");
+    graph.createResource(globalUri).addProperty(org.apache.jena.vocabulary.RDF.type,datatype)
+        .addProperty(org.apache.jena.vocabulary.RDFS.label,"altitudine "+secondary,"it");
+
+    var query=new Query("PROPERTY","altitudine "+secondary,List.of("it"),clock.instant().plusSeconds(120),
+        new Context(SCHOOL,List.of(),secondary));
+    var result=provider.searchWithExclusions(query);
+
+    assertThat(result.candidates()).extracting(Candidate::canonicalUri).containsExactly(globalUri);
+    assertThat(fetched).containsExactly(globalUri);
+    assertThat(queries).anyMatch(q->q.contains("SELECT ?resource ?t ?p ?label"));
+    var defaults=SchemaGovProperties.HLazy.DEFAULT;
+    double localThreshold=defaults.localThreshold()/(defaults.localThreshold()+defaults.acceptThreshold());
+    assertThat(result.diagnostics().lowConfidence()).singleElement().satisfies(item->{
+      assertThat(item.uri()).isEqualTo(profileUri);
+      assertThat(item.score()).isGreaterThanOrEqualTo(localThreshold);
+    });
+  }
+
   @Test void notationEvidenceSurvivesWithoutFullTextWordsAndBooleanExamplesSkipTheLookup(){
     var result=provider.search(column("codice_istat_comune",List.of("032006")));
     assertThat(result).isNotEmpty();

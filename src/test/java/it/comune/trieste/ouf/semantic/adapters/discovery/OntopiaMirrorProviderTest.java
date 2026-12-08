@@ -128,6 +128,34 @@ class OntopiaMirrorProviderTest {
         .isInstanceOf(BoundedGatewayClient.ProviderFailure.class).hasMessage(OntopiaSnapshot.REBUILD_REQUIRED);
   }
 
+  @Test void resolvesTopConceptLinksFromASeparateTurtleAndUsesTheNotationAsRangeEvidence() throws IOException {
+    String scheme = OntopiaSnapshot.CV + "fixture/method";
+    String property = CLV + "hasSurveyMethod";
+    String skos = "@prefix skos: <http://www.w3.org/2004/02/skos/core#> .\n";
+    var sources = Map.of(
+        "VocabolariControllati/fixture/00-links.ttl",
+        (skos + "<%1$s> skos:hasTopConcept <%1$s/RIL> .\n".formatted(scheme)).getBytes(UTF_8),
+        "VocabolariControllati/fixture/scheme.ttl",
+        (skos + "<%s> a skos:ConceptScheme .\n".formatted(scheme)).getBytes(UTF_8),
+        "VocabolariControllati/fixture/concept.ttl",
+        (skos + "<%s/RIL> a skos:Concept ; skos:notation \"RIL\" .\n".formatted(scheme)).getBytes(UTF_8),
+        "Ontologie/CLV/latest/fixture.ttl",
+        ("<%s> a <http://www.w3.org/2002/07/owl#ObjectProperty> ; "
+            + "<http://www.w3.org/2000/01/rdf-schema#range> <%s> .\n").formatted(property, scheme).getBytes(UTF_8));
+    var blobs = new LinkedHashMap<String, String>();
+    sources.forEach((path, bytes) -> blobs.put(path, OntopiaSnapshotBuilder.gitBlob(bytes)));
+    var directory = temp.resolve("split-codelist");
+    OntopiaSnapshotBuilder.write(OntopiaSnapshotBuilder.build(blobs, sources::get, COMMIT, DATE), directory);
+
+    var snapshot = OntopiaSnapshot.read(directory, manifestPin(directory));
+    assertThat(snapshot.manifest().topConceptLinksPreserved()).isTrue();
+    var index = new OntopiaIndex(snapshot);
+    assertThat(index.corpus("CONCEPT").terms()).singleElement()
+        .satisfies(entry -> assertThat(entry.schemes()).containsExactly(scheme));
+    assertThat(index.corpus("PROPERTY").terms()).singleElement()
+        .satisfies(entry -> assertThat(index.sampleCoverage(entry, List.of("RIL", "other"))).isEqualTo(0.5));
+  }
+
   @Test void abstainsOnMixedIntentsAndReturnsExactRdfWithFileLineage() throws IOException {
     var build = fixture();
     var directory = temp.resolve("snap");

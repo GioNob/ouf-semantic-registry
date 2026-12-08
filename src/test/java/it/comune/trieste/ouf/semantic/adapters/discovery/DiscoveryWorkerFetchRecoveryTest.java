@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.info.BuildProperties;
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
@@ -201,7 +202,9 @@ class DiscoveryWorkerFetchRecoveryTest {
     gateway.verifySearches(1);
   }
 
-  @Test void competingResidualKeepsItsOnlyAttemptUntilTheNationalOwnerReleases() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans={false,true})
+  void competingResidualKeepsItsOnlyAttemptUntilTheNationalOwnerReleases(boolean crashBeforeParking) throws Exception {
     var directory=mirrorFixture.resolve("snapshot");
     OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
     var mirror=OntopiaMirrorProviderTest.provider(directory,OntopiaMirrorProviderTest.manifestPin(directory),NAMESPACE);
@@ -231,6 +234,20 @@ class DiscoveryWorkerFetchRecoveryTest {
       try{
         assertThat(entered.await(10,TimeUnit.SECONDS)).isTrue();
         second=queueProperty(worker);
+        if(crashBeforeParking){
+          var stopped=new AssertionError("fixture process stopped after national admission was refused");
+          var stoppedTx=spy(publicationTx);
+          doThrow(stopped).when(stoppedTx).executeWithoutResult(any());
+          var stoppedWorker=new DiscoveryService(db,configured,parser,json,stoppedTx,release,capacity,
+              DiscoverySourcePolicy.MIRROR_THEN_NATIONAL,oneAttempt);
+          assertThatThrownBy(stoppedWorker::executeOne).isSameAs(stopped);
+          assertThat(jobs.status(second,actor)).containsEntry("state","RUNNING").containsEntry("attemptCount",0);
+          assertThat(db.sql("select count(*) from ouf_sem.discovery_attempt where request_id=? and provider_id=?")
+              .param(second).param(SchemaGovProvider.ID).query(Long.class).single()).isZero();
+          gateway.verifySearches(1);
+          db.sql("update ouf_sem.discovery_request set lease_until=clock_timestamp()-interval '1 second' where request_id=?")
+              .param(second).update();
+        }
         assertThat(worker.executeOne()).isOne();
         assertThat(jobs.status(second,actor)).containsEntry("attemptCount",0).containsEntry("recoveryState","RETRY_WAIT");
         var parked=db.sql("""

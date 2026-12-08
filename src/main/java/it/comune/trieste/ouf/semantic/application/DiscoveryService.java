@@ -273,10 +273,10 @@ public class DiscoveryService {
           .param("description",write(metadata.descriptions())).query(UUID.class).single();
     } finally {model.close();}
   }
-  private record Claim(Map<String,Object> job,Map<String,Long> tokens,boolean ready){}
+  private record Claim(Map<String,Object> job,Map<String,Long> tokens,boolean ready,boolean attemptDeferred){}
 
   private Claim claim(List<SemanticDiscoveryProvider> required,List<SemanticDiscoveryProvider> enabled,
-      org.springframework.transaction.TransactionStatus tx){
+      boolean residualRoute,org.springframework.transaction.TransactionStatus tx){
     String[] ids=required.stream().map(SemanticDiscoveryProvider::providerId).toArray(String[]::new);
     var jobs=db.sql("select * from ouf_sem.claim_discovery_owner_job(:providers,:lease,:budget,:limit)")
         .param("providers",ids).param("lease",recovery.workerLease().getSeconds())
@@ -288,7 +288,7 @@ public class DiscoveryService {
     if(enabled.isEmpty() || enabled.stream().map(SemanticDiscoveryProvider::providerId).distinct().count()!=enabled.size()){
       finish(id,generation,"BLOCKED",enabled.isEmpty()?"SEM_DISCOVERY_NO_ENABLED_PROVIDER":
           "SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",null);
-      return new Claim(job,Map.of(),false);
+      return new Claim(job,Map.of(),false,false);
     }
     // Providers in the local-to-national route are admitted at the point of use.
     var tokens=new LinkedHashMap<String,Long>();
@@ -308,10 +308,25 @@ public class DiscoveryService {
             .param(provider).param(recovery.maxAttempts()).query().singleRow();
       }
       finishAdmission(id,generation,admission);
-      return new Claim(job,Map.of(),false);
+      return new Claim(job,Map.of(),false,false);
     }
     tx.releaseSavepoint(savepoint);
-    return new Claim(job,tokens,true);
+    // The compatibility claim provisionally charges a new attempt. Defer that
+    // charge before the claim commits. A physical-slot wait keeps its existing attempt.
+    boolean deferred=residualRoute && !SLOT_BUSY.equals(job.get("last_error_code"));
+    if(deferred && !changeAttemptCount(id,generation,-1)){
+      tx.setRollbackOnly();
+      return null;
+    }
+    return new Claim(job,tokens,true,deferred);
+  }
+
+  private boolean changeAttemptCount(UUID id,long generation,int delta){
+    return db.sql("""
+        update ouf_sem.discovery_request set attempt_count=attempt_count+:delta
+        where request_id=:job and worker_generation=:worker and state='RUNNING' and recovery_state='ACTIVE'
+          and lease_until>clock_timestamp() and budget_deadline>clock_timestamp()
+        """).param("delta",delta).param("job",id).param("worker",generation).update()==1;
   }
 
   private Map<String,Object> reserve(Map<String,Object> job,UUID id,long generation,String provider){
@@ -354,7 +369,7 @@ public class DiscoveryService {
     boolean residualRoute=sourcePolicy.hasResidualRoute(enabled);
     var required=enabled.stream().filter(provider->!residualRoute
         || !(DiscoverySourcePolicy.mirror(provider) || DiscoverySourcePolicy.national(provider))).toList();
-    var claim=transactions.execute(tx->claim(required,enabled,tx));
+    var claim=transactions.execute(tx->claim(required,enabled,residualRoute,tx));
     if(claim==null)return 0;
     if(!claim.ready())return 1;
     var job=claim.job();UUID id=(UUID)job.get("request_id");long generation=((Number)job.get("worker_generation")).longValue();
@@ -393,7 +408,15 @@ public class DiscoveryService {
       }
       Long token=claim.tokens().get(p.providerId());
       if(token==null){
-        var admission=transactions.execute(tx->reserve(job,id,generation,p.providerId()));
+        var admission=transactions.execute(tx->{
+          var reserved=reserve(job,id,generation,p.providerId());
+          if(claim.attemptDeferred() && DiscoverySourcePolicy.national(p)
+              && Boolean.TRUE.equals(reserved.get("admitted")) && !changeAttemptCount(id,generation,1)){
+            tx.setRollbackOnly();
+            return Map.<String,Object>of("state","STALE");
+          }
+          return reserved;
+        });
         if(!Boolean.TRUE.equals(admission.get("admitted"))){
           complete(claim,results,sources,p.providerId(),false,admission,List.of(),0,0,0,Map.of());
           return 1;
@@ -542,6 +565,13 @@ public class DiscoveryService {
     String payload=write(candidates);
     String sourceProviderIds=write(sources);
     transactions.executeWithoutResult(tx->{
+      // Record a local outcome atomically with publication or failure. A
+      // rejected admission leaves the deferred attempt uncharged.
+      if(claim.attemptDeferred() && admission==null && !claim.tokens().containsKey(SchemaGovProvider.ID)
+          && !changeAttemptCount(id,generation,1)){
+        tx.setRollbackOnly();
+        return;
+      }
       OffsetDateTime deadline=null;
       Map<String,Object> failureOutcome=null;
       for(var lease:claim.tokens().entrySet()){
@@ -580,10 +610,8 @@ public class DiscoveryService {
 
   private boolean finishDeferredAdmission(Claim claim,UUID id,long generation,Map<String,Object> admission){
     if(!"RETRY_WAIT".equals(admission.get("state")))return finishAdmission(id,generation,admission);
-    // The claim increments the job count before optional providers are admitted.
-    // A resumed physical-slot wait already owns an attempt and adds no charge on claim.
-    boolean refund=!SLOT_BUSY.equals(claim.job().get("last_error_code"));
-    return parkJob(id,generation,refund,admission.get("next"));
+    String code=SLOT_BUSY.equals(claim.job().get("last_error_code"))?SLOT_BUSY:DEPENDENCY_PAUSED;
+    return parkJob(id,generation,code,admission.get("next"));
   }
 
   private Map<String,Object> closeDependency(UUID job,long generation,String actor,String provider,long token,
@@ -607,24 +635,23 @@ public class DiscoveryService {
 
   private boolean finishUnpublished(UUID job,long generation,boolean busy,
       ProviderFailurePolicy.Decision decision,Map<String,Object> outcome){
-    if(busy)return parkJob(job,generation,false,null);
+    if(busy)return parkJob(job,generation,SLOT_BUSY,null);
     String state=decision.kind()==ProviderFailurePolicy.Kind.CANCELLED?"CANCELLED":outcome.get("state").toString();
     return finish(job,generation,state,(String)outcome.get("code"),outcome.get("next"));
   }
 
-  private boolean parkJob(UUID job,long generation,boolean refund,Object notBefore){
+  private boolean parkJob(UUID job,long generation,String code,Object notBefore){
     return db.sql("""
         with pause as (select greatest(cast(:notBefore as timestamptz),
           clock_timestamp()+make_interval(secs=>:delay*(1+random()*:jitter))) as resume_at)
         update ouf_sem.discovery_request set state='PENDING',lease_until=null,
-          attempt_count=attempt_count-:refund,
           recovery_state=case when resume_at>=budget_deadline then 'PAUSED_EXHAUSTED' else 'RETRY_WAIT' end,
           next_attempt_at=resume_at,last_error_code=:code
         from pause where request_id=:job and worker_generation=:worker and state='RUNNING'
           and recovery_state='ACTIVE' and lease_until>clock_timestamp() and budget_deadline>clock_timestamp()
         """).param("delay",recovery.slotRetry().getSeconds()).param("jitter",recovery.jitter())
-        .param("notBefore",retryAt(notBefore)).param("refund",refund?1:0)
-        .param("code",refund?DEPENDENCY_PAUSED:SLOT_BUSY).param("job",job).param("worker",generation).update()==1;
+        .param("notBefore",retryAt(notBefore)).param("code",code)
+        .param("job",job).param("worker",generation).update()==1;
   }
 
   private boolean publish(UUID id,long generation,String actor,String payload,int count,
