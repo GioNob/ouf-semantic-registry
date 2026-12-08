@@ -44,7 +44,7 @@ class OntopiaSchoolsIndexTest {
     }
   }
 
-  private record Column(String header, String description, List<String> samples, String expected) {
+  record Column(String header, String description, List<String> samples, String expected) {
     @Override public String toString() { return header; }
   }
 

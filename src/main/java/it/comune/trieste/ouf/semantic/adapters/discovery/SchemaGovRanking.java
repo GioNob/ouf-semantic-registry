@@ -15,7 +15,6 @@ final class SchemaGovRanking {
   private static final class Resource {
     final Set<DiscoveryLexicalRanking.Label> labels = new LinkedHashSet<>();
     final Set<String> comments = new TreeSet<>();
-    final Set<String> ranges = new TreeSet<>();
   }
 
   static List<Match> rank(JsonNode rows, Query query, int wordLimit, int minimum,
@@ -29,9 +28,7 @@ final class SchemaGovRanking {
       String label = value(row, "label");
       if (!label.isBlank()) entry.labels.add(new DiscoveryLexicalRanking.Label(label,
           row.path("label").path("xml:lang").asText("").toLowerCase(Locale.ROOT)));
-      entry.comments.addAll(ItalianDiscoveryText.concepts(value(row, "comment")));
-      String range = value(row, "range");
-      if (!range.isBlank()) entry.ranges.add(range);
+      entry.comments.addAll(ItalianDiscoveryText.concepts(value(row, "matchedComment")));
     }
 
     var documents = new TreeMap<String, DiscoveryLexicalRanking.Term>();
@@ -39,7 +36,7 @@ final class SchemaGovRanking {
       var labels = entry.labels.stream().sorted(Comparator.comparing(DiscoveryLexicalRanking.Label::text)
           .thenComparing(DiscoveryLexicalRanking.Label::language)).toList();
       documents.put(uri, new DiscoveryLexicalRanking.Term(labels,
-          ItalianDiscoveryText.concepts(ItalianDiscoveryText.localName(uri)), entry.comments, entry.ranges));
+          ItalianDiscoveryText.concepts(ItalianDiscoveryText.localName(uri)), entry.comments, Set.of()));
     });
     var corpus = DiscoveryLexicalRanking.Corpus.of(List.copyOf(documents.values()));
     var evidence = new DiscoveryLexicalRanking.Evidence(query, wordLimit);

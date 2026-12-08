@@ -32,7 +32,7 @@ class SchemaGovProviderIntegrationTest {
   }
   @AfterEach void stop(){gateway.stop(0);}
 
-  @Test void scopedSearchFallsBackToWholeTokensAfterVirtuosoSparqlError400(){
+  @Test void scopedSearchFallsBackToPortableRecallAfterVirtuosoSparqlError400(){
     var queries=new CopyOnWriteArrayList<String>();
     gateway.createContext("/sparql",exchange->{
       try(exchange){
@@ -52,7 +52,7 @@ class SchemaGovProviderIntegrationTest {
         new it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context("Address",List.of())))).isEmpty();
     assertThat(queries).hasSize(3);
     assertThat(queries.getFirst()).contains("bif:contains","OPTION (score");
-    assertThat(queries.getLast()).contains("REGEX(").doesNotContain("CONTAINS(","bif:contains");
+    assertThat(queries.getLast()).contains("CONTAINS(?normalizedText,").doesNotContain("bif:contains");
   }
 
   @Test void searchesThroughGatewayDeduplicatesBoundsAndFetchesRdf() {
@@ -164,14 +164,12 @@ class SchemaGovProviderIntegrationTest {
     } finally { model.close(); }
   }
 
-  @Test void rejectsAcronymSubstringsBeforeTheSparqlLimit(){
+  @Test void rejectsAcronymSubstringsReturnedByPortableRecall(){
     String ns="https://w3id.org/italia/onto/CLV/";
     Model model=ModelFactory.createDefaultModel();
     try {
-      for(int i=0;i<50;i++){
-        model.createResource(ns+"aSubstring"+i).addProperty(RDFS.label,"peculiarity","en")
-            .addProperty(RDF.type,OWL.DatatypeProperty);
-      }
+      model.createResource(ns+"peculiarity").addProperty(RDFS.label,"peculiarity","en")
+          .addProperty(RDF.type,OWL.DatatypeProperty);
       model.createResource(ns+"zWholeWord").addProperty(RDFS.label,"Posta elettronica certificata","en")
           .addProperty(RDF.type,OWL.DatatypeProperty);
       serveRdfSearch(model);

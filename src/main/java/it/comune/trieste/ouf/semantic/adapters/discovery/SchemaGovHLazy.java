@@ -57,7 +57,8 @@ final class SchemaGovHLazy {
   }
 
   Result search(Query query,Queries calls){
-    var groups=ItalianDiscoveryText.groups(query.intent(),config.maxSearchWords());
+    var groups=ItalianDiscoveryText.rankingGroups(query.intent(),config.maxSearchWords());
+    var queryGroups=ItalianDiscoveryText.groups(query.intent(),config.maxSearchWords());
     boolean dataColumn=dataColumn(query);
     var context=query.context();
     var pool=new HashMap<String,Term>();
@@ -77,8 +78,8 @@ final class SchemaGovHLazy {
         if(!profileKnown)evidence.classes().forEach(pool::putIfAbsent);
       }
       var local=rank(query,groups,pool,evidence,profileKnown);
-      if(!groups.isEmpty() && (local.isEmpty() || local.getFirst().raw()<settings.localThreshold())){
-        var global=readText(calls.fullText(bif->sparql.text(groups,types(query),dataColumn,bif)),dataColumn);
+      if(!queryGroups.isEmpty() && (local.isEmpty() || local.getFirst().raw()<settings.localThreshold())){
+        var global=readText(calls.fullText(bif->sparql.text(queryGroups,types(query),dataColumn,bif)),dataColumn);
         global.forEach(pool::putIfAbsent);
       }
     }catch(QueryLimit exhausted){
@@ -148,9 +149,10 @@ final class SchemaGovHLazy {
   private String resolveClass(Context context,boolean dataColumn,Queries calls){
     if(context.rowClass()==null)return null;
     if(context.rowClassUri()!=null)return admits(context.rowClass(),dataColumn)?context.rowClass():null;
-    var groups=ItalianDiscoveryText.groups(context.rowClass(),config.maxSearchWords());
-    if(groups.isEmpty())return null;
-    return readText(calls.fullText(bif->sparql.text(groups,"owl:Class",dataColumn,bif)),dataColumn).values()
+    var queryGroups=ItalianDiscoveryText.groups(context.rowClass(),config.maxSearchWords());
+    if(queryGroups.isEmpty())return null;
+    var groups=ItalianDiscoveryText.rankingGroups(context.rowClass(),config.maxSearchWords());
+    return readText(calls.fullText(bif->sparql.text(queryGroups,"owl:Class",dataColumn,bif)),dataColumn).values()
         .stream().filter(term->CLASS.equals(term.type()))
         .map(term->Map.entry(term,ItalianDiscoveryText.score(groups,term.labels(),term.comment(),term.uri(),weights).raw()))
         .filter(item->item.getValue()>=settings.acceptThreshold())
@@ -291,7 +293,8 @@ final class SchemaGovHLazy {
       boolean profileKnown){
     boolean conceptValued=evidence.rangeMatches().stream().anyMatch(uri->pool.containsKey(uri) && OBJECT.equals(pool.get(uri).type()));
     var result=new ArrayList<Scored>();
-    var description=ItalianDiscoveryText.groups(Objects.toString(query.context().description(),""),config.maxSearchWords());
+    var description=ItalianDiscoveryText.rankingGroups(
+        Objects.toString(query.context().description(),""),config.maxSearchWords());
     var sampleType=DiscoveryLexicalRanking.sense(query.context().sampleValues());
     for(var term:pool.values()){
       var text=ItalianDiscoveryText.score(groups,term.labels(),term.comment(),term.uri(),weights);

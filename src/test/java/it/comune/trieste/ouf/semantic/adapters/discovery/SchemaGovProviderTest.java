@@ -274,39 +274,46 @@ class SchemaGovProviderTest {
     assertThat(SchemaGovProvider.query(new Query("PROPERTY","nome",List.of())))
         .contains("owl:ObjectProperty owl:DatatypeProperty");
   }
-  @Test void punctuationInIntentCannotBecomeSparql() {
-    var query=SchemaGovProvider.query(new Query("CLASS","teatro \" ) }",List.of()));
-    assertThat(query).contains("REGEX(").doesNotContain(") }\"").endsWith("LIMIT 50");
-    assertThat(QueryFactory.create(query).getLimit()).isEqualTo(50);
+  @Test void literalsAreEscapedInBothQueries(){
+    var term="x\\\")}\t";
+    for(var terms:List.of(List.of(term),List.of(term,"scuola"))){
+      var query=SchemaGovProvider.query(new Query("CLASS",String.join(" ",terms),List.of()),
+          new SchemaGovProvider.SearchTerms(terms,terms.size()>1));
+      assertThat(query).contains("\"x\\\\\\\")}").endsWith("LIMIT 50");
+      assertThat(QueryFactory.create(query).getLimit()).isEqualTo(50);
+    }
   }
   @Test void appliesTheConfiguredLimitToDistinctSignificantWords(){
     assertThat(SchemaGovProvider.searchTerms("L'INDIRIZZO completo, completo della scuola and school ID civico").terms())
-        .containsExactly("indirizzo","complet","scuola","id","civic");
+        .containsExactly("indirizzo","completo","scuola","school","id","civico");
     var overridden=SchemaGovProvider.searchTerms(THEATRE_INTENT,3,3);
-    assertThat(overridden.terms()).containsExactly("teatr","luog","spettacol");
+    assertThat(overridden.terms()).containsExactly("teatro","luogo","spettacolo");
     assertThat(overridden.minMatchedWords()).isEqualTo(3);
-    assertThat(SchemaGovProvider.searchTerms("the code of").terms()).containsExactly("codice");
+    assertThat(SchemaGovProvider.searchTerms("the code of").terms()).containsExactly("code");
     assertThat(SchemaGovProvider.searchTerms("of the").terms()).isEmpty();
-    assertThat(SchemaGovProvider.searchTerms("ID").terms()).containsExactly("id");
-    assertThat(SchemaGovProvider.searchTerms("di").terms()).isEmpty();
+    assertThat(SchemaGovProvider.searchTerms("ID").terms()).containsExactly("ID");
+    assertThat(SchemaGovProvider.searchTerms("di").terms()).containsExactly("di");
     assertThat(SchemaGovProvider.searchTerms("Classe").terms()).isEmpty();
     assertThat(SchemaGovProvider.searchTerms("classi proprietà property concept ontology vocabulary represent model schema").terms()).isEmpty();
   }
 
-  @Test void theatreIntentUsesBoundedTokenCoverageBeforeTheLimit(){
+  @Test void theatreIntentQueriesOnlyDomainWordsWithWeightedDescriptionAndThresholdBeforeLimit(){
+    var search=SchemaGovProvider.searchTerms(THEATRE_INTENT);
+    assertThat(search.terms()).containsExactly("teatro","luogo","spettacolo","pubblico","comune","sede","culturale","indirizzo");
     var query=SchemaGovProvider.query(new Query("CLASS",THEATRE_INTENT,List.of("it")));
-    assertThat(SchemaGovProvider.searchTerms(THEATRE_INTENT).terms()).hasSize(8);
-    assertThat(query).contains("?resource a owl:Class","rdfs:comment|skos:definition","REGEX(?labelText",
-        "FILTER(?coverage >= 2)","ORDER BY DESC(?coverage) DESC(?labelHits)")
-        .doesNotContain("CONTAINS(","ontopia","capienza").endsWith("LIMIT 50");
+    assertThat(query).contains("?resource a owl:Class","rdfs:comment|skos:definition",
+        "CONTAINS(?searchLabel,\"teatro\")","CONTAINS(?searchLabel,\"indirizzo\")","FILTER(?matchCount >= 2)",
+        "ORDER BY DESC(?matchCount) DESC(?labelMatchCount)","STRLEN(?searchLabel) ?resource")
+        .doesNotContain("classe","ontopia","rappresentare","capienza").endsWith("LIMIT 50");
     assertThat(QueryFactory.create(query).getLimit()).isEqualTo(50);
   }
+
   @Test void ranksTokenMatchesAndNeverFetchesCommentOnlyOrUnsupportedHits(){
     var rows=new ObjectMapper().createArrayNode();
     String first=TEST_NAMESPACE+"a",second=TEST_NAMESPACE+"b",weak=TEST_NAMESPACE+"weak";
     label(rows,second,"teatro spettacolo","it");
     label(rows,first,"teatro spettacolo","it");
-    label(rows,weak,"luogo","it").putObject("comment").put("value","Teatro di spettacolo");
+    label(rows,weak,"luogo","it").putObject("matchedComment").put("value","Teatro di spettacolo");
     var gateway=new SchemaGovFetchFixture(4,rows);
     for(String uri:List.of(first,second))gateway.describe(uri,"<urn:s> <urn:p> <urn:o> .");
     var query=new Query("CLASS","teatro spettacolo",List.of("it"));

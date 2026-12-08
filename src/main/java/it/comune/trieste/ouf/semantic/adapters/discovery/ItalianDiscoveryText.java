@@ -1,8 +1,8 @@
-
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import java.text.Normalizer;
 import java.util.*;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /** Italian concept groups and score_text2 from strategies.py in the discovery spike. */
@@ -13,6 +13,8 @@ final class ItalianDiscoveryText {
       "riferimento","anagrafica","numero","sede");
   private static final Set<String> NO_STEM=Set.of("cap","pec","url","istat","lat","long","web","email","mail");
   private static final Set<String> LABEL_STOP=Set.of("ha","has","is","of","the","e");
+  private static final List<String> QUERY_SUFFIXES=List.of("zioni","zione","mente","ita","ici","ico","ica",
+      "che","chi","i","e","o","a");
   private static final List<String> SUFFIXES=List.of("zioni","zione","mente","ita","ici","ico","ica",
       "che","chi","i","e","o","a","es","s");
   private static final Map<String,List<String>> SYNONYMS=Map.ofEntries(
@@ -32,6 +34,7 @@ final class ItalianDiscoveryText {
       syn("provincia","province"),syn("regione","region"),syn("direttivo","direzione","centrale"),
       syn("categoria","tipo","tipologia"));
   private static final Pattern ACCENTS=Pattern.compile("\\p{Mn}+");
+  private static final Pattern SEPARATOR=Pattern.compile("[^a-z0-9]+");
   private static final Pattern DIGITS=Pattern.compile("[0-9]+");
   private static final Pattern DECIMAL=Pattern.compile("-?[0-9]+[.,][0-9]+");
   private static final Pattern PERIOD=Pattern.compile("[0-9]{4}[/-][0-9]{2,4}");
@@ -43,13 +46,8 @@ final class ItalianDiscoveryText {
   }
 
   record Group(String token,List<List<String>> alternatives,double weight){}
-  record Word(String text,boolean inflected,String original){
-    Word(String text,boolean inflected){this(text,inflected,text);}
-    String bif(){return "'"+original+"'";}
-    String pattern(){
-      String core=inflected?text+"("+String.join("|",SUFFIXES)+")?":text;
-      return "(^|[^\\p{L}\\p{M}\\p{N}])"+core+"($|[^\\p{L}\\p{M}\\p{N}])";
-    }
+  record Word(String text,boolean prefix){
+    String bif(){return "'"+text+(prefix?"*":"")+"'";}
   }
   record Score(double raw,double labelCoverage,double labelPrecision,double localName,double comment,boolean head){}
 
@@ -58,6 +56,11 @@ final class ItalianDiscoveryText {
   }
 
   static List<String> tokens(String text){return OntopiaKeywords.words(text);}
+
+  static List<String> queryTokens(String text){
+    return SEPARATOR.splitAsStream(stripAccents(text.toLowerCase(Locale.ROOT)))
+        .filter(word->!word.isEmpty()).toList();
+  }
 
   // Longer, curated phrases are folded before their component words are considered.
   private static final Map<String,List<String>> CONCEPTS=new TreeMap<>(Map.ofEntries(
@@ -84,7 +87,7 @@ final class ItalianDiscoveryText {
 
   private static List<String> contentRoots(String text){
     return tokens(text).stream().filter(word->!ignored(word) && !GRAMMAR.contains(word))
-        .map(word->stem(word).text()).toList();
+        .map(word->stem(word)).toList();
   }
 
   static Set<String> concepts(String text){return concepts(text,Integer.MAX_VALUE);}
@@ -110,34 +113,30 @@ final class ItalianDiscoveryText {
     return Collections.unmodifiableSet(result);
   }
 
-  static List<List<Word>> conceptAlternatives(Set<String> concepts){
-    return concepts.stream().flatMap(concept->{
-      var aliases=CONCEPTS.get(concept);
-      if(aliases==null)return java.util.stream.Stream.of(List.of(
-          new Word(concept,concept.length()>=4 && !NO_STEM.contains(concept) && !DIGITS.matcher(concept).matches())));
-      return java.util.stream.Stream.concat(java.util.stream.Stream.of(concept),aliases.stream())
-          .map(phrase->tokens(phrase).stream().filter(word->!ignored(word)).map(ItalianDiscoveryText::stem).toList());
-    }).filter(words->!words.isEmpty()).distinct().toList();
-  }
-
   static boolean ignored(String word){
     return STOP.contains(word) || DiscoveryStopWords.ignored(word);
   }
 
+  // The R3 recall templates use the #79 tokens, stems and sample classification.
   static List<Group> groups(String text,int limit){
-    return tokens(text).stream().filter(word->!ignored(word)).distinct().limit(limit)
-        .map(word->new Group(word,SYNONYMS.getOrDefault(word,List.of()).stream()
-            .map(ItalianDiscoveryText::tokens).toList(),WEAK.contains(word)?.5:1)).toList();
+    return groups(queryTokens(text),limit,ItalianDiscoveryText::queryTokens);
   }
 
-  static Word stem(String token){
+  static List<Group> rankingGroups(String text,int limit){
+    return groups(tokens(text),limit,ItalianDiscoveryText::tokens);
+  }
+
+  private static List<Group> groups(List<String> words,int limit,Function<String,List<String>> tokenize){
+    return words.stream().filter(word->!ignored(word)).distinct().limit(limit)
+        .map(word->new Group(word,SYNONYMS.getOrDefault(word,List.of()).stream()
+            .map(tokenize).toList(),WEAK.contains(word)?.5:1)).toList();
+  }
+
+  static Word queryStem(String token){
     if(token.length()>4 && !NO_STEM.contains(token) && !DIGITS.matcher(token).matches()){
-      for(String suffix:SUFFIXES){
-        if(suffix.equals("es") && !(token.endsWith("sses") || token.endsWith("ches") || token.endsWith("shes")
-            || token.endsWith("xes") || token.endsWith("zes")))continue;
-        if(suffix.equals("s") && token.endsWith("ss"))continue;
+      for(String suffix:QUERY_SUFFIXES){
         if(token.endsWith(suffix) && token.length()-suffix.length()>=4)
-          return new Word(token.substring(0,token.length()-suffix.length()),true,token);
+          return new Word(token.substring(0,token.length()-suffix.length()),true);
       }
     }
     return new Word(token,false);
@@ -146,27 +145,38 @@ final class ItalianDiscoveryText {
   static List<List<Word>> searchAlternatives(List<Group> groups){
     return groups.stream().flatMap(group->java.util.stream.Stream.concat(
         java.util.stream.Stream.of(List.of(group.token())),group.alternatives().stream()))
-        .map(words->words.stream().map(ItalianDiscoveryText::stem).toList()).distinct().toList();
+        .map(words->words.stream().map(ItalianDiscoveryText::queryStem).toList()).distinct().toList();
   }
 
   static boolean textSamples(List<String> values){
-    var type=DiscoveryLexicalRanking.sense(values);
-    return !values.isEmpty() && (type==DiscoveryLexicalRanking.DataType.TEXT || type==DiscoveryLexicalRanking.DataType.UNKNOWN)
-        && !values.stream().allMatch(v->BOOLEAN.contains(v.toUpperCase(Locale.ROOT)))
+    return !values.isEmpty() && !values.stream().allMatch(v->BOOLEAN.contains(v.toUpperCase(Locale.ROOT)))
         && !values.stream().allMatch(DECIMAL.asMatchPredicate())
         && !values.stream().allMatch(PERIOD.asMatchPredicate())
         && !values.stream().allMatch(CODE.asMatchPredicate());
   }
 
   static List<List<Word>> sampleAlternatives(List<String> values){
-    return values.stream().flatMap(v->tokens(v).stream()).filter(w->w.length()>=3 && !ignored(w)
+    return values.stream().flatMap(v->queryTokens(v).stream()).filter(w->w.length()>=3 && !ignored(w)
             && !DIGITS.matcher(w).matches()).distinct().limit(32)
-        .map(w->List.of(w.length()>4?stem(w):new Word(w,false))).toList();
+        .map(w->List.of(w.length()>4?queryStem(w):new Word(w,false))).toList();
+  }
+
+  private static String stem(String token){
+    if(token.length()>4 && !NO_STEM.contains(token) && !DIGITS.matcher(token).matches()){
+      for(String suffix:SUFFIXES){
+        if(suffix.equals("es") && !(token.endsWith("sses") || token.endsWith("ches") || token.endsWith("shes")
+            || token.endsWith("xes") || token.endsWith("zes")))continue;
+        if(suffix.equals("s") && token.endsWith("ss"))continue;
+        if(token.endsWith(suffix) && token.length()-suffix.length()>=4)
+          return token.substring(0,token.length()-suffix.length());
+      }
+    }
+    return token;
   }
 
   static boolean matches(String token,List<String> field){
     var root=stem(token);
-    return field.stream().anyMatch(word->stem(word).text().equals(root.text()));
+    return field.stream().anyMatch(word->stem(word).equals(root));
   }
 
   static String localName(String uri){
