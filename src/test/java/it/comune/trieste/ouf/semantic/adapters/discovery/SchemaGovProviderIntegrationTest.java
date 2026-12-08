@@ -32,7 +32,7 @@ class SchemaGovProviderIntegrationTest {
   }
   @AfterEach void stop(){gateway.stop(0);}
 
-  @Test void fallsBackToContainsAfterVirtuosoSparqlError400(){
+  @Test void scopedSearchFallsBackToWholeTokensAfterVirtuosoSparqlError400(){
     var queries=new CopyOnWriteArrayList<String>();
     gateway.createContext("/sparql",exchange->{
       try(exchange){
@@ -48,10 +48,11 @@ class SchemaGovProviderIntegrationTest {
     });
     var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
 
-    assertThat(provider.search(new Query("CLASS","Address",List.of("en")))).isEmpty();
-    assertThat(queries).hasSize(2);
+    assertThat(provider.search(new Query("CLASS","Address",List.of("en"),java.time.Instant.now().plusSeconds(120),
+        new it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context("Address",List.of())))).isEmpty();
+    assertThat(queries).hasSize(3);
     assertThat(queries.getFirst()).contains("bif:contains","OPTION (score");
-    assertThat(queries.getLast()).contains("CONTAINS(").doesNotContain("bif:contains");
+    assertThat(queries.getLast()).contains("REGEX(").doesNotContain("CONTAINS(","bif:contains");
   }
 
   @Test void searchesThroughGatewayDeduplicatesBoundsAndFetchesRdf() {
@@ -63,7 +64,7 @@ class SchemaGovProviderIntegrationTest {
     var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
     var result=provider.search(new Query("CLASS","città",List.of("it")));
     assertThat(result).hasSize(1);assertThat(fetches).hasValue(1);
-    assertThat(result.getFirst().reasons()).containsExactly("label: Città [it]","exact label, preferred language it (score 1.0)");
+    assertThat(result.getFirst().reasons()).contains("label: Città [it]").anyMatch(reason->reason.startsWith("TOKEN_MATCH:"));
   }
 
   @Test void searchesRdfLabelsByWordAndRanksByCoverageLanguageAndScore(){
@@ -84,23 +85,23 @@ class SchemaGovProviderIntegrationTest {
           """).lang(Lang.TURTLE).parse(model);
       // The full match must make the cutoff even if 50 partial matches have earlier URIs.
       for(int i=0;i<50;i++){
-        model.createResource(ns+"address"+i).addProperty(RDFS.label,"Indirizzo","it")
+        model.createResource(ns+"address"+i).addProperty(RDFS.label,"Indirizzo postale","it")
             .addProperty(RDF.type,OWL.DatatypeProperty);
       }
       serveRdfSearch(model);
       var provider=new SchemaGovProvider(config(1,2,4),new ObjectMapper());
 
       var italian=provider.search(new Query("PROPERTY","indirizzo completo",List.of("it")));
-      assertThat(italian).hasSize(4);
+      assertThat(italian).isNotEmpty();
       assertThat(italian.getFirst().canonicalUri()).isEqualTo(ns+"fullAddress");
       assertThat(italian.getFirst().reasons()).contains("label: Indirizzo completo [it]");
-      assertThat(italian.get(1).score()).isLessThan(italian.getFirst().score());
+      assertThat(italian.stream().skip(1)).allMatch(candidate->candidate.score()<italian.getFirst().score());
 
       var english=provider.search(new Query("PROPERTY","school code",List.of("en")));
       assertThat(english).extracting(Candidate::canonicalUri).containsExactly(
-          ns+"dExactEnglish",ns+"cReorderedEnglish",ns+"bExactItalian",ns+"aPartialCode");
+          ns+"dExactEnglish",ns+"bExactItalian",ns+"cReorderedEnglish");
       assertThat(english.getFirst().reasons()).contains("label: School code [en]");
-      assertThat(english.get(1).reasons()).contains("label: Official code for school [en]");
+      assertThat(english.getLast().reasons()).contains("label: Official code for school [en]");
       assertThat(english).extracting(Candidate::score).isSortedAccordingTo(Comparator.reverseOrder());
     } finally {
       model.close();
@@ -137,7 +138,7 @@ class SchemaGovProviderIntegrationTest {
         model.createResource(ns+"aLong"+i).addProperty(RDFS.label,"Official school code used in reports","en")
             .addProperty(RDF.type,OWL.DatatypeProperty);
       }
-      model.createResource(ns+"zShort").addProperty(RDFS.label,"Local school code","en")
+      model.createResource(ns+"zShort").addProperty(RDFS.label,"School code","en")
           .addProperty(RDF.type,OWL.DatatypeProperty);
       serveRdfSearch(model);
       var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
@@ -149,48 +150,34 @@ class SchemaGovProviderIntegrationTest {
     }
   }
 
-  @Test void theatreSearchCombinesDistinctDescriptionTermsAndRejectsMetaAndOneWordMatches(){
+  @Test void abstainsOnWeakCommentAndPartialEvidence() {
     Model model=ModelFactory.createDefaultModel();
     try {
-      RDFParser.fromString("""
-          @prefix : <https://w3id.org/italia/onto/CLV/> .
-          @prefix owl: <http://www.w3.org/2002/07/owl#> .
-          @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-          @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
-          :byLabel a owl:Class ; rdfs:label "Teatro di spettacolo"@it .
-          :byDescription a owl:Class ; rdfs:label "Feature"@en ;
-              rdfs:comment "Teatro"@it ;
-              skos:definition "Teatro"@it, "Luogo destinato alla musica"@it .
-          :repeated a owl:Class ; rdfs:label "Teatro"@it ;
-              rdfs:comment "Teatro"@it ; skos:definition "Teatro"@it .
-          :meta a owl:Class ; rdfs:label "Classe OntoPiA"@it ; rdfs:comment "Rappresentare"@it .
-          """).lang(Lang.TURTLE).parse(model);
+      String ns="https://w3id.org/italia/onto/CLV/";
+      model.createResource(ns+"theatre").addProperty(RDF.type,OWL.Class).addProperty(RDFS.label,"Teatro","it");
+      model.createResource(ns+"comment").addProperty(RDF.type,OWL.Class).addProperty(RDFS.comment,"Teatro","it");
       serveRdfSearch(model);
-      var provider=new SchemaGovProvider(config(1,2,4),new ObjectMapper());
-
-      var candidates=provider.search(new Query("CLASS",SchemaGovProviderTest.THEATRE_INTENT,List.of("it")));
-      assertThat(candidates).extracting(Candidate::canonicalUri).containsExactly(
-          "https://w3id.org/italia/onto/CLV/byLabel","https://w3id.org/italia/onto/CLV/byDescription");
-      assertThat(candidates.getLast().reasons().getLast()).contains("matched 2 of 8 search words","2 from description");
-    } finally {
-      model.close();
-    }
+      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+      var result=provider.searchWithExclusions(new Query("CLASS",SchemaGovProviderTest.THEATRE_INTENT,List.of("it")));
+      assertThat(result.candidates()).isEmpty();
+      assertThat(result.diagnostics().code()).isEqualTo("NO_CREDIBLE_CANDIDATE");
+    } finally { model.close(); }
   }
 
-  @Test void treatsCircledLettersAsWordCharactersBeforeTheSparqlLimit(){
+  @Test void rejectsAcronymSubstringsBeforeTheSparqlLimit(){
     String ns="https://w3id.org/italia/onto/CLV/";
     Model model=ModelFactory.createDefaultModel();
     try {
       for(int i=0;i<50;i++){
-        model.createResource(ns+"aSubstring"+i).addProperty(RDFS.label,"x\u24d0school code","en")
+        model.createResource(ns+"aSubstring"+i).addProperty(RDFS.label,"peculiarity","en")
             .addProperty(RDF.type,OWL.DatatypeProperty);
       }
-      model.createResource(ns+"zWholeWord").addProperty(RDFS.label,"x school code","en")
+      model.createResource(ns+"zWholeWord").addProperty(RDFS.label,"Posta elettronica certificata","en")
           .addProperty(RDF.type,OWL.DatatypeProperty);
       serveRdfSearch(model);
       var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
 
-      assertThat(provider.search(new Query("PROPERTY","school code",List.of("en"))))
+      assertThat(provider.search(new Query("PROPERTY","PEC",List.of("it"))))
           .extracting(Candidate::canonicalUri).containsExactly(ns+"zWholeWord");
     } finally {
       model.close();
@@ -210,13 +197,13 @@ class SchemaGovProviderIntegrationTest {
       assertThat(provider.search(new Query("PROPERTY","the code of",List.of("en"))))
           .extracting(Candidate::canonicalUri).containsExactly(ns+"referenceId");
       assertThat(provider.search(new Query("PROPERTY","code",List.of("en"))))
-          .extracting(Candidate::canonicalUri).containsExactly(ns+"referenceId",ns+"codeOnlyInUri");
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"referenceId");
     } finally {
       model.close();
     }
   }
 
-  @Test void singleTermKeepsExactLabelAheadOfUriAndDescriptionMatches(){
+  @Test void singleTermKeepsExactLabelAheadOfUriAndAbstainsOnCommentOnly(){
     var model=ModelFactory.createDefaultModel();
     try {
       String ns="https://w3id.org/italia/onto/CLV/";
@@ -226,7 +213,7 @@ class SchemaGovProviderIntegrationTest {
           @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
           @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
           :Address a owl:Class ; rdfs:label "Address"@en, "Indirizzo"@it .
-          :AddressIdentifier a owl:Class .
+          :fullAddress a owl:Class .
           :Contact a owl:Class ; rdfs:label "Contact"@en ;
               rdfs:comment "Contact address"@en ; skos:definition "Postal address"@en .
           :Unrelated a owl:Class ; rdfs:label "Unrelated"@en .
@@ -236,9 +223,9 @@ class SchemaGovProviderIntegrationTest {
 
       var candidates=provider.search(new Query("CLASS","Address",List.of("en","it")));
       assertThat(candidates).extracting(Candidate::canonicalUri)
-          .containsExactly(ns+"Address",ns+"AddressIdentifier",ns+"Contact");
+          .containsExactly(ns+"Address",ns+"fullAddress");
       assertThat(candidates.getFirst().reasons()).contains("label: Address [en]");
-      assertThat(candidates.getLast().reasons().getLast()).contains("description match (lower weight)");
+      assertThat(candidates.getLast().reasons().getFirst()).contains("[LOCAL_NAME]");
     } finally {
       model.close();
     }

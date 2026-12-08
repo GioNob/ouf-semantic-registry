@@ -113,7 +113,7 @@ class SchemaGovHLazyTest {
     assertThat(fetched).noneMatch(uri->uri.startsWith(NS+"ADMS/"));
     if(values.isEmpty())assertThat(queries).hasSize(2).noneMatch(q->q.contains("skos:notation"));
     if("gestione".equals(column)){
-      assertThat(winner.score()).isLessThan(.5);
+      assertThat(winner.score()).isGreaterThanOrEqualTo(.5);
       assertThat(queries).anyMatch(q->q.contains("SELECT ?resource ?t ?p ?label"));
     }
   }
@@ -133,21 +133,21 @@ class SchemaGovHLazyTest {
     var result=provider.searchWithExclusions(column(column,List.of()));
     assertThat(result.candidates()).isEmpty();
     assertThat(fetched).isEmpty();
-    assertThat(result.diagnostics().code()).isEqualTo("NO_ADEQUATE_TERM");
+    assertThat(result.diagnostics().code()).isEqualTo("NO_CREDIBLE_CANDIDATE");
     assertThat(result.diagnostics().explanation()).contains("soglia");
     assertThat(result.diagnostics().lowConfidence()).isNotEmpty()
         .allSatisfy(item->assertThat(item.confidence()).isEqualTo("low_confidence"));
   }
 
-  @Test void usesAllowlistBeforeLimitAndSwitchesToContainsOnlyAfterRejection(){
+  @Test void usesAllowlistAndWholeTokensBeforeStandaloneLimit(){
     var result=provider.search(new Query("CLASS","Address",List.of("en")));
     assertThat(result).extracting(Candidate::canonicalUri).containsExactly(NS+"CLV/Address");
-    assertThat(queries).hasSize(2);
-    assertThat(queries.getFirst()).contains("FROM <"+GRAPH+">","bif:contains","OPTION (score",
-        "STRSTARTS(STR(?resource), \""+NS+"\")","ORDER BY DESC(?score)","LIMIT 50");
-    assertThat(queries.getLast()).contains("CONTAINS","ORDER BY DESC(?score)").doesNotContain("bif:contains");
+    assertThat(queries).hasSize(1);
+    assertThat(queries.getFirst()).contains("FROM <"+GRAPH+">","REGEX(?labelText",
+        "STRSTARTS(STR(?resource)","ORDER BY DESC(?coverage)","LIMIT 50")
+        .doesNotContain("CONTAINS(","bif:contains");
     assertThat(provider.search(new Query("CLASS","teatro",List.of("it")))).isEmpty();
-    assertThat(queries).hasSize(3);
+    assertThat(queries).hasSize(2);
 
     var cultural=provider(6,List.of(NS,"http://dati.beniculturali.it/cis/"));
     assertThat(cultural.search(new Query("CLASS","teatro",List.of("it")))).extracting(Candidate::canonicalUri)

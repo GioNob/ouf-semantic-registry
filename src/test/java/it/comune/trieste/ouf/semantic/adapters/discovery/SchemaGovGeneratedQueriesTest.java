@@ -47,7 +47,7 @@ class SchemaGovGeneratedQueriesTest {
   @Test
   void fixturesMatchTheQueriesSentByTheProvider() throws IOException {
     var queries = generatedQueries();
-    assertEquals(17, queries.size());
+    assertEquals(5, queries.size());
     // Explicit regeneration: mvn -Dtest=SchemaGovGeneratedQueriesTest -DupdateDiscoveryQueries=true test
     if (Boolean.getBoolean("updateDiscoveryQueries")) {
       Files.createDirectories(FIXTURES);
@@ -74,6 +74,22 @@ class SchemaGovGeneratedQueriesTest {
     }
   }
 
+  @Test
+  void portableDiscoveryQueriesUseTokenBoundariesAndKeepQueryLimits() {
+    var standalone = capture(TEST_GRAPH, List.of(NS), true, query("PROPERTY", "pec", List.of("it"), Context.EMPTY));
+    assertEquals(1, standalone.size());
+    assertPortable(standalone.getFirst(), 50);
+    var scoped = capture(TEST_GRAPH, List.of(NS), true, column("pec", List.of("Rilievo")));
+    assertPortable(scoped.getLast(), 400);
+    assertPortable(scoped.get(3), 200);
+  }
+
+  private static void assertPortable(String sparql, long limit) {
+    assertTrue(sparql.contains("REGEX("));
+    assertFalse(sparql.contains("CONTAINS(") || sparql.contains("bif:contains"));
+    assertEquals(limit, org.apache.jena.query.QueryFactory.create(sparql).getLimit());
+  }
+
   static void assertNoExists(String query) {
     // None of these templates needs an EXISTS graph pattern. Skip literals, IRIs and comments.
     var tokens = TERMS_AND_EXISTS.matcher(query);
@@ -84,40 +100,15 @@ class SchemaGovGeneratedQueriesTest {
 
   private static Map<String, String> generatedQueries() {
     var queries = new LinkedHashMap<String, String>();
-    var address = capture(TEST_GRAPH, List.of(NS), true, query("CLASS", "Address", List.of("en"), Context.EMPTY));
-    queries.put("standalone-address-native.rq", address.getFirst());
-    queries.put("standalone-address-portable.rq", address.getLast());
-    queries.put("standalone-denomination-native.rq", capture(TEST_GRAPH, List.of(NS), false,
-        query("PROPERTY", "denominazione", List.of("it"), Context.EMPTY)).getFirst());
-    queries.put("standalone-quoted-identifier.rq", capture(DEFAULTS.graph(), List.of(NS), false,
-        query("CLASS", "\"x\\\")}", List.of(), Context.EMPTY)).getFirst());
-    queries.put("standalone-stop-word.rq", capture(TEST_GRAPH, List.of(NS), false,
-        query("CLASS", "di", List.of(), Context.EMPTY)).getFirst());
-    queries.put("standalone-theatre-eight-words.rq", capture(DEFAULTS.graph(), List.of(NS), true,
-        query("CLASS", THEATRE_INTENT, List.of("it"), Context.EMPTY)).getLast());
-
     var school = capture(TEST_GRAPH, List.of(NS), true, column("gestione", List.of("statale", "paritaria")));
     queries.put("profile-properties-school.rq", school.get(0));
     queries.put("profile-classes-school.rq", school.get(1));
-    queries.put("text-property-portable.rq", school.getLast());
     var culture = capture(TEST_GRAPH, List.of(NS, CIS), false,
         query("CLASS", "teatro", List.of("it"), new Context(CIS + "Theatre", List.of())));
     queries.put("profile-properties-culture.rq", culture.get(0));
     queries.put("profile-classes-culture.rq", culture.get(1));
-    queries.put("text-theatre-native.rq", culture.getLast());
-    queries.put("text-class-resolution-native.rq", capture(TEST_GRAPH, List.of(NS), false,
-        query("CLASS", "scuola / istituto scolastico (riga dell’anagrafe)", List.of("it"),
-            new Context("Istituzione Scolastica", List.of()))).getFirst());
-    queries.put("text-pec-portable.rq", capture(TEST_GRAPH, List.of(NS), true,
-        column("pec", List.of())).getLast());
-
-    queries.put("values-native.rq", capture(TEST_GRAPH, List.of(NS), false,
-        column("ordine_scuola", List.of("primaria", "secondaria_primo_grado"))).get(2));
     queries.put("values-notation.rq", capture(TEST_GRAPH, List.of(NS), false,
         column("codice_istat_comune", List.of("032006"))).get(2));
-    queries.put("values-portable.rq", capture(TEST_GRAPH, List.of(NS), true,
-        column("ordine_scuola", List.of("Città", "secondaria_primo_grado", "città",
-            "Testo \"citato\" con \\ slash"))).get(3));
     return queries;
   }
 

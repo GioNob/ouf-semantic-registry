@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.ports;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.time.Instant;
 import java.net.URI;
 import java.util.List;
@@ -29,8 +30,10 @@ public interface SemanticDiscoveryProvider {
   }
   record LowConfidence(String uri,double score,String confidence){}
 
-  record Context(String rowClass,List<String> sampleValues){
+  record Context(String rowClass,List<String> sampleValues,
+                 @JsonInclude(JsonInclude.Include.NON_NULL) String description){
     public static final Context EMPTY=new Context(null,List.of());
+    public Context(String rowClass,List<String> sampleValues){this(rowClass,sampleValues,null);}
     public Context {
       if(rowClass!=null && (rowClass.isBlank() || rowClass.length()>512
           || rowClass.codePoints().anyMatch(Character::isISOControl)))throw invalid();
@@ -39,10 +42,14 @@ public interface SemanticDiscoveryProvider {
       rowClass=rowClass==null?null:rowClass.strip();
       sampleValues=sampleValues==null?List.of():sampleValues.stream().map(String::strip)
           .filter(value->!value.isEmpty()).distinct().toList();
+      if(description!=null && (description.codePointCount(0,description.length())>500
+          || description.codePoints().anyMatch(c->Character.isISOControl(c) && c!='\n' && c!='\r' && c!='\t')))
+        throw invalid();
+      description=description==null || description.isBlank()?null:description.strip();
       if(rowClass!=null && rowClass.matches("(?s)^[A-Za-z][A-Za-z0-9+.-]*:.*") && rowClassUri(rowClass)==null)
         throw invalid();
     }
-    public boolean present(){return rowClass!=null || !sampleValues.isEmpty();}
+    public boolean present(){return rowClass!=null || !sampleValues.isEmpty() || description!=null;}
     public URI rowClassUri(){return rowClassUri(rowClass);}
     private static URI rowClassUri(String value){
       if(value==null)return null;

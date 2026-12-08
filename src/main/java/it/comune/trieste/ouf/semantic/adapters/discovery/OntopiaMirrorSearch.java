@@ -22,7 +22,8 @@ public final class OntopiaMirrorSearch {
     for (int i = 1; i < args.length; i += 2) {
       var query = new Query(args[i], args[i + 1], List.of("it", "en"));
       var hits = new ArrayList<Object>();
-      for (var candidate : provider.search(query)) {
+      var search = provider.searchWithExclusions(query);
+      for (var candidate : search.candidates()) {
         var row = new LinkedHashMap<String, Object>();
         row.put("uri", candidate.canonicalUri());
         row.put("label", candidate.labels().getOrDefault("it",
@@ -37,6 +38,7 @@ public final class OntopiaMirrorSearch {
       result.put("artifactType", query.artifactType());
       result.put("intent", query.intent());
       result.put("candidates", hits);
+      if (search.diagnostics() != null) result.put("diagnostics", search.diagnostics());
       output.add(result);
     }
     System.out.write(OntopiaSnapshot.JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(output));

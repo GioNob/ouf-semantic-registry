@@ -26,6 +26,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class DiscoveryService {
   private static final Logger log=LoggerFactory.getLogger(DiscoveryService.class);
   private static final int COMPACT_TEXT_BYTES=160;
+  private static final String NO_CANDIDATE="NO_CREDIBLE_CANDIDATE";
   private final String workerVersion;
   private final ProviderCapacityProfile capacity;
   private final TransactionTemplate transactions;
@@ -42,7 +43,7 @@ public class DiscoveryService {
   }
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity){
-    this(db,providers,parser,json,transactions,build,capacity,DiscoverySourcePolicy.NATIONAL_THEN_MIRROR,
+    this(db,providers,parser,json,transactions,build,capacity,DiscoverySourcePolicy.MIRROR_THEN_NATIONAL,
         DiscoveryRecoveryPolicy.defaults());
   }
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
@@ -53,7 +54,7 @@ public class DiscoveryService {
   @Autowired
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
-      @Value("${ouf.semantic.providers.source-policy:NATIONAL_THEN_MIRROR}") DiscoverySourcePolicy sourcePolicy,
+      @Value("${ouf.semantic.providers.source-policy:MIRROR_THEN_NATIONAL}") DiscoverySourcePolicy sourcePolicy,
       DiscoveryRecoveryPolicy recovery){
     this.capacity=capacity;
     this.recovery=recovery;
@@ -106,7 +107,12 @@ public class DiscoveryService {
   public record CandidatePosition(long evidenceVersion, UUID candidateId, Instant expiresAt) {}
   public record CandidatePage(long evidenceVersion, long candidateCount, Instant evidenceExpiresAt,
       DiscoveryJobService.State state, DiscoveryJobService.RecoveryState recoveryState, long pollAfterSeconds,
-      List<Map<String,Object>> candidates,List<String> sourceProviderIds) {
+      List<Map<String,Object>> candidates,List<String> sourceProviderIds,String reasonCode) {
+    public CandidatePage(long evidenceVersion,long candidateCount,Instant evidenceExpiresAt,DiscoveryJobService.State state,
+        DiscoveryJobService.RecoveryState recoveryState,long pollAfterSeconds,List<Map<String,Object>> candidates,
+        List<String> sourceProviderIds) {
+      this(evidenceVersion,candidateCount,evidenceExpiresAt,state,recoveryState,pollAfterSeconds,candidates,sourceProviderIds,null);
+    }
     public CandidatePage(long evidenceVersion,long candidateCount,Instant evidenceExpiresAt,DiscoveryJobService.State state,
         DiscoveryJobService.RecoveryState recoveryState,long pollAfterSeconds,List<Map<String,Object>> candidates) {
       this(evidenceVersion,candidateCount,evidenceExpiresAt,state,recoveryState,pollAfterSeconds,candidates,List.of());
@@ -126,6 +132,7 @@ public class DiscoveryService {
     var head=db.sql("""
         select r.state,r.recovery_state,r.preferred_languages,
           (e.detail_json->'sourceProviderIds')::text as source_provider_ids,
+          r.provider_policy->>'noCandidateReason' as no_candidate_reason,
           coalesce(h.evidence_version,0) as version,live.expires_at,
           coalesce(transaction_timestamp()>=:cursor_expiry,false) as cursor_expired,
           case when live.expires_at is null then 0 else h.candidate_count-(
@@ -150,7 +157,7 @@ public class DiscoveryService {
             DiscoveryJobService.State.valueOf(rs.getString("state")),
             DiscoveryJobService.RecoveryState.valueOf(rs.getString("recovery_state")),rs.getLong("poll_after"),
             Arrays.asList((String[])rs.getArray("preferred_languages").getArray()),
-            sourceProviderIds(json,rs.getString("source_provider_ids"))))
+            sourceProviderIds(json,rs.getString("source_provider_ids")),rs.getString("no_candidate_reason")))
         .optional().orElseThrow(()->new NoSuchElementException("SEM_DISCOVERY_REQUEST_NOT_FOUND"));
     // Use the original snapshot deadline with the same clock as the per-row filter.
     if(head.cursorExpired())throw new ArtifactService.Conflict("SEM_DISCOVERY_CURSOR_EXPIRED");
@@ -159,12 +166,13 @@ public class DiscoveryService {
       throw new ArtifactService.Conflict("SEM_DISCOVERY_CURSOR_STALE");
     List<Map<String,Object>> rows=available?candidateRows(request,limit,compact,after,head.languages()):List.of();
     return new CandidatePage(head.version(),available?head.total():0,available?head.expiresAt().toInstant():null,
-        head.state(),head.recoveryState(),head.pollAfterSeconds(),rows,head.sourceProviderIds());
+        head.state(),head.recoveryState(),head.pollAfterSeconds(),rows,head.sourceProviderIds(),
+        head.state()==DiscoveryJobService.State.SUCCEEDED?head.reasonCode():null);
   }
 
   private record CandidateHead(long version,long total,OffsetDateTime expiresAt,boolean cursorExpired,
       DiscoveryJobService.State state,DiscoveryJobService.RecoveryState recoveryState,long pollAfterSeconds,
-      List<String> languages,List<String> sourceProviderIds) {}
+      List<String> languages,List<String> sourceProviderIds,String reasonCode) {}
 
   static List<String> sourceProviderIds(ObjectMapper json,String ids) {
     if(ids==null)return List.of();
@@ -206,7 +214,9 @@ public class DiscoveryService {
             .filter(String.class::isInstance).map(String.class::cast).filter(value->!value.isBlank()).findFirst().orElse(term));
     var truncated=new ArrayList<String>();
     out.put("candidateId",row.get("candidate_id"));
-    if(OntopiaMirrorProvider.ID.equals(row.get("provider_id")))out.put("providerId",row.get("provider_id"));
+    if(OntopiaMirrorProvider.ID.equals(row.get("provider_id"))
+        || it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider.ID.equals(row.get("provider_id")))
+      out.put("providerId",row.get("provider_id"));
     out.put("canonicalUri",uri);
     out.put("term",shortText(term,"term",truncated));
     out.put("label",shortText(label,"label",truncated));
@@ -277,8 +287,7 @@ public class DiscoveryService {
           "SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",null);
       return new Claim(job,Map.of(),false);
     }
-    // Required providers share the claim transaction. An optional source is
-    // reserved only once it is selected, so it cannot gate the national path.
+    // Providers in the local-to-national route are admitted at the point of use.
     var tokens=new LinkedHashMap<String,Long>();
     Object savepoint=tx.createSavepoint();
     for(var p:required){
@@ -289,7 +298,6 @@ public class DiscoveryService {
         continue;
       }
       String state=admission.get("state").toString();
-      if(sourcePolicy.canFallback(p,enabled) && coolingDownAfterTransientFailure(job,provider,state))continue;
       tx.rollbackToSavepoint(savepoint);
       tx.releaseSavepoint(savepoint);
       if("PAUSED_EXHAUSTED".equals(state)){
@@ -306,22 +314,19 @@ public class DiscoveryService {
   private Map<String,Object> reserve(Map<String,Object> job,UUID id,long generation,String provider){
     boolean owner=db.sql("select ouf_sem.bind_discovery_owner(?,?,?)").param(id)
         .param(job.get("created_by_subject")).param(provider).query(Boolean.class).single();
-    if(!owner)return Map.of("admitted",false,"state","RETRY_WAIT");
+    if(!owner){
+      var cooldown=db.sql("""
+          select greatest(next_attempt_at,retry_not_before)
+          from ouf_sem.discovery_dependency
+          where scope_subject=? and provider_id=? and greatest(next_attempt_at,retry_not_before)>clock_timestamp()
+            and isfinite(greatest(next_attempt_at,retry_not_before))
+          """).param(job.get("created_by_subject")).param(provider).query(OffsetDateTime.class).optional();
+      return cooldown.<Map<String,Object>>map(next->Map.of("admitted",false,"state","RETRY_WAIT","next",next))
+          .orElseGet(()->Map.of("admitted",false,"state","RETRY_WAIT"));
+    }
     return read(db.sql("select ouf_sem.reserve_owner_dependency(:r,:g,:p,:v,:budget,:limit)::text")
         .param("r",id).param("g",generation).param("p",provider).param("v",workerVersion)
         .param("budget",recovery.budget().getSeconds()).param("limit",recovery.maxAttempts()).query(String.class).single());
-  }
-
-  private boolean coolingDownAfterTransientFailure(Map<String,Object> job,String provider,String state){
-    if(!Set.of("RETRY_WAIT","PAUSED_EXHAUSTED").contains(state))return false;
-    return db.sql("""
-        select a.outcome='TRANSIENT'
-        from ouf_sem.discovery_dependency d
-        join ouf_sem.discovery_attempt a using(scope_subject,provider_id,generation)
-        where d.scope_subject=:actor and d.provider_id=:provider and a.outcome is not null and not a.version_probe
-          and (d.state='PAUSED_EXHAUSTED' or (d.state='RETRY_WAIT' and d.next_attempt_at>clock_timestamp()))
-        """).param("actor",job.get("created_by_subject")).param("provider",provider)
-        .query(Boolean.class).optional().orElse(false);
   }
 
   private boolean finishAdmission(UUID id,long generation,Map<String,Object> admission){
@@ -343,8 +348,9 @@ public class DiscoveryService {
     db.sql("select ouf_sem.expire_discovery_dependency()").query().singleRow();
     var enabled=sourceProviders(providers.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId)).toList())
         .stream().filter(SemanticDiscoveryProvider::enabled).toList();
-    boolean optionalMirror=enabled.stream().anyMatch(provider->sourcePolicy.canFallback(provider,enabled));
-    var required=enabled.stream().filter(provider->!optionalMirror || !DiscoverySourcePolicy.mirror(provider)).toList();
+    boolean residualRoute=sourcePolicy.hasResidualRoute(enabled);
+    var required=enabled.stream().filter(provider->!residualRoute
+        || !(DiscoverySourcePolicy.mirror(provider) || DiscoverySourcePolicy.national(provider))).toList();
     var claim=transactions.execute(tx->claim(required,enabled,tx));
     if(claim==null)return 0;
     if(!claim.ready())return 1;
@@ -354,12 +360,36 @@ public class DiscoveryService {
     var sources=new ArrayList<String>();
     var excludedNamespaces=new LinkedHashMap<String,Integer>();
     var searchDiagnostics=new LinkedHashMap<String,SemanticDiscoveryProvider.SearchDiagnostics>();
-    boolean nationalSucceeded=false;
+    MirrorResidual saved;
+    try{
+      saved=mirrorResidual(job.get("provider_policy"));
+    }catch(IllegalStateException invalidState){
+      complete(claim,results,sources,OntopiaMirrorProvider.ID,false,
+          Map.of("state","BLOCKED","code","SEM_DISCOVERY_STATE_INVALID"),List.of(),0,0,0,Map.of());
+      return 1;
+    }
+    if(saved!=null && !residualRoute){
+      complete(claim,results,sources,OntopiaMirrorProvider.ID,false,
+          Map.of("state","BLOCKED","code","ONTOPIA_INDEX_CHANGED"),List.of(),0,0,0,Map.of());
+      return 1;
+    }
     int invalid=0, bound=0, fetchDenied=0, namespaceExcluded=0;
     for(var p:enabled){
+      boolean local=residualRoute && DiscoverySourcePolicy.mirror(p);
+      var mirror=p instanceof OntopiaMirrorProvider source?source:null;
+      if(local && saved!=null){
+        if(mirror==null || !saved.identity().equals(mirror.checkpointIdentity())){
+          complete(claim,results,sources,p.providerId(),false,
+              Map.of("state","BLOCKED","code","ONTOPIA_INDEX_CHANGED"),List.of(),0,0,0,Map.of());
+          return 1;
+        }
+        searchDiagnostics.put(p.providerId(),saved.diagnostics());
+        if(!OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(saved.diagnostics().code()))sources.add(p.providerId());
+        namespaceExcluded=saved.excluded();
+        continue;
+      }
       Long token=claim.tokens().get(p.providerId());
       if(token==null){
-        if(!optionalMirror || !DiscoverySourcePolicy.mirror(p) || nationalSucceeded)continue;
         var admission=transactions.execute(tx->reserve(job,id,generation,p.providerId()));
         if(!Boolean.TRUE.equals(admission.get("admitted"))){
           complete(claim,results,sources,p.providerId(),false,admission,List.of(),0,0,0,Map.of());
@@ -413,8 +443,18 @@ public class DiscoveryService {
           if(c.ontologyProvenance()!=null)item.put("ontology",Base64.getEncoder().encodeToString(c.ontologyProvenance()));
           item.put("mediaType",c.mediaType());item.put("bytes",Base64.getEncoder().encodeToString(c.content()));candidates.add(item);
         }
-        sources.add(p.providerId());
-        nationalSucceeded|=DiscoverySourcePolicy.national(p);
+        boolean missing=result.diagnostics()!=null && OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(result.diagnostics().code());
+        if(!missing)sources.add(p.providerId());
+        if(local){
+          boolean abstained=result.candidates().isEmpty() && attempted==0 && (missing || result.diagnostics()==null
+              || NO_CANDIDATE.equals(result.diagnostics().code()));
+          if(!abstained)break;
+          if(mirror!=null){
+            var checkpoint=new MirrorResidual(mirror.checkpointIdentity(),result.diagnostics(),namespaceExcluded);
+            if(!checkpointMirror(claim,p.providerId(),token,checkpoint))return 1;
+            claim.tokens().remove(p.providerId());
+          }
+        }
       }catch(JobDiscoveryTraffic.Stale stale){
         return 1;
       }catch(JobDiscoveryTraffic.SlotWaitExpired timeout){
@@ -427,7 +467,6 @@ public class DiscoveryService {
         if("PROVIDER_UNKNOWN".equals(decision.code()))logUnknown(error);
         if(decision.kind()==ProviderFailurePolicy.Kind.CANCELLED)Thread.currentThread().interrupt();
         results.put(p.providerId(),decision);
-        if(sourcePolicy.canFallback(p,enabled) && DiscoverySourcePolicy.allowsFallback(decision))continue;
         complete(claim,results,sources,p.providerId(),false,null,List.of(),0,0,0,Map.of());
         return 1;
       }
@@ -438,8 +477,51 @@ public class DiscoveryService {
       diagnostics.put("excludedNamespaces",excludedNamespaces);
     }
     if(!searchDiagnostics.isEmpty())diagnostics.put("searchDiagnostics",searchDiagnostics);
+    if(candidates.isEmpty() && searchDiagnostics.values().stream().anyMatch(item->NO_CANDIDATE.equals(item.code()))
+        && searchDiagnostics.values().stream().allMatch(item->NO_CANDIDATE.equals(item.code())
+            || OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(item.code())))
+      diagnostics.put("noCandidateReason",NO_CANDIDATE);
     complete(claim,results,sources,null,false,null,candidates,invalid,bound,fetchDenied,diagnostics);
     return 1;
+  }
+
+  private record MirrorResidual(String identity,SemanticDiscoveryProvider.SearchDiagnostics diagnostics,int excluded) {
+    MirrorResidual {
+      if(identity==null || diagnostics==null || excluded<0)throw new IllegalArgumentException("Invalid mirror checkpoint");
+    }
+  }
+
+  private MirrorResidual mirrorResidual(Object policy){
+    if(policy==null)return null;
+    try{
+      var saved=json.readTree(policy.toString()).get("mirrorResidual");
+      return saved==null?null:json.treeToValue(saved,MirrorResidual.class);
+    }catch(JsonProcessingException invalid){
+      throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID",invalid);
+    }
+  }
+
+  private boolean checkpointMirror(Claim claim,String provider,long token,MirrorResidual residual){
+    var job=claim.job();
+    UUID id=(UUID)job.get("request_id");
+    long generation=((Number)job.get("worker_generation")).longValue();
+    return Boolean.TRUE.equals(transactions.execute(tx->{
+      int updated=db.sql("""
+          update ouf_sem.discovery_request
+          set provider_policy=provider_policy || cast(:residual as jsonb)
+          where request_id=:job and worker_generation=:worker and state='RUNNING' and recovery_state='ACTIVE'
+            and ouf_sem.discovery_owner_deadline(:job,:worker,:provider,:token)>clock_timestamp()
+          """).param("residual",write(Map.of("mirrorResidual",residual,
+              "searchDiagnostics",Map.of(provider,residual.diagnostics())))).param("job",id)
+          .param("worker",generation).param("provider",provider).param("token",token).update();
+      if(updated!=1 || providerFinished(id,generation,provider,token,"SUCCESS",null,0)==null){
+        tx.setRollbackOnly();
+        return false;
+      }
+      db.sql("delete from ouf_sem.discovery_provider_owner where request_id=? and provider_id=?")
+          .param(id).param(provider).update();
+      return true;
+    }));
   }
 
   private void complete(Claim claim,Map<String,ProviderFailurePolicy.Decision> results,List<String> sources,String failed,

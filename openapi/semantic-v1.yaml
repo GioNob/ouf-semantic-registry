@@ -220,6 +220,26 @@ paths:
     post:
       operationId: requestDelegatedSemanticDiscovery
       x-ouf-mcp-capability: ouf.semantic.discovery
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [Arguments]
+              properties:
+                Arguments:
+                  type: object
+                  additionalProperties: false
+                  required: [requestedArtifactType, intent, preferredLanguages, idempotencyKey]
+                  properties:
+                    requestedArtifactType: {type: string, enum: [CLASS, PROPERTY, RELATIONSHIP, VOCABULARY, CONCEPT, ONTOLOGY]}
+                    intent: {type: string, minLength: 1, maxLength: 2000}
+                    description: {type: string, maxLength: 500, description: Optional secondary lexical evidence.}
+                    preferredLanguages: {type: array, maxItems: 5, items: {type: string}}
+                    idempotencyKey: {type: string, minLength: 16, maxLength: 128}
+                    rowClass: {type: string, maxLength: 512}
+                    sampleValues: {type: array, maxItems: 8, items: {type: string, maxLength: 128}}
       responses:
         '200':
           description: Current discovery job. An idempotent replay returns the current observation.
@@ -560,6 +580,15 @@ components:
           minimum: 0
           description: Immutable count attested at successful publication. Absent for jobs without owner evidence.
         recoveryState: {type: string, enum: [ACTIVE, RETRY_WAIT, PAUSED_EXHAUSTED, BLOCKED, CANCELLED]}
+        reasonCode:
+          type: string
+          description: Present on a paged candidate response when discovery abstains.
+          enum: [NO_CREDIBLE_CANDIDATE]
+        searchDiagnostics:
+          type: object
+          description: Per-source discovery outcome, including NO_CREDIBLE_CANDIDATE for abstention.
+          additionalProperties:
+            type: object
         excludedCandidates:
           type: object
           description: Counts published with the successful attempt. Consumers may encounter additional reasons.

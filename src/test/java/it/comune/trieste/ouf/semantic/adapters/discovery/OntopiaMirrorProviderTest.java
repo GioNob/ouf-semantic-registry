@@ -83,7 +83,7 @@ class OntopiaMirrorProviderTest {
     assertThatThrownBy(() -> provider(directory, pin, CLV).search(query)).hasMessage("ONTOPIA_SNAPSHOT_REJECTED");
   }
 
-  @Test void matchesEachKeywordAndReturnsExactRdfWithFileLineage() throws IOException {
+  @Test void abstainsOnMixedIntentsAndReturnsExactRdfWithFileLineage() throws IOException {
     var build = fixture();
     var directory = temp.resolve("snap");
     OntopiaSnapshotBuilder.write(build, directory);
@@ -93,12 +93,12 @@ class OntopiaMirrorProviderTest {
     var single = mirror.search(new Query("PROPERTY", "indirizzo", List.of("it")));
     var phrase = mirror.search(new Query("PROPERTY", "INDIRÌZZI della sede fiscale", List.of("it")));
     assertThat(single).hasSize(1);
-    assertThat(phrase).extracting(c -> c.canonicalUri()).containsExactlyInAnyOrder(CLV + "hasAddress", COV + "taxCode");
+    assertThat(phrase).isEmpty();
     assertThat(mirror.search(new Query("RELATIONSHIP", "current addresses", List.of("en"))))
         .singleElement().satisfies(candidate -> assertThat(candidate.canonicalUri()).isEqualTo(CLV + "hasAddress"));
     assertThat(mirror.search(new Query("CLASS", "Comune", List.of("it"))))
         .singleElement().satisfies(candidate -> assertThat(candidate.canonicalUri()).isEqualTo(CLV + "City"));
-    assertThat(mirror.search(new Query("PROPERTY", "the tax code of the organization", List.of("en"))))
+    assertThat(mirror.search(new Query("PROPERTY", "tax code", List.of("en"))))
         .first().satisfies(candidate -> {
           assertThat(candidate.canonicalUri()).isEqualTo(COV + "taxCode");
           assertThat(candidate.labels()).containsEntry("it", "codice fiscale organizzazione");
@@ -110,7 +110,7 @@ class OntopiaMirrorProviderTest {
               .contains(OntopiaMirrorProvider.ID, COMMIT,
                   manifest.files().get("Ontologie/COV/latest/COV-fixture.ttl"), manifest.artifactSha256());
         });
-    var clvOnly = provider(directory, pin, CLV).searchWithNamespaceFilter(new Query("PROPERTY", "fiscale", List.of("it")));
+    var clvOnly = provider(directory, pin, CLV).searchWithNamespaceFilter(new Query("PROPERTY", "codice fiscale organizzazione", List.of("it")));
     assertThat(clvOnly.fetched().candidates()).isEmpty();
     assertThat(clvOnly.namespaceExcluded()).isOne();
   }
@@ -126,8 +126,8 @@ class OntopiaMirrorProviderTest {
   }
 
   @Test void ignoresRequestMetalanguageIncludingMixedCaseOntopia() throws IOException {
-    assertThat(OntopiaKeywords.terms(SchemaGovProviderTest.THEATRE_INTENT)).extracting(OntopiaKeywords.Term::word)
-        .containsExactly("teatro","luogo","spettacolo","pubblico","comune","sede","culturale","indirizzo","capienza");
+    assertThat(ItalianDiscoveryText.concepts(SchemaGovProviderTest.THEATRE_INTENT))
+        .contains("teatr","comune","indirizzo").doesNotContain("classe","ontopia","rappresentar");
     var directory = temp.resolve("snap");
     OntopiaSnapshotBuilder.write(fixture(), directory);
     var mirror = provider(directory, manifestPin(directory), CLV);
@@ -162,11 +162,12 @@ class OntopiaMirrorProviderTest {
     var directory = temp.resolve("ranking");
     OntopiaSnapshotBuilder.write(build, directory);
     var mirror = provider(directory, manifestPin(directory), CLV);
-    var ranked = mirror.search(new Query("CLASS", "seleziona tipo di procedimento", List.of("it")));
-    assertThat(ranked.subList(0, 2)).extracting(candidate -> candidate.canonicalUri())
-        .containsExactlyInAnyOrder(CLV + "Z", CLV + "D");
+    var relaxed = new OntopiaMirrorProvider(new OntopiaMirrorProperties(true, directory, manifestPin(directory), null,
+        List.of(CLV), 10, new DiscoveryLexicalRanking.Settings(.2,.90,.81,.04,.045,.05,.06)));
+    assertThat(relaxed.search(new Query("CLASS", "tipo di procedimento", List.of("it"))))
+        .extracting(candidate -> candidate.canonicalUri()).startsWith(CLV + "Z", CLV + "D");
     assertThat(mirror.search(new Query("CLASS", "Procedimento", List.of("it"))))
-        .extracting(candidate -> candidate.canonicalUri()).containsExactly(CLV + "Z", CLV + "D", CLV + "A");
+        .extracting(candidate -> candidate.canonicalUri()).containsExactly(CLV + "Z", CLV + "D");
   }
 
   @Test void springDefaultsToDisabledEvenWhenTheSnapshotDoesNotExist() {

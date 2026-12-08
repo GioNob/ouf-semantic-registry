@@ -1,0 +1,64 @@
+@prefix clv: <https://w3id.org/italia/onto/CLV/> .
+@prefix cov: <https://w3id.org/italia/onto/COV/> .
+@prefix l0: <https://w3id.org/italia/onto/l0/> .
+@prefix sm: <https://w3id.org/italia/onto/SM/> .
+@prefix school: <https://w3id.org/italia/onto/School/> .
+@prefix ti: <https://w3id.org/italia/onto/TI/> .
+@prefix cv: <https://w3id.org/italia/controlled-vocabulary/fixture/coordinate-method/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+# Synthetic subset of the OntoPiA model. The release identity and examples are fixture data.
+clv: a owl:Ontology ; owl:versionInfo "1.0.0" .
+cov: a owl:Ontology ; owl:versionInfo "1.0.0" .
+l0: a owl:Ontology ; owl:versionInfo "1.0.0" .
+sm: a owl:Ontology ; owl:versionInfo "1.0.0" .
+school: a owl:Ontology ; owl:versionInfo "1.0.0" .
+ti: a owl:Ontology ; owl:versionInfo "1.0.0" .
+cov:Organization a owl:Class ; rdfs:label "Organizzazione"@it, "Organization"@en .
+school:IstituzioneScolastica a owl:Class ; rdfs:subClassOf cov:Organization ; rdfs:label "Istituzione scolastica"@it, "Educational institution"@en .
+school:Sede a owl:Class ; rdfs:label "Sede scolastica"@it, "School site"@en .
+clv:Address a owl:Class ; rdfs:label "Indirizzo"@it, "Address"@en .
+clv:Geometry a owl:Class ; rdfs:label "Geometria"@it, "Geometry"@en .
+clv:City a owl:Class ; rdfs:label "Comune"@it, "City"@en .
+clv:Region a owl:Class ; rdfs:label "Regione"@it, "Region"@en .
+clv:Country a owl:Class ; rdfs:label "Paese"@it, "Country"@en .
+clv:CoordinateAssignmentMethodType a owl:Class ; rdfs:label "Tipo di metodo di assegnazione"@it .
+sm:OnlineContactPoint a owl:Class ; rdfs:label "Punto di contatto online"@it .
+sm:Email a owl:Class ; rdfs:label "Email"@en .
+sm:CertifiedEmail a owl:Class ; rdfs:subClassOf sm:Email ; rdfs:label "Posta elettronica certificata"@it .
+sm:WebSite a owl:Class ; rdfs:label "Sito web"@it .
+
+school:haSede a owl:ObjectProperty ; rdfs:domain school:IstituzioneScolastica ; rdfs:range school:Sede ; rdfs:label "Ha sede"@it, "Has school site"@en .
+clv:hasAddress a owl:ObjectProperty ; rdfs:domain owl:Thing ; rdfs:range clv:Address ; rdfs:label "Ha indirizzo attuale"@it, "Has current address"@en .
+clv:fullAddress a owl:DatatypeProperty ; rdfs:domain clv:Address ; rdfs:range xsd:string ; rdfs:label "Indirizzo completo"@it, "Full address"@en ; rdfs:comment "Indirizzo completo con via e numero civico."@it .
+clv:postCode a owl:DatatypeProperty ; rdfs:domain clv:Address ; rdfs:range xsd:string ; rdfs:label "Codice di avviamento postale"@it, "Post code"@en ; rdfs:comment "Il CAP è la stringa postale di cinque cifre."@it .
+clv:hasCity a owl:ObjectProperty ; rdfs:domain clv:Address ; rdfs:range clv:City ; rdfs:label "Ha comune"@it, "Has municipality"@en .
+clv:hasRegion a owl:ObjectProperty ; rdfs:domain clv:Address ; rdfs:range clv:Region ; rdfs:label "Ha regione"@it, "Has region"@en .
+clv:hasCountry a owl:ObjectProperty ; rdfs:domain clv:Address ; rdfs:range clv:Country ; rdfs:label "Ha paese"@it, "Has country"@en .
+clv:acronym a owl:DatatypeProperty ; rdfs:range xsd:string ; rdfs:label "Sigla provincia"@it, "Province abbreviation"@en .
+clv:identifierType a owl:DatatypeProperty ; rdfs:domain clv:Address ; rdfs:label "Tipo di identificativo"@it, "Identifier type"@en ; rdfs:comment "Tipo di codice, per esempio ISTAT."@it .
+clv:denominazioneUrbanistica a owl:DatatypeProperty ; rdfs:domain clv:Address ; rdfs:label "Denominazione urbanistica generica"@it .
+clv:peculiarity a owl:DatatypeProperty ; rdfs:domain clv:Address ; rdfs:label "Peculiarità"@it, "Peculiarity"@en ; rdfs:comment "Tratto specifico del luogo."@it .
+clv:hasGeometry a owl:ObjectProperty ; rdfs:domain owl:Thing ; rdfs:range clv:Geometry ; rdfs:label "Ha geometria"@it .
+clv:lat a owl:DatatypeProperty ; rdfs:domain clv:Geometry ; rdfs:range xsd:decimal ; rdfs:label "Latitudine"@it, "Latitude"@en .
+clv:long a owl:DatatypeProperty ; rdfs:domain clv:Geometry ; rdfs:range xsd:decimal ; rdfs:label "Longitudine"@it, "Longitude"@en .
+clv:coordinateSystem a owl:DatatypeProperty ; rdfs:domain clv:Geometry ; rdfs:range xsd:string ; rdfs:label "Sistema di coordinate"@it, "Coordinate system"@en ; rdfs:comment "Sistema di riferimento spaziale delle coordinate."@it .
+clv:hasCoordinateAssignmentMethodType a owl:ObjectProperty ; rdfs:domain clv:Geometry ; rdfs:range clv:CoordinateAssignmentMethodType ; rdfs:label "Metodo di assegnazione delle coordinate"@it, "Coordinate assignment method type"@en .
+sm:hasOnlineContactPoint a owl:ObjectProperty ; rdfs:domain owl:Thing ; rdfs:range sm:OnlineContactPoint .
+sm:emailAddress a owl:DatatypeProperty ; rdfs:domain sm:Email ; rdfs:range xsd:string ; rdfs:label "Indirizzo email"@it, "Email address"@en .
+sm:hasCertifiedEmail a owl:ObjectProperty ; rdfs:domain sm:OnlineContactPoint ; rdfs:range sm:CertifiedEmail ; rdfs:label "Posta elettronica certificata"@it, "Certified email"@en .
+sm:hasWebSite a owl:ObjectProperty ; rdfs:domain sm:OnlineContactPoint ; rdfs:range sm:WebSite ; rdfs:label "Ha sito web"@it, "Has website"@en .
+sm:URL a owl:DatatypeProperty ; rdfs:range xsd:anyURI ; rdfs:label "URL"@it .
+cov:legalName a owl:DatatypeProperty ; rdfs:domain cov:Organization ; rdfs:range xsd:string ; rdfs:label "Nome legale"@it, "Legal name"@en .
+l0:name a owl:DatatypeProperty ; rdfs:domain cov:Organization ; rdfs:range xsd:string ; rdfs:label "Nome"@it, "Name"@en ; rdfs:comment "Denominazione dell'organizzazione."@it .
+l0:description a owl:DatatypeProperty ; rdfs:domain owl:Thing ; rdfs:range xsd:string ; rdfs:label "Descrizione"@it, "Description"@en .
+ti:date a owl:DatatypeProperty ; rdfs:range xsd:date ; rdfs:label "Data"@it, "Date"@en .
+ti:year a owl:DatatypeProperty ; rdfs:label "Anno"@it, "Year"@en .
+
+cv: a skos:ConceptScheme ; skos:prefLabel "Metodi di assegnazione delle coordinate"@it .
+cv:survey a skos:Concept, clv:CoordinateAssignmentMethodType ; skos:inScheme cv: ; skos:prefLabel "Rilievo"@it, "Survey"@en ; skos:notation "RIL" .
+cv:geocoding a skos:Concept, clv:CoordinateAssignmentMethodType ; skos:inScheme cv: ; skos:prefLabel "Geocodifica"@it, "Geocoding"@en ; skos:notation "GEO" .

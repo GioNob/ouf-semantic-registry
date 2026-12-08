@@ -49,21 +49,23 @@ public class SemanticDiscoveryMcpApi {
   }
   @PostMapping("/request") public Object create(@RequestBody byte[] raw,HttpServletRequest request) {
     var in=input(raw,request,"ouf.semantic.discovery","COMMAND",Set.of("requestedArtifactType","intent","preferredLanguages",
-        "idempotencyKey","rowClass","sampleValues"));
+        "idempotencyKey","rowClass","sampleValues","description"));
     var a=in.arguments();var langs=a.required("preferredLanguages");
     if(!langs.isArray()||langs.size()>5)throw invalid();
     var languages=new ArrayList<String>();
     for(var language:langs){if(!language.isTextual())throw invalid();languages.add(language.textValue());}
     String type=text(a,"requestedArtifactType"),intent=text(a,"intent"),key=text(a,"idempotencyKey");
-    if(!a.has("rowClass") && !a.has("sampleValues"))return jobs.request(type,intent,languages,in.actor(),key);
+    if(!a.has("rowClass") && !a.has("sampleValues") && !a.has("description"))
+      return jobs.request(type,intent,languages,in.actor(),key);
     String rowClass=a.has("rowClass")?text(a,"rowClass"):null;
+    String description=a.has("description")?text(a,"description"):null;
     var values=new ArrayList<String>();
     if(a.has("sampleValues")){
       var samples=a.get("sampleValues");
       if(!samples.isArray() || samples.size()>8)throw invalid();
       for(var value:samples){if(!value.isTextual())throw invalid();values.add(value.textValue());}
     }
-    return jobs.request(type,intent,languages,in.actor(),key,new Context(rowClass,values));
+    return jobs.request(type,intent,languages,in.actor(),key,new Context(rowClass,values,description));
   }
   @PostMapping("/status") public Object status(@RequestBody byte[] raw,HttpServletRequest request) {
     var in=input(raw,request,"ouf.semantic.discovery.status","READ",Set.of("requestId"));
@@ -116,6 +118,7 @@ public class SemanticDiscoveryMcpApi {
     response.put("requestId",id);
     response.put("state",page.state());
     response.put("candidateCount",page.candidateCount());
+    if(page.reasonCode()!=null)response.put("reasonCode",page.reasonCode());
     if(!page.sourceProviderIds().isEmpty())response.put("sourceProviderIds",page.sourceProviderIds());
     response.put("candidates",items);
     if(options.includeState()) {

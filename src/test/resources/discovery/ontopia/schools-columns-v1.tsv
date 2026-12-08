@@ -1,0 +1,33 @@
+intestazione	descrizione	esempi	atteso
+codice_meccanografico	Codice nativo assegnato alla sede nel sistema scolastico	ZZAA00101X|ZZBB00202Y	-
+denominazione	Nome della scuola o sede censita	Scuola Aurora|Scuola del Glicine	name
+ordine_scuola	Ordine di istruzione offerto dalla sede	Primaria|Secondaria di primo grado	-
+gestione	Natura della gestione della scuola	Statale|Paritaria	-
+indirizzo	Indirizzo completo con via e numero civico	Via delle Betulle 12|Via del Glicine 3	fullAddress
+cap	Codice di avviamento postale della sede	00123|00456	postCode
+comune	Comune in cui si trova la sede	Borgo Nuovo|Poggio Alto	hasCity
+codice_istat_comune	Codice a sei cifre del comune secondo ISTAT	099001|099002	-
+provincia	Sigla della provincia in cui si trova la sede	ZZ|XY	acronym
+regione	Regione in cui si trova la sede	Regione A|Regione B	hasRegion
+paese	Paese in cui si trova la sede	Italia	hasCountry
+latitudine	Latitudine della sede in gradi decimali	45.1234|45.5378	lat
+longitudine	Longitudine della sede in gradi decimali	13.1234|13.5678	long
+sistema_coordinate	Sistema di riferimento spaziale delle coordinate	EPSG:4326|EPSG:4258	coordinateSystem
+codice_istituto_riferimento	Codice nativo dell'istituto da cui dipende la sede	ZZAA00100X|ZZBB00200Y	-
+istituto_riferimento	Denominazione dell'istituto di riferimento	Istituto Aurora|Istituto del Glicine	-
+email	Indirizzo email ordinario della sede	segreteria@example.test|info@example.test	emailAddress
+pec	Indirizzo di posta elettronica certificata	segreteria@pec.example.test|ufficio@pec.example.test	hasCertifiedEmail
+sito_web	Pagina web istituzionale della sede	https://aurora.example.test|https://glicine.example.test	hasWebSite
+caratteristica	Caratteristica amministrativa della sede	Ordinaria|Speciale	-
+categoria_sede	Categoria organizzativa attribuita alla sede	Plesso|Succursale	-
+sede_direttivo	Flag che indica una sede direttiva	Sì|No	-
+sede_scolastica	Flag che indica presenza di una sede scolastica operativa	Sì|No	-
+anno_scolastico	Intervallo dell'anno scolastico	2025/2026|2026/2027	-
+data_riferimento_anagrafica	Data di riferimento del registro anagrafico	2026-09-01|2026-10-15	-
+fonte_anagrafica_url	URL della fonte editoriale del registro anagrafico	https://dati.example.test/anagrafe	-
+fonte_coordinate	Denominazione del fornitore delle coordinate	Archivio A|Archivio B	-
+fonte_coordinate_url	URL del dataset da cui provengono le coordinate	https://dati.example.test/geometrie	-
+riferimento_coordinate	Riferimento editoriale per le coordinate	pub-001|pub-002	-
+metodo_coordinate	Metodo di assegnazione delle coordinate	Rilievo|Geocodifica	hasCoordinateAssignmentMethodType
+codice_riferimento	Codice interno di riferimento alla fonte	REF-001|REF-002	-
+note	Annotazioni libere sul record	Accesso laterale|Apertura differita	-

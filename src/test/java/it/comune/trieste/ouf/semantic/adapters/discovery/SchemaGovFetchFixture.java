@@ -18,13 +18,18 @@ final class SchemaGovFetchFixture {
   private final URI base=URI.create("https://gateway.invalid");
   private final BoundedGatewayClient client=mock(BoundedGatewayClient.class);
   final SchemaGovProvider provider;
+  private BoundedGatewayClient.Response searchResponse;
 
   SchemaGovFetchFixture(int maxCandidates,String... uris){
     this(maxCandidates,bindings(uris));
   }
   private static ArrayNode bindings(String[] uris){
     var rows=new ObjectMapper().createArrayNode();
-    for(String uri:uris)rows.addObject().putObject("resource").put("type","uri").put("value",uri);
+    for(String uri:uris){
+      var row=rows.addObject();
+      row.putObject("resource").put("type","uri").put("value",uri);
+      row.putObject("label").put("value","latitudine").put("xml:lang","it");
+    }
     return rows;
   }
   SchemaGovFetchFixture(int maxCandidates,ArrayNode rows){
@@ -34,8 +39,16 @@ final class SchemaGovFetchFixture {
     provider=new SchemaGovProvider(cfg,client,json,Clock.systemUTC());
     var result=json.createObjectNode();
     result.putObject("results").set("bindings",rows);
+    searchResponse=new BoundedGatewayClient.Response(result.toString().getBytes(UTF_8),"application/sparql-results+json");
     when(client.postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any()))
-        .thenReturn(new BoundedGatewayClient.Response(result.toString().getBytes(UTF_8),"application/sparql-results+json"));
+        .thenReturn(searchResponse);
+  }
+  void failFirstSearch(ProviderFailurePolicy.Decision decision){
+    when(client.postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any()))
+        .thenThrow(new BoundedGatewayClient.ProviderFailure(decision)).thenReturn(searchResponse);
+  }
+  void verifySearches(int count){
+    verify(client,times(count)).postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any());
   }
   void rejectSearch(String code){
     when(client.postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any()))

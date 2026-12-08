@@ -523,7 +523,7 @@ riscontro sulla testa, correzioni tipo/profilo ed evidenza valori. I pesi si con
 `related-domain-bonus=0.8`, `thing-domain-bonus=0.6` e `outside-profile-penalty=0.8`.
 
 Lo status espone `searchDiagnostics.SCHEMA_GOV_IT` con il numero di query e, in caso di
-astensione, il codice `NO_ADEQUATE_TERM` e una spiegazione. Fino a tre URI sotto soglia compaiono
+astensione, il codice `NO_CREDIBLE_CANDIDATE` e una spiegazione. Fino a tre URI sotto soglia compaiono
 nella diagnostica `lowConfidence`, salvo evidenza dai valori. L'esaurimento del limite SPARQL
 ha il codice `SPARQL_QUERY_BUDGET_EXHAUSTED` e segnala che la ricerca è parziale.
 
@@ -549,6 +549,43 @@ possibile ripetere le letture SPARQL su cache fredda. Le fixture coprono la sele
 ripiego. Restano da qualificare la pipeline Java/PostgreSQL, il ritorno al predecessore e il
 pairwise con il provider effettivo. Il rilascio richiede un binding southbound che ammetta i
 quattro template in sola lettura, i rispettivi limiti di risposta e i rifiuti 400/422 di ricerca.
+
+
+### 14.4 Registro D-065 per l'indice locale OntoPiA (D-129)
+
+Le nuove proprietà appartengono a `ouf.semantic.providers.ontopia-mirror.ranking`.
+Si possono usare normali proprietà Spring oppure una mappa YAML sotto `ranking`.
+Sono numeri finiti da 0 a 1. La soglia deve essere maggiore di zero.
+
+| Chiave sotto `ranking` | Default | Uso |
+|---|---:|---|
+| `threshold` | 0.59 | Soglia minima per restituire un termine locale |
+| `label-weight` | 0.90 | Similarità dell'intestazione con la migliore etichetta |
+| `local-name-weight` | 0.81 | Similarità dell'intestazione con il nome locale |
+| `comment-weight` | 0.04 | Riscontro dell'intestazione nei commenti |
+| `description-weight` | 0.045 | Riscontro della descrizione nei tre campi testuali |
+| `sample-weight` | 0.05 | Compatibilità di tipo o riscontro nella codelist |
+| `domain-weight` | 0.06 | Riscontro di classe diretto, ereditato o raggiungibile via range |
+
+Il peso primario è il massimo tra etichetta e nome locale. I contributi positivi usano
+la distanza residua da 1. I tipi incompatibili riducono lo score. Il limite di risultati
+e le proprietà del percorso, del manifesto e dei namespace sono registrati nel
+[manuale del mirror](../ONTOPIA_MIRROR.md).
+
+Il default di `ouf.semantic.providers.source-policy` (`OUF_SEM_DISCOVERY_SOURCE_POLICY`)
+diventa `MIRROR_THEN_NATIONAL`. L'alias storico `NATIONAL_THEN_MIRROR` è ancora accettato.
+`Arguments.description` conserva fino a 500 caratteri come evidenza secondaria. Il
+checkpoint locale usa `provider_policy.mirrorResidual` nel JSONB esistente.
+
+La soglia nazionale resta governata da `h-lazy.accept-threshold`. Il rango normalizzato
+del profilo accetta valori a partire da 0.5. I default di `h-lazy.scoring.range-evidence`
+e `class-value-coverage` sono rispettivamente 4.5 e 6.0. Il sostegno della codelist
+è proporzionale alla quota di esempi con riscontro.
+Le chiavi nazionali `h-lazy.scoring.description-factor` (0.08, da 0 a 1) e
+`h-lazy.scoring.sample-type-weight` (0.25, da 0 a 100) pesano rispettivamente
+la descrizione e la compatibilità del tipo. La ricerca nazionale senza contesto
+normalizza il peso dei valori sulla scala lessicale.
+
 
 ## 15. Esempio laboratorio — lifecycle InstallationConfiguration
 

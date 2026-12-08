@@ -31,6 +31,7 @@ import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.rdf.model.Property;
 import org.apache.jena.rdf.model.RDFNode;
 import org.apache.jena.rdf.model.Resource;
+import org.apache.jena.rdf.model.ResourceFactory;
 import org.apache.jena.rdf.model.Statement;
 import org.apache.jena.riot.Lang;
 import org.apache.jena.riot.RDFParser;
@@ -49,7 +50,7 @@ public final class OntopiaSnapshotBuilder {
   private static final List<Property> LABELS = List.of(SKOS.prefLabel, RDFS.label, DCTerms.title, DC.title, SKOS.altLabel);
   private static final List<Property> COMMENTS = List.of(RDFS.comment, SKOS.definition, DCTerms.description, DC.description);
   private static final List<Property> ONTOLOGY_METADATA = List.of(DCTerms.publisher, DCTerms.license,
-      DCTerms.rightsHolder, DC.publisher, OWL.versionInfo, RDFS.label);
+      DCTerms.rightsHolder, DC.publisher, OWL.versionInfo, ResourceFactory.createProperty(OWL.NS + "versionIRI"), RDFS.label);
   private static final int MAX_TURTLE_BYTES = 64 * 1024 * 1024;
   private static final String POI_ALIGNMENT_SHA256 = "da21af742fe1e3733274b308335fb959768b871251ab6eeb5c7e5068d26f913c";
   private static final String POI_EXCLUSION = "UNPARSEABLE_LEGACY_ALIGNMENT_OUTSIDE_SCOPE";
@@ -231,6 +232,8 @@ public final class OntopiaSnapshotBuilder {
     if (!explicit.isEmpty()) return explicit.getFirst();
     var inScheme = namedObjects(subject, SKOS.inScheme);
     if (!inScheme.isEmpty()) return inScheme.getFirst();
+    var topConceptOf = namedObjects(subject, SKOS.topConceptOf);
+    if (!topConceptOf.isEmpty()) return topConceptOf.getFirst();
     String uri = subject.getURI();
     return java.util.stream.Stream.concat(ontologies.stream(), schemes.stream())
         .filter(owner -> uri.equals(owner) || uri.startsWith(owner.endsWith("/") || owner.endsWith("#") ? owner : owner + "/")
@@ -294,6 +297,12 @@ public final class OntopiaSnapshotBuilder {
     var queue = new ArrayDeque<Resource>();
     var seen = new HashSet<Resource>();
     var lines = new TreeSet<String>();
+    if (subject.hasProperty(RDF.type, SKOS.Concept)) {
+      var model = subject.getModel();
+      model.listSubjectsWithProperty(SKOS.hasTopConcept, subject).forEachRemaining(scheme -> {
+        if (scheme.isURIResource()) lines.add(line(model.createStatement(subject, SKOS.topConceptOf, scheme)));
+      });
+    }
     queue.add(subject);
     while (!queue.isEmpty()) {
       var resource = queue.removeFirst();

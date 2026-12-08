@@ -1,0 +1,183 @@
+package it.comune.trieste.ouf.semantic.adapters.discovery;
+
+import static it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshot.Kind.*;
+
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import org.apache.jena.rdf.model.*;
+import org.apache.jena.riot.Lang;
+import org.apache.jena.riot.RDFParser;
+import org.apache.jena.vocabulary.*;
+
+/** Search projection of the hash-verified N-Triples already stored in snapshot format 1. */
+final class OntopiaIndex {
+  record Entry(OntopiaSnapshot.Definition definition, DiscoveryLexicalRanking.Term term, String localName,
+               Set<String> parents, Set<String> domains, boolean unsupportedDomain, Set<String> schemes,
+               Set<String> types, Set<String> values, List<String> versions) {
+    String uri() { return definition.uri(); }
+    String domainGap() {
+      if (definition.type() != PROPERTY && definition.type() != RELATIONSHIP) return null;
+      if (unsupportedDomain) return "DOMAIN_EXPRESSION_UNRESOLVED";
+      return domains.isEmpty() ? "DOMAIN_EVIDENCE_MISSING" : null;
+    }
+  }
+  record Corpus(List<Entry> terms, DiscoveryLexicalRanking.Corpus weights, Map<String, List<Entry>> postings) {
+    static Corpus of(List<Entry> entries) {
+      var index = new HashMap<String, List<Entry>>();
+      for (var entry : entries) {
+        var tokens = new HashSet<>(entry.term().localName());
+        entry.term().labels().forEach(label -> tokens.addAll(label.tokens()));
+        for (String token : tokens) index.computeIfAbsent(token, ignored -> new ArrayList<>()).add(entry);
+      }
+      index.replaceAll((token, hits) -> List.copyOf(hits));
+      return new Corpus(List.copyOf(entries), DiscoveryLexicalRanking.Corpus.of(entries.stream().map(Entry::term).toList()),
+          Map.copyOf(index));
+    }
+
+    Set<Entry> matching(Set<String> intent) {
+      var matches = new LinkedHashSet<Entry>();
+      for (String token : intent) matches.addAll(postings.getOrDefault(token, List.of()));
+      return matches;
+    }
+  }
+
+  private final Map<String, Corpus> corpora;
+  private final Map<String, Set<String>> subclasses;
+  private final Map<String, Entry> classes;
+  private final Map<String, Set<String>> valuesByRange;
+  final String sha256;
+
+  OntopiaIndex(OntopiaSnapshot.Verified snapshot) {
+    var kinds = new EnumMap<OntopiaSnapshot.Kind, List<Entry>>(OntopiaSnapshot.Kind.class);
+    var children = new TreeMap<String, Set<String>>();
+    var classEntries = new TreeMap<String, Entry>();
+    var rangeValues = new HashMap<String, Set<String>>();
+    for (var definition : snapshot.definitions()) {
+      var entry = project(definition);
+      kinds.computeIfAbsent(definition.type(), ignored -> new ArrayList<>()).add(entry);
+      if (definition.type() == CLASS) {
+        classEntries.put(entry.uri(), entry);
+        for (String parent : entry.parents()) children.computeIfAbsent(parent, ignored -> new TreeSet<>()).add(entry.uri());
+      }
+      if (definition.type() == CONCEPT) {
+        for (String range : entry.types()) rangeValues.computeIfAbsent(range, ignored -> new HashSet<>()).addAll(entry.values());
+        for (String scheme : entry.schemes()) rangeValues.computeIfAbsent(scheme, ignored -> new HashSet<>()).addAll(entry.values());
+      }
+    }
+    var grouped = new HashMap<String, Corpus>();
+    kinds.forEach((kind, entries) -> grouped.put(kind.name(), Corpus.of(entries)));
+    corpora = Map.copyOf(grouped);
+    classes = Map.copyOf(classEntries);
+    subclasses = Map.copyOf(children);
+    valuesByRange = Map.copyOf(rangeValues);
+    // The pinned artifact fixes every input byte. The recipe identifies the deterministic projection.
+    sha256 = OntopiaSnapshot.sha256(("ontopia-index-v1\n" + snapshot.manifest().artifactSha256())
+        .getBytes(StandardCharsets.UTF_8));
+  }
+
+  Corpus corpus(String type) { return corpora.get(type); }
+  Set<String> subclasses(String uri) { return Set.copyOf(subclasses.getOrDefault(uri, Set.of())); }
+
+  String resolve(String rowClass, java.util.function.Predicate<String> admitted) {
+    if (classes.containsKey(rowClass) && admitted.test(rowClass)) return rowClass;
+    var wanted = ItalianDiscoveryText.concepts(rowClass);
+    if (wanted.isEmpty()) return null;
+    var found = classes.values().stream().filter(entry -> admitted.test(entry.uri()))
+        .filter(entry -> entry.term().localName().equals(wanted)
+            || entry.term().labels().stream().anyMatch(label -> label.tokens().equals(wanted))).limit(2).toList();
+    return found.size() == 1 ? found.getFirst().uri() : null;
+  }
+
+  record Profile(Set<String> direct, Set<String> inherited, Set<String> related) {
+    int hop(Entry entry) {
+      if (entry.unsupportedDomain() || entry.domains().isEmpty()) return 0;
+      if (direct.containsAll(entry.domains())) return 1;
+      if (inherited.containsAll(entry.domains())) return 2;
+      return related.containsAll(entry.domains()) ? 3 : 0;
+    }
+  }
+
+  Profile profile(String rowClass, java.util.function.Predicate<String> admitted) {
+    var direct = Set.of(rowClass, OWL.Thing.getURI());
+    var inherited = ancestors(direct);
+    var related = new HashSet<String>();
+    var properties = corpus(PROPERTY.name());
+    if (properties != null) for (var entry : properties.terms()) {
+      if (entry.unsupportedDomain() || entry.domains().isEmpty() || !inherited.containsAll(entry.domains())
+          || !entry.types().contains(OWL.ObjectProperty.getURI()) || !admitted.test(entry.uri())) continue;
+      related.addAll(entry.term().ranges().stream().filter(range -> !OWL.Thing.getURI().equals(range)
+          && admitted.test(range)).toList());
+    }
+    return new Profile(direct, inherited, ancestors(related));
+  }
+
+  private Set<String> ancestors(Set<String> start) {
+    var seen = new HashSet<>(start);
+    var pending = new ArrayDeque<>(start);
+    while (!pending.isEmpty()) {
+      var entry = classes.get(pending.removeFirst());
+      if (entry != null) for (String parent : entry.parents()) if (seen.add(parent)) pending.addLast(parent);
+    }
+    return seen;
+  }
+
+  double sampleCoverage(Entry entry, List<String> samples) {
+    if (samples.isEmpty()) return 0;
+    long covered = samples.stream().map(OntopiaIndex::valueKey)
+        .filter(sample -> entry.values().contains(sample) || entry.term().ranges().stream()
+            .anyMatch(range -> valuesByRange.getOrDefault(range, Set.of()).contains(sample))).count();
+    return covered / (double) samples.size();
+  }
+
+  private static String valueKey(String value) { return String.join(" ", ItalianDiscoveryText.tokens(value)); }
+
+  private static Entry project(OntopiaSnapshot.Definition definition) {
+    var model = ModelFactory.createDefaultModel();
+    try {
+      parse(model, definition.rdf());
+      if (definition.ontologyRdf() != null) parse(model, definition.ontologyRdf());
+      var subject = model.getResource(definition.uri());
+      var labels = new ArrayList<DiscoveryLexicalRanking.Label>();
+      new TreeMap<>(definition.labels()).forEach((lang, texts) ->
+          texts.forEach(text -> labels.add(new DiscoveryLexicalRanking.Label(text, lang))));
+      String localName = ItalianDiscoveryText.localName(definition.uri());
+      var comments = new TreeSet<String>();
+      definition.comments().values().forEach(values ->
+          values.forEach(text -> comments.addAll(ItalianDiscoveryText.concepts(text))));
+      var term = new DiscoveryLexicalRanking.Term(List.copyOf(labels), ItalianDiscoveryText.concepts(localName),
+          Collections.unmodifiableSet(comments), iris(subject, RDFS.range));
+      var schemes = new TreeSet<>(iris(subject, SKOS.inScheme));
+      schemes.addAll(iris(subject, SKOS.topConceptOf));
+      var versions = new TreeSet<String>();
+      if (definition.ontology() != null) {
+        var owner = model.getResource(definition.ontology());
+        versions.addAll(strings(owner, OWL.versionInfo));
+        versions.addAll(iris(owner, model.createProperty(OWL.NS + "versionIRI")));
+      }
+      var values = new TreeSet<String>();
+      if (definition.type() == CONCEPT) {
+        labels.forEach(label -> values.add(valueKey(label.text())));
+        strings(subject, SKOS.notation).forEach(notation -> values.add(valueKey(notation)));
+      }
+      return new Entry(definition, term, localName, iris(subject, RDFS.subClassOf), iris(subject, RDFS.domain),
+          subject.listProperties(RDFS.domain).toList().stream().anyMatch(stmt -> !stmt.getObject().isURIResource()),
+          Set.copyOf(schemes), iris(subject, RDF.type), Set.copyOf(values), List.copyOf(versions));
+    } finally {
+      model.close();
+    }
+  }
+
+  private static Set<String> iris(Resource subject, Property property) {
+    return subject.listProperties(property).toList().stream().map(Statement::getObject).filter(RDFNode::isURIResource)
+        .map(node -> node.asResource().getURI()).collect(java.util.stream.Collectors.toUnmodifiableSet());
+  }
+
+  private static List<String> strings(Resource subject, Property property) {
+    return subject.listProperties(property).toList().stream().map(Statement::getObject).filter(RDFNode::isLiteral)
+        .map(node -> node.asLiteral().getLexicalForm()).toList();
+  }
+
+  private static void parse(Model model, String triples) {
+    RDFParser.fromString(triples).lang(Lang.NTRIPLES).parse(model);
+  }
+}

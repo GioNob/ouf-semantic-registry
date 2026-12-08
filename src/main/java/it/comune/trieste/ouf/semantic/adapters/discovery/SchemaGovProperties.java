@@ -105,19 +105,21 @@ public record SchemaGovProperties(boolean enabled, URI gatewayBaseUrl, String se
       @DefaultValue("0.2") double objectWithValuesBonus,@DefaultValue("0.3") double objectWithoutValuesPenalty,
       @DefaultValue("1.5") double inversePenalty,@DefaultValue("1.0") double directDomainBonus,
       @DefaultValue("0.8") double relatedDomainBonus,@DefaultValue("0.6") double thingDomainBonus,
-      @DefaultValue("0.8") double outsideProfilePenalty,@DefaultValue("2.0") double rangeEvidence,
-      @DefaultValue("1.0") double conceptTypeEvidence,@DefaultValue("3.0") double classValueCoverage,
-      @DefaultValue("1.5") double profileClassValueBonus,@DefaultValue("0.5") double globalClassValueBonus) {
-    static final Scoring DEFAULT=new Scoring(3,1.5,1.5,1,.5,.8,.2,.3,1.5,1,.8,.6,.8,2,1,3,1.5,.5);
+      @DefaultValue("0.8") double outsideProfilePenalty,@DefaultValue("4.5") double rangeEvidence,
+      @DefaultValue("1.0") double conceptTypeEvidence,@DefaultValue("6.0") double classValueCoverage,
+      @DefaultValue("1.5") double profileClassValueBonus,@DefaultValue("0.5") double globalClassValueBonus,
+      @DefaultValue("0.08") double descriptionFactor,@DefaultValue("0.25") double sampleTypeWeight) {
+    static final Scoring DEFAULT=new Scoring(3,1.5,1.5,1,.5,.8,.2,.3,1.5,1,.8,.6,.8,4.5,1,6,1.5,.5,.08,.25);
 
     public Scoring {
       for(double weight:new double[]{labelCoverage,labelPrecision,localName,comment,missingHeadFactor,datatypeBonus,
           objectWithValuesBonus,objectWithoutValuesPenalty,inversePenalty,directDomainBonus,relatedDomainBonus,
           thingDomainBonus,outsideProfilePenalty,rangeEvidence,conceptTypeEvidence,classValueCoverage,
-          profileClassValueBonus,globalClassValueBonus}){
+          profileClassValueBonus,globalClassValueBonus,sampleTypeWeight}){
         if(!Double.isFinite(weight) || weight<0 || weight>100)throw new IllegalArgumentException("Invalid schema-gov scoring weight");
       }
-      if(missingHeadFactor>1)throw new IllegalArgumentException("Invalid schema-gov missing head factor");
+      if(missingHeadFactor>1 || !Double.isFinite(descriptionFactor) || descriptionFactor<0 || descriptionFactor>1)
+        throw new IllegalArgumentException("Invalid schema-gov scoring factor");
     }
   }
 }

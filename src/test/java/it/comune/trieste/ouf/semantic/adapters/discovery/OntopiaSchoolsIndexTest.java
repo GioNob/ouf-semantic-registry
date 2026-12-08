@@ -1,0 +1,141 @@
+package it.comune.trieste.ouf.semantic.adapters.discovery;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.*;
+
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.*;
+import java.util.stream.Stream;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+
+class OntopiaSchoolsIndexTest {
+  private static final String CLV = OntopiaSnapshot.ONTO + "CLV/";
+  private static final String SCHOOL = OntopiaSnapshot.ONTO + "School/";
+  private static final String SM = OntopiaSnapshot.ONTO + "SM/";
+  private static final String CV = OntopiaSnapshot.CV + "fixture/coordinate-method/";
+  @TempDir static Path temp;
+  private static OntopiaMirrorProvider mirror;
+  private static OntopiaSnapshot.Verified snapshot;
+
+  @BeforeAll static void loadRelease() throws IOException {
+    byte[] turtle = resource("schools-index-v1.ttl");
+    String path = "Ontologie/School/v1.0.0/schools-index-v1.ttl";
+    var build = OntopiaSnapshotBuilder.build(Map.of(path, OntopiaSnapshotBuilder.gitBlob(turtle)),
+        ignored -> turtle, "c".repeat(40), "2026-12-08T00:00:00Z");
+    var directory = temp.resolve("release");
+    OntopiaSnapshotBuilder.write(build, directory);
+    String pin = OntopiaMirrorProviderTest.manifestPin(directory);
+    snapshot = OntopiaSnapshot.read(directory, pin);
+    mirror = OntopiaMirrorProviderTest.provider(directory, pin, OntopiaSnapshot.ONTO, OntopiaSnapshot.CV);
+  }
+
+  private static byte[] resource(String name) throws IOException {
+    try (var in = OntopiaSchoolsIndexTest.class.getResourceAsStream("/discovery/ontopia/" + name)) {
+      return Objects.requireNonNull(in).readAllBytes();
+    }
+  }
+
+  private record Column(String header, String description, List<String> samples, String expected) {
+    @Override public String toString() { return header; }
+  }
+
+  static Stream<Column> columns() throws IOException {
+    var rows = new String(resource("schools-columns-v1.tsv"), UTF_8).lines().skip(1).map(line -> {
+      var cells = line.split("\t");
+      return new Column(cells[0], cells[1], List.of(cells[2].split("\\|")), cells[3]);
+    }).toList();
+    assertThat(rows).hasSize(32).extracting(Column::header).doesNotHaveDuplicates();
+    return rows.stream();
+  }
+
+  @ParameterizedTest(name = "{index} {0}")
+  @MethodSource("columns")
+  void ranksTheSchoolColumnsOrAbstains(Column column) {
+    var result = mirror.searchWithExclusions(query(column.header(), null, column.description(), column.samples()));
+    var candidates = result.candidates();
+    if (candidates.isEmpty()) {
+      System.out.printf("%s\t-\t-\t%s%n", column.header(), result.diagnostics().code());
+    } else {
+      var top = candidates.getFirst();
+      System.out.printf(Locale.ROOT, "%s\t%s\t%.5f\t%s%n", column.header(), top.canonicalUri(),
+          top.score(), String.join(" ", top.reasons()));
+    }
+    assertThat(candidates).allSatisfy(candidate -> {
+      assertThat(candidate.score()).isBetween(.59, 1.0);
+      assertThat(candidate.reasons()).anyMatch(reason -> reason.startsWith("TOKEN_MATCH:"));
+    });
+    if ("-".equals(column.expected())) {
+      assertThat(candidates).isEmpty();
+      assertThat(result.diagnostics().code()).isEqualTo("NO_CREDIBLE_CANDIDATE");
+    } else {
+      assertThat(candidates).isNotEmpty();
+      assertThat(ItalianDiscoveryText.localName(candidates.getFirst().canonicalUri())).isEqualTo(column.expected());
+    }
+    if ("pec".equals(column.header())) {
+      assertThat(candidates).extracting(Candidate::canonicalUri).doesNotContain(CLV + "peculiarity");
+    }
+  }
+
+  @Test void exposesStructuralEvidenceAndKeepsCodelistValues() {
+    var index = new OntopiaIndex(snapshot);
+    assertThat(index.sha256).isEqualTo(new OntopiaIndex(snapshot).sha256).matches("[a-f0-9]{64}");
+    assertThat(index.subclasses(OntopiaSnapshot.ONTO + "COV/Organization")).containsExactly(SCHOOL + "IstituzioneScolastica");
+    assertThat(index.corpus("PROPERTY").terms()).filteredOn(term -> term.uri().equals(CLV + "lat"))
+        .singleElement().satisfies(term -> {
+          assertThat(term.localName()).isEqualTo("lat");
+          assertThat(term.definition().ontology()).isEqualTo(CLV);
+          assertThat(term.versions()).containsExactly("1.0.0");
+          assertThat(term.domains()).containsExactly(CLV + "Geometry");
+          assertThat(term.term().ranges()).containsExactly("http://www.w3.org/2001/XMLSchema#decimal");
+        });
+    assertThat(index.corpus("CONCEPT").terms()).filteredOn(term -> term.uri().equals(CV + "survey"))
+        .singleElement().satisfies(term -> {
+          assertThat(term.schemes()).containsExactly(CV);
+          assertThat(term.values()).contains("rilievo", "ril");
+        });
+    assertThat(mirror.search(query("metodo_coordinate", null, null, List.of("RIL","Geocodifica"))).getFirst().reasons())
+        .anyMatch(reason -> reason.contains("SAMPLE_COMPATIBLE"));
+  }
+
+  @Test void restrictsPropertiesToTheClassItsParentsAndOneRangeStep() {
+    String row = SCHOOL + "IstituzioneScolastica";
+    assertThat(mirror.search(query("denominazione", row, null, List.of()))).singleElement()
+        .satisfies(term -> assertThat(term.reasons()).anyMatch(reason -> reason.contains("INHERITED_DOMAIN")));
+    assertThat(mirror.search(query("latitudine", "Istituzione scolastica", null, List.of("45.123"))))
+        .singleElement().satisfies(term -> assertThat(term.reasons()).anyMatch(reason -> reason.contains("ONE_RANGE_STEP")));
+    assertThat(mirror.search(query("pec", row, null, List.of()))).singleElement()
+        .satisfies(term -> assertThat(term.canonicalUri()).isEqualTo(SM + "hasCertifiedEmail"));
+    assertThat(mirror.search(query("email", row, null, List.of()))).isEmpty();
+    assertThat(mirror.search(query("latitudine", SCHOOL + "Sede", null, List.of()))).isNotEmpty();
+    assertThat(mirror.search(query("latitudine", SCHOOL + "Unresolved", null, List.of()))).isEmpty();
+    assertThat(mirror.search(query("indirizzo", row, null, List.of())).getFirst().canonicalUri()).isEqualTo(CLV + "fullAddress");
+  }
+
+  @Test void reportsMissingDomainAndUsesDatatypeCompatibility() {
+    assertThat(mirror.search(query("provincia", null, null, List.of()))).singleElement()
+        .satisfies(term -> assertThat(term.gaps()).containsExactly("DOMAIN_EVIDENCE_MISSING"));
+    var scoped = mirror.searchWithExclusions(query("provincia", SCHOOL + "Sede", null, List.of()));
+    assertThat(scoped.candidates()).isEmpty();
+    assertThat(scoped.diagnostics().explanation()).contains("dominio assente");
+    var withDate = mirror.search(query("data", null, null, List.of("2026-09-01"))).getFirst();
+    var withEmail = mirror.search(query("data", null, null, List.of("info@example.test"))).getFirst();
+    assertThat(withDate.score()).isGreaterThan(withEmail.score());
+    assertThat(withEmail.reasons()).anyMatch(reason -> reason.contains("SAMPLE_TYPE_CONFLICT"));
+    assertThat(mirror.search(query("latitudine", null, "latitudine geografica", List.of("45.12"))).getFirst().score())
+        .isGreaterThan(mirror.search(query("latitudine", null, null, List.of())).getFirst().score());
+  }
+
+  private static Query query(String header, String rowClass, String description, List<String> samples) {
+    return new Query("PROPERTY", header, List.of("it", "en"), Instant.now().plusSeconds(30),
+        new Context(rowClass, samples, description));
+  }
+}

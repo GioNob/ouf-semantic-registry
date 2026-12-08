@@ -5,7 +5,6 @@ import static it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvide
 import static java.util.stream.Collectors.joining;
 
 import java.util.List;
-import java.util.Locale;
 import java.util.stream.Stream;
 import org.apache.jena.graph.NodeFactory;
 import org.apache.jena.riot.out.NodeFmtLib;
@@ -152,16 +151,26 @@ final class SchemaGovSparql {
       return literal+" bif:contains "+sparqlLiteral(expression)+" OPTION (score ?textScore) ."
           +(score.isEmpty()?"":" BIND(?textScore"+labelWeight+" AS "+score+")");
     }
-    String normalized="LCASE(STR("+literal+"))";
+    String hits=alternatives.stream().map(alt->"IF("+tokenMatch("?normalizedText",List.of(alt))+", 1, 0)")
+        .collect(joining(" + "));
+    String target=score.isEmpty()?"?portableMatches":score;
+    return "BIND("+normalizedText(literal)+" AS ?normalizedText) BIND(("+hits+")"+labelWeight+" AS "+target+") FILTER("+target+" > 0)";
+  }
+
+  static String normalizedText(String literal){
+    String normalized="LCASE(REPLACE(REPLACE(STR("+literal+"),\"([A-Z])([A-Z][a-z])\",\"$1 $2\"),"
+        +"\"([a-z0-9])([A-Z])\",\"$1 $2\"))";
     for(String vowels:List.of("àáâäa","èéêëe","ìíîïi","òóôöo","ùúûüu")){
       normalized="REPLACE("+normalized+", "+sparqlLiteral("["+vowels.substring(0,4)+"]")+", "
           +sparqlLiteral(vowels.substring(4))+")";
     }
-    String hits=alternatives.stream().map(alt->alt.stream()
-        .map(w->"CONTAINS(?normalizedText, "+sparqlLiteral(w.text())+")").collect(joining(" && ","(",")")))
-        .map(alt->"IF("+alt+", 1, 0)").collect(joining(" + "));
-    String target=score.isEmpty()?"?portableMatches":score;
-    return "BIND("+normalized+" AS ?normalizedText) BIND(("+hits+")"+labelWeight+" AS "+target+") FILTER("+target+" > 0)";
+    return normalized;
+  }
+
+  static String tokenMatch(String normalized,List<List<ItalianDiscoveryText.Word>> alternatives){
+    return alternatives.stream().map(alt->alt.stream()
+        .map(word->"REGEX("+normalized+", "+sparqlLiteral(word.pattern())+")").collect(joining(" && ","(",")")))
+        .collect(joining(" || ","(",")"));
   }
 
   static String iri(String value){return NodeFmtLib.strNT(NodeFactory.createURI(value));}
