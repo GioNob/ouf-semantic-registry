@@ -74,6 +74,7 @@ public final class OntopiaSnapshotBuilder {
   record Build(String commit, String date, Map<String, String> files, Map<String, String> exclusions,
                List<Definition> definitions) {}
   private record Sourced(Definition definition, boolean declaresOwner) {}
+  private record VersionedConcept(String uri, String version) {}
 
   @FunctionalInterface interface ReadSource { byte[] read(String path) throws IOException; }
 
@@ -81,7 +82,7 @@ public final class OntopiaSnapshotBuilder {
     var files = new TreeMap<String, String>();
     var exclusions = new TreeMap<String, String>();
     var definitions = new HashMap<Key, Sourced>();
-    var topConceptOf = new HashMap<String, Set<String>>();
+    var topConceptOf = new HashMap<VersionedConcept, Set<String>>();
     for (var entry : new TreeMap<>(blobs).entrySet()) {
       String path = entry.getKey();
       byte[] bytes = source.read(path);
@@ -100,9 +101,9 @@ public final class OntopiaSnapshotBuilder {
       extract(definitions, topConceptOf, commit, path, digest, bytes);
     }
     if (files.isEmpty() || definitions.isEmpty()) throw new IOException("Checkout has no OntoPiA definitions");
-    // Materialize the collected links for every indexed concept before marking them preserved.
+    // Materialize links from the selected definition's version, including links in separate files.
     var sorted = definitions.values().stream().map(Sourced::definition)
-        .map(definition -> withTopConceptOf(definition, topConceptOf.get(definition.uri())))
+        .map(definition -> withTopConceptOf(definition, topConceptOf))
         .sorted(Comparator.comparing(Definition::uri).thenComparing(Definition::type)).toList();
     return new Build(commit, OffsetDateTime.parse(date).toString(), files, exclusions, sorted);
   }
@@ -181,18 +182,20 @@ public final class OntopiaSnapshotBuilder {
     return (JSON.writeValueAsString(value) + "\n").getBytes(StandardCharsets.UTF_8);
   }
 
-  private static void extract(Map<Key, Sourced> definitions, Map<String, Set<String>> topConceptOf,
+  private static void extract(Map<Key, Sourced> definitions, Map<VersionedConcept, Set<String>> topConceptOf,
                               String commit, String path, String digest, byte[] bytes) throws IOException {
     var model = ModelFactory.createDefaultModel();
     try {
       RDFParser.create().source(new ByteArrayInputStream(bytes)).lang(Lang.TURTLE)
           .base(sourceLocation(PARSER_BASE, commit, path)).labelToNode(LabelToNode.createIncremental())
           .parse(model);
+      String version = sourceVersion(path);
       model.listStatements(null, SKOS.hasTopConcept, (RDFNode) null).forEachRemaining(statement -> {
         var scheme = statement.getSubject();
         var concept = statement.getObject();
         if (scheme.isURIResource() && concept.isURIResource() && admits(concept.asResource().getURI())) {
-          topConceptOf.computeIfAbsent(concept.asResource().getURI(), ignored -> new TreeSet<>()).add(scheme.getURI());
+          var key = new VersionedConcept(concept.asResource().getURI(), version);
+          topConceptOf.computeIfAbsent(key, ignored -> new TreeSet<>()).add(scheme.getURI());
         }
       });
       var ontologies = model.listSubjectsWithProperty(RDF.type, OWL.Ontology).toList().stream()
@@ -327,8 +330,11 @@ public final class OntopiaSnapshotBuilder {
         + NodeFmtLib.strNT(statement.getObject().asNode()) + " .\n";
   }
 
-  private static Definition withTopConceptOf(Definition definition, Set<String> schemes) {
-    if (definition.type() != Kind.CONCEPT || schemes == null) return definition;
+  private static Definition withTopConceptOf(Definition definition, Map<VersionedConcept, Set<String>> topConceptOf) {
+    if (definition.type() != Kind.CONCEPT) return definition;
+    var key = new VersionedConcept(definition.uri(), sourceVersion(definition.sourceFile()));
+    var schemes = topConceptOf.get(key);
+    if (schemes == null) return definition;
     var lines = new TreeSet<>(definition.rdf().lines().toList());
     var concept = ResourceFactory.createResource(definition.uri());
     for (String scheme : schemes) {
@@ -341,6 +347,12 @@ public final class OntopiaSnapshotBuilder {
   private static Sourced preferred(Sourced first, Sourced second) {
     if (first.declaresOwner() != second.declaresOwner()) return first.declaresOwner() ? first : second;
     return compareSources(first.definition().sourceFile(), second.definition().sourceFile()) <= 0 ? first : second;
+  }
+
+  private static String sourceVersion(String path) {
+    if (path.contains("/latest/")) return "latest";
+    var historical = VERSION_DIRECTORY.matcher(path);
+    return historical.find() ? historical.group(1) : "unversioned";
   }
 
   private static int compareSources(String a, String b) {

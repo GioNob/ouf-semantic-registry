@@ -156,6 +156,29 @@ class OntopiaMirrorProviderTest {
         .satisfies(entry -> assertThat(index.sampleCoverage(entry, List.of("RIL", "other"))).isEqualTo(0.5));
   }
 
+  @Test void ignoresTopConceptMembershipRemovedFromLatest() throws IOException {
+    String scheme = OntopiaSnapshot.CV + "fixture/method";
+    String latest = "VocabolariControllati/fixture/latest/method.ttl";
+    String skos = "@prefix skos: <http://www.w3.org/2004/02/skos/core#> .\n";
+    String concept = "<%s/RIL> a skos:Concept ; skos:notation \"RIL\" .\n".formatted(scheme);
+    var sources = Map.of(
+        "VocabolariControllati/fixture/v1.0/method.ttl",
+        (skos + "<%1$s> a skos:ConceptScheme ; skos:hasTopConcept <%1$s/RIL> .\n".formatted(scheme) + concept).getBytes(UTF_8),
+        latest, (skos + "<%s> a skos:ConceptScheme .\n".formatted(scheme) + concept).getBytes(UTF_8));
+    var blobs = new LinkedHashMap<String, String>();
+    sources.forEach((path, bytes) -> blobs.put(path, OntopiaSnapshotBuilder.gitBlob(bytes)));
+    var directory = temp.resolve("current-codelist");
+    OntopiaSnapshotBuilder.write(OntopiaSnapshotBuilder.build(blobs, sources::get, COMMIT, DATE), directory);
+
+    var snapshot = OntopiaSnapshot.read(directory, manifestPin(directory));
+    assertThat(snapshot.definitions()).filteredOn(definition -> definition.type() == OntopiaSnapshot.Kind.CONCEPT)
+        .singleElement().satisfies(definition -> assertThat(definition.sourceFile()).isEqualTo(latest));
+    assertThat(new OntopiaIndex(snapshot).corpus("CONCEPT").terms()).singleElement().satisfies(entry -> {
+      assertThat(entry.values()).contains("ril");
+      assertThat(entry.schemes()).isEmpty();
+    });
+  }
+
   @Test void abstainsOnMixedIntentsAndReturnsExactRdfWithFileLineage() throws IOException {
     var build = fixture();
     var directory = temp.resolve("snap");
