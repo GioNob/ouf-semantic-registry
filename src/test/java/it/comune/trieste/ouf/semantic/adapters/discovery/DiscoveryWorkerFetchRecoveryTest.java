@@ -14,6 +14,7 @@ import it.comune.trieste.ouf.semantic.application.ProviderCapacityProfile;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
 import java.net.URI;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -35,7 +36,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.info.BuildProperties;
+import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -52,6 +55,55 @@ class DiscoveryWorkerFetchRecoveryTest {
   @Autowired ProviderCapacityProfile capacity;
   @Autowired DiscoveryRecoveryPolicy recovery;
   @TempDir Path mirrorFixture;
+
+  @ParameterizedTest
+  @CsvSource({"punto di interesse,it,POI/MultiplePointOfInterest,Punto di Interesse Multiplo",
+      "Address,en,CLV/Address,Address"})
+  void predecessorConfigurationUsesTheGovernedNationalProvider(String intent,String language,String localUri,String label){
+    new ApplicationContextRunner().withInitializer(new ConfigDataApplicationContextInitializer())
+        .withPropertyValues("spring.config.location=classpath:/application.yml","spring.profiles.active=",
+            "OUF_SCHEMA_GOV_ENABLED=true","OUF_SCHEMA_GOV_GATEWAY_BASE_URL="+BASE,
+            "OUF_SCHEMA_GOV_SEARCH_PATH=/search","OUF_SCHEMA_GOV_FETCH_PATH=/fetch",
+            "OUF_SCHEMA_GOV_GATEWAY_AUTH_ENABLED=true","OUF_SCHEMA_GOV_TOKEN_ENDPOINT="+BASE.resolve("/token"),
+            "OUF_SCHEMA_GOV_CLIENT_ID=fixture","OUF_SCHEMA_GOV_CLIENT_SECRET_FILE=/fixture/provider",
+            "OUF_SCHEMA_GOV_WORKLOAD_SCOPE=fixture.invoke")
+        .withBean(ObjectMapper.class,ObjectMapper::new)
+        .withUserConfiguration(OntopiaMirrorProvider.class,SchemaGovProvider.class)
+        .run(context->{
+          assertThat(context).hasNotFailed();
+          var mirror=context.getBean(OntopiaMirrorProvider.class);
+          assertThat(mirror.enabled()).isFalse();
+          assertThat(context.getBean(SchemaGovProvider.class).enabled()).isTrue();
+          var config=context.getBean(SchemaGovProperties.class);
+          var gateway=mock(BoundedGatewayClient.class);
+          String uri="https://w3id.org/italia/onto/"+localUri;
+          var result=json.createObjectNode();
+          var row=result.putObject("results").putArray("bindings").addObject();
+          row.putObject("resource").put("value",uri);
+          row.putObject("label").put("value",label).put("xml:lang",language);
+          when(gateway.postForm(eq(BASE),eq(BASE.resolve("/search")),anyString(),any(),anyInt(),anySet(),any()))
+              .thenAnswer(call->{
+                String query=URLDecoder.decode(call.getArgument(2,String.class),UTF_8);
+                // The D-080 Gateway fixture rejects a search without the original phrase or its word literals.
+                assertThat(query).contains("?resource a owl:Class","\""+intent.toLowerCase(java.util.Locale.ROOT)+"\"");
+                return new BoundedGatewayClient.Response(result.toString().getBytes(UTF_8),"application/sparql-results+json");
+              });
+          when(gateway.get(eq(BASE),eq(BASE.resolve("/fetch?uri="+URLEncoder.encode(uri,UTF_8))),
+              any(),anyInt(),anySet(),any(),eq(uri))).thenReturn(new BoundedGatewayClient.Response(
+                  ("<"+uri+"> a <http://www.w3.org/2002/07/owl#Class> .").getBytes(UTF_8),"text/turtle"));
+          List<SemanticDiscoveryProvider> configured=List.of(mirror,new SchemaGovProvider(config,gateway,json,Clock.systemUTC()));
+          var sourcePolicy=context.getEnvironment().getRequiredProperty("ouf.semantic.providers.source-policy",DiscoverySourcePolicy.class);
+          var worker=new DiscoveryService(db,configured,parser,json,publicationTx,release,capacity,sourcePolicy,recovery);
+          var jobs=new DiscoveryJobService(db,worker,configured,json);
+          UUID request=worker.request("CLASS",intent,List.of(language),actor);
+
+          assertThat(worker.executeOne()).isOne();
+          assertThat(jobs.status(request,actor)).containsEntry("state","SUCCEEDED")
+              .containsEntry("sourceProviderIds",List.of(SchemaGovProvider.ID));
+          assertThat(jobs.candidates(request,actor)).singleElement().satisfies(candidate->
+              assertThat(candidate).containsEntry("provider_id",SchemaGovProvider.ID).containsEntry("canonical_uri",uri));
+        });
+  }
 
   @Test void credibleMirrorRunsWithZeroGatewayCallsDuringNationalCooldownAndResidualResumes() throws Exception {
     var directory=mirrorFixture.resolve("snapshot");

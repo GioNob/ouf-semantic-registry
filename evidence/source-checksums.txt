@@ -70,7 +70,7 @@ a411f5b5b51d006d5977cde4fdbf084b242e8fcc0f2efc256d3e8896a6054272  src/main/java/
 1ead6d52f990bce7398c5466bcbd6ad098e50b414fc98c15210ee7740ad48770  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/RateLimitOriginVerifier.java
 95422e136deb2239d9f842998db2362f510b34d74454c4b5344c85cc56ae68cb  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovHLazy.java
 5e855bdb692db5e96cf32eed3ad67f87e5f9820c909aa44b70dbbf9d6ff412dc  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovProperties.java
-dcd628470e34d4bac75140610e8362964dc1c305292a7ac6cb9d7b481fc0858e  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovProvider.java
+ba69daa20255517b3012ba4f2f4571b7bdef89eb4f93163355da90b0079d50ff  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovProvider.java
 7144ca9db2b070967427f160f94073f64e56e8ca7d66b4e567ec56fa97d5c11e  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovRanking.java
 8b968cbfdf60064b560a96d198c69f37c669618474a6430b916ee7389e8f18e7  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovSparql.java
 de25ecca0ff7e720a816fae5c957d2b47653f898a13c0fb267b1b95f25a9478c  src/main/java/it/comune/trieste/ouf/semantic/api/ArtifactApi.java
@@ -165,7 +165,7 @@ bda16be0be5db1dce540fddb22217f04876af700ab76fe665b4f7bc3102ba9e9  src/test/java/
 9b40b062435c2021c212bd31be3ffe8c4fbf33a45e23b41a999c25cc7488c751  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/ClientCredentialsTokenSourceTest.java
 224faf7eab6e4ea3683fc152c8a13af2c6c4afe5a5272c889f3f6560a4129999  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/DiscoveryProviderLeaseTest.java
 31d5324867511f4a2fd75fa36bf5af6e20a858781cbf8f0137a57b1ed7a33845  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/DiscoveryTrafficRuntimeTest.java
-54a4c3c80d6adef92cbabfb1c11f05716c908a6c59598e521b910197a2f14d42  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/DiscoveryWorkerFetchRecoveryTest.java
+404379391b00ad5c7c36679434cccf75a16cb0dfeef4cb010806820fba96bbd7  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/DiscoveryWorkerFetchRecoveryTest.java
 8a9647af083bad21d338cbbe084aa1cfd4f81506dbe424e810f3e23e82acf6b1  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/Ed25519RateLimitOriginVerifierTest.java
 d518e96bbd00d3fe1c8a8bf7bcc446b852ae8c8a786ef8ffc6013982f33aa330  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/JenaSparqlFixture.java
 044c62e2572a36f78dd743e53c7a1d58d49c493ba32466d6fd1b4fe764fb00a8  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/MountedGatewayCredentialNativeProbe.java

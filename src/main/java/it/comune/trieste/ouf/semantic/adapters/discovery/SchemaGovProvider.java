@@ -244,7 +244,8 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
           +(q.preferredLanguages().size()-i)+","+language+")";
     }
     var phrase=ItalianDiscoveryText.tokens(q.intent());
-    String exact=phrase.size()<=4 && phrase.stream().noneMatch(ItalianDiscoveryText::ignored)
+    // Keep stop words in the exact label comparison, while excluding them from token coverage.
+    String exact=phrase.size()<=4
         ?"IF(?labelText="+sparqlLiteral(String.join(" ",phrase))+",1,0)":"0";
     return header+" OPTIONAL { ?resource rdfs:label|skos:prefLabel|skos:altLabel ?label . FILTER(isLiteral(?label)) }"
         +" OPTIONAL { ?resource rdfs:comment|skos:definition ?comment . FILTER(isLiteral(?comment)) }"
