@@ -26,7 +26,7 @@ public final class SchemaGovProxy {
         .header("Content-Type","application/x-www-form-urlencoded; charset=UTF-8")
         .header("Accept","application/sparql-results+json,application/json")
         .header("X-Correlation-Id",correlationId).POST(HttpRequest.BodyPublishers.ofByteArray(form)).build();
-    return exchange(request,SPARQL_TYPES);
+    return exchange(request,SPARQL_TYPES,true);
   }
 
   public ProxyResponse fetch(String rawUri,String correlationId) {
@@ -42,14 +42,20 @@ public final class SchemaGovProxy {
         .header("Content-Type","application/x-www-form-urlencoded; charset=UTF-8")
         .header("Accept",String.join(",",RDF_TYPES)).header("X-Correlation-Id",correlationId)
         .POST(HttpRequest.BodyPublishers.ofByteArray(form)).build();
-    return exchange(request,RDF_TYPES);
+    return exchange(request,RDF_TYPES,false);
   }
 
-  private ProxyResponse exchange(HttpRequest request,Set<String> accepted) {
+  private ProxyResponse exchange(HttpRequest request,Set<String> accepted,boolean search) {
     try {
       var response=http.send(request,HttpResponse.BodyHandlers.ofInputStream());
       if(response.statusCode()/100==3) throw new GatewayFailure(502,"GATEWAY_UPSTREAM_REDIRECT");
-      if(response.statusCode()!=200) throw new GatewayFailure(502,"GATEWAY_UPSTREAM_"+response.statusCode());
+      if(response.statusCode()!=200){
+        try(var body=response.body()){
+          int status=response.statusCode();
+          // A portable SPARQL fallback needs to observe a rejected query.
+          throw new GatewayFailure(search && (status==400 || status==422)?status:502,"GATEWAY_UPSTREAM_"+status);
+        }
+      }
       String media=response.headers().firstValue("content-type").orElse("").split(";",2)[0].trim().toLowerCase();
       if(!accepted.contains(media)) throw new GatewayFailure(502,"GATEWAY_MEDIA_TYPE_REJECTED");
       try(var in=response.body();var out=new ByteArrayOutputStream()) {

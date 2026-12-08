@@ -22,11 +22,40 @@ class SchemaGovPropertiesTest {
   @Test void bindsBothDelimitersAndMatchesLiteralNonEmptySuffix(){
     context.withPropertyValues(PROPERTY+"https://a.example.test/è/,https://b.example.test/v#").run(ctx->{
       var cfg=ctx.getBean(SchemaGovProperties.class);
+      assertThat(cfg.maxSearchWords()).isEqualTo(8);
+      assertThat(cfg.minMatchedWords()).isEqualTo(2);
       assertThat(cfg.admits("https://a.example.test/è/term")).isTrue();
       assertThat(cfg.admits("https://b.example.test/v#term")).isTrue();
       assertThat(cfg.admits("https://b.example.test/v#")).isFalse();
       assertThat(cfg.admits("https://b.example.test/v/term")).isFalse();
       assertThat(cfg.admits("https://A.example.test/è/term")).isFalse();
+    });
+  }
+
+  @Test void bindsWordLimitAndThresholdOverrides(){
+    context.withPropertyValues(PROPERTY+"https://example.test/",
+        "ouf.semantic.providers.schema-gov.max-search-words=3",
+        "ouf.semantic.providers.schema-gov.min-matched-words=1").run(ctx->{
+      var cfg=ctx.getBean(SchemaGovProperties.class);
+      assertThat(cfg.maxSearchWords()).isEqualTo(3);
+      assertThat(cfg.minMatchedWords()).isOne();
+    });
+  }
+
+  @Test void bindsInstallationGraphCacheQuotaAndScoring(){
+    String h="ouf.semantic.providers.schema-gov.h-lazy.";
+    context.withPropertyValues(PROPERTY+"https://example.test/",
+        h+"graph=https://example.test/graph",h+"profile-ttl=12h",h+"max-queries=4",
+        h+"metadata-prefixes=https://example.test/metadata#",h+"accept-threshold=5.1",
+        h+"local-threshold=6.0",h+"scoring.label-coverage=4.0").run(ctx->{
+      var config=ctx.getBean(SchemaGovProperties.class).hLazy();
+      assertThat(config.graph()).hasToString("https://example.test/graph");
+      assertThat(config.profileTtl()).isEqualTo(java.time.Duration.ofHours(12));
+      assertThat(config.maxQueries()).isEqualTo(4);
+      assertThat(config.metadataPrefixes()).containsExactly("https://example.test/metadata#");
+      assertThat(config.acceptThreshold()).isEqualTo(5.1);
+      assertThat(config.localThreshold()).isEqualTo(6);
+      assertThat(config.scoring().labelCoverage()).isEqualTo(4);
     });
   }
 

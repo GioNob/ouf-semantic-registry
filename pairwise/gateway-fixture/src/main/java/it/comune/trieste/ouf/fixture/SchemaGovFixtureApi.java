@@ -5,6 +5,8 @@ import java.util.UUID;
 import java.util.Map;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.http.*;
@@ -12,6 +14,7 @@ import org.springframework.web.bind.annotation.*;
 
 @RestController
 public class SchemaGovFixtureApi {
+  private static final Logger LOG=LoggerFactory.getLogger(SchemaGovFixtureApi.class);
   private static final String CORRELATION="X-Correlation-Id";
   @Value("${OUF_PAIRWISE_PROVIDER_SECRET:}") private String providerSecret;
   @Value("${OUF_PAIRWISE_PROVIDER_TOKEN:}") private String providerToken;
@@ -44,5 +47,10 @@ public class SchemaGovFixtureApi {
   private String correlation(HttpServletRequest request){String value=request.getHeader(CORRELATION);return value!=null&&value.matches("[A-Za-z0-9._:-]{1,128}")?value:UUID.randomUUID().toString();}
 
   @ExceptionHandler(SchemaGovProxy.GatewayFailure.class)
-  ResponseEntity<ProblemDetail> failure(SchemaGovProxy.GatewayFailure e){var p=ProblemDetail.forStatusAndDetail(HttpStatusCode.valueOf(e.status),e.getMessage());p.setTitle("Semantic provider gateway rejection");return ResponseEntity.status(e.status).body(p);}
+  ResponseEntity<ProblemDetail> failure(SchemaGovProxy.GatewayFailure e,HttpServletRequest request){
+    LOG.warn("Schema.gov.it proxy {} failed with {}",request.getMethod(),e.getMessage());
+    var p=ProblemDetail.forStatusAndDetail(HttpStatusCode.valueOf(e.status),e.getMessage());
+    p.setTitle("Semantic provider gateway rejection");
+    return ResponseEntity.status(e.status).body(p);
+  }
 }

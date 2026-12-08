@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.*;
 import it.comune.trieste.ouf.authorization.*;
 import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService.CandidatePosition;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.*;
@@ -47,12 +48,22 @@ public class SemanticDiscoveryMcpApi {
     }
   }
   @PostMapping("/request") public Object create(@RequestBody byte[] raw,HttpServletRequest request) {
-    var in=input(raw,request,"ouf.semantic.discovery","COMMAND",Set.of("requestedArtifactType","intent","preferredLanguages","idempotencyKey"));
+    var in=input(raw,request,"ouf.semantic.discovery","COMMAND",Set.of("requestedArtifactType","intent","preferredLanguages",
+        "idempotencyKey","rowClass","sampleValues"));
     var a=in.arguments();var langs=a.required("preferredLanguages");
     if(!langs.isArray()||langs.size()>5)throw invalid();
     var languages=new ArrayList<String>();
     for(var language:langs){if(!language.isTextual())throw invalid();languages.add(language.textValue());}
-    return jobs.request(text(a,"requestedArtifactType"),text(a,"intent"),languages,in.actor(),text(a,"idempotencyKey"));
+    String type=text(a,"requestedArtifactType"),intent=text(a,"intent"),key=text(a,"idempotencyKey");
+    if(!a.has("rowClass") && !a.has("sampleValues"))return jobs.request(type,intent,languages,in.actor(),key);
+    String rowClass=a.has("rowClass")?text(a,"rowClass"):null;
+    var values=new ArrayList<String>();
+    if(a.has("sampleValues")){
+      var samples=a.get("sampleValues");
+      if(!samples.isArray() || samples.size()>8)throw invalid();
+      for(var value:samples){if(!value.isTextual())throw invalid();values.add(value.textValue());}
+    }
+    return jobs.request(type,intent,languages,in.actor(),key,new Context(rowClass,values));
   }
   @PostMapping("/status") public Object status(@RequestBody byte[] raw,HttpServletRequest request) {
     var in=input(raw,request,"ouf.semantic.discovery.status","READ",Set.of("requestId"));

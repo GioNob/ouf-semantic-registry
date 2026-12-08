@@ -38,11 +38,13 @@ expected.add('src/main/resources/db/migration/V23__published_batch_terms.sql')
 expected.add('src/main/resources/db/migration/V24__discovery_traffic.sql')
 expected.add('src/main/resources/db/migration/V25__discovery_candidate_pages.sql')
 expected.add('src/main/resources/db/migration/V26__semantic_review_batch.sql')
+expected.add('src/main/resources/db/migration/V27__discovery_provider_slots.sql')
+expected.add('src/main/resources/db/migration/V28__governed_discovery_recovery.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
 if actual != expected:
     raise SystemExit('file-first migration set changed; target compatibility review required')
 for name in ('SemanticIamSecurityConfiguration', 'SemanticConsultationApi', 'SemanticReadDelegation', 'ProposalCommandApi'):
     if not (root / ('src/main/java/it/comune/trieste/ouf/semantic/api/' + name + '.java')).is_file():
         raise SystemExit('required owner adapter missing: ' + name)
-print('FILE_FIRST_SOURCE_CONTINUITY=PASS RETAINED_MIGRATIONS=10 APPENDED_DISCOVERY_MIGRATIONS=4 ADOPTION_MIGRATIONS=1 REPEATABILITY_MIGRATIONS=1 ONTOLOGY_PROVENANCE_MIGRATIONS=1 FETCH_EXCLUSION_MIGRATIONS=1 ADOPTION_DESCRIPTION_MIGRATIONS=1 REVIEW_BATCH_MIGRATIONS=1 TARGET_ACCEPTANCE=false')
+print('FILE_FIRST_SOURCE_CONTINUITY=PASS RETAINED_MIGRATIONS=10 APPENDED_DISCOVERY_MIGRATIONS=4 ADOPTION_MIGRATIONS=1 REPEATABILITY_MIGRATIONS=1 ONTOLOGY_PROVENANCE_MIGRATIONS=1 FETCH_EXCLUSION_MIGRATIONS=1 ADOPTION_DESCRIPTION_MIGRATIONS=1 REVIEW_BATCH_MIGRATIONS=1 PROVIDER_SLOT_MIGRATIONS=1 GOVERNED_RECOVERY_MIGRATIONS=1 TARGET_ACCEPTANCE=false')
 

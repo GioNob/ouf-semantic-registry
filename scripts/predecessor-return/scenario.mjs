@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { classes, encoded, issuer, key, ontology, resources, reviewerToken, sha256 } from './fixture.mjs';
+import { classes, encoded, issuer, key, ontology, resources, retryAfterIntent, retryAfterSubject, reviewerToken, sha256 } from './fixture.mjs';
 
 const base = 'http://127.0.0.1:8080';
 const phase = process.argv[2];
+const predecessorSchema = Number(process.argv[3]);
 const rdf = resources('/ontopia');
 const cap = name => 'ouf.semantic.' + name;
 
@@ -21,7 +22,7 @@ async function api(path, body, headers = {}) {
   return response.json();
 }
 
-function delegated(domain, route, capability, scope, args, {actor = 'HUMAN', commandKey, operation = 'READ'} = {}) {
+function delegated(domain, route, capability, scope, args, {actor = 'HUMAN', commandKey, operation = 'READ', subject = 'agent'} = {}) {
   const proposal = domain === 'proposal';
   const path = (proposal ? '/api/semantic/v1/proposal-commands/' : '/api/internal/v1/semantic/') + route;
   const envelope = {Owner: 'semantic', CapabilityID: cap(capability), GatewayBindingRef: 'capability://' + cap(capability),
@@ -29,7 +30,7 @@ function delegated(domain, route, capability, scope, args, {actor = 'HUMAN', com
   const purpose = 'semantic-' + domain + '-owner';
   const now = Math.floor(Date.now() / 1000);
   const receipt = {v: 1, purpose, method: 'POST', path, capability: cap(capability), iat: now, exp: now + 30,
-    issuer, audience: 'gateway', workload: 'workload', subject: 'agent', tenant: 'tenant-a', acr: '1', roles: '', scope};
+    issuer, audience: 'gateway', workload: 'workload', subject, tenant: 'tenant-a', acr: '1', roles: '', scope};
   const headers = {};
   if (proposal) {
     Object.assign(envelope, {Identity: {PrincipalID: 'agent', TenantID: 'tenant-a', ActorType: actor}, IdempotencyKey: commandKey});
@@ -69,6 +70,60 @@ async function discover(uri) {
     await sleep(1000);
   }
   throw new Error('Discovery deadline');
+}
+
+function retryAfterDiscovery(route, capability, args, operation = 'READ') {
+  return delegated('discovery', 'discovery/' + route, capability, cap('discovery'), args,
+    {subject: retryAfterSubject, operation});
+}
+
+async function seedRetryAfter() {
+  const args = {requestedArtifactType: 'CLASS', intent: retryAfterIntent, preferredLanguages: ['it'], idempotencyKey: randomUUID()};
+  const {requestId} = await retryAfterDiscovery('request', 'discovery', args, 'COMMAND');
+  for (let i = 0; i < 60; i++) {
+    const status = await retryAfterDiscovery('status', 'discovery.status', {requestId});
+    if (status.recoveryState === 'PAUSED_EXHAUSTED') {
+      assert.equal(status.requestId, requestId);
+      await checkRetryAfter(args, status, 28);
+      writeFileSync('/state/retry-after.json', JSON.stringify({args, requestId, budgetDeadline: status.budgetDeadline}));
+      return;
+    }
+    assert.equal(status.recoveryState, 'ACTIVE');
+    await sleep(500);
+  }
+  throw new Error('Retry-After job did not exhaust its budget');
+}
+
+const millis = value => typeof value === 'number' ? value : Date.parse(value);
+
+async function checkRetryAfter(args, status, schema) {
+  const {requestId, nextAttemptAt, budgetDeadline} = status;
+  assert.equal(status.state, 'PENDING');
+  assert.equal(status.recoveryState, 'PAUSED_EXHAUSTED');
+  assert.equal(status.errorCode, schema >= 24 ? 'SEM_DISCOVERY_RATE_LIMITED' : 'SEM_DISCOVERY_PROVIDER_FAILED');
+  assert.equal(status.attemptCount, 1);
+  assert.equal(status.candidateCount, 0);
+  assert.ok(Number.isFinite(millis(budgetDeadline)), 'Expected a finite discovery budget deadline');
+  assert.ok(!Object.hasOwn(status, 'pollAfterSeconds'), 'An exhausted job must not invite polling');
+  if (schema >= 24) assert.deepEqual(status.allowedActions, ['NONE']);
+  if (schema >= 28) {
+    assert.equal(nextAttemptAt, null);
+  } else {
+    // V28 keeps a finite compatibility value for the predecessor's status SQL.
+    assert.equal(millis(nextAttemptAt), millis(budgetDeadline));
+  }
+  assert.deepEqual(await retryAfterDiscovery('request', 'discovery', args, 'COMMAND'), status);
+  const page = await retryAfterDiscovery('candidates', 'discovery.candidates',
+    {requestId, ...(schema >= 24 ? {includeState: true} : {}), ...(schema >= 25 ? {limit: 1} : {})});
+  if (schema >= 24) {
+    assert.equal(page.requestId, requestId);
+    assert.equal(page.state, status.state);
+    assert.equal(page.recoveryState, status.recoveryState);
+    assert.equal(page.candidateCount, 0);
+    assert.deepEqual(page.allowedActions, ['NONE']);
+    assert.ok(!Object.hasOwn(page, 'pollAfterSeconds'));
+  }
+  assert.deepEqual(schema >= 24 ? page.candidates : page, []);
 }
 
 function ths(path, body, headers) {
@@ -253,7 +308,7 @@ async function candidateBatches() {
   assert.equal(result.counts.published, 1);
   assert.equal(result.counts.changesRequested, 1);
   assert.deepEqual(await ths(path + mixed.id + '/decision', decision), result);
-  writeFileSync('/state/batches.json', JSON.stringify({held, challenge: card.items[0].challengeId,
+  writeFileSync('/state/batches.json', JSON.stringify({held, openId: open.id, challenge: card.items[0].challengeId,
     revision: open.args.item.revisionId, publication: result.publicationSetId}));
 }
 
@@ -296,27 +351,48 @@ if (phase === 'baseline' || phase === 'candidate') {
   await readPublished(record, record.publicationSetId);
   writeFileSync('/state/' + phase + '.json', JSON.stringify(record));
   console.log(phase + ': published and resolved ' + record.semanticId + ' revision ' + record.revisionId);
+  if (phase === 'candidate') await seedRetryAfter();
 } else if (phase === 'return') {
+  assert.ok(Number.isInteger(predecessorSchema) && predecessorSchema > 0);
   const load = name => JSON.parse(readFileSync('/state/' + name + '.json'));
+  const limited = load('retry-after');
+  const status = await retryAfterDiscovery('status', 'discovery.status', {requestId: limited.requestId});
+  assert.equal(status.requestId, limited.requestId);
+  assert.equal(millis(status.budgetDeadline), millis(limited.budgetDeadline));
+  await checkRetryAfter(limited.args, status, predecessorSchema);
+  console.log('return: exhausted Retry-After job remains readable and replayable');
   const batches = load('batches');
+  const batchAware = predecessorSchema >= 26;
   const oldReceipt = await delegated('proposal', 'read', 'proposal.read', cap('proposal.read') + ' ' + cap('approval.request'),
     {commandKey: batches.held.key}, {actor: 'HUMAN', commandKey: randomUUID()});
-  assert.equal(oldReceipt.state, 'UNKNOWN');
+  assert.equal(oldReceipt.state, batchAware ? 'COLLECTING' : 'UNKNOWN');
+  if (batchAware) assert.equal(oldReceipt.reviewBatchId, batches.held.id);
   const member = await ths('/api/trusted-human/v1/semantic-approval-challenges/' + batches.challenge);
   assert.equal(member.revision_id, batches.revision);
   assert.equal(member.status, 'OPEN');
   const memberPath = '/api/trusted-human/v1/semantic-approval-challenges/' + batches.challenge;
-  assert.equal((await ths(memberPath + '/decision', {decision: 'REJECTED'})).decision, 'REJECTED');
-  const returnedCard = await ths(memberPath);
-  assert.equal(returnedCard.status, 'REJECTED');
-  assert.equal(returnedCard.revisionStatus, 'DRAFT');
-  assert.equal(returnedCard.row_version, 1);
+  if (batchAware) {
+    assert.equal(member.reviewBatchId, batches.openId);
+    assert.equal(member.revisionStatus, 'UNDER_REVIEW');
+    assert.ok(Number.isInteger(member.row_version), 'Expected review revision row_version before rejection');
+    await assert.rejects(ths(memberPath + '/decision', {decision: 'REJECTED'}), /HTTP 409 SEM_REVIEW_BATCH_DECISION_REQUIRED\b/);
+    const returnedCard = await ths(memberPath);
+    assert.equal(returnedCard.status, 'OPEN');
+    assert.equal(returnedCard.revisionStatus, 'UNDER_REVIEW');
+    assert.equal(returnedCard.row_version, member.row_version);
+  } else {
+    assert.equal((await ths(memberPath + '/decision', {decision: 'REJECTED'})).decision, 'REJECTED');
+    const returnedCard = await ths(memberPath);
+    assert.equal(returnedCard.status, 'REJECTED');
+    assert.equal(returnedCard.revisionStatus, 'DRAFT');
+    assert.equal(returnedCard.row_version, 1);
+  }
   const reviewContextRef = batches.held.args.reviewContextRef;
   for (const args of [
     batches.held.args,
     {batchAction: 'REMOVE', reviewContextRef, item: {revisionId: batches.held.args.item.revisionId}},
     ...['SUBMIT', 'RESUBMIT'].map(batchAction => ({batchAction, reviewContextRef, reviewBatchId: batches.held.id}))
-  ]) await assert.rejects(batchCommand(args), /HTTP 400\b/);
+  ]) await assert.rejects(batchCommand(args), batchAware ? /HTTP 403 SEM_REVIEW_BATCH_DISABLED\b/ : /HTTP 400\b/);
   const candidate = load('candidate');
   const datatype = load('datatype');
   assert.notEqual(datatype.ref.publicationSetId, candidate.publicationSetId);

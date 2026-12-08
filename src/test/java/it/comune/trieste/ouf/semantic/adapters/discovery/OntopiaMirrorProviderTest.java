@@ -125,6 +125,17 @@ class OntopiaMirrorProviderTest {
         .containsExactly("https://mirror.example/commits/" + COMMIT + "/Ontologie/CLV/latest/CLV-fixture.ttl");
   }
 
+  @Test void ignoresRequestMetalanguageIncludingMixedCaseOntopia() throws IOException {
+    assertThat(OntopiaKeywords.terms(SchemaGovProviderTest.THEATRE_INTENT)).extracting(OntopiaKeywords.Term::word)
+        .containsExactly("teatro","luogo","spettacolo","pubblico","comune","sede","culturale","indirizzo","capienza");
+    var directory = temp.resolve("snap");
+    OntopiaSnapshotBuilder.write(fixture(), directory);
+    var mirror = provider(directory, manifestPin(directory), CLV);
+    assertThat(mirror.search(new Query("CLASS", "Classe OntoPiA per rappresentare", List.of("it")))).isEmpty();
+    assertThat(mirror.search(new Query("CLASS", "Classe OntoPiA per rappresentare un comune", List.of("it"))))
+        .extracting(candidate -> candidate.canonicalUri()).containsExactly(CLV + "City");
+  }
+
   @Test void springRejectsAnEnabledMirrorWithoutAManifestPin() {
     new ApplicationContextRunner().withUserConfiguration(OntopiaMirrorProvider.class)
         .withPropertyValues("ouf.semantic.providers.ontopia-mirror.enabled=true")

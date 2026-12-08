@@ -57,6 +57,10 @@ ouf:
         # No undocumented public endpoint is hard-coded in this module.
         search-path: ${OUF_SCHEMA_GOV_SEARCH_PATH:/semantic-providers/schema-gov/sparql}
         fetch-path: ${OUF_SCHEMA_GOV_FETCH_PATH:/semantic-providers/schema-gov/fetch}
+        origin-attestation:
+          public-key: ${OUF_SCHEMA_GOV_429_PUBLIC_KEY:}
+          installation-id: ${OUF_SCHEMA_GOV_429_INSTALLATION_ID:}
+          clock-skew-seconds: ${OUF_SCHEMA_GOV_429_CLOCK_SKEW_SECONDS:0}
         gateway-auth:
           enabled: ${OUF_SCHEMA_GOV_GATEWAY_AUTH_ENABLED:false}
           token-endpoint: ${OUF_SCHEMA_GOV_TOKEN_ENDPOINT:}
@@ -70,10 +74,39 @@ ouf:
         request-timeout: 5s
         max-response-bytes: 8388608
         max-candidates: 10
+        max-search-words: ${OUF_SCHEMA_GOV_MAX_SEARCH_WORDS:8}
+        min-matched-words: ${OUF_SCHEMA_GOV_MIN_MATCHED_WORDS:2}
+        h-lazy:
+          graph: ${OUF_SCHEMA_GOV_GRAPH:https://github.com/italia/daf-ontologie-vocabolari-controllati}
+          profile-ttl: ${OUF_SCHEMA_GOV_PROFILE_TTL:24h}
+          max-queries: ${OUF_SCHEMA_GOV_MAX_QUERIES:6}
+          metadata-prefixes: "${OUF_SCHEMA_GOV_METADATA_PREFIXES:https://w3id.org/italia/onto/ADMS/,https://w3id.org/italia/onto/NDC/,https://w3id.org/italia/onto/dcatapit/,http://dati.gov.it/onto/dcatapit#}"
+          accept-threshold: ${OUF_SCHEMA_GOV_T_ACCEPT:4.5}
+          local-threshold: ${OUF_SCHEMA_GOV_T_LOCAL_OK:5.0}
         max-attempts: 2
         retry-backoff: 100ms
         circuit-failure-threshold: 3
         circuit-open-duration: 30s
+    discovery-capacity:
+      installation-id: ${OUF_DISCOVERY_INSTALLATION_ID:default}
+      logical-provider-id: ${OUF_DISCOVERY_LOGICAL_PROVIDER_ID:SCHEMA_GOV_IT}
+      profile-version: ${OUF_DISCOVERY_CAPACITY_VERSION:1}
+      provider-slots: 1
+      installation-provider-in-flight: ${OUF_DISCOVERY_INSTALLATION_PROVIDER_IN_FLIGHT:1}
+      slot-max-seconds: ${OUF_DISCOVERY_SLOT_MAX_SECONDS:60}
+      slot-wait-max-seconds: ${OUF_DISCOVERY_SLOT_WAIT_MAX_SECONDS:30}
+      reconciliation-timeout-seconds: ${OUF_DISCOVERY_RECONCILIATION_TIMEOUT_SECONDS:300}
     discovery-worker:
       enabled: ${OUF_DISCOVERY_WORKER_ENABLED:true}
       fixed-delay: ${OUF_DISCOVERY_WORKER_DELAY:2s}
+
+    discovery-recovery:
+      budget: ${OUF_SEM_DISCOVERY_RECOVERY_BUDGET:1h}
+      max-attempts: ${OUF_SEM_DISCOVERY_RECOVERY_MAX_ATTEMPTS:128}
+      backoff-steps: ${OUF_SEM_DISCOVERY_RECOVERY_BACKOFF_STEPS:5s,15s,60s,300s,900s}
+      backoff-cap: ${OUF_SEM_DISCOVERY_RECOVERY_BACKOFF_CAP:15m}
+      jitter: ${OUF_SEM_DISCOVERY_RECOVERY_JITTER:0.2}
+      worker-lease: ${OUF_SEM_DISCOVERY_RECOVERY_WORKER_LEASE:120s}
+      slot-retry: ${OUF_SEM_DISCOVERY_RECOVERY_SLOT_RETRY:1s}
+      operations-tenant: ${OUF_SEM_DISCOVERY_OPERATIONS_TENANT:}
+      operator-role: ${OUF_SEM_DISCOVERY_OPERATOR_ROLE:}

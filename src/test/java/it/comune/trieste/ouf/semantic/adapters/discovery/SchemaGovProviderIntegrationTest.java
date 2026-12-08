@@ -2,21 +2,19 @@ package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import static org.assertj.core.api.Assertions.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static it.comune.trieste.ouf.semantic.adapters.discovery.JenaSparqlFixture.reply;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.apache.jena.query.QueryExecutionFactory;
-import org.apache.jena.query.ResultSetFormatter;
+import org.apache.jena.query.DatasetFactory;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.riot.Lang;
@@ -33,6 +31,29 @@ class SchemaGovProviderIntegrationTest {
     base=URI.create("http://127.0.0.1:"+gateway.getAddress().getPort());gateway.start();
   }
   @AfterEach void stop(){gateway.stop(0);}
+
+  @Test void fallsBackToContainsAfterVirtuosoSparqlError400(){
+    var queries=new CopyOnWriteArrayList<String>();
+    gateway.createContext("/sparql",exchange->{
+      try(exchange){
+        String query=JenaSparqlFixture.readQuery(exchange);
+        queries.add(query);
+        if(queries.size()==1){
+          reply(exchange,400,"text/plain; charset=UTF-8",
+              "Virtuoso 37000 Error SP030: SPARQL compiler, line 1: syntax error".getBytes(UTF_8));
+          return;
+        }
+        reply(exchange,200,"application/sparql-results+json","{\"results\":{\"bindings\":[]}}".getBytes(UTF_8));
+      }
+    });
+    var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+
+    assertThat(provider.search(new Query("CLASS","Address",List.of("en")))).isEmpty();
+    assertThat(queries).hasSize(2);
+    assertThat(queries.getFirst()).contains("bif:contains","OPTION (score");
+    assertThat(queries.getLast()).contains("CONTAINS(").doesNotContain("bif:contains");
+  }
+
   @Test void searchesThroughGatewayDeduplicatesBoundsAndFetchesRdf() {
     gateway.createContext("/sparql",x->{byte[] b=("{\"results\":{\"bindings\":["+
       "{\"resource\":{\"value\":\"https://w3id.org/italia/onto/CLV/City\"},\"label\":{\"value\":\"Città\",\"xml:lang\":\"it\"}},"+
@@ -108,6 +129,54 @@ class SchemaGovProviderIntegrationTest {
     }
   }
 
+  @Test void shorterLabelsBreakSemanticTiesBeforeUriAndLimit(){
+    String ns="https://w3id.org/italia/onto/CLV/";
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      for(int i=0;i<50;i++){
+        model.createResource(ns+"aLong"+i).addProperty(RDFS.label,"Official school code used in reports","en")
+            .addProperty(RDF.type,OWL.DatatypeProperty);
+      }
+      model.createResource(ns+"zShort").addProperty(RDFS.label,"Local school code","en")
+          .addProperty(RDF.type,OWL.DatatypeProperty);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+
+      assertThat(provider.search(new Query("PROPERTY","school code",List.of("en"))))
+          .extracting(Candidate::canonicalUri).containsExactly(ns+"zShort");
+    } finally {
+      model.close();
+    }
+  }
+
+  @Test void theatreSearchCombinesDistinctDescriptionTermsAndRejectsMetaAndOneWordMatches(){
+    Model model=ModelFactory.createDefaultModel();
+    try {
+      RDFParser.fromString("""
+          @prefix : <https://w3id.org/italia/onto/CLV/> .
+          @prefix owl: <http://www.w3.org/2002/07/owl#> .
+          @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+          @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+          :byLabel a owl:Class ; rdfs:label "Teatro di spettacolo"@it .
+          :byDescription a owl:Class ; rdfs:label "Feature"@en ;
+              rdfs:comment "Teatro"@it ;
+              skos:definition "Teatro"@it, "Luogo destinato alla musica"@it .
+          :repeated a owl:Class ; rdfs:label "Teatro"@it ;
+              rdfs:comment "Teatro"@it ; skos:definition "Teatro"@it .
+          :meta a owl:Class ; rdfs:label "Classe OntoPiA"@it ; rdfs:comment "Rappresentare"@it .
+          """).lang(Lang.TURTLE).parse(model);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2,4),new ObjectMapper());
+
+      var candidates=provider.search(new Query("CLASS",SchemaGovProviderTest.THEATRE_INTENT,List.of("it")));
+      assertThat(candidates).extracting(Candidate::canonicalUri).containsExactly(
+          "https://w3id.org/italia/onto/CLV/byLabel","https://w3id.org/italia/onto/CLV/byDescription");
+      assertThat(candidates.getLast().reasons().getLast()).contains("matched 2 of 8 search words","2 from description");
+    } finally {
+      model.close();
+    }
+  }
+
   @Test void treatsCircledLettersAsWordCharactersBeforeTheSparqlLimit(){
     String ns="https://w3id.org/italia/onto/CLV/";
     Model model=ModelFactory.createDefaultModel();
@@ -147,30 +216,44 @@ class SchemaGovProviderIntegrationTest {
     }
   }
 
+  @Test void singleTermKeepsExactLabelAheadOfUriAndDescriptionMatches(){
+    var model=ModelFactory.createDefaultModel();
+    try {
+      String ns="https://w3id.org/italia/onto/CLV/";
+      RDFParser.fromString("""
+          @prefix : <https://w3id.org/italia/onto/CLV/> .
+          @prefix owl: <http://www.w3.org/2002/07/owl#> .
+          @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+          @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+          :Address a owl:Class ; rdfs:label "Address"@en, "Indirizzo"@it .
+          :AddressIdentifier a owl:Class .
+          :Contact a owl:Class ; rdfs:label "Contact"@en ;
+              rdfs:comment "Contact address"@en ; skos:definition "Postal address"@en .
+          :Unrelated a owl:Class ; rdfs:label "Unrelated"@en .
+          """).lang(Lang.TURTLE).parse(model);
+      serveRdfSearch(model);
+      var provider=new SchemaGovProvider(config(1,2,4),new ObjectMapper());
+
+      var candidates=provider.search(new Query("CLASS","Address",List.of("en","it")));
+      assertThat(candidates).extracting(Candidate::canonicalUri)
+          .containsExactly(ns+"Address",ns+"AddressIdentifier",ns+"Contact");
+      assertThat(candidates.getFirst().reasons()).contains("label: Address [en]");
+      assertThat(candidates.getLast().reasons().getLast()).contains("description match (lower weight)");
+    } finally {
+      model.close();
+    }
+  }
+
   private void serveRdfSearch(Model model){
-    gateway.createContext("/sparql",x->{
-      try(x){
-        String form=new String(x.getRequestBody().readAllBytes(),UTF_8);
-        String query=URLDecoder.decode(form.substring("query=".length(),form.indexOf('&')),UTF_8);
-        try(var execution=QueryExecutionFactory.create(query,model)){
-          var response=new ByteArrayOutputStream();
-          ResultSetFormatter.outputAsJSON(response,execution.execSelect());
-          reply(x,"application/sparql-results+json",response.toByteArray());
-        }
-      }
-    });
+    var dataset=DatasetFactory.create();
+    dataset.addNamedModel(SchemaGovProperties.HLazy.DEFAULT.graph().toString(),model);
+    gateway.createContext("/sparql",x->JenaSparqlFixture.select(x,dataset));
     gateway.createContext("/fetch",x->{
       try(x){
         String uri=URLDecoder.decode(x.getRequestURI().getRawQuery().substring("uri=".length()),UTF_8);
-        reply(x,"text/turtle",("<"+uri+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .").getBytes(UTF_8));
+        reply(x,200,"text/turtle",("<"+uri+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .").getBytes(UTF_8));
       }
     });
-  }
-
-  private static void reply(HttpExchange exchange,String mediaType,byte[] body) throws IOException {
-    exchange.getResponseHeaders().add("Content-Type",mediaType);
-    exchange.sendResponseHeaders(200,body.length);
-    exchange.getResponseBody().write(body);
   }
 
   @Test void transportDoesNotMultiplyOwnerRetries() {

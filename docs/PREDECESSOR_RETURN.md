@@ -1,28 +1,30 @@
 # Ritorno al predecessore Semantic (D-080)
 
-Il job `predecessor-return` di `module-ci.yml` verifica il ritorno del Semantic 32 sui dati del candidato. Su pull request, l'artefatto governato diventa disponibile solo dopo il superamento del job. Il risultato vale per la coppia di image ID registrata nel riepilogo della run.
+Il job `predecessor-return` di `module-ci.yml` verifica il ritorno del predecessore Semantic sui dati del candidato. Su pull request, l'artefatto governato diventa disponibile solo dopo il superamento del job. Il risultato vale per la coppia di image ID registrata nel riepilogo della run.
 
 ## Identità delle immagini
 
 | Riferimento | Origine |
 |---|---|
-| Commit del predecessore | `528881d59a018d5fd3ad4ff62b2b3b95a2b62cd3` di default. Per cambiare baseline usare la variabile di repository `SEMANTIC_PREDECESSOR_COMMIT` oppure l'input manuale `predecessor`. |
-| `SEMANTIC_PREDECESSOR_RUN` | Default `44955419430`, che ha prodotto l'archivio di rilascio `semantic-registry-governed-image-44955419430`. Input manuale `predecessor_run`. |
-| `SEMANTIC_PREDECESSOR_IMAGE_ID` | Default `sha256:f082d5ea0ccb0548d4db7bcd5a1d79b443a80fb78bd30a25676b3b78c72e7205`, Docker image ID del manifest di Semantic 32. Input manuale `predecessor_image_id`. |
+| Commit del predecessore | Default `ffa81696d91c917e8d81a4762888cc4da3ae8196` (Semantic #75, V26). Input manuale `predecessor`. |
+| Run del predecessore | Default `46394630601`, che ha prodotto l'archivio di rilascio `semantic-registry-governed-image-46394630601`. Input manuale `predecessor_run`. |
+| Image ID del predecessore | Default `sha256:6fdacf8def465ee7188b636c4c74967cfe5de7d19f143d18395c6b7648dba025`. Input manuale `predecessor_image_id`. |
 | Candidato | Archivio trasferito da `container-smoke` nella stessa run. La revisione OCI deve corrispondere al checkout testato, incluso il merge di prova per le PR. |
 
-Per ciascun pin il workflow usa, in ordine, l'input manuale, la variabile di repository e il default. Quando cambia il predecessore, aggiornare insieme commit, run e image ID con i riferimenti del rilascio. Il job verifica repository, commit revisionato, albero Git, SHA-256 dell'archivio e revisione OCI. Avvia le immagini per ID. Un pin malformato, un archivio scaduto o una discordanza d'identità fa fallire il gate prima delle prove applicative. La disponibilità dell'archivio va verificata per tutta la permanenza del predecessore in esercizio. La retention corrente dell'artefatto governato è di 14 giorni.
+Per ciascun pin il workflow usa l'input manuale, se presente, o il default. Quando cambia il predecessore, aggiornare insieme commit, run e image ID con i riferimenti del rilascio. Il job verifica repository, commit revisionato, albero Git, SHA-256 dell'archivio e revisione OCI. Avvia le immagini per ID. Un pin malformato, un archivio scaduto o una discordanza d'identità fa fallire il gate prima delle prove applicative. La disponibilità dell'archivio va verificata per tutta la permanenza del predecessore in esercizio. La retention corrente dell'artefatto governato è di 14 giorni.
 
 ## Sequenza della prova
 
 | Fase | Operazioni ed evidenza richiesta |
 |---|---|
-| Predecessore su V19 | Flyway applica le migrazioni del JAR a PostgreSQL 17 vuoto. Il worker scopre `MultiplePointOfInterest`. Seguono adozione, validazione, review, approvazione HUMAN tramite THS e pubblicazione. |
-| Candidato su V24 | L’agente propone il DATATYPE `Recapito`, un vocabolario, un concetto e la VALUE_MAP `CodiciServizio` con una colonna sorgente. Il driver verifica le schede HUMAN, pubblica con l’identità HUMAN e confronta gli SHA-256 delle sole definizioni con digest calcolati in Node. La successiva pubblicazione della classe OntoPiA `PointOfInterest` crea un set cumulativo. |
-| Ritorno su V24 | Riparte lo stesso container del predecessore sullo stesso database. Il driver verifica revisione, set, stato, definizione con i tipi JSON originali e hash RDF del DATATYPE. Legge la VALUE_MAP con la revisione esplicita nei due set e verifica anche il concetto, le letture RDF e la ricerca delle due classi. |
-| Scritture e retry dopo il ritorno | Il predecessore ripete l’adozione del candidato, ritrova la pubblicazione attiva, scopre `POIState` e ripete adozione e review. I retry devono ritrovare la revisione e la challenge originarie. Il controllo finale richiede tre ricevute di adozione, sette challenge e una mappa attiva con la colonna sorgente conservata. Verifica anche che la revisione di `POIState` creata dal predecessore abbia il termine locale nell’indice V23. |
+| Predecessore su V26 | Flyway applica le migrazioni del JAR a PostgreSQL 17 vuoto. Il worker scopre `MultiplePointOfInterest`. Seguono adozione, validazione, review, approvazione HUMAN tramite THS e pubblicazione. |
+| Candidato su V28 | Il driver esercita i batch di review e pubblica il DATATYPE `Recapito`, un vocabolario, un concetto e la VALUE_MAP `CodiciServizio` con una colonna sorgente. Verifica le schede HUMAN e gli SHA-256 delle definizioni. La pubblicazione della classe OntoPiA `PointOfInterest` crea un set cumulativo. Un job discovery dedicato esaurisce il proprio budget al primo HTTP 429 con `Retry-After` superiore all’orizzonte rappresentabile. |
+| Ritorno su V28 | Riparte lo stesso container del predecessore sullo stesso database. Il driver verifica stato, replay idempotente e pagina vuota del job discovery esaurito, i vincoli sui batch di review e le letture di DATATYPE, VALUE_MAP, vocabolario, concetto e delle due classi. |
+| Scritture e retry dopo il ritorno | Il predecessore ripete l’adozione del candidato, ritrova la pubblicazione attiva, scopre `POIState` e ripete adozione e review. I retry devono ritrovare la revisione e la challenge originarie. Il controllo finale richiede tre ricevute di adozione, dieci challenge e una mappa attiva con la colonna sorgente conservata. Verifica anche che la revisione di `POIState` creata dal predecessore abbia il termine locale nell’indice V23. |
 
-L'esecutore usa Flyway e il driver JDBC estratti da ciascuna immagine. Ogni migrazione e la rispettiva riga di storia sono scritte in una transazione. La prova confronta le righe versionate di `ouf_sem.flyway_schema_history` prima e dopo le fasi applicative e verifica V19–V24 con checksum ed esito positivo. Un solo container PostgreSQL conserva i dati per tutte le fasi.
+Il candidato espone `nextAttemptAt: null` per il job esaurito. Il predecessore V26 legge il valore finito di compatibilità, pari alla scadenza del budget. In entrambe le fasi SQL verifica un solo tentativo, l’incidente aperto e il vincolo persistito in `retry_not_before`, senza un nuovo tentativo pianificato.
+
+L'esecutore usa Flyway e il driver JDBC estratti da ciascuna immagine. Ogni migrazione e la rispettiva riga di storia sono scritte in una transazione. La prova confronta le righe versionate di `ouf_sem.flyway_schema_history` prima e dopo le fasi applicative, richiede le versioni da V1 a V28 e verifica checksum ed esito positivo per V19–V28. Un solo container PostgreSQL conserva i dati per tutte le fasi.
 
 ## Readiness e isolamento
 

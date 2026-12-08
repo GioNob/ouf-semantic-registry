@@ -9,6 +9,7 @@ import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 
 final class OntopiaKeywords {
+  private static final Pattern ONTOPIA = Pattern.compile("(?i)\\bontopia\\b");
   private static final Pattern CAMEL_CASE = Pattern.compile("(?<=[\\p{Ll}\\p{Nd}])(?=\\p{Lu})|(?<=\\p{Lu})(?=\\p{Lu}\\p{Ll})");
   private static final Pattern ACCENTS = Pattern.compile("\\p{M}+");
   private static final Pattern WORD = Pattern.compile("[\\p{L}\\p{Nd}]+");
@@ -18,13 +19,13 @@ final class OntopiaKeywords {
   static List<Term> terms(String text) {
     var tokens = new LinkedHashSet<Term>();
     for (String word : words(text)) {
-      if (!DiscoveryStopWords.WORDS.contains(word)) tokens.add(new Term(word, root(word)));
+      if (!DiscoveryStopWords.ignored(word)) tokens.add(new Term(word, root(word)));
     }
     return List.copyOf(tokens);
   }
 
   static List<String> words(String text) {
-    String split = CAMEL_CASE.matcher(text).replaceAll(" ");
+    String split = CAMEL_CASE.matcher(ONTOPIA.matcher(text).replaceAll("ontopia")).replaceAll(" ");
     String normalized = ACCENTS.matcher(Normalizer.normalize(split, Normalizer.Form.NFKD))
         .replaceAll("").toLowerCase(Locale.ROOT);
     return WORD.matcher(normalized).results().map(MatchResult::group).toList();
