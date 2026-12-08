@@ -120,6 +120,37 @@ class OntopiaSchoolsIndexTest {
     assertThat(mirror.search(query("indirizzo", row, null, List.of())).getFirst().canonicalUri()).isEqualTo(CLV + "fullAddress");
   }
 
+  @Test void oneRangeStepRequiresAllDomainsToHoldForTheSameLink() throws IOException {
+    byte[] turtle = """
+        @prefix : <https://w3id.org/italia/onto/School/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :Separate a owl:Class .
+        :Joined a owl:Class .
+        :A a owl:Class .
+        :B a owl:Class .
+        :Both a owl:Class ; rdfs:subClassOf :A, :B .
+        :linkA a owl:ObjectProperty ; rdfs:domain :Separate ; rdfs:range :A .
+        :linkB a owl:ObjectProperty ; rdfs:domain :Separate ; rdfs:range :B .
+        :linkBoth a owl:ObjectProperty ; rdfs:domain :Joined ; rdfs:range :Both .
+        :registryCode a owl:DatatypeProperty ; rdfs:domain :A, :B ; rdfs:label "Codice registro"@it .
+        """.getBytes(UTF_8);
+    String path = "Ontologie/School/latest/range-links.ttl";
+    var build = OntopiaSnapshotBuilder.build(Map.of(path, OntopiaSnapshotBuilder.gitBlob(turtle)),
+        ignored -> turtle, "a".repeat(40), "2026-12-08T00:00:00Z");
+    var directory = temp.resolve("range-links");
+    OntopiaSnapshotBuilder.write(build, directory);
+    var source = OntopiaMirrorProviderTest.provider(directory, OntopiaMirrorProviderTest.manifestPin(directory), SCHOOL);
+    var split = source.searchWithExclusions(query("codice registro", SCHOOL + "Separate", null, List.of()));
+    assertThat(split.candidates()).isEmpty();
+    assertThat(split.diagnostics().code()).isEqualTo("NO_CREDIBLE_CANDIDATE");
+    assertThat(source.search(query("codice registro", SCHOOL + "Joined", null, List.of()))).singleElement()
+        .satisfies(candidate -> {
+          assertThat(candidate.canonicalUri()).isEqualTo(SCHOOL + "registryCode");
+          assertThat(candidate.reasons()).anyMatch(reason -> reason.contains("ONE_RANGE_STEP"));
+        });
+  }
+
   @Test void reportsMissingDomainAndUsesDatatypeCompatibility() {
     assertThat(mirror.search(query("provincia", null, null, List.of()))).singleElement()
         .satisfies(term -> assertThat(term.gaps()).containsExactly("DOMAIN_EVIDENCE_MISSING"));

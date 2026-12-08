@@ -5,6 +5,7 @@ import static it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvide
 import static java.util.stream.Collectors.joining;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Stream;
 import org.apache.jena.graph.NodeFactory;
 import org.apache.jena.riot.out.NodeFmtLib;

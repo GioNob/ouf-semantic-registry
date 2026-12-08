@@ -7,7 +7,8 @@ import java.util.*;
 final class SchemaGovRanking {
   record Match(String uri,double score,String label,String language,String reason,String artifactType) {
     List<String> reasons(){
-      return label.isEmpty()?List.of(reason):List.of(reason,"label: "+label+(language.isEmpty()?"":" ["+language+"]"));
+      String source=label.isEmpty()?"schema.gov.it SPARQL match":"label: "+label+(language.isEmpty()?"":" ["+language+"]");
+      return List.of(source,reason+" (score "+score+")");
     }
   }
 

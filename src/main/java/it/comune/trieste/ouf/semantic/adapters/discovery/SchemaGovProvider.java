@@ -21,6 +21,7 @@ import org.springframework.stereotype.Component;
 @EnableConfigurationProperties({SchemaGovProperties.class,GatewayOAuthProperties.class})
 public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
   public static final String ID="SCHEMA_GOV_IT";
+  public static final String FETCH_DENIED="CANDIDATE_FETCH_DENIED";
   private static final Logger LOG=LoggerFactory.getLogger(SchemaGovProvider.class);
   private static final Set<String> JSON=Set.of("application/json","application/sparql-results+json");
   private static final Set<String> RDF=Set.of("text/turtle","application/ld+json","application/rdf+xml");
@@ -120,6 +121,11 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
       String artifactType=match.artifactType()==null?q.artifactType():match.artifactType();
       candidates.add(new Candidate(match.uri(),match.uri(),artifactType,"HIGH",match.score(),match.reasons(),metadata.gaps(),
           body.body(),body.mediaType(),metadata.triples(),metadata.labels()));
+    }
+    if(candidates.isEmpty() && denied>0){
+      diagnostics=new SearchDiagnostics(FETCH_DENIED,
+          "Il recupero RDF è stato negato per uno o più termini nazionali pertinenti.",calls.sent(),
+          diagnostics==null?List.of():diagnostics.lowConfidence());
     }
     return new FilteredResult(new SearchResult(candidates,denied,invalid,bound,diagnostics),
         namespaceExcluded+evidence.namespaceExcluded(),excludedNamespaces);

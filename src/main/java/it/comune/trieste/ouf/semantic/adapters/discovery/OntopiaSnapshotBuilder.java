@@ -23,6 +23,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
@@ -72,7 +73,7 @@ public final class OntopiaSnapshotBuilder {
 
   record Build(String commit, String date, Map<String, String> files, Map<String, String> exclusions,
                List<Definition> definitions) {}
-  private record Sourced(Definition definition, boolean declaresOwner) {}
+  private record Sourced(Definition definition, boolean declaresOwner, List<String> topConcepts) {}
 
   @FunctionalInterface interface ReadSource { byte[] read(String path) throws IOException; }
 
@@ -98,7 +99,14 @@ public final class OntopiaSnapshotBuilder {
       extract(definitions, commit, path, digest, bytes);
     }
     if (files.isEmpty() || definitions.isEmpty()) throw new IOException("Checkout has no OntoPiA definitions");
+    var topConceptOf = new HashMap<String, Set<String>>();
+    for (var entry : definitions.values()) {
+      for (String concept : entry.topConcepts()) {
+        topConceptOf.computeIfAbsent(concept, ignored -> new TreeSet<>()).add(entry.definition().uri());
+      }
+    }
     var sorted = definitions.values().stream().map(Sourced::definition)
+        .map(definition -> withTopConceptOf(definition, topConceptOf.get(definition.uri())))
         .sorted(Comparator.comparing(Definition::uri).thenComparing(Definition::type)).toList();
     return new Build(commit, OffsetDateTime.parse(date).toString(), files, exclusions, sorted);
   }
@@ -159,7 +167,7 @@ public final class OntopiaSnapshotBuilder {
         generator.writeRaw('\n');
       }
       var manifest = new Manifest(VERSION, build.commit(), build.date(), HexFormat.of().formatHex(digest.digest()),
-          build.files(), counts(build.definitions()), build.exclusions());
+          build.files(), counts(build.definitions()), build.exclusions(), true);
       byte[] manifestBytes = jsonBytes(manifest);
       Files.write(staging.resolve(MANIFEST), manifestBytes);
       OntopiaSnapshot.read(staging, sha256(manifestBytes));
@@ -202,7 +210,8 @@ public final class OntopiaSnapshotBuilder {
         String companion = ontologyMetadata(model, subject, ontology, ownerMetadata);
         for (var kind : kinds) {
           var definition = new Definition(uri, kind, labels, comments, ontology, path, digest, rdf, companion);
-          definitions.merge(new Key(uri, kind), new Sourced(definition, declaresOwner), OntopiaSnapshotBuilder::preferred);
+          var topConcepts = kind == Kind.VOCABULARY ? namedObjects(subject, SKOS.hasTopConcept) : List.<String>of();
+          definitions.merge(new Key(uri, kind), new Sourced(definition, declaresOwner, topConcepts), OntopiaSnapshotBuilder::preferred);
         }
       }
     } catch (RuntimeException error) {
@@ -320,6 +329,17 @@ public final class OntopiaSnapshotBuilder {
     return NodeFmtLib.strNT(statement.getSubject().asNode()) + " "
         + NodeFmtLib.strNT(statement.getPredicate().asNode()) + " "
         + NodeFmtLib.strNT(statement.getObject().asNode()) + " .\n";
+  }
+
+  private static Definition withTopConceptOf(Definition definition, Set<String> schemes) {
+    if (definition.type() != Kind.CONCEPT || schemes == null) return definition;
+    var lines = new TreeSet<>(definition.rdf().lines().toList());
+    var concept = ResourceFactory.createResource(definition.uri());
+    for (String scheme : schemes) {
+      lines.add(line(ResourceFactory.createStatement(concept, SKOS.topConceptOf, ResourceFactory.createResource(scheme))).stripTrailing());
+    }
+    return new Definition(definition.uri(), definition.type(), definition.labels(), definition.comments(),
+        definition.ontology(), definition.sourceFile(), definition.fileSha256(), String.join("\n", lines) + "\n", definition.ontologyRdf());
   }
 
   private static Sourced preferred(Sourced first, Sourced second) {

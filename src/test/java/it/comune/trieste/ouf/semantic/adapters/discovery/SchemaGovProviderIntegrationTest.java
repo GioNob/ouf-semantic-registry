@@ -225,7 +225,7 @@ class SchemaGovProviderIntegrationTest {
       assertThat(candidates).extracting(Candidate::canonicalUri)
           .containsExactly(ns+"Address",ns+"fullAddress");
       assertThat(candidates.getFirst().reasons()).contains("label: Address [en]");
-      assertThat(candidates.getLast().reasons().getFirst()).contains("[LOCAL_NAME]");
+      assertThat(candidates.getLast().reasons().getLast()).contains("[LOCAL_NAME]");
     } finally {
       model.close();
     }

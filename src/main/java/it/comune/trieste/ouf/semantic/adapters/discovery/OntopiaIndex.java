@@ -71,7 +71,7 @@ final class OntopiaIndex {
     subclasses = Map.copyOf(children);
     valuesByRange = Map.copyOf(rangeValues);
     // The pinned artifact fixes every input byte. The recipe identifies the deterministic projection.
-    sha256 = OntopiaSnapshot.sha256(("ontopia-index-v1\n" + snapshot.manifest().artifactSha256())
+    sha256 = OntopiaSnapshot.sha256(("ontopia-index-v2\n" + snapshot.manifest().artifactSha256())
         .getBytes(StandardCharsets.UTF_8));
   }
 
@@ -88,27 +88,31 @@ final class OntopiaIndex {
     return found.size() == 1 ? found.getFirst().uri() : null;
   }
 
-  record Profile(Set<String> direct, Set<String> inherited, Set<String> related) {
+  record Profile(Set<String> direct, Set<String> inherited, List<Set<String>> relatedByLink) {
     int hop(Entry entry) {
       if (entry.unsupportedDomain() || entry.domains().isEmpty()) return 0;
       if (direct.containsAll(entry.domains())) return 1;
       if (inherited.containsAll(entry.domains())) return 2;
-      return related.containsAll(entry.domains()) ? 3 : 0;
+      return relatedByLink.stream().anyMatch(domains -> domains.containsAll(entry.domains())) ? 3 : 0;
     }
   }
 
   Profile profile(String rowClass, java.util.function.Predicate<String> admitted) {
     var direct = Set.of(rowClass, OWL.Thing.getURI());
     var inherited = ancestors(direct);
-    var related = new HashSet<String>();
+    var relatedByLink = new ArrayList<Set<String>>();
     var properties = corpus(PROPERTY.name());
     if (properties != null) for (var entry : properties.terms()) {
       if (entry.unsupportedDomain() || entry.domains().isEmpty() || !inherited.containsAll(entry.domains())
           || !entry.types().contains(OWL.ObjectProperty.getURI()) || !admitted.test(entry.uri())) continue;
-      related.addAll(entry.term().ranges().stream().filter(range -> !OWL.Thing.getURI().equals(range)
-          && admitted.test(range)).toList());
+      var ranges = new HashSet<>(entry.term().ranges());
+      ranges.removeIf(range -> OWL.Thing.getURI().equals(range) || !admitted.test(range));
+      if (!ranges.isEmpty()) {
+        ranges.add(OWL.Thing.getURI());
+        relatedByLink.add(ancestors(ranges));
+      }
     }
-    return new Profile(direct, inherited, ancestors(related));
+    return new Profile(direct, inherited, List.copyOf(relatedByLink));
   }
 
   private Set<String> ancestors(Set<String> start) {

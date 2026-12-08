@@ -20,11 +20,13 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   private final OntopiaSnapshot.Verified snapshot;
   private final OntopiaIndex index;
   private final boolean missing;
+  private final String rejection;
 
   public OntopiaMirrorProvider(OntopiaMirrorProperties config) {
     this.config = config;
     OntopiaSnapshot.Verified verified = null;
     OntopiaIndex loaded = null;
+    String rejected = null;
     var directory = config.snapshotDirectory();
     missing = config.enabled() && (directory == null || directory.toString().isBlank()
         || !Files.isRegularFile(directory) && Files.notExists(directory.resolve(OntopiaSnapshot.MANIFEST))
@@ -33,12 +35,16 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
       try {
         verified = OntopiaSnapshot.read(directory, config.manifestSha256());
         loaded = new OntopiaIndex(verified);
+      } catch (OntopiaSnapshot.TopConceptRebuildRequired error) {
+        rejected = OntopiaSnapshot.REBUILD_REQUIRED;
       } catch (IOException | RuntimeException error) {
-        LoggerFactory.getLogger(OntopiaMirrorProvider.class).warn("ONTOPIA_SNAPSHOT_REJECTED");
+        rejected = "ONTOPIA_SNAPSHOT_REJECTED";
       }
     }
+    if (rejected != null) LoggerFactory.getLogger(OntopiaMirrorProvider.class).warn("{}", rejected);
     snapshot = verified;
     index = loaded;
+    rejection = rejected;
   }
 
   @Override public String providerId() { return ID; }
@@ -57,7 +63,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     if (!enabled()) return new FilteredResult(new SearchResult(List.of(), 0), 0);
     checkDeadline(query);
     if (missing) return empty(SNAPSHOT_UNAVAILABLE, "La release locale OntoPiA non è disponibile.");
-    if (index == null) throw new BoundedGatewayClient.ProviderFailure("ONTOPIA_SNAPSHOT_REJECTED");
+    if (rejection != null) throw new BoundedGatewayClient.ProviderFailure(rejection);
     var corpus = index.corpus(query.artifactType());
     if (corpus == null) return empty(DiscoveryLexicalRanking.NO_CANDIDATE, "Il tipo richiesto è assente nella release locale.");
     var evidence = new DiscoveryLexicalRanking.Evidence(query, 16);

@@ -109,6 +109,8 @@ class SchemaGovHLazyTest {
     assertThat(winner.canonicalUri()).isEqualTo(NS+expected);
     assertThat(winner.artifactType()).isEqualTo(type);
     assertThat(winner.score()).isBetween(0.0,1.0);
+    assertThat(winner.reasons()).hasSize(2);
+    if("denominazione".equals(column))assertThat(winner.reasons().getFirst()).startsWith("label: ");
     assertThat(winner.reasons().getLast()).contains("copertura label","evidenza valori");
     assertThat(fetched).noneMatch(uri->uri.startsWith(NS+"ADMS/"));
     if(values.isEmpty())assertThat(queries).hasSize(2).noneMatch(q->q.contains("skos:notation"));

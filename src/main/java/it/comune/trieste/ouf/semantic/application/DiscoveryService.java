@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.adapters.discovery.ProviderFailurePolicy;
 import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
+import it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -27,6 +28,8 @@ public class DiscoveryService {
   private static final Logger log=LoggerFactory.getLogger(DiscoveryService.class);
   private static final int COMPACT_TEXT_BYTES=160;
   private static final String NO_CANDIDATE="NO_CREDIBLE_CANDIDATE";
+  private static final String SLOT_BUSY="SEM_DISCOVERY_PROVIDER_SLOT_BUSY";
+  private static final String DEPENDENCY_PAUSED="SEM_DISCOVERY_DEPENDENCY_PAUSED";
   private final String workerVersion;
   private final ProviderCapacityProfile capacity;
   private final TransactionTemplate transactions;
@@ -338,7 +341,7 @@ public class DiscoveryService {
           .param(recovery.backoffSteps().getFirst().getSeconds()).query(OffsetDateTime.class).single();
     }
     return finish(id,generation,state,
-        admission.get("code") instanceof String code ? code : "SEM_DISCOVERY_DEPENDENCY_PAUSED",next);
+        admission.get("code") instanceof String code ? code : DEPENDENCY_PAUSED,next);
   }
 
   /** All remote work is outside the claim and publication transactions. */
@@ -477,10 +480,16 @@ public class DiscoveryService {
       diagnostics.put("excludedNamespaces",excludedNamespaces);
     }
     if(!searchDiagnostics.isEmpty())diagnostics.put("searchDiagnostics",searchDiagnostics);
-    if(candidates.isEmpty() && searchDiagnostics.values().stream().anyMatch(item->NO_CANDIDATE.equals(item.code()))
-        && searchDiagnostics.values().stream().allMatch(item->NO_CANDIDATE.equals(item.code())
-            || OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(item.code())))
-      diagnostics.put("noCandidateReason",NO_CANDIDATE);
+    if(candidates.isEmpty()){
+      var national=searchDiagnostics.get(SchemaGovProvider.ID);
+      if(national!=null && SchemaGovProvider.FETCH_DENIED.equals(national.code()))
+        diagnostics.put("noCandidateReason",national.code());
+      else if(fetchDenied==0 && invalid==0 && bound==0
+          && searchDiagnostics.values().stream().anyMatch(item->NO_CANDIDATE.equals(item.code()))
+          && searchDiagnostics.values().stream().allMatch(item->NO_CANDIDATE.equals(item.code())
+              || OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(item.code())))
+        diagnostics.put("noCandidateReason",NO_CANDIDATE);
+    }
     complete(claim,results,sources,null,false,null,candidates,invalid,bound,fetchDenied,diagnostics);
     return 1;
   }
@@ -556,7 +565,7 @@ public class DiscoveryService {
       }
       boolean finished=failed==null
           ?publish(id,generation,actor,payload,candidates.size(),invalid,bound,denied,namespaceDiagnostics,sourceProviderIds)
-          :admission!=null ? finishAdmission(id,generation,admission)
+          :admission!=null ? finishDeferredAdmission(claim,id,generation,admission)
           :finishUnpublished(id,generation,busy,results.get(failed),failureOutcome);
       if(!finished){tx.setRollbackOnly();return;}
       db.sql("""
@@ -567,6 +576,14 @@ public class DiscoveryService {
       if(deadline!=null && !db.sql("select clock_timestamp()<cast(? as timestamptz)").param(deadline).query(Boolean.class).single())
         tx.setRollbackOnly();
     });
+  }
+
+  private boolean finishDeferredAdmission(Claim claim,UUID id,long generation,Map<String,Object> admission){
+    if(!"RETRY_WAIT".equals(admission.get("state")))return finishAdmission(id,generation,admission);
+    // The claim increments the job count before optional providers are admitted.
+    // A resumed physical-slot wait already owns an attempt and adds no charge on claim.
+    boolean refund=!SLOT_BUSY.equals(claim.job().get("last_error_code"));
+    return parkJob(id,generation,refund,admission.get("next"));
   }
 
   private Map<String,Object> closeDependency(UUID job,long generation,String actor,String provider,long token,
@@ -590,19 +607,24 @@ public class DiscoveryService {
 
   private boolean finishUnpublished(UUID job,long generation,boolean busy,
       ProviderFailurePolicy.Decision decision,Map<String,Object> outcome){
-    if(busy){
-      return db.sql("""
-          with pause as (select clock_timestamp()+make_interval(secs=>:delay*(1+random()*:jitter)) as resume_at)
-          update ouf_sem.discovery_request set state='PENDING',lease_until=null,
-            recovery_state=case when resume_at>=budget_deadline then 'PAUSED_EXHAUSTED' else 'RETRY_WAIT' end,
-            next_attempt_at=resume_at,last_error_code='SEM_DISCOVERY_PROVIDER_SLOT_BUSY'
-          from pause where request_id=:job and worker_generation=:worker and state='RUNNING'
-            and recovery_state='ACTIVE' and lease_until>clock_timestamp() and budget_deadline>clock_timestamp()
-          """).param("delay",recovery.slotRetry().getSeconds()).param("jitter",recovery.jitter())
-          .param("job",job).param("worker",generation).update()==1;
-    }
+    if(busy)return parkJob(job,generation,false,null);
     String state=decision.kind()==ProviderFailurePolicy.Kind.CANCELLED?"CANCELLED":outcome.get("state").toString();
     return finish(job,generation,state,(String)outcome.get("code"),outcome.get("next"));
+  }
+
+  private boolean parkJob(UUID job,long generation,boolean refund,Object notBefore){
+    return db.sql("""
+        with pause as (select greatest(cast(:notBefore as timestamptz),
+          clock_timestamp()+make_interval(secs=>:delay*(1+random()*:jitter))) as resume_at)
+        update ouf_sem.discovery_request set state='PENDING',lease_until=null,
+          attempt_count=attempt_count-:refund,
+          recovery_state=case when resume_at>=budget_deadline then 'PAUSED_EXHAUSTED' else 'RETRY_WAIT' end,
+          next_attempt_at=resume_at,last_error_code=:code
+        from pause where request_id=:job and worker_generation=:worker and state='RUNNING'
+          and recovery_state='ACTIVE' and lease_until>clock_timestamp() and budget_deadline>clock_timestamp()
+        """).param("delay",recovery.slotRetry().getSeconds()).param("jitter",recovery.jitter())
+        .param("notBefore",retryAt(notBefore)).param("refund",refund?1:0)
+        .param("code",refund?DEPENDENCY_PAUSED:SLOT_BUSY).param("job",job).param("worker",generation).update()==1;
   }
 
   private boolean publish(UUID id,long generation,String actor,String payload,int count,
@@ -646,9 +668,11 @@ public class DiscoveryService {
         .param("jitter",recovery.jitter()).query(String.class).optional().map(this::read).orElse(null);
   }
   private boolean finish(UUID id,long generation,String outcome,String code,Object next){
-    OffsetDateTime nextAt=next==null?null:next instanceof OffsetDateTime value?value:OffsetDateTime.parse(next.toString());
     return db.sql("select ouf_sem.pause_discovery_job(:r,:g,:o,:c,:n)")
-        .param("r",id).param("g",generation).param("o",outcome).param("c",code).param("n",nextAt).query(Boolean.class).single();
+        .param("r",id).param("g",generation).param("o",outcome).param("c",code).param("n",retryAt(next)).query(Boolean.class).single();
+  }
+  private static OffsetDateTime retryAt(Object next){
+    return next==null?null:next instanceof OffsetDateTime value?value:OffsetDateTime.parse(next.toString());
   }
   private Map<String,Object> read(String value){try{return json.readValue(value,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){});}catch(Exception e){throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID");}}
   private static List<String> languages(Object value){if(value instanceof String[] a)return List.of(a);if(value instanceof java.sql.Array a){try{return List.of((String[])a.getArray());}catch(Exception ignored){return List.of();}}return List.of();}

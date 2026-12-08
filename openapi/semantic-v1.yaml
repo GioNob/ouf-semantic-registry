@@ -582,8 +582,8 @@ components:
         recoveryState: {type: string, enum: [ACTIVE, RETRY_WAIT, PAUSED_EXHAUSTED, BLOCKED, CANCELLED]}
         reasonCode:
           type: string
-          description: Present on a paged candidate response when discovery abstains.
-          enum: [NO_CREDIBLE_CANDIDATE]
+          description: Present on an empty candidate page when discovery abstains or an RDF fetch was denied for a relevant national term.
+          enum: [NO_CREDIBLE_CANDIDATE, CANDIDATE_FETCH_DENIED]
         searchDiagnostics:
           type: object
           description: Per-source discovery outcome, including NO_CREDIBLE_CANDIDATE for abstention.

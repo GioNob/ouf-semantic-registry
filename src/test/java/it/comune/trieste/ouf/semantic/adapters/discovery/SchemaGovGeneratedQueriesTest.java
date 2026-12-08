@@ -5,6 +5,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic;
@@ -82,6 +83,15 @@ class SchemaGovGeneratedQueriesTest {
     var scoped = capture(TEST_GRAPH, List.of(NS), true, column("pec", List.of("Rilievo")));
     assertPortable(scoped.getLast(), 400);
     assertPortable(scoped.get(3), 200);
+  }
+
+  @Test
+  void valuesQueryIncludesBothNormalizedAndOriginalSampleForms() {
+    var queries = capture(TEST_GRAPH, List.of(NS), true, column("pec", List.of("RIL_TEST")));
+    String values = queries.get(3);
+    assertTrue(values.contains("FILTER(LCASE(STR(?lab)) IN (\"ril test\", \"ril_test\"))"));
+    assertTrue(values.contains("FILTER(STR(?lab) IN (\"RIL_TEST\"))"));
+    assertPortable(values, 200);
   }
 
   private static void assertPortable(String sparql, long limit) {

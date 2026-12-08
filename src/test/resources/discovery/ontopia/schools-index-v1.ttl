@@ -59,6 +59,6 @@ l0:description a owl:DatatypeProperty ; rdfs:domain owl:Thing ; rdfs:range xsd:s
 ti:date a owl:DatatypeProperty ; rdfs:range xsd:date ; rdfs:label "Data"@it, "Date"@en .
 ti:year a owl:DatatypeProperty ; rdfs:label "Anno"@it, "Year"@en .
 
-cv: a skos:ConceptScheme ; skos:prefLabel "Metodi di assegnazione delle coordinate"@it .
-cv:survey a skos:Concept, clv:CoordinateAssignmentMethodType ; skos:inScheme cv: ; skos:prefLabel "Rilievo"@it, "Survey"@en ; skos:notation "RIL" .
+cv: a skos:ConceptScheme ; skos:prefLabel "Metodi di assegnazione delle coordinate"@it ; skos:hasTopConcept cv:survey .
+cv:survey a skos:Concept, clv:CoordinateAssignmentMethodType ; skos:prefLabel "Rilievo"@it, "Survey"@en ; skos:notation "RIL" .
 cv:geocoding a skos:Concept, clv:CoordinateAssignmentMethodType ; skos:inScheme cv: ; skos:prefLabel "Geocodifica"@it, "Geocoding"@en ; skos:notation "GEO" .

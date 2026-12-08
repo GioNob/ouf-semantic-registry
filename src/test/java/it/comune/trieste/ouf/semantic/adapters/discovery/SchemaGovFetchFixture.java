@@ -47,6 +47,10 @@ final class SchemaGovFetchFixture {
     when(client.postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any()))
         .thenThrow(new BoundedGatewayClient.ProviderFailure(decision)).thenReturn(searchResponse);
   }
+  void beforeFirstSearch(Runnable step){
+    when(client.postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any()))
+        .thenAnswer(invocation->{step.run();return searchResponse;}).thenReturn(searchResponse);
+  }
   void verifySearches(int count){
     verify(client,times(count)).postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any());
   }
