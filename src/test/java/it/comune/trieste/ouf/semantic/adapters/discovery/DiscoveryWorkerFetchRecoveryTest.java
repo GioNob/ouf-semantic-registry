@@ -17,10 +17,12 @@ import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -56,10 +58,14 @@ class DiscoveryWorkerFetchRecoveryTest {
   @Autowired DiscoveryRecoveryPolicy recovery;
   @TempDir Path mirrorFixture;
 
-  @ParameterizedTest
-  @CsvSource({"punto di interesse,it,POI/MultiplePointOfInterest,Punto di Interesse Multiplo",
-      "Address,en,CLV/Address,Address"})
-  void predecessorConfigurationUsesTheGovernedNationalProvider(String intent,String language,String localUri,String label){
+  @ParameterizedTest(name = "{0}")
+  // SHA-256 of the native #79 SPARQL with the predecessor's default graph and namespace.
+  @CsvSource(textBlock = """
+      punto di interesse, it, POI/MultiplePointOfInterest, Punto di Interesse Multiplo, 19d01bb4823a7c2ad3973872d1c8ba2c2e69c239e1178268eecd309ef335f881
+      Address, en, CLV/Address, Address, a42d7320bae8297e2f38766f09f4de77f0750041dd607a88351af52b15ec2861
+      """)
+  void predecessorConfigurationUsesTheGovernedNationalProvider(
+      String intent, String language, String localUri, String label, String expectedQuerySha256) {
     new ApplicationContextRunner().withInitializer(new ConfigDataApplicationContextInitializer())
         .withPropertyValues("spring.config.location=classpath:/application.yml","spring.profiles.active=",
             "OUF_SCHEMA_GOV_ENABLED=true","OUF_SCHEMA_GOV_GATEWAY_BASE_URL="+BASE,
@@ -83,9 +89,11 @@ class DiscoveryWorkerFetchRecoveryTest {
           row.putObject("label").put("value",label).put("xml:lang",language);
           when(gateway.postForm(eq(BASE),eq(BASE.resolve("/search")),anyString(),any(),anyInt(),anySet(),any()))
               .thenAnswer(call->{
-                String query=URLDecoder.decode(call.getArgument(2,String.class),UTF_8);
-                // The D-080 Gateway fixture rejects a search without the original phrase or its word literals.
-                assertThat(query).contains("?resource a owl:Class","\""+intent.toLowerCase(java.util.Locale.ROOT)+"\"");
+                String form=call.getArgument(2,String.class);
+                assertThat(form).startsWith("query=").contains("&format=");
+                String query=URLDecoder.decode(form.substring("query=".length(),form.indexOf('&')),UTF_8);
+                String querySha256=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(query.getBytes(UTF_8)));
+                assertThat(querySha256).as("R3 SPARQL for %s",intent).isEqualTo(expectedQuerySha256);
                 return new BoundedGatewayClient.Response(result.toString().getBytes(UTF_8),"application/sparql-results+json");
               });
           when(gateway.get(eq(BASE),eq(BASE.resolve("/fetch?uri="+URLEncoder.encode(uri,UTF_8))),
