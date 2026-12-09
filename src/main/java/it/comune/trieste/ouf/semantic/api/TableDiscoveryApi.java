@@ -60,7 +60,7 @@ public class TableDiscoveryApi {
     request.setAttribute(ServletAuthorization.TRUSTED_PRINCIPAL, new TrustedPrincipal(principal));
     JsonNode envelope;
     try { envelope = json.readTree(raw); }
-    catch (com.fasterxml.jackson.core.JsonProcessingException e) { throw invalid(); }
+    catch (java.io.IOException e) { throw invalid(); }
     if (envelope == null || !envelope.isObject() ||
         !capability.equals(envelope.path("CapabilityID").textValue()) ||
         !("capability://" + capability).equals(envelope.path("GatewayBindingRef").textValue()) ||
