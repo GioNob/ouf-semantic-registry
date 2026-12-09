@@ -273,7 +273,8 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # D-080 defaults to deployed Semantic #75/V26 (artifact 15365885230).
+    # D-080 defaults to deployed Semantic #75/V26 (artifact 15365885230), preserved by D-130
+    # in release predecessor/semantic-ffa8169.
     # To dispatch with Semantic 36/V24, use commit f630cc5c92297aaaf1ebc27d15f28122e963d0ee,
     # run 45374573617 and config ID sha256:292232234f8740a514b8a5cf3eebb4bd7cf12d2b0dc55d4b0f2cfa4c8fc5fab5.
     env:
@@ -292,7 +293,28 @@ jobs:
             echo "::error::D-080 requires the reviewed commit, governed artifact run and installed Docker image ID."
             exit 1
           }
+      - name: Retrieve the D-130 predecessor from the release
+        if: env.PREDECESSOR_RUN == '46394630601'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREDECESSOR_ZIP_SHA256: 4bfdfa6d6e7e088856b71b7a349a63ab305047d3c66ec6d32c260e6e3dc8fa02
+        run: |
+          set -euo pipefail
+          asset=semantic-registry-governed-image-46394630601.zip
+          scratch="$(mktemp -d)"
+          trap 'rm -f -- "$scratch/$asset"; rmdir -- "$scratch"' EXIT
+
+          gh release download predecessor/semantic-ffa8169 --repo "$GITHUB_REPOSITORY" \
+            --pattern "$asset" --dir "$scratch"
+          if ! printf '%s  %s\n' "$PREDECESSOR_ZIP_SHA256" "$asset" |
+            (cd "$scratch" && sha256sum --check --strict); then
+            echo "::error::D-130 predecessor ZIP failed SHA-256 verification."
+            exit 1
+          fi
+          mkdir -p target/predecessor
+          unzip -q "$scratch/$asset" -d target/predecessor
       - name: Retrieve the governed predecessor
+        if: github.event_name == 'workflow_dispatch' && env.PREDECESSOR_RUN != '46394630601'
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
