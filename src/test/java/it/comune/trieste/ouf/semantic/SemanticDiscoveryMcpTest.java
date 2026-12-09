@@ -53,6 +53,7 @@ class SemanticDiscoveryMcpTest {
   }
   MockHttpServletRequest request(byte[] raw,String cap,String op,Set<String> grants) throws Exception {
     var req=new MockHttpServletRequest("POST",prefix+op);
+    req.setContent(raw);
     req.addHeader("X-OUF-Semantic-Discovery-Receipt",sign(receipt(raw,cap,prefix+op),"ouf-semantic-discovery-owner-v1."));
     TestAuthorization.bind(req,"reader","HUMAN",grants);
     if(!grants.isEmpty()) {
@@ -85,13 +86,15 @@ class SemanticDiscoveryMcpTest {
         .put("nonNullCount",2).put("invalidCount",0);
     byte[] raw=json.writeValueAsBytes(envelope);
     var signed=request(raw,cap,"assess",Set.of(cap));
-    api.assess(raw,signed);
+    api.assess(signed);
     verify(service).assess(argThat(p->p.subjectId().equals("reader")&&p.tenantId().equals("tenant-a")),
         argThat(g->g.bundleId().equals("discovery-fixture")&&g.version()==1),any(),
         argThat(a->a.target().ordinal()==13),argThat(c->c.rowClassRef().equals(row)&&c.targetProfile().nonNullCount()==2));
     context.put("catalogHash","f".repeat(64));
-    assertThatThrownBy(()->api.assess(json.writeValueAsBytes(envelope),signed)).isInstanceOf(SecurityException.class);
-    assertThatThrownBy(()->api.assess(raw,request(raw,cap,"assess",Set.of()))).isInstanceOf(SecurityException.class);
+    var tampered=request(raw,cap,"assess",Set.of(cap));
+    tampered.setContent(json.writeValueAsBytes(envelope));
+    assertThatThrownBy(()->api.assess(tampered)).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(()->api.assess(request(raw,cap,"assess",Set.of()))).isInstanceOf(SecurityException.class);
   }
   @Test void actualGatewayLuaDiscoveryReceiptsAreAcceptedAtJavaOwner() throws Exception {
     String gateway=System.getenv("OUF_DISCOVERY_GATEWAY_PAIRWISE_ROOT");
