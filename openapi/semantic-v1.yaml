@@ -86,7 +86,8 @@ paths:
         opaque version to compare the current owner state, including HUMAN decisions and
         time-driven expiry. A match returns a compact HTTP 200, without loading the
         historical result into the response. An omitted or different version returns the
-        immutable receipt and the current observation.
+        immutable receipt and the current observation. For a table adoption receipt, the
+        active bundle must grant adoption for the receipt's analysisId.
       requestBody:
         required: true
         content:
@@ -317,6 +318,7 @@ paths:
         '403': {description: Delegation or policy denied, or SEM_REVIEW_BATCH_DISABLED}
         '409': {description: SEM_DISCOVERY_MIRROR_UNAVAILABLE}
         '413': {description: SEM_DISCOVERY_BODY_TOO_LARGE}
+        '415': {description: SEM_DISCOVERY_UNSUPPORTED_MEDIA_TYPE}
   /api/internal/v1/semantic/discovery/assess:
     post:
       operationId: assessSemanticDiscoveryTarget
@@ -343,6 +345,7 @@ paths:
         '404': {description: Candidate unavailable in scope or SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND for an unavailable or unproven catalog term}
         '409': {description: Candidate expired, assessment context stale, or mirror unavailable}
         '413': {description: SEM_DISCOVERY_BODY_TOO_LARGE}
+        '415': {description: SEM_DISCOVERY_UNSUPPORTED_MEDIA_TYPE}
   /api/semantic/v1/proposal-commands/adopt:
     post:
       operationId: adoptSemanticDiscoveryCandidate

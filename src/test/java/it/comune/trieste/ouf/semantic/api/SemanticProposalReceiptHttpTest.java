@@ -244,17 +244,21 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     var now=Instant.now();
     var readGrant=new Grant("read",readCap,"tenant-a","agent",null,null,now.minusSeconds(60),now.plusSeconds(600));
     var genericAdoption=new Grant("generic-adopt",ADOPT,"tenant-a","agent",null,null,readGrant.validFrom(),readGrant.validUntil());
+    var analysisAdoption=new Grant("analysis-adopt",ADOPT,"tenant-a","agent",null,null,readGrant.validFrom(),readGrant.validUntil(),
+        new GrantConstraints("ALLOW",null,"semantic.proposalcommand",analysis,Map.of(),Set.of(),Set.of(),null,Set.of(),null));
     var revocation=new Grant("revoke-analysis",ADOPT,"tenant-a","agent",null,null,readGrant.validFrom(),readGrant.validUntil(),
         new GrantConstraints("DENY",null,"semantic.proposalcommand",analysis,Map.of(),Set.of(),Set.of(),null,Set.of(),null));
     var runtime=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
-    TestAuthorization.install(runtime,new PolicyBundle("fixture",1,now,descriptors,List.of(readGrant,genericAdoption)));
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",1,now,descriptors,List.of(readGrant,analysisAdoption)));
     http.getDispatcherServlet().getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);
     String readKey=UUID.randomUUID().toString();
     byte[] query=envelope(readCap,"READ",readKey,Map.of("commandKey",key));
     var lookup=post(path).header("X-OUF-Semantic-Proposal-Receipt",proof(path,readCap,readKey,query))
         .contentType(MediaType.APPLICATION_JSON).content(query);
     http.perform(lookup).andExpect(status().isOk()).andExpect(jsonPath("$.result.assessRef").value(assessRef.toString()));
-    TestAuthorization.install(runtime,new PolicyBundle("fixture",2,now,descriptors,List.of(readGrant,genericAdoption,revocation)));
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",2,now,descriptors,List.of(readGrant,genericAdoption)));
+    http.perform(lookup).andExpect(status().isForbidden()).andExpect(jsonPath("$.result").doesNotExist());
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",3,now,descriptors,List.of(readGrant,genericAdoption,analysisAdoption,revocation)));
     http.perform(lookup).andExpect(status().isForbidden()).andExpect(jsonPath("$.result").doesNotExist());
   }
 }

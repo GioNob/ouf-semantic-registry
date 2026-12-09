@@ -3,7 +3,7 @@ package it.comune.trieste.ouf.semantic.api;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import it.comune.trieste.ouf.authorization.OwnerAuthorization;
-import it.comune.trieste.ouf.authorization.ResourceContext;
+import it.comune.trieste.ouf.authorization.ServletAuthorization;
 import it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden;
 import it.comune.trieste.ouf.semantic.application.ProposalCommandService;
 import it.comune.trieste.ouf.semantic.application.ProposalObservation;
@@ -195,11 +195,10 @@ public class ProposalCommandApi {
     }
     var receipt=service.receiptIdentity(tenant,actor.subject(),body.commandKey());
     if(receipt.assessRef()!=null) {
-      var owner=OwnerAuthorization.bind(request);
+      var owner=ServletAuthorization.resolve(request);
       String analysisId=service.receiptAnalysis(owner.principal(),receipt.assessRef());
       try {
-        owner.require("ouf.semantic.discovery.adopt",new ResourceContext(
-            "semantic.proposalcommand",analysisId,tenant,null,Map.of("module","SEMANTIC")));
+        TableDiscoveryDelegation.requireAnalysisAdoption(request,owner,analysisId);
       } catch(SecurityException denied) {
         throw new Forbidden("SEM_CAPABILITY_REQUIRED:ouf.semantic.discovery.adopt");
       }

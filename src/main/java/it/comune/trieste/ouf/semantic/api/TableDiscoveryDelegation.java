@@ -4,11 +4,16 @@ import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.cfg.CoercionAction;
 import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
 import com.fasterxml.jackson.databind.type.LogicalType;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.PolicyBundle;
 import it.comune.trieste.ouf.authorization.LocalAuthorization;
+import it.comune.trieste.ouf.authorization.ResourceContext;
 import it.comune.trieste.ouf.authorization.ServletAuthorization;
 import it.comune.trieste.ouf.semantic.application.DiscoveryAssessmentService.AuthorityGeneration;
 import jakarta.servlet.http.HttpServletRequest;
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 
 final class TableDiscoveryDelegation {
   private TableDiscoveryDelegation() {}
@@ -49,6 +54,24 @@ final class TableDiscoveryDelegation {
     Object runtime = request.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
     if (!(runtime instanceof LocalAuthorization local)) throw new SecurityException("NO_POLICY_BUNDLE");
     return generation(local.currentSnapshot());
+  }
+
+  static void requireAnalysisAdoption(HttpServletRequest request, ServletAuthorization.Context owner, String analysisId) {
+    if (!generation(owner.snapshot()).equals(active(request))) throw new SecurityException("STALE_POLICY_BUNDLE");
+    String capability = "ouf.semantic.discovery.adopt";
+    var bundle = owner.snapshot().bundle();
+    var descriptors = bundle.capabilities().stream().filter(c -> capability.equals(c.capabilityId())).toList();
+    // Keep every adoption DENY and require an explicit resource ID on positive grants.
+    var grants = bundle.grants().stream().filter(g -> capability.equals(g.capabilityId())).filter(g -> {
+      var constraints = g.constraints();
+      return constraints != null && ("DENY".equals(constraints.effect()) || analysisId.equals(constraints.resourceId()));
+    }).toList();
+    var scopedPolicy = new PolicyBundle(bundle.bundleId(), bundle.version(), bundle.publishedAt(), descriptors, grants);
+    var principal = owner.principal();
+    var resource = new ResourceContext("semantic.proposalcommand", analysisId, principal.tenantId(), null,
+        Map.of("module", "SEMANTIC"));
+    var decision = AuthorizationPolicy.evaluate(scopedPolicy, principal, resource, capability, "COMMAND", Instant.now());
+    if (!decision.allowed()) throw new SecurityException(decision.decisionCode());
   }
 
   private static AuthorityGeneration generation(LocalAuthorization.PolicySnapshot snapshot) {
