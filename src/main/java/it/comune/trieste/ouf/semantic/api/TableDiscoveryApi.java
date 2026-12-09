@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.*;
 import it.comune.trieste.ouf.authorization.*;
 import it.comune.trieste.ouf.semantic.application.DiscoveryAssessmentService;
 import jakarta.servlet.http.HttpServletRequest;
+import java.io.IOException;
 import java.util.Map;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -26,16 +27,16 @@ public class TableDiscoveryApi {
   }
 
   @PostMapping("/row-classes")
-  public RowClasses rowClasses(@RequestBody byte[] raw, HttpServletRequest request) {
-    var delegated = input(raw, request, ROW_CLASSES, "READ");
+  public RowClasses rowClasses(HttpServletRequest request) throws IOException {
+    var delegated = input(request, ROW_CLASSES, "READ");
     var args = TableDiscoveryDelegation.read(json, delegated.envelope().get("Arguments"), RowClassesRequest.class);
     require(delegated.owner(), ROW_CLASSES, args.analysisId());
     return assessments.rowClasses(args);
   }
 
   @PostMapping("/assess")
-  public Assessment assess(@RequestBody byte[] raw, HttpServletRequest request) {
-    var delegated = input(raw, request, ASSESS, "COMMAND");
+  public Assessment assess(HttpServletRequest request) throws IOException {
+    var delegated = input(request, ASSESS, "COMMAND");
     var arguments = delegated.envelope().get("Arguments");
     TableDiscoveryDelegation.requireCanonicalCandidateIds(arguments);
     var args = TableDiscoveryDelegation.read(json, arguments, AssessRequest.class);
@@ -50,14 +51,16 @@ public class TableDiscoveryApi {
 
   private record Delegated(OwnerAuthorization owner, JsonNode envelope) {}
 
-  private Delegated input(byte[] raw, HttpServletRequest request, String capability, String operation) {
+  private Delegated input(HttpServletRequest request, String capability, String operation) throws IOException {
+    if (request.getContentLengthLong() > MAX_BODY_BYTES) throw new OversizedBody();
+    byte[] raw = request.getInputStream().readNBytes(MAX_BODY_BYTES + 1);
+    if (raw.length > MAX_BODY_BYTES) throw new OversizedBody();
     var principal = delegation.verify(request.getHeader("X-OUF-Semantic-Discovery-Receipt"),
         request.getRequestURI(), capability, raw);
     request.setAttribute(ServletAuthorization.TRUSTED_PRINCIPAL, new TrustedPrincipal(principal));
     JsonNode envelope;
     try { envelope = json.readTree(raw); }
     catch (com.fasterxml.jackson.core.JsonProcessingException e) { throw invalid(); }
-    catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
     if (envelope == null || !envelope.isObject() ||
         !capability.equals(envelope.path("CapabilityID").textValue()) ||
         !("capability://" + capability).equals(envelope.path("GatewayBindingRef").textValue()) ||
@@ -73,6 +76,13 @@ public class TableDiscoveryApi {
 
   private static IllegalArgumentException invalid() {
     return new IllegalArgumentException("SEM_DISCOVERY_ARGUMENTS_INVALID");
+  }
+
+  private static final class OversizedBody extends RuntimeException {}
+
+  @ExceptionHandler(OversizedBody.class)
+  public ResponseEntity<Map<String,String>> oversized() {
+    return ResponseEntity.status(413).body(Map.of("code", "SEM_DISCOVERY_BODY_TOO_LARGE"));
   }
 
   @ExceptionHandler(SecurityException.class)

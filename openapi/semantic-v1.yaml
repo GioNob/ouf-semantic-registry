@@ -299,7 +299,7 @@ paths:
     post:
       operationId: findSemanticRowClasses
       x-ouf-mcp-capability: ouf.semantic.discovery.row-classes
-      description: Ranks up to five row classes against a verified profile and the local OntoPiA release.
+      description: Ranks up to five row classes against a verified profile and the local OntoPiA release. The signed body is limited to 65536 bytes.
       parameters:
         - {name: X-OUF-Semantic-Discovery-Receipt, in: header, required: true, schema: {type: string}}
       requestBody:
@@ -316,11 +316,15 @@ paths:
         '400': {description: Invalid envelope or profile summary}
         '403': {description: Delegation or policy denied, or SEM_REVIEW_BATCH_DISABLED}
         '409': {description: SEM_DISCOVERY_MIRROR_UNAVAILABLE}
+        '413': {description: SEM_DISCOVERY_BODY_TOO_LARGE}
   /api/internal/v1/semantic/discovery/assess:
     post:
       operationId: assessSemanticDiscoveryTarget
       x-ouf-mcp-capability: ouf.semantic.discovery.assess
-      description: Stores an assessment for the exact target in the verified analysis context.
+      description: >
+        Stores an assessment for the exact target in the verified analysis context.
+        For termRef, TableContext.catalogMembership proves that the exact published revision
+        belongs to the catalogHash. The signed body is limited to 65536 bytes.
       parameters:
         - {name: X-OUF-Semantic-Discovery-Receipt, in: header, required: true, schema: {type: string}}
       requestBody:
@@ -336,8 +340,9 @@ paths:
               schema: {$ref: '../contracts/table-discovery-v1.json#/$defs/assessResponse'}
         '400': {description: Invalid envelope, arguments, or mismatched target context}
         '403': {description: Delegation or policy denied, or SEM_REVIEW_BATCH_DISABLED}
-        '404': {description: Candidate or published revision unavailable in the verified scope}
+        '404': {description: Candidate unavailable in scope or SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND for an unavailable or unproven catalog term}
         '409': {description: Candidate expired, assessment context stale, or mirror unavailable}
+        '413': {description: SEM_DISCOVERY_BODY_TOO_LARGE}
   /api/semantic/v1/proposal-commands/adopt:
     post:
       operationId: adoptSemanticDiscoveryCandidate

@@ -11,9 +11,13 @@ import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Release;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Term;
 import it.comune.trieste.ouf.semantic.api.SemanticDiscoveryDelegation;
 import it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.*;
 import java.util.*;
 import java.util.function.Supplier;
+import org.apache.jena.rdf.model.Model;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -43,7 +47,7 @@ public class DiscoveryAssessmentService {
   record CandidateEvidence(String iri, String type, String provider, String sourceRef, String mediaType,
                            String contentHash, String companionHash) {}
   record Publication(UUID artifactId, UUID revisionId, String semanticId, String semanticVersion,
-                     String artifactType, UUID publicationSetId, String contentHash, long rowVersion) {}
+                     String artifactType, UUID publicationSetId, String contentHash, String rdfHash, long rowVersion) {}
   record Binding(String rules, String scope, String mirrorGeneration, AuthorityGeneration authority,
                  AssessRequest request, AssessContext context, CandidateEvidence discovered, Publication published,
                  String candidateEvidenceHash, AssessmentRules.Result result, String expiresAt) {}
@@ -86,6 +90,7 @@ public class DiscoveryAssessmentService {
           false, new Release(discovered.provider(), discovered.sourceRef(), discovered.contentHash(), discovered.companionHash()));
     } else {
       published = publication(ref.termRef(), false);
+      if (!inCatalog(published, context)) throw new NoSuchElementException("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
       term = publishedTerm(published);
     }
 
@@ -103,6 +108,20 @@ public class DiscoveryAssessmentService {
         """).param("id", id).param("scope", scope).param("analysis", request.analysisId()).param("verdict", result.verdict().name())
         .param("binding", encode(binding)).param("expires", expiresAt.atOffset(ZoneOffset.UTC)).query(String.class).single();
     return new Assessment(result.verdict(), id, hash, expiresAt, result.evidence(), result.gaps(), result.reasons());
+  }
+
+  String receiptAnalysis(UUID ref, String scope) {
+    return db.sql("select analysis_id from ouf_sem.discovery_assessment where assess_ref=:ref and scope_ref=:scope")
+        .param("ref", ref).param("scope", scope).query(String.class).optional()
+        .orElseThrow(() -> new NoSuchElementException("SEM_ASSESS_RECEIPT_NOT_FOUND"));
+  }
+
+  void requireCurrentPublication(UUID revision, UUID publicationSet) {
+    try {
+      if (!publication(revision, true).publicationSetId().equals(publicationSet)) throw stale();
+    } catch (NoSuchElementException unavailable) {
+      throw stale();
+    }
   }
 
   Receipt requireFit(UUID ref, String analysisId, String scope, CurrentContext current,
@@ -185,12 +204,14 @@ public class DiscoveryAssessmentService {
 
   private Publication publication(UUID revision, boolean lock) {
     String sql = """
-        select a.artifact_id,r.revision_id,a.semantic_id,r.semantic_version,a.artifact_type,r.content_hash,m.publication_set_id,r.row_version
+        select a.artifact_id,r.revision_id,a.semantic_id,r.semantic_version,a.artifact_type,r.content_hash,
+               m.publication_set_id,s.content_hash rdf_hash,r.row_version
         from ouf_sem.artifact_revision r
         join ouf_sem.semantic_artifact a using (artifact_id)
         join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id and ar.revision_id=r.revision_id
         join ouf_sem.semantic_publication_member m on m.revision_id=r.revision_id and m.semantic_id=a.semantic_id
         join ouf_sem.semantic_publication_set p using (publication_set_id)
+        left join ouf_sem.revision_rdf_snapshot s on s.revision_id=r.revision_id
         where r.revision_id=:revision and r.lifecycle_status='ACTIVE' and p.status='PUBLISHED' and a.retired_at is null
           and exists(select 1 from ouf_sem.audit_event e where e.event_type='SEMANTIC_PUBLISHED'
             and e.resource_type='REVISION' and e.resource_id=r.revision_id::text
@@ -198,27 +219,50 @@ public class DiscoveryAssessmentService {
         """ + (lock ? " for share of r,ar" : "");
     var rows = db.sql(sql).param("revision", revision).query((rs, n) -> new Publication(rs.getObject(1, UUID.class),
         rs.getObject(2, UUID.class), rs.getString(3), rs.getString(4), rs.getString(5),
-        rs.getObject(7, UUID.class), rs.getString(6), rs.getLong(8))).list();
+        rs.getObject(7, UUID.class), rs.getString(6), rs.getString("rdf_hash"), rs.getLong(9))).list();
     if (rows.size() != 1) throw new NoSuchElementException("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
     return rows.getFirst();
+  }
+
+  private static boolean inCatalog(Publication publication, AssessContext context) {
+    var proof = context.catalogMembership();
+    if (proof == null) return false;
+    var hex = HexFormat.of();
+    MessageDigest sha256;
+    try { sha256 = MessageDigest.getInstance("SHA-256"); }
+    catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+    sha256.update((byte) 0);
+    sha256.update(publication.revisionId().toString().getBytes(StandardCharsets.US_ASCII));
+    byte[] root = sha256.digest(publication.publicationSetId().toString().getBytes(StandardCharsets.US_ASCII));
+    for (String siblingHash : proof.siblings()) {
+      byte[] sibling = hex.parseHex(siblingHash);
+      boolean rootFirst = Arrays.compareUnsigned(root, sibling) <= 0;
+      sha256.update((byte) 1);
+      sha256.update(rootFirst ? root : sibling);
+      root = sha256.digest(rootFirst ? sibling : root);
+    }
+    return hex.formatHex(root).equals(context.catalogHash());
   }
 
   private Term publishedTerm(Publication publication) {
     String type = publication.artifactType();
     var release = new Release(publication.publicationSetId().toString(), publication.revisionId().toString(),
-        publication.contentHash(), null);
+        publication.rdfHash() == null ? publication.contentHash() : publication.rdfHash(), null);
     if (!Set.of("PROPERTY", "RELATIONSHIP").contains(type))
       return new Term(publication.semanticId(), type, Set.of(), Set.of(), Set.of(), false, false, release);
-    var term = db.sql("""
-        select r.definition_json::text definition,s.content_bytes,s.content_hash,s.media_type
-        from ouf_sem.artifact_revision r
-        left join ouf_sem.revision_adoption b using (revision_id)
-        left join ouf_sem.immutable_semantic_snapshot s using (snapshot_id)
-        where r.revision_id=:revision
-        """).param("revision", publication.revisionId()).query().singleRow();
-    var model = term.get("content_bytes") instanceof byte[] bytes
-        ? new PublishedRdfSnapshot().verifiedModel(bytes, (String) term.get("media_type"), (String) term.get("content_hash"))
-        : rdf.nativeView(publication.semanticId(), type, null, null, readTree((String) term.get("definition")));
+    Model model;
+    if (publication.rdfHash() != null) {
+      var snapshot = db.sql("""
+          select content_bytes,media_type from ouf_sem.revision_rdf_snapshot
+          where revision_id=:revision and content_hash=:hash
+          """).param("revision", publication.revisionId()).param("hash", publication.rdfHash()).query().singleRow();
+      model = new PublishedRdfSnapshot().verifiedModel((byte[]) snapshot.get("content_bytes"),
+          (String) snapshot.get("media_type"), publication.rdfHash());
+    } else {
+      String definition = db.sql("select definition_json::text from ouf_sem.artifact_revision where revision_id=:revision")
+          .param("revision", publication.revisionId()).query(String.class).single();
+      model = rdf.nativeView(publication.semanticId(), type, null, null, readTree(definition));
+    }
     try { return TableOntology.assertedTerm(model, publication.semanticId(), type, release); }
     finally { model.close(); }
   }

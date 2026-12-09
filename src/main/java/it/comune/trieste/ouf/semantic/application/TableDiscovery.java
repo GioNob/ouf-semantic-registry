@@ -94,11 +94,20 @@ public final class TableDiscovery {
   }
 
   public record AssessContext(Profile profile, String catalogHash, String rowClassRef,
-                              String targetContextDigest, TargetProfile targetProfile, String groupDigest) {
+                              String targetContextDigest, TargetProfile targetProfile, String groupDigest,
+                              CatalogMembership catalogMembership) {
     public AssessContext {
       require(profile != null && targetProfile != null);
       hash(catalogHash); iri(rowClassRef); hash(targetContextDigest);
       if (groupDigest != null) hash(groupDigest);
+    }
+  }
+
+  public record CatalogMembership(Integer version, List<String> siblings) {
+    public CatalogMembership {
+      require(version != null && version == 1 && siblings != null && siblings.size() <= 64);
+      siblings.forEach(TableDiscovery::hash);
+      siblings = List.copyOf(siblings);
     }
   }
 

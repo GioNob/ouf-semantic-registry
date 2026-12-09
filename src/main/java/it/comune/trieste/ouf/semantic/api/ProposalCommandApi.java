@@ -3,6 +3,8 @@ package it.comune.trieste.ouf.semantic.api;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import it.comune.trieste.ouf.authorization.OwnerAuthorization;
+import it.comune.trieste.ouf.authorization.ResourceContext;
+import it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden;
 import it.comune.trieste.ouf.semantic.application.ProposalCommandService;
 import it.comune.trieste.ouf.semantic.application.ProposalObservation;
 import jakarta.servlet.http.HttpServletRequest;
@@ -192,7 +194,18 @@ public class ProposalCommandApi {
       return batches.read(tenant,actor.subject(),body.reviewContextRef(),body.reviewBatchId(),offset,body.expectedVersion());
     }
     var receipt=service.receiptIdentity(tenant,actor.subject(),body.commandKey());
-    actors.require(actor,switch(receipt.operation()){case "ADOPT"->"ouf.semantic.discovery.adopt";case "VALIDATE"->"ouf.semantic.review.prepare";case "REVIEW"->"ouf.semantic.approval.request";default->"ouf.semantic.propose";});
+    if(receipt.assessRef()!=null) {
+      var owner=OwnerAuthorization.bind(request);
+      String analysisId=service.receiptAnalysis(owner.principal(),receipt.assessRef());
+      try {
+        owner.require("ouf.semantic.discovery.adopt",new ResourceContext(
+            "semantic.proposalcommand",analysisId,tenant,null,Map.of("module","SEMANTIC")));
+      } catch(SecurityException denied) {
+        throw new Forbidden("SEM_CAPABILITY_REQUIRED:ouf.semantic.discovery.adopt");
+      }
+    } else {
+      actors.require(actor,switch(receipt.operation()){case "ADOPT"->"ouf.semantic.discovery.adopt";case "VALIDATE"->"ouf.semantic.review.prepare";case "REVIEW"->"ouf.semantic.approval.request";default->"ouf.semantic.propose";});
+    }
     if(receipt.reviewBatchId()!=null)
       return batches.read(tenant,actor.subject(),null,receipt.reviewBatchId(),0,body.expectedVersion());
     var current=observations.current(receipt.revisionId());

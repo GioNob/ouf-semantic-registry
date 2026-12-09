@@ -216,4 +216,45 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     http.perform(post(path).header("X-OUF-Semantic-Proposal-Receipt",proof(path,"ouf.semantic.propose","intent-1",raw)).contentType(MediaType.APPLICATION_JSON).content("{}"))
         .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("SEM_PROPOSAL_RECEIPT_INVALID"));
   }
+
+  @Test void assessedReceiptReadRequiresTheCurrentGrantOnItsAnalysis() throws Exception {
+    String analysis=UUID.randomUUID().toString(), key=UUID.randomUUID().toString();
+    UUID assessRef=UUID.randomUUID();
+    String namespace="https://example.org/receipt-scope/";
+    var draft=new ArtifactApi.CreateArtifact(namespace+key,"CLASS",namespace,key,"owner","authority",
+        "1.0.0",Map.of("it","Classe"),Map.of());
+    var created=commands.create("tenant-a","agent","AI_AGENT",UUID.randomUUID().toString(),draft,"test");
+    var principal=new PrincipalContext("agent","tenant-a",PrincipalContext.ActorType.HUMAN,"workload","1",
+        "https://auth.test/realms/ouf","gateway",Set.of(DISCOVERY_SCOPE));
+    db.sql("""
+        insert into ouf_sem.discovery_assessment(assess_ref,scope_ref,analysis_id,verdict,binding,binding_hash,expires_at)
+        values(:ref,:scope,:analysis,'FIT','{}',encode(sha256(convert_to('{}','UTF8')),'hex'),now()+interval '15 minutes')
+        """).param("ref",assessRef).param("scope",SemanticDiscoveryDelegation.jobSubject(principal,json))
+        .param("analysis",analysis).update();
+    db.sql("""
+        insert into ouf_sem.proposal_command_receipt(tenant_id,principal_id,idempotency_key,operation,request_hash,result_json)
+        values('tenant-a','agent',:key,'ADOPT',repeat('a',64),cast(:result as jsonb))
+        """).param("key",key).param("result",json.writeValueAsString(Map.of("assessRef",assessRef,
+        "revisionId",created.get("revisionId")))).update();
+
+    String readCap="ouf.semantic.proposal.read", path="/api/semantic/v1/proposal-commands/read";
+    var human=Set.of(PrincipalContext.ActorType.HUMAN);
+    var descriptors=List.of(new CapabilityDescriptor(ADOPT,"COMMAND",DISCOVERY_SCOPE,human),
+        new CapabilityDescriptor(readCap,"READ",readCap,human));
+    var now=Instant.now();
+    var readGrant=new Grant("read",readCap,"tenant-a","agent",null,null,now.minusSeconds(60),now.plusSeconds(600));
+    var genericAdoption=new Grant("generic-adopt",ADOPT,"tenant-a","agent",null,null,readGrant.validFrom(),readGrant.validUntil());
+    var revocation=new Grant("revoke-analysis",ADOPT,"tenant-a","agent",null,null,readGrant.validFrom(),readGrant.validUntil(),
+        new GrantConstraints("DENY",null,"semantic.proposalcommand",analysis,Map.of(),Set.of(),Set.of(),null,Set.of(),null));
+    var runtime=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",1,now,descriptors,List.of(readGrant,genericAdoption)));
+    http.getDispatcherServlet().getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);
+    String readKey=UUID.randomUUID().toString();
+    byte[] query=envelope(readCap,"READ",readKey,Map.of("commandKey",key));
+    var lookup=post(path).header("X-OUF-Semantic-Proposal-Receipt",proof(path,readCap,readKey,query))
+        .contentType(MediaType.APPLICATION_JSON).content(query);
+    http.perform(lookup).andExpect(status().isOk()).andExpect(jsonPath("$.result.assessRef").value(assessRef.toString()));
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",2,now,descriptors,List.of(readGrant,genericAdoption,revocation)));
+    http.perform(lookup).andExpect(status().isForbidden()).andExpect(jsonPath("$.result").doesNotExist());
+  }
 }

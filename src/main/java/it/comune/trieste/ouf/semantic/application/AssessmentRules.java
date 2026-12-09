@@ -10,7 +10,7 @@ import java.util.*;
 import org.apache.jena.vocabulary.*;
 
 final class AssessmentRules {
-  static final String VERSION = "d129-assess-v1";
+  static final String VERSION = "d129-assess-v2";
   private static final String XSD = "http://www.w3.org/2001/XMLSchema#";
   private final List<Evidence> evidence = new ArrayList<>();
   private final Set<String> gaps = new LinkedHashSet<>();

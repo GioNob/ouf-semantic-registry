@@ -102,6 +102,9 @@ public class ProposalCommandService {
           return result;
         },stored->{
           var receipt=assessments.requireFit(ref,analysis,scope,context,generation,active);
+          if(receipt.binding().published()==null && "PUBLISHED".equals(stored.get("origin")))
+            assessments.requireCurrentPublication(receiptRevision(stored.get("revisionId")),
+                receiptRevision(stored.get("publicationSetId")));
           assessments.fenceAtCommit(generation,active,receipt.expiresAt());
           return stored;
         },false);
@@ -204,16 +207,22 @@ public class ProposalCommandService {
     if(!batchProperties.enabled()) throw new GovernanceService.Forbidden("SEM_REVIEW_BATCH_DISABLED");
     return execute(tenant,actor,key,"REVIEW",request,()->Map.of("reviewBatchId",batches.command(tenant,actor,request,correlation)));
   }
-  public record ReceiptIdentity(String operation,UUID revisionId,UUID reviewBatchId) {}
+  public record ReceiptIdentity(String operation,UUID revisionId,UUID reviewBatchId,UUID assessRef) {}
   public ReceiptIdentity receiptIdentity(String tenant,String principal,String key) {
     validKey(key);
     return db.sql("""
-        select operation,coalesce(result_json->>'revisionId',result_json->>'revision_id') revision,result_json->>'reviewBatchId' batch
+        select operation,coalesce(result_json->>'revisionId',result_json->>'revision_id') revision,
+          result_json->>'reviewBatchId' batch,cast(result_json->>'assessRef' as uuid) assess_ref
         from ouf_sem.proposal_command_receipt
         where tenant_id=:t and principal_id=:p and idempotency_key=:k and result_json is not null
         """).param("t",tenant).param("p",principal).param("k",key)
-        .query((rs,n)->new ReceiptIdentity(rs.getString("operation"),receiptRevision(rs.getString("revision")),receiptRevision(rs.getString("batch"))))
+        .query((rs,n)->new ReceiptIdentity(rs.getString("operation"),receiptRevision(rs.getString("revision")),
+            receiptRevision(rs.getString("batch")),rs.getObject("assess_ref",UUID.class)))
         .optional().orElseThrow(()->new NoSuchElementException("PROPOSAL_RECEIPT_NOT_FOUND"));
+  }
+
+  public String receiptAnalysis(PrincipalContext principal, UUID assessRef) {
+    return assessments.receiptAnalysis(assessRef,SemanticDiscoveryDelegation.jobSubject(principal,json));
   }
 
   public static UUID receiptRevision(Object value) {

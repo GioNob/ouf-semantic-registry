@@ -347,7 +347,7 @@
               "type": "string",
               "format": "uuid",
               "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
-              "description": "Exact ACTIVE Semantic revisionId with publication proof from the verified catalog or published search."
+              "description": "Exact ACTIVE Semantic revisionId with publication proof and a valid inclusion proof in TableContext.catalogMembership."
             }
           },
           "required": [
@@ -488,6 +488,20 @@
       ],
       "description": "Summarizes verified full target values. invalidCount cannot exceed nonNullCount. valueClassRef is optional and requires IRI."
     },
+    "catalogMembership": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": { "const": 1 },
+        "siblings": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      },
+      "required": ["version", "siblings"],
+      "description": "Leaf-to-root Merkle siblings for the exact revisionId and publicationSetId in the attested catalogHash. A singleton has an empty list."
+    },
     "assessContext": {
       "type": "object",
       "additionalProperties": false,
@@ -515,6 +529,9 @@
         "groupDigest": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "catalogMembership": {
+          "$ref": "#/$defs/catalogMembership"
         }
       },
       "required": [
@@ -559,7 +576,15 @@
         "OperationClass",
         "Arguments",
         "TableContext"
-      ]
+      ],
+      "if": {
+        "properties": {
+          "Arguments": { "properties": { "candidate": { "required": ["termRef"] } } }
+        }
+      },
+      "then": {
+        "properties": { "TableContext": { "required": ["catalogMembership"] } }
+      }
     },
     "assessResponse": {
       "type": "object",

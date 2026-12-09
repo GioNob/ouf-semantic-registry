@@ -18,7 +18,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.context.annotation.*;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 @SpringBootTest(properties = {"ouf.semantic.review-batch.enabled=true", "ouf.semantic.discovery-worker.enabled=false",
@@ -41,6 +43,7 @@ class TableDiscoveryRuntimeTest {
   @Autowired OntopiaMirrorProvider mirror;
   @Autowired TableOntology ontology;
   @Autowired RdfInterchangeCodec rdf;
+  @Autowired InterchangeService interchange;
   @Autowired DiscoveryAssessmentService assessments;
   @Autowired ProposalCommandService commands;
   @Autowired GovernanceService governance;
@@ -81,27 +84,61 @@ class TableDiscoveryRuntimeTest {
         .containsEntry("revisionId", adopted.get("revisionId"));
 
     UUID revision = UUID.fromString(adopted.get("revisionId").toString());
+    UUID validation = validateDraft(revision);
     assertThatThrownBy(() -> assess(analysis, new CandidateRef(null, null, revision), 13, path, DataType.STRING))
         .hasMessage("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
-    var validation = commands.validate(ACTOR.tenantId(), ACTOR.subjectId(), key(), revision, 0);
-    assertThat(validation).containsEntry("status", "PASS");
-    var review = commands.review(ACTOR.tenantId(), ACTOR.subjectId(), "HUMAN", key(), revision, 0,
-        UUID.fromString(validation.get("validation_run_id").toString()), analysis);
-    var decision = governance.decide(UUID.fromString(review.get("challengeId").toString()), "APPROVED",
-        ACTOR.subjectId(), "HUMAN", "fixture", analysis);
-    var published = governance.publish(revision, (UUID) decision.get("decisionId"), key(),
-        (String) review.get("targetContentHash"), ACTOR.subjectId(), "HUMAN", analysis);
-    var catalog = assess(analysis, new CandidateRef(null, null, revision), 29, path, DataType.STRING);
+    UUID published = publish(revision, validation, analysis);
+    String catalogHash = catalogLeaf(revision, published);
+    var catalogRequest = request(analysis, new CandidateRef(null, null, revision), 29, path);
+    var catalog = assessments.assess(ACTOR, AUTHORITY, () -> AUTHORITY, catalogRequest,
+        context(29, DataType.STRING, catalogHash, new CatalogMembership(1, List.of())));
     assertThat(catalog.verdict()).isEqualTo(Verdict.FIT);
-    var reused = adopt(analysis, catalog, key());
+    var reused = commands.adoptAssessed(ACTOR, key(), analysis, catalog.assessRef(),
+        new CurrentContext(PROFILE.profileDigest(), catalogHash, ROW_CLASS), AUTHORITY, () -> AUTHORITY);
     assertThat(reused).containsEntry("requestId", null).containsEntry("candidateId", null)
         .containsEntry("status", "ACTIVE").containsEntry("origin", "PUBLISHED").containsEntry("semanticVersion", "1.0.0")
         .containsEntry("revisionId", revision.toString())
-        .containsEntry("publicationSetId", published.get("publicationSetId").toString());
-    assertThat(adopt(analysis, to29, key())).containsEntry("origin", "PUBLISHED");
+        .containsEntry("publicationSetId", published.toString());
+    String activeKey = key();
+    var activeAdoption = adopt(analysis, to29, activeKey);
+    assertThat(activeAdoption).containsEntry("origin", "PUBLISHED");
+    assertThat(adopt(analysis, to29, activeKey)).isEqualTo(activeAdoption);
     assertThat(adopt(analysis, to13, adoptionKey)).isEqualTo(adopted);
     assertThat(db.sql("select count(*) from ouf_sem.artifact_revision where artifact_id=:artifact")
         .param("artifact", UUID.fromString(adopted.get("artifactId").toString())).query(Long.class).single()).isOne();
+    governance.lifecycle(revision, "DEPRECATED", ACTOR.subjectId(), "HUMAN", "fixture", analysis);
+    assertThatThrownBy(() -> adopt(analysis, to29, activeKey)).hasMessage(STALE);
+    assertThat(commands.receipt(ACTOR.tenantId(), ACTOR.subjectId(), activeKey)).containsEntry("result", activeAdoption);
+  }
+
+  @Test void activeTermOutsideCatalogCannotReceiveAnAssessment() {
+    String analysis = key();
+    var member = importProperty();
+    var outsider = importProperty();
+    UUID publication = publish(member.revision(), analysis);
+    publish(outsider.revision(), analysis);
+    var membership = new CatalogMembership(1, List.of());
+    var context = context(13, DataType.STRING, catalogLeaf(member.revision(), publication), membership);
+    var request = request(analysis, new CandidateRef(null, null, outsider.revision()), 13, List.of(outsider.iri()));
+    assertThatThrownBy(() -> assessments.assess(ACTOR, AUTHORITY, () -> AUTHORITY, request, context))
+        .hasMessage("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
+    assertThat(db.sql("select count(*) from ouf_sem.discovery_assessment where analysis_id=:id")
+        .param("id", analysis).query(Long.class).single()).isZero();
+  }
+
+  @Test void importedPropertyUsesItsImmutableRdfDomainAndRange() {
+    String analysis = key();
+    var term = importProperty();
+    var request = request(analysis, new CandidateRef(null, null, term.revision()), 13, List.of(term.iri()));
+    UUID publication = publish(term.revision(), analysis);
+    String leaf = catalogLeaf(term.revision(), publication);
+    String sibling = "f".repeat(64);
+    byte[] branch = HexFormat.of().parseHex("01" + leaf + sibling);
+    var context = context(13, DataType.STRING, OntopiaSnapshot.sha256(branch), new CatalogMembership(1, List.of(sibling)));
+    var receipt = assessments.assess(ACTOR, AUTHORITY, () -> AUTHORITY, request, context);
+    assertThat(receipt.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(receipt.evidence()).extracting(Evidence::code).contains("ASSERTED_DOMAIN", "ASSERTED_RANGE");
+    assertThat(receipt.gaps()).isEmpty();
   }
 
   @Test void deniesCrossScopeChangedContextAuthorityAndExpiryBeforeEffects() {
@@ -165,8 +202,51 @@ class TableDiscoveryRuntimeTest {
   }
 
   private static AssessContext context(int ordinal, DataType type) {
-    return new AssessContext(PROFILE, CATALOG, ROW_CLASS, String.format(Locale.ROOT, "%064x", ordinal),
-        new TargetProfile(ordinal, "school", type, 2L, 0L, null), "2".repeat(64));
+    return context(ordinal, type, CATALOG, null);
+  }
+
+  private static AssessContext context(int ordinal, DataType type, String catalogHash, CatalogMembership membership) {
+    return new AssessContext(PROFILE, catalogHash, ROW_CLASS, String.format(Locale.ROOT, "%064x", ordinal),
+        new TargetProfile(ordinal, "school", type, 2L, 0L, null), "2".repeat(64), membership);
+  }
+
+  private static String catalogLeaf(UUID revision, UUID publication) {
+    return OntopiaSnapshot.sha256(("\0" + revision + publication).getBytes(StandardCharsets.US_ASCII));
+  }
+
+  private UUID validateDraft(UUID revision) {
+    var validation = commands.validate(ACTOR.tenantId(), ACTOR.subjectId(), key(), revision, 0);
+    assertThat(validation).containsEntry("status", "PASS");
+    return UUID.fromString(validation.get("validation_run_id").toString());
+  }
+
+  private UUID publish(UUID revision, String analysis) {
+    return publish(revision, validateDraft(revision), analysis);
+  }
+
+  private UUID publish(UUID revision, UUID validation, String analysis) {
+    var review = commands.review(ACTOR.tenantId(), ACTOR.subjectId(), "HUMAN", key(), revision, 0,
+        validation, analysis);
+    var decision = governance.decide(UUID.fromString(review.get("challengeId").toString()), "APPROVED",
+        ACTOR.subjectId(), "HUMAN", "fixture", analysis);
+    return (UUID) governance.publish(revision, (UUID) decision.get("decisionId"), key(),
+        (String) review.get("targetContentHash"), ACTOR.subjectId(), "HUMAN", analysis).get("publicationSetId");
+  }
+
+  private record ImportedProperty(UUID revision, String iri) {}
+
+  private ImportedProperty importProperty() {
+    String namespace = "https://example.test/imported/";
+    String local = "property-" + key();
+    String iri = namespace + local;
+    byte[] turtle = """
+        <%s> a <http://www.w3.org/2002/07/owl#DatatypeProperty> ;
+          <http://www.w3.org/2000/01/rdf-schema#domain> <%s> ;
+          <http://www.w3.org/2000/01/rdf-schema#range> <http://www.w3.org/2001/XMLSchema#string> .
+        """.formatted(iri, ROW_CLASS).getBytes(StandardCharsets.UTF_8);
+    var draft = interchange.importDraft(iri, "PROPERTY", namespace, local, "owner", "authority", "1.0.0",
+        "text/turtle", turtle, ACTOR.subjectId());
+    return new ImportedProperty((UUID) draft.get("revisionId"), iri);
   }
 
   private Map<String,Object> adopt(String analysis, Assessment receipt, String key) {
