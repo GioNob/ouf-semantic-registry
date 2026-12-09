@@ -295,6 +295,83 @@ paths:
                         properties:
                           candidates: {type: array, items: {type: object}}
                           adoptableCandidateIds: {type: array, items: {type: string, format: uuid}}
+  /api/internal/v1/semantic/discovery/row-classes:
+    post:
+      operationId: findSemanticRowClasses
+      x-ouf-mcp-capability: ouf.semantic.discovery.row-classes
+      description: Ranks up to five row classes against a verified profile and the local OntoPiA release.
+      parameters:
+        - {name: X-OUF-Semantic-Discovery-Receipt, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '../contracts/table-discovery-v1.json#/$defs/rowClassesEnvelope'}
+      responses:
+        '200':
+          description: Candidates in deterministic order. A recommendation is optional.
+          content:
+            application/json:
+              schema: {$ref: '../contracts/table-discovery-v1.json#/$defs/rowClassesResponse'}
+        '400': {description: Invalid envelope or profile summary}
+        '403': {description: Delegation or policy denied, or SEM_REVIEW_BATCH_DISABLED}
+        '409': {description: SEM_DISCOVERY_MIRROR_UNAVAILABLE}
+  /api/internal/v1/semantic/discovery/assess:
+    post:
+      operationId: assessSemanticDiscoveryTarget
+      x-ouf-mcp-capability: ouf.semantic.discovery.assess
+      description: Stores an assessment for the exact target in the verified analysis context.
+      parameters:
+        - {name: X-OUF-Semantic-Discovery-Receipt, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '../contracts/table-discovery-v1.json#/$defs/assessEnvelope'}
+      responses:
+        '200':
+          description: Assessment with evidence, gaps, binding hash, and expiry.
+          content:
+            application/json:
+              schema: {$ref: '../contracts/table-discovery-v1.json#/$defs/assessResponse'}
+        '400': {description: Invalid envelope, arguments, or mismatched target context}
+        '403': {description: Delegation or policy denied, or SEM_REVIEW_BATCH_DISABLED}
+        '404': {description: Candidate or published revision unavailable in the verified scope}
+        '409': {description: Candidate expired, assessment context stale, or mirror unavailable}
+  /api/semantic/v1/proposal-commands/adopt:
+    post:
+      operationId: adoptSemanticDiscoveryCandidate
+      x-ouf-mcp-capability: ouf.semantic.discovery.adopt
+      description: >
+        Requires HUMAN authority. Table adoption binds a FIT receipt to the current
+        verified context. The legacy requestId and candidateId form remains available.
+        For requests that supply the Idempotency-Key header, it must agree with the
+        signed key for table adoption. The Gateway envelope supplies the owner key.
+      parameters:
+        - {name: X-OUF-Semantic-Proposal-Receipt, in: header, required: true, schema: {type: string}}
+        - name: Idempotency-Key
+          in: header
+          schema: {type: string, pattern: '^[A-Za-z0-9_:.-]{1,128}$'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '../contracts/table-discovery-v1.json#/$defs/adoptEnvelope'
+                - $ref: '../contracts/table-discovery-v1.json#/$defs/legacyAdoptEnvelope'
+      responses:
+        '200':
+          description: Durable adoption result. Status ACTIVE includes a publication reference.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '../contracts/table-discovery-v1.json#/$defs/adoptResponse'
+                  - $ref: '../docs/discovery-adoption-v2.schema.json#/$defs/receipt'
+        '403': {description: Delegation or policy denied, or SEM_REVIEW_BATCH_DISABLED for table adoption}
+        '404': {description: Receipt or candidate unavailable in the verified scope}
+        '409': {description: SEM_ASSESS_BINDING_STALE, SEM_ASSESS_FIT_REQUIRED, IDEMPOTENCY_KEY_REUSE, or a revision conflict}
   /api/semantic/v1/artifacts/{id}:
     get: {operationId: getSemanticArtifact, responses: {'200': {description: Artifact detail}}}
   /api/semantic/v1/search:

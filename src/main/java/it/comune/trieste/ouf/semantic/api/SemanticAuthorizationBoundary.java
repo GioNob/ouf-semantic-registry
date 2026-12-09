@@ -20,6 +20,8 @@ public class SemanticAuthorizationBoundary implements WebMvcConfigurer {
     var owner=OwnerAuthorization.bind(request);String id=null;
     Object raw=request.getAttribute(HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE);
     if(raw instanceof Map<?,?> vars){Object value=vars.get("id");if(value==null)value=vars.get("artifactId");if(value==null)value=vars.get("candidateId");if(value!=null)id=value.toString();}
+    if(request.getAttribute(SemanticProposalReceiptFilter.VERIFIED) instanceof SemanticProposalReceiptVerifier.Verified receipt
+        && receipt.tableContext()!=null)id=receipt.analysisId();
     String type="semantic."+method.getBeanType().getSimpleName().replace("Api", "").toLowerCase(java.util.Locale.ROOT);
     var resource=new ResourceContext(type,id,owner.principal().tenantId(),null,Map.of("module","SEMANTIC"));
     owner.require(rule.value(),resource);request.setAttribute(ServletAuthorization.RESOURCE,resource);return true;

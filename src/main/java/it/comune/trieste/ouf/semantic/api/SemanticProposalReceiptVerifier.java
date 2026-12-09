@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.api;
 
 import com.fasterxml.jackson.databind.*;
 import it.comune.trieste.ouf.authorization.*;
+import it.comune.trieste.ouf.semantic.application.TableDiscovery;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.security.*;
@@ -16,13 +17,15 @@ import org.springframework.stereotype.Component;
 @Component
 public class SemanticProposalReceiptVerifier {
   private final ObjectMapper json;
+  private final ObjectMapper tableJson;
   private final String issuer,audience,workload;
   private final byte[] key;
   private final Clock clock;
   public record Receipt(int v,String purpose,String method,String path,String bodyHash,String capability,
       long iat,long exp,String issuer,String audience,String workload,String subject,String tenant,String actor,
       String acr,String roles,String scope,String idempotencyKey){}
-  public record Verified(TrustedPrincipal principal,String idempotencyKey,byte[] arguments){}
+  public record Verified(TrustedPrincipal principal,String idempotencyKey,byte[] arguments,
+      String analysisId,TableDiscovery.CurrentContext tableContext){}
   @org.springframework.beans.factory.annotation.Autowired
   public SemanticProposalReceiptVerifier(ObjectMapper json,
       @Value("${ouf.semantic.proposal-receipt.key-file:}") String file,
@@ -34,6 +37,7 @@ public class SemanticProposalReceiptVerifier {
   SemanticProposalReceiptVerifier(ObjectMapper json,byte[] key,String issuer,String audience,String workload,Clock clock){
     this.json=json.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
         .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    this.tableJson=TableDiscoveryDelegation.strict(this.json);
     this.key=key.clone();this.issuer=issuer;this.audience=audience;this.workload=workload;this.clock=clock;
   }
   private static byte[] readKey(String file){
@@ -109,17 +113,28 @@ public class SemanticProposalReceiptVerifier {
       // commandKey is the stable caller intent, not an owner DTO field.
       var copy=((com.fasterxml.jackson.databind.node.ObjectNode)args).deepCopy();
       if(!path.endsWith("/read")){if(!r.idempotencyKey().equals(copy.required("commandKey").asText()))throw new SecurityException();copy.remove("commandKey");}
+      String analysisId=null;
+      TableDiscovery.CurrentContext tableContext=null;
       if(adoption) {
         if(copy.size()!=2 || !args.required("commandKey").isTextual() || !envelope.required("IdempotencyKey").isTextual())
           throw new SecurityException();
-        for(String field:List.of("requestId","candidateId")){
-          String value=copy.required(field).textValue();
-          if(value==null || !UUID.fromString(value).toString().equalsIgnoreCase(value))throw new SecurityException();
+        if(copy.has("assessRef")){
+          requireUuid(copy,"assessRef");
+          analysisId=copy.required("analysisId").textValue();
+          TableDiscovery.text(analysisId);
+          tableContext=TableDiscoveryDelegation.read(tableJson,envelope.get("TableContext"),TableDiscovery.CurrentContext.class);
+        }else{
+          requireUuid(copy,"requestId");
+          requireUuid(copy,"candidateId");
         }
       }
       var principal=new PrincipalContext(r.subject(),r.tenant(),PrincipalContext.ActorType.valueOf(r.actor()),r.workload(),r.acr(),r.issuer(),r.audience(),scopes,
           new PrincipalContext.IdentityClaims(roles,r.acr(),Set.of(),null));
-      return new Verified(new TrustedPrincipal(principal),r.idempotencyKey(),json.writeValueAsBytes(copy));
+      return new Verified(new TrustedPrincipal(principal),r.idempotencyKey(),json.writeValueAsBytes(copy),analysisId,tableContext);
     }catch(Exception e){throw new SecurityException("SEM_PROPOSAL_RECEIPT_INVALID");}
+  }
+  private static void requireUuid(JsonNode args,String field){
+    String value=args.required(field).textValue();
+    if(value==null||!UUID.fromString(value).toString().equalsIgnoreCase(value))throw new SecurityException();
   }
 }

@@ -1,0 +1,247 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.authorization.PrincipalContext;
+import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
+import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
+import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Release;
+import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Term;
+import it.comune.trieste.ouf.semantic.api.SemanticDiscoveryDelegation;
+import it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec;
+import java.time.*;
+import java.util.*;
+import java.util.function.Supplier;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+@Service
+public class DiscoveryAssessmentService {
+  private static final Duration TTL = Duration.ofMinutes(15);
+  private static final String STALE = "SEM_ASSESS_BINDING_STALE";
+  private final JdbcClient db;
+  private final ObjectMapper json;
+  private final ReviewBatchProperties batch;
+  private final TableOntology ontology;
+  private final RdfInterchangeCodec rdf;
+
+  public DiscoveryAssessmentService(JdbcClient db, ObjectMapper json, ReviewBatchProperties batch,
+      TableOntology ontology, RdfInterchangeCodec rdf) {
+    this.db = db;
+    this.json = json;
+    this.batch = batch;
+    this.ontology = ontology;
+    this.rdf = rdf;
+  }
+
+  public record AuthorityGeneration(String bundleId, long version, String sha256) {}
+  record CandidateEvidence(String iri, String type, String provider, String sourceRef, String mediaType,
+                           String contentHash, String companionHash) {}
+  record Publication(UUID artifactId, UUID revisionId, String semanticId, String semanticVersion,
+                     String artifactType, UUID publicationSetId, String contentHash, long rowVersion) {}
+  record Binding(String rules, String scope, String mirrorGeneration, AuthorityGeneration authority,
+                 AssessRequest request, AssessContext context, CandidateEvidence discovered, Publication published,
+                 String candidateEvidenceHash, AssessmentRules.Result result, String expiresAt) {}
+  record Receipt(Binding binding, UUID ref, String hash, Instant expiresAt) {}
+  record CandidateRow(CandidateEvidence evidence, Instant expiresAt) {}
+
+  public void requireEnabled() {
+    if (!batch.enabled()) throw new GovernanceService.Forbidden("SEM_REVIEW_BATCH_DISABLED");
+  }
+
+  public RowClasses rowClasses(RowClassesRequest request) {
+    requireEnabled();
+    return ontology.rowClasses(request);
+  }
+
+  @Transactional(timeout = 10)
+  public Assessment assess(PrincipalContext principal, AuthorityGeneration generation, Supplier<AuthorityGeneration> active,
+      AssessRequest request, AssessContext context) {
+    requireEnabled();
+    if (!request.target().ordinal().equals(context.targetProfile().ordinal()) ||
+        !request.target().subjectRef().equals(context.targetProfile().subjectRef()))
+      throw new IllegalArgumentException("SEM_ASSESS_TARGET_CONTEXT_MISMATCH");
+    String scope = SemanticDiscoveryDelegation.jobSubject(principal, json);
+    String mirrorGeneration = ontology.generation();
+    Instant now = now();
+    Instant expiresAt = now.plus(TTL);
+    var ref = request.candidate();
+    Term term;
+    CandidateEvidence discovered = null;
+    Publication published = null;
+    boolean admitted = true;
+    if (ref.termRef() == null) {
+      var row = candidate(ref, scope, false);
+      if (!row.expiresAt().isAfter(now)) throw new GovernanceService.Conflict("CANDIDATE_EXPIRED");
+      if (row.expiresAt().isBefore(expiresAt)) expiresAt = row.expiresAt();
+      discovered = row.evidence();
+      term = ontology.property(discovered.iri(), discovered.type());
+      admitted = matchesMirror(discovered, term);
+      if (!admitted) term = new Term(discovered.iri(), discovered.type(), Set.of(), Set.of(), Set.of(), false,
+          false, new Release(discovered.provider(), discovered.sourceRef(), discovered.contentHash(), discovered.companionHash()));
+    } else {
+      published = publication(ref.termRef(), false);
+      term = publishedTerm(published);
+    }
+
+    var result = AssessmentRules.evaluate(ontology, request, context, term, admitted);
+    String evidenceHash = hash(encode(ref.termRef() == null ? discovered : published));
+    var binding = new Binding(AssessmentRules.VERSION, scope, mirrorGeneration, generation, request, context,
+        discovered, published, evidenceHash, result, expiresAt.toString());
+    UUID id = UUID.randomUUID();
+    fenceAtCommit(generation, active, expiresAt);
+    String hash = db.sql("""
+        insert into ouf_sem.discovery_assessment(assess_ref, scope_ref, analysis_id, verdict, binding, binding_hash, expires_at)
+        select :id, :scope, :analysis, :verdict, payload, encode(public.digest(convert_to(payload::text,'UTF8'),'sha256'),'hex'), :expires
+        from (select cast(:binding as jsonb) payload) source
+        returning binding_hash
+        """).param("id", id).param("scope", scope).param("analysis", request.analysisId()).param("verdict", result.verdict().name())
+        .param("binding", encode(binding)).param("expires", expiresAt.atOffset(ZoneOffset.UTC)).query(String.class).single();
+    return new Assessment(result.verdict(), id, hash, expiresAt, result.evidence(), result.gaps(), result.reasons());
+  }
+
+  Receipt requireFit(UUID ref, String analysisId, String scope, CurrentContext current,
+      AuthorityGeneration generation, Supplier<AuthorityGeneration> active) {
+    var receipt = db.sql("""
+        select binding::text, binding_hash, expires_at
+        from ouf_sem.discovery_assessment where assess_ref=:ref and scope_ref=:scope and analysis_id=:analysis
+        """).param("ref", ref).param("scope", scope).param("analysis", analysisId)
+        .query((rs, n) -> new Receipt(decode(rs.getString(1)), ref, rs.getString(2),
+            rs.getObject(3, OffsetDateTime.class).toInstant())).optional()
+        .orElseThrow(() -> new NoSuchElementException("SEM_ASSESS_RECEIPT_NOT_FOUND"));
+    var binding = receipt.binding();
+    var context = binding.context();
+    checkLive(binding.authority(), active, receipt.expiresAt());
+    if (!binding.scope().equals(scope) || !binding.request().analysisId().equals(analysisId) ||
+        !binding.expiresAt().equals(receipt.expiresAt().toString()) ||
+        !binding.authority().equals(generation) || !context.profile().profileDigest().equals(current.profileDigest()) ||
+        !context.catalogHash().equals(current.catalogHash()) || !context.rowClassRef().equals(current.rowClassRef()) ||
+        !AssessmentRules.VERSION.equals(binding.rules())) throw stale();
+    String mirrorGeneration;
+    try { mirrorGeneration = ontology.generation(); }
+    catch (GovernanceService.Conflict unavailable) { throw stale(); }
+    if (!binding.mirrorGeneration().equals(mirrorGeneration)) throw stale();
+    if (binding.result().verdict() != Verdict.FIT) throw new GovernanceService.Conflict("SEM_ASSESS_FIT_REQUIRED");
+
+    var candidate = binding.request().candidate();
+    String currentEvidenceHash;
+    try {
+      if (candidate.termRef() == null) {
+        var currentCandidate = candidate(candidate, scope, true);
+        if (!currentCandidate.expiresAt().isAfter(now())) throw stale();
+        currentEvidenceHash = hash(encode(currentCandidate.evidence()));
+      } else {
+        currentEvidenceHash = hash(encode(publication(candidate.termRef(), true)));
+      }
+    } catch (NoSuchElementException e) {
+      throw stale();
+    }
+    if (!binding.candidateEvidenceHash().equals(currentEvidenceHash)) throw stale();
+    return receipt;
+  }
+
+  void fenceAtCommit(AuthorityGeneration expected, Supplier<AuthorityGeneration> active, Instant expiresAt) {
+    checkLive(expected, active, expiresAt);
+    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+      @Override public void beforeCommit(boolean readOnly) { checkLive(expected, active, expiresAt); }
+    });
+  }
+
+  private void checkLive(AuthorityGeneration expected, Supplier<AuthorityGeneration> active, Instant expiresAt) {
+    if (!expiresAt.isAfter(now())) throw stale();
+    try {
+      if (!expected.equals(active.get())) throw stale();
+    } catch (SecurityException unavailable) {
+      throw stale();
+    }
+  }
+
+  private CandidateRow candidate(CandidateRef candidate, String scope, boolean lock) {
+    String sql = """
+        select c.canonical_uri,c.artifact_type,c.provider_id,c.source_location,c.media_type,
+               c.content_hash,c.ontology_sha256,c.expires_at
+        from ouf_sem.discovery_request j join ouf_sem.discovery_candidate c using(request_id)
+        where j.request_id=:request and c.candidate_id=:candidate and j.created_by_subject=:scope and j.state='SUCCEEDED'
+          and j.requested_artifact_type=c.artifact_type
+          and c.content_hash=encode(sha256(c.content_bytes),'hex')
+        """ + (lock ? " for update of c,j" : "");
+    return db.sql(sql).param("request", candidate.requestId()).param("candidate", candidate.candidateId()).param("scope", scope)
+        .query((rs, n) -> new CandidateRow(new CandidateEvidence(rs.getString(1), rs.getString(2), rs.getString(3),
+            rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7)), rs.getObject(8, OffsetDateTime.class).toInstant()))
+        .optional().orElseThrow(() -> new NoSuchElementException("SEMANTIC_CANDIDATE_NOT_FOUND"));
+  }
+
+  private static boolean matchesMirror(CandidateEvidence candidate, Term term) {
+    return term != null && OntopiaMirrorProvider.ID.equals(candidate.provider()) && term.type().equals(candidate.type()) &&
+        "application/n-triples".equals(candidate.mediaType()) &&
+        term.release().sourceRef().equals(candidate.sourceRef()) && term.release().contentHash().equals(candidate.contentHash()) &&
+        term.release().companionHash().equals(candidate.companionHash());
+  }
+
+  private Publication publication(UUID revision, boolean lock) {
+    String sql = """
+        select a.artifact_id,r.revision_id,a.semantic_id,r.semantic_version,a.artifact_type,r.content_hash,m.publication_set_id,r.row_version
+        from ouf_sem.artifact_revision r
+        join ouf_sem.semantic_artifact a using (artifact_id)
+        join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id and ar.revision_id=r.revision_id
+        join ouf_sem.semantic_publication_member m on m.revision_id=r.revision_id and m.semantic_id=a.semantic_id
+        join ouf_sem.semantic_publication_set p using (publication_set_id)
+        where r.revision_id=:revision and r.lifecycle_status='ACTIVE' and p.status='PUBLISHED' and a.retired_at is null
+          and exists(select 1 from ouf_sem.audit_event e where e.event_type='SEMANTIC_PUBLISHED'
+            and e.resource_type='REVISION' and e.resource_id=r.revision_id::text
+            and e.detail_json->>'publicationSetId'=m.publication_set_id::text)
+        """ + (lock ? " for share of r,ar" : "");
+    var rows = db.sql(sql).param("revision", revision).query((rs, n) -> new Publication(rs.getObject(1, UUID.class),
+        rs.getObject(2, UUID.class), rs.getString(3), rs.getString(4), rs.getString(5),
+        rs.getObject(7, UUID.class), rs.getString(6), rs.getLong(8))).list();
+    if (rows.size() != 1) throw new NoSuchElementException("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
+    return rows.getFirst();
+  }
+
+  private Term publishedTerm(Publication publication) {
+    String type = publication.artifactType();
+    var release = new Release(publication.publicationSetId().toString(), publication.revisionId().toString(),
+        publication.contentHash(), null);
+    if (!Set.of("PROPERTY", "RELATIONSHIP").contains(type))
+      return new Term(publication.semanticId(), type, Set.of(), Set.of(), Set.of(), false, false, release);
+    var term = db.sql("""
+        select r.definition_json::text definition,s.content_bytes,s.content_hash,s.media_type
+        from ouf_sem.artifact_revision r
+        left join ouf_sem.revision_adoption b using (revision_id)
+        left join ouf_sem.immutable_semantic_snapshot s using (snapshot_id)
+        where r.revision_id=:revision
+        """).param("revision", publication.revisionId()).query().singleRow();
+    var model = term.get("content_bytes") instanceof byte[] bytes
+        ? new PublishedRdfSnapshot().verifiedModel(bytes, (String) term.get("media_type"), (String) term.get("content_hash"))
+        : rdf.nativeView(publication.semanticId(), type, null, null, readTree((String) term.get("definition")));
+    try { return TableOntology.assertedTerm(model, publication.semanticId(), type, release); }
+    finally { model.close(); }
+  }
+
+  private Instant now() {
+    return db.sql("select clock_timestamp()").query((rs,n) -> rs.getObject(1, OffsetDateTime.class).toInstant()).single();
+  }
+
+  private String hash(String payload) {
+    return db.sql("select encode(public.digest(convert_to(cast(:payload as jsonb)::text,'UTF8'),'sha256'),'hex')")
+        .param("payload", payload).query(String.class).single();
+  }
+  private String encode(Object value) {
+    try { return json.writeValueAsString(value); }
+    catch (JsonProcessingException e) { throw new IllegalStateException("SEM_ASSESS_SERIALIZATION_FAILED", e); }
+  }
+  private com.fasterxml.jackson.databind.JsonNode readTree(String value) {
+    try { return json.readTree(value); }
+    catch (JsonProcessingException e) { throw new IllegalStateException("SEM_ASSESS_EVIDENCE_INVALID", e); }
+  }
+  private Binding decode(String value) {
+    try { return json.readValue(value, Binding.class); }
+    catch (JsonProcessingException e) { throw new IllegalStateException("SEM_ASSESS_EVIDENCE_INVALID", e); }
+  }
+  private static GovernanceService.Conflict stale() { return new GovernanceService.Conflict(STALE); }
+}

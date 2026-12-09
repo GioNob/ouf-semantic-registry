@@ -40,6 +40,38 @@ class SemanticProposalReceiptVerifierTest {
     assertThat(json.readTree(result.arguments()).has("commandKey")).isFalse();
     assertThat(result.idempotencyKey()).isEqualTo("intent-1");
   }
+  @Test void tableAdoptionBindsTheCurrentContextAndRequiresHuman()throws Exception{
+    String adoptPath="/api/semantic/v1/proposal-commands/adopt";
+    String capability="ouf.semantic.discovery.adopt";
+    var envelope=(ObjectNode)json.readTree(body);
+    envelope.put("CapabilityID",capability).put("GatewayBindingRef","capability://"+capability);
+    ((ObjectNode)envelope.required("Identity")).put("ActorType","HUMAN");
+    var arguments=envelope.putObject("Arguments").put("commandKey","intent-1").put("analysisId","school-analysis")
+        .put("assessRef",UUID.randomUUID().toString());
+    var context=envelope.putObject("TableContext").put("profileDigest","a".repeat(64)).put("catalogHash","b".repeat(64))
+        .put("rowClassRef","https://w3id.org/italia/onto/School/Sede");
+    byte[] raw=json.writeValueAsBytes(envelope);
+    var r=receipt();
+    r.put("path",adoptPath);r.put("capability",capability);r.put("actor","HUMAN");r.put("scope","ouf.semantic.discovery");
+    r.put("bodyHash",HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw)));
+    String signed=sign(r);
+    var verified=verifier().verify(signed,adoptPath,raw);
+    assertThat(verified.analysisId()).isEqualTo("school-analysis");
+    assertThat(verified.tableContext().profileDigest()).isEqualTo("a".repeat(64));
+    var delegatedArguments=json.readTree(verified.arguments());
+    assertThat(delegatedArguments.size()).isEqualTo(2);
+    assertThat(delegatedArguments.required("analysisId").asText()).isEqualTo("school-analysis");
+    assertThat(delegatedArguments.required("assessRef")).isEqualTo(arguments.required("assessRef"));
+    context.put("catalogHash","e".repeat(64));
+    assertThatThrownBy(()->verifier().verify(signed,adoptPath,json.writeValueAsBytes(envelope)))
+        .hasMessage("SEM_PROPOSAL_RECEIPT_INVALID");
+    arguments.put("candidateId",UUID.randomUUID().toString());
+    byte[] mixed=json.writeValueAsBytes(envelope);
+    r.put("bodyHash",HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(mixed)));
+    assertThatThrownBy(()->verifier().verify(sign(r),adoptPath,mixed)).hasMessage("SEM_PROPOSAL_RECEIPT_INVALID");
+    r.put("actor","SERVICE");r.put("bodyHash",HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw)));
+    assertThatThrownBy(()->verifier().verify(sign(r),adoptPath,raw)).hasMessage("SEM_PROPOSAL_RECEIPT_INVALID");
+  }
   @Test void signatureBodyPathAndPurposeAreBound()throws Exception{
     String proof=sign(receipt());
     assertThatThrownBy(()->verifier().verify(proof+"x",path,body)).hasMessage("SEM_PROPOSAL_RECEIPT_INVALID");

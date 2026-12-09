@@ -1,0 +1,1026 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ouf.trieste.it/contracts/semantic/table-discovery-v1.json",
+  "title": "D-129 Semantic table discovery v1",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/rowClassesEnvelope"
+    },
+    {
+      "$ref": "#/$defs/rowClassesResponse"
+    },
+    {
+      "$ref": "#/$defs/assessEnvelope"
+    },
+    {
+      "$ref": "#/$defs/assessResponse"
+    },
+    {
+      "$ref": "#/$defs/adoptEnvelope"
+    },
+    {
+      "$ref": "#/$defs/adoptResponse"
+    }
+  ],
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "dataType": {
+      "enum": [
+        "STRING",
+        "INTEGER",
+        "DECIMAL",
+        "BOOLEAN",
+        "DATE",
+        "DATETIME",
+        "TIME",
+        "URI",
+        "IRI",
+        "UNKNOWN"
+      ]
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "profileVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "unitRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "schemaHash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "profileDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "profileId",
+        "profileVersion",
+        "unitRef",
+        "schemaHash",
+        "profileDigest"
+      ]
+    },
+    "column": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ordinal": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "dataType": {
+          "$ref": "#/$defs/dataType"
+        },
+        "nonNullCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854776000
+        }
+      },
+      "required": [
+        "ordinal",
+        "name",
+        "dataType",
+        "nonNullCount"
+      ]
+    },
+    "profileSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rowCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854776000
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/column"
+          },
+          "maxItems": 512,
+          "minItems": 1
+        }
+      },
+      "required": [
+        "rowCount",
+        "columns"
+      ],
+      "description": "Unique ordinals. Column nonNullCount must not exceed rowCount."
+    },
+    "rowClassesArguments": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "analysisId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "catalogHash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "profileSummary": {
+          "$ref": "#/$defs/profileSummary"
+        },
+        "hints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "maxItems": 8
+        }
+      },
+      "required": [
+        "analysisId",
+        "profile",
+        "catalogHash",
+        "profileSummary"
+      ]
+    },
+    "rowClassesEnvelope": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "CapabilityID": {
+          "type": "string",
+          "const": "ouf.semantic.discovery.row-classes"
+        },
+        "GatewayBindingRef": {
+          "type": "string",
+          "const": "capability://ouf.semantic.discovery.row-classes"
+        },
+        "Owner": {
+          "type": "string",
+          "const": "semantic"
+        },
+        "OperationClass": {
+          "type": "string",
+          "const": "READ"
+        },
+        "Arguments": {
+          "$ref": "#/$defs/rowClassesArguments"
+        }
+      },
+      "required": [
+        "CapabilityID",
+        "GatewayBindingRef",
+        "Owner",
+        "OperationClass",
+        "Arguments"
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "ordinal": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "details": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "code",
+        "details"
+      ]
+    },
+    "definition": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "predicate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        },
+        "sourceRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        },
+        "release": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "fileSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "text",
+        "predicate",
+        "sourceRef",
+        "release",
+        "fileSha256"
+      ]
+    },
+    "rowClass": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "classRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        },
+        "definition": {
+          "$ref": "#/$defs/definition"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          },
+          "maxItems": 12
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          }
+        }
+      },
+      "required": [
+        "classRef",
+        "definition",
+        "evidence",
+        "gaps"
+      ]
+    },
+    "rowClassesResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "candidates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rowClass"
+          },
+          "maxItems": 5
+        },
+        "recommendedRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        }
+      },
+      "required": [
+        "candidates"
+      ]
+    },
+    "candidate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requestId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+            },
+            "candidateId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+            }
+          },
+          "required": [
+            "requestId",
+            "candidateId"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "termRef": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+              "description": "Exact ACTIVE Semantic revisionId with publication proof from the verified catalog or published search."
+            }
+          },
+          "required": [
+            "termRef"
+          ]
+        }
+      ]
+    },
+    "transform": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "args": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "args"
+      ],
+      "description": "IDENTITY version 1 with empty args is the only supported transform. Other shapes may be assessed but cannot yield FIT."
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ordinal": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "subjectRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048,
+            "format": "uri"
+          },
+          "maxItems": 8,
+          "minItems": 1
+        },
+        "transform": {
+          "$ref": "#/$defs/transform"
+        }
+      },
+      "required": [
+        "ordinal",
+        "subjectRef",
+        "path",
+        "transform"
+      ]
+    },
+    "assessArguments": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "analysisId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854776000
+        },
+        "candidate": {
+          "$ref": "#/$defs/candidate"
+        },
+        "target": {
+          "$ref": "#/$defs/target"
+        }
+      },
+      "required": [
+        "analysisId",
+        "expectedRevision",
+        "candidate",
+        "target"
+      ]
+    },
+    "targetProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ordinal": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "subjectRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "dataType": {
+          "$ref": "#/$defs/dataType"
+        },
+        "nonNullCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854776000
+        },
+        "invalidCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854776000
+        },
+        "valueClassRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        }
+      },
+      "required": [
+        "ordinal",
+        "subjectRef",
+        "dataType",
+        "nonNullCount",
+        "invalidCount"
+      ],
+      "description": "Summarizes verified full target values. invalidCount cannot exceed nonNullCount. valueClassRef is optional and requires IRI."
+    },
+    "assessContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile": {
+          "$ref": "#/$defs/profile"
+        },
+        "catalogHash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "rowClassRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        },
+        "targetContextDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "targetProfile": {
+          "$ref": "#/$defs/targetProfile"
+        },
+        "groupDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "profile",
+        "catalogHash",
+        "rowClassRef",
+        "targetContextDigest",
+        "targetProfile"
+      ]
+    },
+    "assessEnvelope": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "CapabilityID": {
+          "type": "string",
+          "const": "ouf.semantic.discovery.assess"
+        },
+        "GatewayBindingRef": {
+          "type": "string",
+          "const": "capability://ouf.semantic.discovery.assess"
+        },
+        "Owner": {
+          "type": "string",
+          "const": "semantic"
+        },
+        "OperationClass": {
+          "type": "string",
+          "const": "COMMAND"
+        },
+        "Arguments": {
+          "$ref": "#/$defs/assessArguments"
+        },
+        "TableContext": {
+          "$ref": "#/$defs/assessContext"
+        }
+      },
+      "required": [
+        "CapabilityID",
+        "GatewayBindingRef",
+        "Owner",
+        "OperationClass",
+        "Arguments",
+        "TableContext"
+      ]
+    },
+    "assessResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "verdict": {
+          "enum": [
+            "FIT",
+            "INSUFFICIENT_EVIDENCE",
+            "INCOMPATIBLE"
+          ]
+        },
+        "assessRef": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+        },
+        "bindingHash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          }
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          }
+        },
+        "reasonCodes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          }
+        }
+      },
+      "required": [
+        "verdict",
+        "assessRef",
+        "bindingHash",
+        "expiresAt",
+        "evidence",
+        "gaps",
+        "reasonCodes"
+      ]
+    },
+    "adoptArguments": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "analysisId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "assessRef": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+        },
+        "commandKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_:.-]{1,128}$"
+        }
+      },
+      "required": [
+        "analysisId",
+        "assessRef",
+        "commandKey"
+      ]
+    },
+    "currentContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profileDigest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "catalogHash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "rowClassRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        }
+      },
+      "required": [
+        "profileDigest",
+        "catalogHash",
+        "rowClassRef"
+      ]
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "PrincipalID": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "TenantID": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "ActorType": {
+          "type": "string",
+          "const": "HUMAN"
+        }
+      },
+      "required": [
+        "PrincipalID",
+        "TenantID",
+        "ActorType"
+      ]
+    },
+    "adoptEnvelope": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "CapabilityID": {
+          "type": "string",
+          "const": "ouf.semantic.discovery.adopt"
+        },
+        "GatewayBindingRef": {
+          "type": "string",
+          "const": "capability://ouf.semantic.discovery.adopt"
+        },
+        "Owner": {
+          "type": "string",
+          "const": "semantic"
+        },
+        "OperationClass": {
+          "type": "string",
+          "const": "COMMAND"
+        },
+        "Arguments": {
+          "$ref": "#/$defs/adoptArguments"
+        },
+        "TableContext": {
+          "$ref": "#/$defs/currentContext"
+        },
+        "IdempotencyKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_:.-]{1,128}$"
+        },
+        "Identity": {
+          "$ref": "#/$defs/identity"
+        }
+      },
+      "required": [
+        "CapabilityID",
+        "GatewayBindingRef",
+        "Owner",
+        "OperationClass",
+        "Arguments",
+        "TableContext",
+        "IdempotencyKey",
+        "Identity"
+      ]
+    },
+    "legacyAdoptEnvelope": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "CapabilityID": {
+          "type": "string",
+          "const": "ouf.semantic.discovery.adopt"
+        },
+        "GatewayBindingRef": {
+          "type": "string",
+          "const": "capability://ouf.semantic.discovery.adopt"
+        },
+        "Owner": {
+          "type": "string",
+          "const": "semantic"
+        },
+        "OperationClass": {
+          "type": "string",
+          "const": "COMMAND"
+        },
+        "Arguments": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requestId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+            },
+            "candidateId": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+            },
+            "commandKey": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_:.-]{1,128}$"
+            }
+          },
+          "required": [
+            "requestId",
+            "candidateId",
+            "commandKey"
+          ]
+        },
+        "IdempotencyKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_:.-]{1,128}$"
+        },
+        "Identity": {
+          "$ref": "#/$defs/identity"
+        }
+      },
+      "required": [
+        "CapabilityID",
+        "GatewayBindingRef",
+        "Owner",
+        "OperationClass",
+        "Arguments",
+        "IdempotencyKey",
+        "Identity"
+      ]
+    },
+    "adoptResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requestId": {
+          "oneOf": [
+            {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidateId": {
+          "oneOf": [
+            {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "artifactId": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+        },
+        "revisionId": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+        },
+        "expectedRowVersion": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854776000
+        },
+        "semanticId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "semanticVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "status": {
+          "enum": [
+            "DRAFT",
+            "UNDER_REVIEW",
+            "ACTIVE"
+          ]
+        },
+        "origin": {
+          "enum": [
+            "PUBLISHED",
+            "DISCOVERY"
+          ]
+        },
+        "publicationSetId": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+        },
+        "provenance": {
+          "type": "object"
+        },
+        "challengeId": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+        },
+        "challengeStatus": {
+          "enum": [
+            "OPEN",
+            "APPROVED",
+            "EXPIRED"
+          ]
+        },
+        "trustedApprovalRef": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        },
+        "reviewUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "format": "uri"
+        },
+        "assessRef": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+        },
+        "targetOrdinal": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "bindingHash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "receiptSemantics": {
+          "type": "string",
+          "const": "DURABLE_COMMAND_RESULT_NOT_CURRENT_STATE"
+        },
+        "runtimeAuthorityIssued": {
+          "const": false
+        },
+        "notReleaseAcceptance": {
+          "const": true
+        }
+      },
+      "required": [
+        "requestId",
+        "candidateId",
+        "artifactId",
+        "revisionId",
+        "expectedRowVersion",
+        "semanticId",
+        "semanticVersion",
+        "status",
+        "origin",
+        "assessRef",
+        "targetOrdinal",
+        "bindingHash",
+        "receiptSemantics",
+        "runtimeAuthorityIssued",
+        "notReleaseAcceptance"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "ACTIVE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "origin": {
+                "const": "PUBLISHED"
+              }
+            },
+            "required": [
+              "publicationSetId"
+            ]
+          },
+          "else": {
+            "properties": {
+              "origin": {
+                "const": "DISCOVERY"
+              }
+            },
+            "not": {
+              "required": [
+                "publicationSetId"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "requestId": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "candidateId": {
+                "type": "null"
+              },
+              "status": {
+                "const": "ACTIVE"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "candidateId": {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+              }
+            },
+            "required": [
+              "provenance"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "UNDER_REVIEW"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "challengeId",
+              "challengeStatus",
+              "trustedApprovalRef"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

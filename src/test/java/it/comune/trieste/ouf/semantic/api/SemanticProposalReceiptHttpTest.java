@@ -21,7 +21,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 
 @SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false",
-    "ouf.authorization.ths.public-origin=https://ths.example.test"})
+    "ouf.authorization.ths.public-origin=https://ths.example.test","ouf.semantic.review-batch.enabled=false"})
 @AutoConfigureMockMvc
 @Import(SignedProposalFixture.Fixture.class)
 class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
@@ -184,6 +184,17 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     var receipt=json.readTree(http.perform(signed).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
     var replay=signed.header("idempotency-key","unsigned-1","unsigned-2");
     assertThat(json.readTree(http.perform(replay).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray())).isEqualTo(receipt);
+    String tableKey=UUID.randomUUID().toString();
+    var table=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(envelope(ADOPT,"COMMAND",tableKey,
+        Map.of("commandKey",tableKey,"analysisId","school-table","assessRef",UUID.randomUUID())));
+    table.putObject("TableContext").put("profileDigest","a".repeat(64)).put("catalogHash","b".repeat(64))
+        .put("rowClassRef","https://w3id.org/italia/onto/School/Sede");
+    byte[] tableRaw=json.writeValueAsBytes(table);
+    http.perform(post(path).header("X-OUF-Semantic-Proposal-Receipt",proof(path,ADOPT,tableKey,tableRaw))
+        .header("Idempotency-Key",tableKey).contentType(MediaType.APPLICATION_JSON).content(tableRaw))
+        .andExpect(status().isForbidden()).andExpect(jsonPath("$.code").value("SEM_REVIEW_BATCH_DISABLED"));
+    assertThat(db.sql("select count(*) from ouf_sem.proposal_command_receipt where idempotency_key=:key")
+        .param("key",tableKey).query(Long.class).single()).isZero();
     String readPath="/api/semantic/v1/proposal-commands/read",readKey=UUID.randomUUID().toString();
     byte[] query=envelope(readCap,"READ",readKey,Map.of("commandKey",key));
     var lookup=post(readPath).header("X-OUF-Semantic-Proposal-Receipt",proof(readPath,readCap,readKey,query))

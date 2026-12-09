@@ -28,6 +28,8 @@ public class SemanticProposalReceiptFilter extends OncePerRequestFilter {
       if(request.getContentLengthLong()>limit)throw new SecurityException();
       byte[] body=request.getInputStream().readNBytes(limit+1);
       verified=verifier.verify(request.getHeader("X-OUF-Semantic-Proposal-Receipt"),request.getRequestURI(),body);
+      if(verified.tableContext()!=null && request.getHeader(IDEMPOTENCY_KEY)!=null &&
+          !verified.idempotencyKey().equals(request.getHeader(IDEMPOTENCY_KEY)))throw new SecurityException();
     }catch(SecurityException e){response.setStatus(403);response.setContentType("application/problem+json");response.getWriter().write("{\"code\":\"SEM_PROPOSAL_RECEIPT_INVALID\",\"status\":403}");return;}
     request.setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.TRUSTED_PRINCIPAL,verified.principal());
     request.setAttribute(VERIFIED,verified);

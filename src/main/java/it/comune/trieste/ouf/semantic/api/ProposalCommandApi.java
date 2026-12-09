@@ -63,13 +63,20 @@ public class ProposalCommandApi {
   }
   @JsonInclude(JsonInclude.Include.NON_NULL)
   public record SourceColumn(String fieldName,String sourceId){}
-  public record Adopt(@NotNull UUID requestId,@NotNull UUID candidateId){}
+  public record Adopt(UUID requestId,UUID candidateId,UUID assessRef,String analysisId){}
   @SemanticCapability("ouf.semantic.discovery.adopt") @PostMapping("/adopt")
   public Map<String,Object> adopt(@Valid @RequestBody Adopt body,
       @RequestHeader("Idempotency-Key") String key,HttpServletRequest request){
-    if(!(request.getAttribute(SemanticProposalReceiptFilter.VERIFIED) instanceof SemanticProposalReceiptVerifier.Verified))
+    if(!(request.getAttribute(SemanticProposalReceiptFilter.VERIFIED) instanceof SemanticProposalReceiptVerifier.Verified verified))
       throw new it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden("SEM_PROPOSAL_RECEIPT_INVALID");
-    return service.adopt(OwnerAuthorization.bind(request).principal(),key,body.requestId(),body.candidateId());
+    var principal=OwnerAuthorization.bind(request).principal();
+    if(body.assessRef()!=null) {
+      if(!principal.equals(verified.principal().context()))
+        throw new it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden("SEM_PROPOSAL_RECEIPT_INVALID");
+      return service.adoptAssessed(principal,key,body.analysisId(),body.assessRef(),verified.tableContext(),
+          TableDiscoveryDelegation.pinned(request),()->TableDiscoveryDelegation.active(request));
+    }
+    return service.adopt(principal,key,body.requestId(),body.candidateId());
   }
   public record Validate(@NotNull UUID revisionId,@NotNull @Min(0) Long expectedRowVersion){}
   @com.fasterxml.jackson.annotation.JsonTypeInfo(use=com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME,

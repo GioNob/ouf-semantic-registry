@@ -25,7 +25,7 @@ class ReviewBatchAdmissionTest {
           var commands = new ProposalCommandService(db, new ObjectMapper(), mock(ArtifactService.class),
               mock(ValidationService.class), mock(GovernanceService.class), mock(InterchangeService.class),
               mock(CandidateAdoptionService.class), batches, context.getBean(ReviewBatchProperties.class),
-              mock(ReviewBatchLocks.class), mock(ProposalObservation.class));
+              mock(ReviewBatchLocks.class), mock(ProposalObservation.class), mock(DiscoveryAssessmentService.class));
           var item = new Item(UUID.randomUUID(), 0L, UUID.randomUUID());
           var request = new Review(null, null, null, "ADD", "a".repeat(64), null, item);
 
