@@ -169,6 +169,27 @@ class SemanticDiscoveryMcpTest {
     verify(jobs).candidates(eq(id),anyString());
     verify(jobs).candidatesWithState(eq(id),anyString());
   }
+  @Test void optionalDescriptionPreservesTheIntentAndLegacyContextSerialization() throws Exception {
+    var jobs=mock(DiscoveryJobService.class);
+    var api=new SemanticDiscoveryMcpApi(verifier(),jobs,json);
+    String cap="ouf.semantic.discovery",key="discovery-test-0001";
+    var args=new LinkedHashMap<String,Object>(Map.of("requestedArtifactType","PROPERTY","intent","pec",
+        "preferredLanguages",List.of("it"),"idempotencyKey",key));
+    args.put("description","è".repeat(500));
+    byte[] valid=body(cap,"COMMAND",args);
+    api.create(valid,request(valid,cap,"request",Set.of(cap)));
+    verify(jobs).request(eq("PROPERTY"),eq("pec"),eq(List.of("it")),anyString(),eq(key),
+        eq(new Context(null,List.of(),"è".repeat(500))));
+    assertThat(json.readTree(json.writeValueAsString(new Context("Scuola",List.of("primaria")))))
+        .isEqualTo(json.readTree("{\"rowClass\":\"Scuola\",\"sampleValues\":[\"primaria\"]}"));
+    for(Object description:List.of("a".repeat(501),42)){
+      args.put("description",description);
+      byte[] bad=body(cap,"COMMAND",args);
+      assertThatThrownBy(()->api.create(bad,request(bad,cap,"request",Set.of(cap))))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+    verifyNoMoreInteractions(jobs);
+  }
   @Test void compactPageFitsTheWireBudgetAndContinuesAfterTheLastEmittedCandidate() throws Exception {
     var jobs=mock(DiscoveryJobService.class);
     var api=new SemanticDiscoveryMcpApi(verifier(),jobs,json);

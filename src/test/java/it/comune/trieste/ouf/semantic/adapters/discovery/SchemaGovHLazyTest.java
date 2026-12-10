@@ -109,11 +109,13 @@ class SchemaGovHLazyTest {
     assertThat(winner.canonicalUri()).isEqualTo(NS+expected);
     assertThat(winner.artifactType()).isEqualTo(type);
     assertThat(winner.score()).isBetween(0.0,1.0);
+    assertThat(winner.reasons()).hasSize(2);
+    if("denominazione".equals(column))assertThat(winner.reasons().getFirst()).startsWith("label: ");
     assertThat(winner.reasons().getLast()).contains("copertura label","evidenza valori");
     assertThat(fetched).noneMatch(uri->uri.startsWith(NS+"ADMS/"));
     if(values.isEmpty())assertThat(queries).hasSize(2).noneMatch(q->q.contains("skos:notation"));
     if("gestione".equals(column)){
-      assertThat(winner.score()).isLessThan(.5);
+      assertThat(winner.score()).isGreaterThanOrEqualTo(.5);
       assertThat(queries).anyMatch(q->q.contains("SELECT ?resource ?t ?p ?label"));
     }
   }
@@ -133,7 +135,7 @@ class SchemaGovHLazyTest {
     var result=provider.searchWithExclusions(column(column,List.of()));
     assertThat(result.candidates()).isEmpty();
     assertThat(fetched).isEmpty();
-    assertThat(result.diagnostics().code()).isEqualTo("NO_ADEQUATE_TERM");
+    assertThat(result.diagnostics().code()).isEqualTo("NO_CREDIBLE_CANDIDATE");
     assertThat(result.diagnostics().explanation()).contains("soglia");
     assertThat(result.diagnostics().lowConfidence()).isNotEmpty()
         .allSatisfy(item->assertThat(item.confidence()).isEqualTo("low_confidence"));
@@ -166,6 +168,34 @@ class SchemaGovHLazyTest {
     clock.advance(Duration.ofHours(24));
     provider.search(column("cap",List.of()));
     assertThat(queries).hasSize(4);
+  }
+
+  @Test void searchesGloballyWhenTheBestProfilePropertyLacksTheHeadAndValueEvidence(){
+    var graph=dataset.getNamedModel(GRAPH.toString());
+    var datatype=graph.createResource(SchemaGovSparql.OWL+"DatatypeProperty");
+    String profileUri=NS+"School/distanzaSuperficiePerimetroDiametro";
+    String globalUri=NS+"Measurements/altitudineDistanzaSuperficiePerimetroDiametro";
+    String secondary="distanza superficie perimetro diametro";
+    graph.createResource(profileUri).addProperty(org.apache.jena.vocabulary.RDF.type,datatype)
+        .addProperty(org.apache.jena.vocabulary.RDFS.domain,graph.createResource(SCHOOL))
+        .addProperty(org.apache.jena.vocabulary.RDFS.label,secondary,"it")
+        .addProperty(org.apache.jena.vocabulary.RDFS.comment,secondary,"it");
+    graph.createResource(globalUri).addProperty(org.apache.jena.vocabulary.RDF.type,datatype)
+        .addProperty(org.apache.jena.vocabulary.RDFS.label,"altitudine "+secondary,"it");
+
+    var query=new Query("PROPERTY","altitudine "+secondary,List.of("it"),clock.instant().plusSeconds(120),
+        new Context(SCHOOL,List.of(),secondary));
+    var result=provider.searchWithExclusions(query);
+
+    assertThat(result.candidates()).extracting(Candidate::canonicalUri).containsExactly(globalUri);
+    assertThat(fetched).containsExactly(globalUri);
+    assertThat(queries).anyMatch(q->q.contains("SELECT ?resource ?t ?p ?label"));
+    var defaults=SchemaGovProperties.HLazy.DEFAULT;
+    double localThreshold=defaults.localThreshold()/(defaults.localThreshold()+defaults.acceptThreshold());
+    assertThat(result.diagnostics().lowConfidence()).singleElement().satisfies(item->{
+      assertThat(item.uri()).isEqualTo(profileUri);
+      assertThat(item.score()).isGreaterThanOrEqualTo(localThreshold);
+    });
   }
 
   @Test void notationEvidenceSurvivesWithoutFullTextWordsAndBooleanExamplesSkipTheLookup(){

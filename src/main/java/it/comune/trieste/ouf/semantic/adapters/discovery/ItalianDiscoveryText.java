@@ -1,8 +1,8 @@
-
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import java.text.Normalizer;
 import java.util.*;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /** Italian concept groups and score_text2 from strategies.py in the discovery spike. */
@@ -13,8 +13,10 @@ final class ItalianDiscoveryText {
       "riferimento","anagrafica","numero","sede");
   private static final Set<String> NO_STEM=Set.of("cap","pec","url","istat","lat","long","web","email","mail");
   private static final Set<String> LABEL_STOP=Set.of("ha","has","is","of","the","e");
-  private static final List<String> SUFFIXES=List.of("zioni","zione","mente","ita","ici","ico","ica",
+  private static final List<String> QUERY_SUFFIXES=List.of("zioni","zione","mente","ita","ici","ico","ica",
       "che","chi","i","e","o","a");
+  private static final List<String> SUFFIXES=List.of("zioni","zione","mente","ita","ici","ico","ica",
+      "che","chi","i","e","o","a","es","s");
   private static final Map<String,List<String>> SYNONYMS=Map.ofEntries(
       syn("denominazione","nome","name","legal name"),
       syn("pec","posta elettronica certificata","certified email","email certificata"),
@@ -33,7 +35,6 @@ final class ItalianDiscoveryText {
       syn("categoria","tipo","tipologia"));
   private static final Pattern ACCENTS=Pattern.compile("\\p{Mn}+");
   private static final Pattern SEPARATOR=Pattern.compile("[^a-z0-9]+");
-  private static final Pattern CAMEL=Pattern.compile("([a-z0-9])([A-Z])");
   private static final Pattern DIGITS=Pattern.compile("[0-9]+");
   private static final Pattern DECIMAL=Pattern.compile("-?[0-9]+[.,][0-9]+");
   private static final Pattern PERIOD=Pattern.compile("[0-9]{4}[/-][0-9]{2,4}");
@@ -54,24 +55,86 @@ final class ItalianDiscoveryText {
     return ACCENTS.matcher(Normalizer.normalize(value,Normalizer.Form.NFD)).replaceAll("");
   }
 
-  static List<String> tokens(String text){
+  static List<String> tokens(String text){return OntopiaKeywords.words(text);}
+
+  static List<String> queryTokens(String text){
     return SEPARATOR.splitAsStream(stripAccents(text.toLowerCase(Locale.ROOT)))
         .filter(word->!word.isEmpty()).toList();
+  }
+
+  // Longer, curated phrases are folded before their component words are considered.
+  private static final Map<String,List<String>> CONCEPTS=new TreeMap<>(Map.ofEntries(
+      syn("cap","codice di avviamento postale","post code","postal code","postcode","zip code"),
+      syn("pec","posta elettronica certificata","certified email","email certificata"),
+      syn("email","posta elettronica","email address","indirizzo email","mail"),
+      syn("website","sito web","pagina web","web site","sito","website"),
+      syn("indirizzo","address","addresses","indirizzo completo","full address"),
+      syn("latitudine","lat","latitude"),syn("longitudine","long","longitude"),
+      syn("nome","denominazione","name"),syn("comune","city","cities","municipality","città"),
+      syn("regione","region"),syn("provincia","province","sigla provincia"),
+      syn("paese","country","nazione"),syn("sistema","system"),syn("coordinate","coordinate","coordinata"),
+      syn("metodo","method"),syn("assegnazione","assignment","attribuzione"),
+      syn("codice","code","identifier","identificativo"),syn("data","date"),
+      syn("nota","note","notes"),syn("fonte","source","provenienza"),
+      syn("scuola","school"),syn("ordine","level"),syn("anno","year")));
+  private static final Set<String> GRAMMAR=Set.of("has","have","ha","is","are");
+  private record Alias(List<String> words,String concept){}
+  private static final List<Alias> ALIASES=CONCEPTS.entrySet().stream()
+      .flatMap(entry->java.util.stream.Stream.concat(java.util.stream.Stream.of(entry.getKey()),entry.getValue().stream())
+          .map(phrase->new Alias(contentRoots(phrase),entry.getKey())))
+      .sorted(Comparator.comparingInt((Alias alias)->alias.words().size()).reversed().thenComparing(Alias::concept))
+      .toList();
+
+  private static List<String> contentRoots(String text){
+    return tokens(text).stream().filter(word->!ignored(word) && !GRAMMAR.contains(word))
+        .map(word->stem(word)).toList();
+  }
+
+  static Set<String> concepts(String text){return concepts(text,Integer.MAX_VALUE);}
+
+  static Set<String> concepts(String text,int limit){
+    var words=contentRoots(text);
+    var result=new LinkedHashSet<String>();
+    for(int i=0;i<words.size() && result.size()<limit;){
+      Alias matched=null;
+      for(var alias:ALIASES){
+        int end=i+alias.words().size();
+        if(end<=words.size() && words.subList(i,end).equals(alias.words())){
+          matched=alias;
+          break;
+        }
+      }
+      if(matched==null)result.add(words.get(i++));
+      else{
+        result.add(matched.concept());
+        i+=matched.words().size();
+      }
+    }
+    return Collections.unmodifiableSet(result);
   }
 
   static boolean ignored(String word){
     return STOP.contains(word) || DiscoveryStopWords.ignored(word);
   }
 
+  // The R3 recall templates use the #79 tokens, stems and sample classification.
   static List<Group> groups(String text,int limit){
-    return tokens(text).stream().filter(word->!ignored(word)).distinct().limit(limit)
-        .map(word->new Group(word,SYNONYMS.getOrDefault(word,List.of()).stream()
-            .map(ItalianDiscoveryText::tokens).toList(),WEAK.contains(word)?.5:1)).toList();
+    return groups(queryTokens(text),limit,ItalianDiscoveryText::queryTokens);
   }
 
-  static Word stem(String token){
+  static List<Group> rankingGroups(String text,int limit){
+    return groups(tokens(text),limit,ItalianDiscoveryText::tokens);
+  }
+
+  private static List<Group> groups(List<String> words,int limit,Function<String,List<String>> tokenize){
+    return words.stream().filter(word->!ignored(word)).distinct().limit(limit)
+        .map(word->new Group(word,SYNONYMS.getOrDefault(word,List.of()).stream()
+            .map(tokenize).toList(),WEAK.contains(word)?.5:1)).toList();
+  }
+
+  static Word queryStem(String token){
     if(token.length()>4 && !NO_STEM.contains(token) && !DIGITS.matcher(token).matches()){
-      for(String suffix:SUFFIXES){
+      for(String suffix:QUERY_SUFFIXES){
         if(token.endsWith(suffix) && token.length()-suffix.length()>=4)
           return new Word(token.substring(0,token.length()-suffix.length()),true);
       }
@@ -82,7 +145,7 @@ final class ItalianDiscoveryText {
   static List<List<Word>> searchAlternatives(List<Group> groups){
     return groups.stream().flatMap(group->java.util.stream.Stream.concat(
         java.util.stream.Stream.of(List.of(group.token())),group.alternatives().stream()))
-        .map(words->words.stream().map(ItalianDiscoveryText::stem).toList()).distinct().toList();
+        .map(words->words.stream().map(ItalianDiscoveryText::queryStem).toList()).distinct().toList();
   }
 
   static boolean textSamples(List<String> values){
@@ -93,14 +156,27 @@ final class ItalianDiscoveryText {
   }
 
   static List<List<Word>> sampleAlternatives(List<String> values){
-    return values.stream().flatMap(v->tokens(v).stream()).filter(w->w.length()>=3 && !ignored(w)
+    return values.stream().flatMap(v->queryTokens(v).stream()).filter(w->w.length()>=3 && !ignored(w)
             && !DIGITS.matcher(w).matches()).distinct().limit(32)
-        .map(w->List.of(w.length()>4?stem(w):new Word(w,false))).toList();
+        .map(w->List.of(w.length()>4?queryStem(w):new Word(w,false))).toList();
+  }
+
+  private static String stem(String token){
+    if(token.length()>4 && !NO_STEM.contains(token) && !DIGITS.matcher(token).matches()){
+      for(String suffix:SUFFIXES){
+        if(suffix.equals("es") && !(token.endsWith("sses") || token.endsWith("ches") || token.endsWith("shes")
+            || token.endsWith("xes") || token.endsWith("zes")))continue;
+        if(suffix.equals("s") && token.endsWith("ss"))continue;
+        if(token.endsWith(suffix) && token.length()-suffix.length()>=4)
+          return token.substring(0,token.length()-suffix.length());
+      }
+    }
+    return token;
   }
 
   static boolean matches(String token,List<String> field){
     var root=stem(token);
-    return field.stream().anyMatch(word->word.equals(token) || (root.prefix() && word.startsWith(root.text())));
+    return field.stream().anyMatch(word->stem(word).equals(root));
   }
 
   static String localName(String uri){
@@ -111,11 +187,6 @@ final class ItalianDiscoveryText {
   private static double hit(Group group,List<String> field){
     if(matches(group.token(),field))return 1;
     return group.alternatives().stream().anyMatch(alt->alt.stream().allMatch(t->matches(t,field)))?.8:0;
-  }
-
-  static long coveredGroups(List<Group> groups,String label,String comment){
-    var words=tokens(label+" "+comment);
-    return groups.stream().filter(group->hit(group,words)>0).count();
   }
 
   private static double coverage(List<Group> groups,List<String> tokens,double totalWeight){
@@ -131,7 +202,7 @@ final class ItalianDiscoveryText {
 
   static Score score(List<Group> groups,List<String> labels,String comment,String uri,SchemaGovProperties.Scoring config){
     if(groups.isEmpty())return new Score(0,0,0,0,0,false);
-    var local=tokens(CAMEL.matcher(localName(uri)).replaceAll("$1 $2"));
+    var local=tokens(localName(uri));
     var effectiveLabels=labels.isEmpty()?List.of(String.join(" ",local)):labels;
     var alternatives=groups.stream().flatMap(group->java.util.stream.Stream.concat(
         java.util.stream.Stream.of(group.token()),group.alternatives().stream().flatMap(List::stream)))

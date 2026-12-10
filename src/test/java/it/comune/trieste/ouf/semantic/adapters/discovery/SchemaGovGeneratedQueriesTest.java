@@ -15,11 +15,14 @@ import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +30,8 @@ import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class SchemaGovGeneratedQueriesTest {
   private static final Path FIXTURES = Path.of("src/test/resources/discovery/generated-queries");
@@ -48,21 +53,52 @@ class SchemaGovGeneratedQueriesTest {
   void fixturesMatchTheQueriesSentByTheProvider() throws IOException {
     var queries = generatedQueries();
     assertEquals(17, queries.size());
-    // Explicit regeneration: mvn -Dtest=SchemaGovGeneratedQueriesTest -DupdateDiscoveryQueries=true test
-    if (Boolean.getBoolean("updateDiscoveryQueries")) {
-      Files.createDirectories(FIXTURES);
-      for (var entry : queries.entrySet()) {
-        Files.writeString(FIXTURES.resolve(entry.getKey()), entry.getValue(), UTF_8);
-      }
-    }
     try (var files = Files.list(FIXTURES)) {
       assertEquals(queries.keySet(), files.map(path -> path.getFileName().toString())
           .filter(name -> name.endsWith(".rq")).collect(Collectors.toSet()));
     }
     for (var entry : queries.entrySet()) {
-      assertArrayEquals(entry.getValue().getBytes(UTF_8), Files.readAllBytes(FIXTURES.resolve(entry.getKey())),
+      assertArrayEquals(Files.readAllBytes(FIXTURES.resolve(entry.getKey())), entry.getValue().getBytes(UTF_8),
           entry.getKey());
     }
+  }
+
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSchoolsIndexTest#columns")
+  void schoolQueriesMatchTheRelayReference(OntopiaSchoolsIndexTest.Column column)
+      throws IOException, NoSuchAlgorithmException {
+    // Frozen from the #79 query forms and the school inputs. NUL separates consecutive UTF-8 statements.
+    var reference = Files.readAllLines(FIXTURES.resolveSibling("schools-relay-sha256.tsv"), UTF_8).stream()
+        .skip(1).map(row -> row.split("\t"))
+        .collect(Collectors.toMap(cells -> cells[0], cells -> List.of(cells[1], cells[2])));
+    assertEquals(32, reference.size());
+    var query = query("PROPERTY", column.header(), List.of("it"),
+        new Context(SCHOOL, column.samples(), column.description()));
+    assertEquals(reference.get(column.header()), List.of(
+        digest(capture(TEST_GRAPH, List.of(NS), false, query)),
+        digest(capture(TEST_GRAPH, List.of(NS), true, query))), column.header());
+  }
+
+  private static String digest(List<String> queries) throws NoSuchAlgorithmException {
+    byte[] bytes = String.join("\0", queries).getBytes(UTF_8);
+    return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+  }
+
+  @Test
+  void livePairwiseAddressKeepsThePredecessorQueryShape() throws IOException {
+    var address = query("CLASS", "Address", List.of("en", "it"), Context.EMPTY);
+    var queries = capture(DEFAULTS.graph(), List.of(NS), true, address);
+    assertEquals(2, queries.size());
+    for (int i = 0; i < queries.size(); i++) {
+      String dialect = i == 0 ? "native" : "portable";
+      String expected = Files.readString(FIXTURES.resolve("standalone-address-" + dialect + ".rq"), UTF_8)
+          .replace(TEST_GRAPH.toString(), DEFAULTS.graph().toString())
+          .replace("=\"en\",5,0)", "=\"en\",5,IF(LCASE(COALESCE(LANG(?label),\"\"))=\"it\",4,0))");
+      assertEquals(expected, queries.get(i), dialect);
+    }
+    var withDescription = query("CLASS", "Address", List.of("en", "it"),
+        new Context(null, List.of(), "Postal address"));
+    assertEquals(queries, capture(DEFAULTS.graph(), List.of(NS), true, withDescription));
   }
 
   @Test

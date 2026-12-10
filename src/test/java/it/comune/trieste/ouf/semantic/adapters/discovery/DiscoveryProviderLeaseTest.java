@@ -37,7 +37,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 class DiscoveryProviderLeaseTest {
   static final PostgreSQLContainer<?> postgres=new PostgreSQLContainer<>("postgres:17-alpine");
   static final String TERM="https://terms.example.test/a";
-  static final String JSON="{\"results\":{\"bindings\":[{\"resource\":{\"value\":\""+TERM+"\"}}]}}";
+  static final String JSON="{\"results\":{\"bindings\":[{\"resource\":{\"value\":\""+TERM+"\"},\"label\":{\"value\":\"term\"}}]}}";
   String searchResponse=JSON;
   final ObjectMapper json=new ObjectMapper();
   final ExecutorService pool=Executors.newCachedThreadPool();
@@ -444,7 +444,8 @@ class DiscoveryProviderLeaseTest {
         for each row execute function ouf_sem.pet_fifo()
         """).update();
     searchResponse=json.writeValueAsString(java.util.Map.of("results",java.util.Map.of("bindings",
-        java.util.stream.IntStream.range(0,5).mapToObj(i->java.util.Map.of("resource",java.util.Map.of("value",TERM+i))).toList())));
+        java.util.stream.IntStream.range(0,5).mapToObj(i->java.util.Map.of("resource",java.util.Map.of("value",TERM+i),
+            "label",java.util.Map.of("value","term"))).toList())));
     server.createContext("/search",x->respond(x,true,searches.get()==0,200));
     server.createContext("/fetch",x->respond(x,false,false,200));
     var replicas=List.of(worker(),worker());

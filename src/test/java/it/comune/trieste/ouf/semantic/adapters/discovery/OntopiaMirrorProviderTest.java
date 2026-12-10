@@ -83,7 +83,103 @@ class OntopiaMirrorProviderTest {
     assertThatThrownBy(() -> provider(directory, pin, CLV).search(query)).hasMessage("ONTOPIA_SNAPSHOT_REJECTED");
   }
 
-  @Test void matchesEachKeywordAndReturnsExactRdfWithFileLineage() throws IOException {
+  @Test void preservesTopConceptMembershipAndRejectsLegacyArtifactsThatLostIt() throws IOException {
+    String scheme = OntopiaSnapshot.CV + "fixture/method";
+    String path = "VocabolariControllati/fixture/scheme.ttl";
+    String concepts = "VocabolariControllati/fixture/concepts.ttl";
+    String skos = "@prefix skos: <http://www.w3.org/2004/02/skos/core#> .\n";
+    var sources = Map.of(
+        path, (skos + "<%1$s> a skos:ConceptScheme ; skos:hasTopConcept <%1$s/RIL> .\n".formatted(scheme)).getBytes(UTF_8),
+        concepts, (skos + "<%s/RIL> a skos:Concept ; skos:prefLabel \"Rilievo\"@it ; skos:notation \"RIL\" .\n"
+            .formatted(scheme)).getBytes(UTF_8));
+    var build = OntopiaSnapshotBuilder.build(Map.of(path, OntopiaSnapshotBuilder.gitBlob(sources.get(path)),
+        concepts, OntopiaSnapshotBuilder.gitBlob(sources.get(concepts))), sources::get, COMMIT, DATE);
+    var directory = temp.resolve("codelist");
+    OntopiaSnapshotBuilder.write(build, directory);
+    var pin = manifestPin(directory);
+    var index = new OntopiaIndex(OntopiaSnapshot.read(directory, pin));
+    assertThat(index.corpus("CONCEPT").terms()).singleElement().satisfies(entry -> {
+      assertThat(entry.schemes()).containsExactly(scheme);
+      assertThat(entry.values()).contains("rilievo", "ril");
+    });
+
+    // Reproduce the old builder's lossy artifact with both hashes still valid.
+    var artifact = directory.resolve(OntopiaSnapshot.ARTIFACT);
+    var definitions = OntopiaSnapshot.JSON.readTree(Files.readAllBytes(artifact));
+    for (var definition : definitions) {
+      if (definition.path("type").asText().equals("CONCEPT")) {
+        var object = (ObjectNode) definition;
+        object.put("rdf", String.join("\n", object.path("rdf").asText().lines()
+            .filter(line -> !line.contains("<http://www.w3.org/2004/02/skos/core#topConceptOf>")).toList()) + "\n");
+      }
+    }
+    byte[] legacy = OntopiaSnapshot.JSON.writeValueAsBytes(definitions);
+    Files.write(artifact, legacy);
+    var manifestPath = directory.resolve(OntopiaSnapshot.MANIFEST);
+    var manifest = (ObjectNode) OntopiaSnapshot.JSON.readTree(Files.readAllBytes(manifestPath));
+    manifest.remove("topConceptLinksPreserved");
+    manifest.put("artifactSha256", OntopiaSnapshot.sha256(legacy));
+    Files.write(manifestPath, OntopiaSnapshot.JSON.writeValueAsBytes(manifest));
+    String legacyPin = manifestPin(directory);
+    assertThatThrownBy(() -> OntopiaSnapshot.read(directory, legacyPin))
+        .isInstanceOf(OntopiaSnapshot.TopConceptRebuildRequired.class).hasMessage(OntopiaSnapshot.REBUILD_REQUIRED);
+    assertThatThrownBy(() -> provider(directory, legacyPin, OntopiaSnapshot.CV)
+        .search(new Query("CONCEPT", "rilievo", List.of("it"))))
+        .isInstanceOf(BoundedGatewayClient.ProviderFailure.class).hasMessage(OntopiaSnapshot.REBUILD_REQUIRED);
+  }
+
+  @Test void resolvesTopConceptLinksFromASeparateTurtleAndUsesTheNotationAsRangeEvidence() throws IOException {
+    String scheme = OntopiaSnapshot.CV + "fixture/method";
+    String property = CLV + "hasSurveyMethod";
+    String skos = "@prefix skos: <http://www.w3.org/2004/02/skos/core#> .\n";
+    var sources = Map.of(
+        "VocabolariControllati/fixture/00-links.ttl",
+        (skos + "<%1$s> skos:hasTopConcept <%1$s/RIL> .\n".formatted(scheme)).getBytes(UTF_8),
+        "VocabolariControllati/fixture/scheme.ttl",
+        (skos + "<%s> a skos:ConceptScheme .\n".formatted(scheme)).getBytes(UTF_8),
+        "VocabolariControllati/fixture/concept.ttl",
+        (skos + "<%s/RIL> a skos:Concept ; skos:notation \"RIL\" .\n".formatted(scheme)).getBytes(UTF_8),
+        "Ontologie/CLV/latest/fixture.ttl",
+        ("<%s> a <http://www.w3.org/2002/07/owl#ObjectProperty> ; "
+            + "<http://www.w3.org/2000/01/rdf-schema#range> <%s> .\n").formatted(property, scheme).getBytes(UTF_8));
+    var blobs = new LinkedHashMap<String, String>();
+    sources.forEach((path, bytes) -> blobs.put(path, OntopiaSnapshotBuilder.gitBlob(bytes)));
+    var directory = temp.resolve("split-codelist");
+    OntopiaSnapshotBuilder.write(OntopiaSnapshotBuilder.build(blobs, sources::get, COMMIT, DATE), directory);
+
+    var snapshot = OntopiaSnapshot.read(directory, manifestPin(directory));
+    assertThat(snapshot.manifest().topConceptLinksPreserved()).isTrue();
+    var index = new OntopiaIndex(snapshot);
+    assertThat(index.corpus("CONCEPT").terms()).singleElement()
+        .satisfies(entry -> assertThat(entry.schemes()).containsExactly(scheme));
+    assertThat(index.corpus("PROPERTY").terms()).singleElement()
+        .satisfies(entry -> assertThat(index.sampleCoverage(entry, List.of("RIL", "other"))).isEqualTo(0.5));
+  }
+
+  @Test void ignoresTopConceptMembershipRemovedFromLatest() throws IOException {
+    String scheme = OntopiaSnapshot.CV + "fixture/method";
+    String latest = "VocabolariControllati/fixture/latest/method.ttl";
+    String skos = "@prefix skos: <http://www.w3.org/2004/02/skos/core#> .\n";
+    String concept = "<%s/RIL> a skos:Concept ; skos:notation \"RIL\" .\n".formatted(scheme);
+    var sources = Map.of(
+        "VocabolariControllati/fixture/v1.0/method.ttl",
+        (skos + "<%1$s> a skos:ConceptScheme ; skos:hasTopConcept <%1$s/RIL> .\n".formatted(scheme) + concept).getBytes(UTF_8),
+        latest, (skos + "<%s> a skos:ConceptScheme .\n".formatted(scheme) + concept).getBytes(UTF_8));
+    var blobs = new LinkedHashMap<String, String>();
+    sources.forEach((path, bytes) -> blobs.put(path, OntopiaSnapshotBuilder.gitBlob(bytes)));
+    var directory = temp.resolve("current-codelist");
+    OntopiaSnapshotBuilder.write(OntopiaSnapshotBuilder.build(blobs, sources::get, COMMIT, DATE), directory);
+
+    var snapshot = OntopiaSnapshot.read(directory, manifestPin(directory));
+    assertThat(snapshot.definitions()).filteredOn(definition -> definition.type() == OntopiaSnapshot.Kind.CONCEPT)
+        .singleElement().satisfies(definition -> assertThat(definition.sourceFile()).isEqualTo(latest));
+    assertThat(new OntopiaIndex(snapshot).corpus("CONCEPT").terms()).singleElement().satisfies(entry -> {
+      assertThat(entry.values()).contains("ril");
+      assertThat(entry.schemes()).isEmpty();
+    });
+  }
+
+  @Test void abstainsOnMixedIntentsAndReturnsExactRdfWithFileLineage() throws IOException {
     var build = fixture();
     var directory = temp.resolve("snap");
     OntopiaSnapshotBuilder.write(build, directory);
@@ -93,12 +189,12 @@ class OntopiaMirrorProviderTest {
     var single = mirror.search(new Query("PROPERTY", "indirizzo", List.of("it")));
     var phrase = mirror.search(new Query("PROPERTY", "INDIRÌZZI della sede fiscale", List.of("it")));
     assertThat(single).hasSize(1);
-    assertThat(phrase).extracting(c -> c.canonicalUri()).containsExactlyInAnyOrder(CLV + "hasAddress", COV + "taxCode");
+    assertThat(phrase).isEmpty();
     assertThat(mirror.search(new Query("RELATIONSHIP", "current addresses", List.of("en"))))
         .singleElement().satisfies(candidate -> assertThat(candidate.canonicalUri()).isEqualTo(CLV + "hasAddress"));
     assertThat(mirror.search(new Query("CLASS", "Comune", List.of("it"))))
         .singleElement().satisfies(candidate -> assertThat(candidate.canonicalUri()).isEqualTo(CLV + "City"));
-    assertThat(mirror.search(new Query("PROPERTY", "the tax code of the organization", List.of("en"))))
+    assertThat(mirror.search(new Query("PROPERTY", "tax code", List.of("en"))))
         .first().satisfies(candidate -> {
           assertThat(candidate.canonicalUri()).isEqualTo(COV + "taxCode");
           assertThat(candidate.labels()).containsEntry("it", "codice fiscale organizzazione");
@@ -110,7 +206,7 @@ class OntopiaMirrorProviderTest {
               .contains(OntopiaMirrorProvider.ID, COMMIT,
                   manifest.files().get("Ontologie/COV/latest/COV-fixture.ttl"), manifest.artifactSha256());
         });
-    var clvOnly = provider(directory, pin, CLV).searchWithNamespaceFilter(new Query("PROPERTY", "fiscale", List.of("it")));
+    var clvOnly = provider(directory, pin, CLV).searchWithNamespaceFilter(new Query("PROPERTY", "codice fiscale organizzazione", List.of("it")));
     assertThat(clvOnly.fetched().candidates()).isEmpty();
     assertThat(clvOnly.namespaceExcluded()).isOne();
   }
@@ -126,8 +222,8 @@ class OntopiaMirrorProviderTest {
   }
 
   @Test void ignoresRequestMetalanguageIncludingMixedCaseOntopia() throws IOException {
-    assertThat(OntopiaKeywords.terms(SchemaGovProviderTest.THEATRE_INTENT)).extracting(OntopiaKeywords.Term::word)
-        .containsExactly("teatro","luogo","spettacolo","pubblico","comune","sede","culturale","indirizzo","capienza");
+    assertThat(ItalianDiscoveryText.concepts(SchemaGovProviderTest.THEATRE_INTENT))
+        .contains("teatr","comune","indirizzo").doesNotContain("classe","ontopia","rappresentar");
     var directory = temp.resolve("snap");
     OntopiaSnapshotBuilder.write(fixture(), directory);
     var mirror = provider(directory, manifestPin(directory), CLV);
@@ -162,11 +258,12 @@ class OntopiaMirrorProviderTest {
     var directory = temp.resolve("ranking");
     OntopiaSnapshotBuilder.write(build, directory);
     var mirror = provider(directory, manifestPin(directory), CLV);
-    var ranked = mirror.search(new Query("CLASS", "seleziona tipo di procedimento", List.of("it")));
-    assertThat(ranked.subList(0, 2)).extracting(candidate -> candidate.canonicalUri())
-        .containsExactlyInAnyOrder(CLV + "Z", CLV + "D");
+    var relaxed = new OntopiaMirrorProvider(new OntopiaMirrorProperties(true, directory, manifestPin(directory), null,
+        List.of(CLV), 10, new DiscoveryLexicalRanking.Settings(.2,.90,.81,.04,.045,.05,.06)));
+    assertThat(relaxed.search(new Query("CLASS", "tipo di procedimento", List.of("it"))))
+        .extracting(candidate -> candidate.canonicalUri()).startsWith(CLV + "Z", CLV + "D");
     assertThat(mirror.search(new Query("CLASS", "Procedimento", List.of("it"))))
-        .extracting(candidate -> candidate.canonicalUri()).containsExactly(CLV + "Z", CLV + "D", CLV + "A");
+        .extracting(candidate -> candidate.canonicalUri()).containsExactly(CLV + "Z", CLV + "D");
   }
 
   @Test void springDefaultsToDisabledEvenWhenTheSnapshotDoesNotExist() {

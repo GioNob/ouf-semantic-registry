@@ -27,6 +27,7 @@ final class OntopiaSnapshot {
   static final String CV = "https://w3id.org/italia/controlled-vocabulary/";
   static final String MANIFEST = "manifest.json";
   static final String ARTIFACT = "resources.json";
+  static final String REBUILD_REQUIRED = "ONTOPIA_SNAPSHOT_TOP_CONCEPT_REBUILD_REQUIRED";
   static final int VERSION = 1;
   static final int MAX_ARTIFACT_BYTES = 384 * 1024 * 1024;
   static final int MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
@@ -39,7 +40,8 @@ final class OntopiaSnapshot {
 
   @JsonIgnoreProperties("repository")
   record Manifest(int formatVersion, String commit, String date, String artifactSha256,
-                  Map<String, String> files, Map<Kind, Integer> counts, Map<String, String> excludedFiles) {
+                  Map<String, String> files, Map<Kind, Integer> counts, Map<String, String> excludedFiles,
+                  boolean topConceptLinksPreserved) {
     Manifest {
       if (excludedFiles == null) excludedFiles = Map.of();
     }
@@ -48,6 +50,10 @@ final class OntopiaSnapshot {
                     String ontology, String sourceFile, String fileSha256, String rdf, String ontologyRdf) {}
   record Key(String uri, Kind type) {}
   record Verified(Manifest manifest, String manifestSha256, List<Definition> definitions) {}
+
+  static final class TopConceptRebuildRequired extends IOException {
+    TopConceptRebuildRequired() { super(REBUILD_REQUIRED); }
+  }
 
   static Verified read(Path directory, String pin) throws IOException {
     if (!validPin(pin)) throw new IOException("Missing or invalid manifest SHA-256");
@@ -97,6 +103,11 @@ final class OntopiaSnapshot {
     }
     var entries = List.of(definitions);
     if (!counts(entries).equals(manifest.counts())) throw new IOException("Snapshot counts mismatch");
+    // Older builders discarded the forward edge. A valid hash cannot recover triples absent from the artifact.
+    if (!manifest.topConceptLinksPreserved()
+        && (manifest.counts().get(Kind.CONCEPT) > 0 || manifest.counts().get(Kind.VOCABULARY) > 0)) {
+      throw new TopConceptRebuildRequired();
+    }
     return new Verified(manifest, manifestHash, entries);
   }
 

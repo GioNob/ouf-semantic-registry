@@ -75,7 +75,11 @@ class DiscoveryTrafficRuntimeTest {
   void search(String... resources){
     var result=json.createObjectNode();
     var rows=result.putObject("results").putArray("bindings");
-    for(String uri:resources)rows.addObject().putObject("resource").put("value",uri);
+    for(String uri:resources){
+      var row=rows.addObject();
+      row.putObject("resource").put("value",uri);
+      row.putObject("label").put("value","fixture");
+    }
     gateway.createContext("/search",x->{
       searches.incrementAndGet();
       reply(x,"application/json",result.toString());

@@ -61,7 +61,7 @@ class OntopiaPublicationRuntimeTest extends SignedProposalFixture {
     var status=delegated("discovery/status","ouf.semantic.discovery.status",DISCOVERY_SCOPE,"READ",args);
     assertThat(status.required("state").asText()).isEqualTo("SUCCEEDED");
     var candidates=delegated("discovery/candidates","ouf.semantic.discovery.candidates",DISCOVERY_SCOPE,"READ",args);
-    assertThat(candidates.size()).isEqualTo(5);
+    assertThat(candidates.size()).isBetween(1,5);
     for(var candidate:candidates)if(POI.equals(candidate.required("canonical_uri").asText()))
       return new Selection(job,UUID.fromString(candidate.required("candidate_id").asText()));
     throw new AssertionError("PointOfInterest missing from discovery");

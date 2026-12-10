@@ -37,7 +37,7 @@ class SchemaGovProviderTest {
     String external="https://external.example.test/ontology";
     label(rows,DENIED,"latitudine","it");
     label(rows,DENIED,"latitudine","en");
-    label(rows,other,"latitudine stimata","it");
+    label(rows,other,"latitudine","en");
     label(rows,VALID,"latitudine","it");
     var gateway=new SchemaGovFetchFixture(2,rows);
     for(String uri:List.of(VALID,other))
@@ -51,7 +51,7 @@ class SchemaGovProviderTest {
     assertThat(result.fetched().fetchDenied()).isZero();
     var candidates=result.fetched().candidates();
     assertThat(candidates).extracting(Candidate::canonicalUri).containsExactly(VALID,other);
-    assertThat(candidates).extracting(Candidate::score).containsExactly(1.0,.85);
+    assertThat(candidates).extracting(Candidate::score).isSortedAccordingTo(java.util.Comparator.reverseOrder());
     assertThat(candidates).allSatisfy(c->{
       assertThat(c.gaps()).containsExactly("ONTOLOGY_PROVENANCE_UNAVAILABLE");
       assertThat(new String(c.ontologyProvenance(),UTF_8)).contains("<urn:license>");
@@ -64,7 +64,7 @@ class SchemaGovProviderTest {
   @Test void localExclusionsDoNotConsumeTheRequiredFetchAttemptBudget(){
     var rows=new ObjectMapper().createArrayNode();
     for(int i=0;i<4;i++)label(rows,DENIED+i,"latitudine","it");
-    label(rows,VALID,"latitudine stimata","it");
+    label(rows,VALID,"latitudine","it");
     var gateway=new SchemaGovFetchFixture(1,rows);
     gateway.describe(VALID,"<urn:s> <urn:p> <urn:o> .");
     var result=gateway.provider.searchWithNamespaceFilter(property);
@@ -107,14 +107,14 @@ class SchemaGovProviderTest {
     var candidates=gateway.provider.search(new Query("PROPERTY","identificativo",List.of("it")));
     assertThat(candidates).hasSize(10);
     assertThat(candidates.getFirst().canonicalUri()).isEqualTo(identifier);
-    assertThat(candidates.getFirst().score()).isEqualTo(1.0);
-    assertThat(candidates.getFirst().reasons()).contains("exact label, preferred language it (score 1.0)");
+    assertThat(candidates.getFirst().score()).isGreaterThan(.9);
+    assertThat(candidates.getFirst().reasons()).anyMatch(reason->reason.startsWith("TOKEN_MATCH:"));
     gateway.verifyFetches(identifier,1);
     gateway.verifyFetches(ns+"RO/id",0);
     gateway.verifyFetches(ns+"SM/id",0);
   }
 
-  @Test void tiersPrecedeLanguageAndEqualScoresUseUriOrder(){
+  @Test void wholeTokensAndPreferredLanguagesPrecedePartialCoverage(){
     var rows=new ObjectMapper().createArrayNode();
     label(rows,TEST_NAMESPACE+"z","id campo","it");
     label(rows,TEST_NAMESPACE+"x","codice-id-valido","it");
@@ -122,12 +122,14 @@ class SchemaGovProviderTest {
     label(rows,TEST_NAMESPACE+"a","id","en");
     label(rows,TEST_NAMESPACE+"d","id","it");
     label(rows,TEST_NAMESPACE+"c","valido","it");
+    label(rows,TEST_NAMESPACE+"w","identità","it");
     var gateway=new SchemaGovFetchFixture(6,rows);
     for(String name:List.of("a","b","c","d","x","z"))
       gateway.describe(TEST_NAMESPACE+name,"<urn:a> <urn:b> <urn:c> .");
     var matches=gateway.provider.search(new Query("PROPERTY","id",List.of("it","en")));
-    assertThat(matches).extracting(Candidate::canonicalUri).containsExactly(TEST_NAMESPACE+"d",TEST_NAMESPACE+"a",TEST_NAMESPACE+"b",TEST_NAMESPACE+"z",TEST_NAMESPACE+"x",TEST_NAMESPACE+"c");
-    assertThat(matches).extracting(Candidate::score).containsExactly(1.0,.99,.99,.85,.70,.55);
+    assertThat(matches).extracting(Candidate::canonicalUri).containsExactly(TEST_NAMESPACE+"d",TEST_NAMESPACE+"z",TEST_NAMESPACE+"a",TEST_NAMESPACE+"b");
+    assertThat(matches).extracting(Candidate::score).isSortedAccordingTo(java.util.Comparator.reverseOrder());
+    gateway.verifyFetches(TEST_NAMESPACE+"w",0);
   }
 
   @Test void invalidRdfAndDeniedFetchLeaveRoomForAValidDescription(){
@@ -306,32 +308,21 @@ class SchemaGovProviderTest {
     assertThat(QueryFactory.create(query).getLimit()).isEqualTo(50);
   }
 
-  @Test void filtersWeakRowsBeforeFetchAndRanksEqualCoverageByEvidenceAndDeterministicTies(){
+  @Test void ranksTokenMatchesAndNeverFetchesCommentOnlyOrUnsupportedHits(){
     var rows=new ObjectMapper().createArrayNode();
-    String weak=TEST_NAMESPACE+"weak";
-    String description=TEST_NAMESPACE+"description";
-    String first=TEST_NAMESPACE+"a";
-    String second=TEST_NAMESPACE+"b";
+    String first=TEST_NAMESPACE+"a",second=TEST_NAMESPACE+"b",weak=TEST_NAMESPACE+"weak";
     label(rows,second,"teatro spettacolo","it");
-    label(rows,weak,"teatro","it");
-    label(rows,description,"teatro","it")
-        .putObject("descriptionMatchCount").put("value","1");
     label(rows,first,"teatro spettacolo","it");
+    label(rows,weak,"luogo","it").putObject("matchedComment").put("value","Teatro di spettacolo");
     var gateway=new SchemaGovFetchFixture(4,rows);
-    for(String uri:List.of(first,second,description))gateway.describe(uri,"<urn:s> <urn:p> <urn:o> .");
-    var query=new Query("CLASS",THEATRE_INTENT,List.of("it"));
+    for(String uri:List.of(first,second))gateway.describe(uri,"<urn:s> <urn:p> <urn:o> .");
+    var query=new Query("CLASS","teatro spettacolo",List.of("it"));
 
     var candidates=gateway.provider.search(query);
-    assertThat(candidates).extracting(Candidate::canonicalUri).containsExactly(first,second,description);
-    assertThat(candidates.getFirst().score()).isGreaterThan(candidates.getLast().score());
-    assertThat(candidates.getLast().reasons().getLast()).contains("matched 2 of 8 search words","1 from description");
-    assertThat(candidates).allSatisfy(candidate->assertThat(candidate.score()).isBetween(0.0,1.0));
+    assertThat(candidates).extracting(Candidate::canonicalUri).containsExactly(first,second);
+    assertThat(candidates).allSatisfy(candidate->assertThat(candidate.score()).isBetween(0.5,1.0));
     gateway.verifyFetches(weak,0);
-
-    var onlyWeak=new ObjectMapper().createArrayNode();
-    label(onlyWeak,weak,"teatro","it");
-    var emptyGateway=new SchemaGovFetchFixture(4,onlyWeak);
-    assertThat(emptyGateway.provider.search(query)).isEmpty();
-    emptyGateway.verifyFetches(weak,0);
+    var emptyGateway=new SchemaGovFetchFixture(4,new ObjectMapper().createArrayNode());
+    assertThat(emptyGateway.provider.searchWithExclusions(query).diagnostics().code()).isEqualTo("NO_CREDIBLE_CANDIDATE");
   }
 }

@@ -5,6 +5,7 @@ import java.nio.file.Path;
 import java.util.List;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 
 @ConfigurationProperties("ouf.semantic.providers.ontopia-mirror")
 public record OntopiaMirrorProperties(
@@ -14,7 +15,15 @@ public record OntopiaMirrorProperties(
     String provenanceBaseUrl,
     @DefaultValue({"https://w3id.org/italia/onto/", "https://w3id.org/italia/controlled-vocabulary/"})
     List<String> namespacePrefixes,
-    @DefaultValue("10") int maxCandidates) {
+    @DefaultValue("10") int maxCandidates,
+    @DefaultValue DiscoveryLexicalRanking.Settings ranking) {
+  public OntopiaMirrorProperties(boolean enabled, Path snapshotDirectory, String manifestSha256,
+      String provenanceBaseUrl, List<String> namespacePrefixes, int maxCandidates) {
+    this(enabled, snapshotDirectory, manifestSha256, provenanceBaseUrl, namespacePrefixes, maxCandidates,
+        DiscoveryLexicalRanking.Settings.DEFAULT);
+  }
+
+  @ConstructorBinding
   public OntopiaMirrorProperties {
     if (enabled && !OntopiaSnapshot.validPin(manifestSha256)) {
       throw new IllegalArgumentException("ontopia-mirror.manifest-sha256 is required and must be a SHA-256 digest");
@@ -32,7 +41,7 @@ public record OntopiaMirrorProperties(
       if (!provenanceBaseUrl.endsWith("/")) provenanceBaseUrl += "/";
     }
     namespacePrefixes = List.copyOf(namespacePrefixes);
-    if (maxCandidates < 1 || maxCandidates > 64 || namespacePrefixes.isEmpty()
+    if (maxCandidates < 1 || maxCandidates > 64 || namespacePrefixes.isEmpty() || ranking == null
         || namespacePrefixes.stream().anyMatch(prefix -> !OntopiaSnapshot.admits(prefix))) {
       throw new IllegalArgumentException("Invalid OntoPiA mirror search bounds");
     }

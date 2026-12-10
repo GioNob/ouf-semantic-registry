@@ -27,6 +27,7 @@ import org.springframework.stereotype.Component;
 @EnableConfigurationProperties({SchemaGovProperties.class,GatewayOAuthProperties.class})
 public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
   public static final String ID="SCHEMA_GOV_IT";
+  public static final String FETCH_DENIED="CANDIDATE_FETCH_DENIED";
   private static final Logger LOG=LoggerFactory.getLogger(SchemaGovProvider.class);
   private static final Set<String> JSON=Set.of("application/json","application/sparql-results+json");
   private static final Set<String> RDF=Set.of("text/turtle","application/ld+json","application/rdf+xml");
@@ -71,7 +72,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
     var calls=new QueryCalls(q.deadline(),traffic);
     List<SchemaGovRanking.Match> matches;
     SearchDiagnostics diagnostics=null;
-    if(q.context().present()){
+    if(q.context().rowClass()!=null || !q.context().sampleValues().isEmpty()){
       var result=hLazy.search(q,calls);
       matches=result.matches();
       diagnostics=result.diagnostics();
@@ -79,17 +80,19 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
       var search=searchTerms(q.intent(),cfg.maxSearchWords(),cfg.minMatchedWords());
       if(search.terms().isEmpty()){
         LOG.debug("SCHEMA_GOV_NO_SEARCH_WORDS");
-        return new FilteredResult(new SearchResult(List.of(),0),0);
+        return new FilteredResult(new SearchResult(List.of(),0,0,0,noCandidate(calls.sent())),0);
       }
       try{
         var groups=ItalianDiscoveryText.groups(q.intent(),cfg.maxSearchWords());
-        matches=SchemaGovRanking.rank(calls.fullText(bif->standaloneQuery(q,search,groups,bif)),q,search,groups,cfg.hLazy());
+        matches=SchemaGovRanking.rank(calls.fullText(bif->standaloneQuery(q,search,groups,bif)),q,
+            cfg.maxSearchWords(),cfg.minMatchedWords(),cfg.hLazy());
       }catch(SchemaGovHLazy.QueryLimit exhausted){
         return new FilteredResult(new SearchResult(List.of(),0,0,0,new SearchDiagnostics(
             "SPARQL_QUERY_BUDGET_EXHAUSTED","Raggiunto il limite di interrogazioni SPARQL.",calls.sent(),List.of())),0);
       }
       if(matches.isEmpty()){
         LOG.debug("SCHEMA_GOV_NO_MATCH queryWords={} minMatchedWords={}",search.terms().size(),search.minMatchedWords());
+        diagnostics=noCandidate(calls.sent());
       }
     }
     // Fetch required descriptions first so optional metadata cannot starve a later candidate.
@@ -138,8 +141,18 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
       candidates.add(new Candidate(match.uri(),match.uri(),artifactType,"HIGH",match.score(),match.reasons(),metadata.gaps(),
           body.body(),body.mediaType(),metadata.triples(),metadata.labels()));
     }
+    if(candidates.isEmpty() && denied>0){
+      diagnostics=new SearchDiagnostics(FETCH_DENIED,
+          "Il recupero RDF è stato negato per uno o più termini nazionali pertinenti.",calls.sent(),
+          diagnostics==null?List.of():diagnostics.lowConfidence());
+    }
     return new FilteredResult(new SearchResult(candidates,denied,invalid,bound,diagnostics),
         namespaceExcluded+evidence.namespaceExcluded(),excludedNamespaces);
+  }
+
+  private static SearchDiagnostics noCandidate(int queries){
+    return new SearchDiagnostics(DiscoveryLexicalRanking.NO_CANDIDATE,
+        "Nessun termine nazionale supera la soglia di pertinenza.",queries,List.of());
   }
 
   private final class QueryCalls implements SchemaGovHLazy.Queries {
@@ -201,7 +214,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
     String rankEvidence=relevance+(groups.isEmpty()?" BIND(0 AS ?score) FILTER(?legacyMatch)":
         " BIND(IF(?legacyMatch,1,0) + COALESCE(?providerScore/(1+?providerScore),0) AS ?score)"
             +" FILTER(?legacyMatch || BOUND(?providerScore))");
-    return body+SchemaGovRanking.sparqlOrder(q,search,rankEvidence,"DESC(?score) ");
+    return body+SchemaGovSparqlOrder.sparqlOrder(q,search,rankEvidence,"DESC(?score) ");
   }
 
   private String diagnosticNamespace(String resource){
@@ -269,7 +282,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
 
   static String query(Query q,SearchTerms search){
     String body=standaloneBody(q,search,"","",false);
-    return search.terms().isEmpty()?body+" FILTER(false) } LIMIT 50":body+SchemaGovRanking.sparqlOrder(q,search);
+    return search.terms().isEmpty()?body+" FILTER(false) } LIMIT 50":body+SchemaGovSparqlOrder.sparqlOrder(q,search);
   }
 
   private static String standaloneBody(Query q,SearchTerms search,String selectTail,String scope,boolean expanded){

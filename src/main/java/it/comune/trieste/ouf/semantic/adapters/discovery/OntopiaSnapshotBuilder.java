@@ -23,6 +23,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
@@ -31,6 +32,7 @@ import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.rdf.model.Property;
 import org.apache.jena.rdf.model.RDFNode;
 import org.apache.jena.rdf.model.Resource;
+import org.apache.jena.rdf.model.ResourceFactory;
 import org.apache.jena.rdf.model.Statement;
 import org.apache.jena.riot.Lang;
 import org.apache.jena.riot.RDFParser;
@@ -49,7 +51,7 @@ public final class OntopiaSnapshotBuilder {
   private static final List<Property> LABELS = List.of(SKOS.prefLabel, RDFS.label, DCTerms.title, DC.title, SKOS.altLabel);
   private static final List<Property> COMMENTS = List.of(RDFS.comment, SKOS.definition, DCTerms.description, DC.description);
   private static final List<Property> ONTOLOGY_METADATA = List.of(DCTerms.publisher, DCTerms.license,
-      DCTerms.rightsHolder, DC.publisher, OWL.versionInfo, RDFS.label);
+      DCTerms.rightsHolder, DC.publisher, OWL.versionInfo, ResourceFactory.createProperty(OWL.NS + "versionIRI"), RDFS.label);
   private static final int MAX_TURTLE_BYTES = 64 * 1024 * 1024;
   private static final String POI_ALIGNMENT_SHA256 = "da21af742fe1e3733274b308335fb959768b871251ab6eeb5c7e5068d26f913c";
   private static final String POI_EXCLUSION = "UNPARSEABLE_LEGACY_ALIGNMENT_OUTSIDE_SCOPE";
@@ -72,6 +74,7 @@ public final class OntopiaSnapshotBuilder {
   record Build(String commit, String date, Map<String, String> files, Map<String, String> exclusions,
                List<Definition> definitions) {}
   private record Sourced(Definition definition, boolean declaresOwner) {}
+  private record VersionedConcept(String uri, String version) {}
 
   @FunctionalInterface interface ReadSource { byte[] read(String path) throws IOException; }
 
@@ -79,6 +82,7 @@ public final class OntopiaSnapshotBuilder {
     var files = new TreeMap<String, String>();
     var exclusions = new TreeMap<String, String>();
     var definitions = new HashMap<Key, Sourced>();
+    var topConceptOf = new HashMap<VersionedConcept, Set<String>>();
     for (var entry : new TreeMap<>(blobs).entrySet()) {
       String path = entry.getKey();
       byte[] bytes = source.read(path);
@@ -94,10 +98,12 @@ public final class OntopiaSnapshotBuilder {
         exclusions.put(path, POI_EXCLUSION);
         continue;
       }
-      extract(definitions, commit, path, digest, bytes);
+      extract(definitions, topConceptOf, commit, path, digest, bytes);
     }
     if (files.isEmpty() || definitions.isEmpty()) throw new IOException("Checkout has no OntoPiA definitions");
+    // Materialize links from the selected definition's version, including links in separate files.
     var sorted = definitions.values().stream().map(Sourced::definition)
+        .map(definition -> withTopConceptOf(definition, topConceptOf))
         .sorted(Comparator.comparing(Definition::uri).thenComparing(Definition::type)).toList();
     return new Build(commit, OffsetDateTime.parse(date).toString(), files, exclusions, sorted);
   }
@@ -158,7 +164,7 @@ public final class OntopiaSnapshotBuilder {
         generator.writeRaw('\n');
       }
       var manifest = new Manifest(VERSION, build.commit(), build.date(), HexFormat.of().formatHex(digest.digest()),
-          build.files(), counts(build.definitions()), build.exclusions());
+          build.files(), counts(build.definitions()), build.exclusions(), true);
       byte[] manifestBytes = jsonBytes(manifest);
       Files.write(staging.resolve(MANIFEST), manifestBytes);
       OntopiaSnapshot.read(staging, sha256(manifestBytes));
@@ -176,13 +182,22 @@ public final class OntopiaSnapshotBuilder {
     return (JSON.writeValueAsString(value) + "\n").getBytes(StandardCharsets.UTF_8);
   }
 
-  private static void extract(Map<Key, Sourced> definitions, String commit, String path, String digest,
-                              byte[] bytes) throws IOException {
+  private static void extract(Map<Key, Sourced> definitions, Map<VersionedConcept, Set<String>> topConceptOf,
+                              String commit, String path, String digest, byte[] bytes) throws IOException {
     var model = ModelFactory.createDefaultModel();
     try {
       RDFParser.create().source(new ByteArrayInputStream(bytes)).lang(Lang.TURTLE)
           .base(sourceLocation(PARSER_BASE, commit, path)).labelToNode(LabelToNode.createIncremental())
           .parse(model);
+      String version = sourceVersion(path);
+      model.listStatements(null, SKOS.hasTopConcept, (RDFNode) null).forEachRemaining(statement -> {
+        var scheme = statement.getSubject();
+        var concept = statement.getObject();
+        if (scheme.isURIResource() && concept.isURIResource() && admits(concept.asResource().getURI())) {
+          var key = new VersionedConcept(concept.asResource().getURI(), version);
+          topConceptOf.computeIfAbsent(key, ignored -> new TreeSet<>()).add(scheme.getURI());
+        }
+      });
       var ontologies = model.listSubjectsWithProperty(RDF.type, OWL.Ontology).toList().stream()
           .filter(Resource::isURIResource).map(Resource::getURI).sorted().toList();
       var schemes = model.listSubjectsWithProperty(RDF.type, SKOS.ConceptScheme).toList().stream()
@@ -231,6 +246,8 @@ public final class OntopiaSnapshotBuilder {
     if (!explicit.isEmpty()) return explicit.getFirst();
     var inScheme = namedObjects(subject, SKOS.inScheme);
     if (!inScheme.isEmpty()) return inScheme.getFirst();
+    var topConceptOf = namedObjects(subject, SKOS.topConceptOf);
+    if (!topConceptOf.isEmpty()) return topConceptOf.getFirst();
     String uri = subject.getURI();
     return java.util.stream.Stream.concat(ontologies.stream(), schemes.stream())
         .filter(owner -> uri.equals(owner) || uri.startsWith(owner.endsWith("/") || owner.endsWith("#") ? owner : owner + "/")
@@ -313,9 +330,29 @@ public final class OntopiaSnapshotBuilder {
         + NodeFmtLib.strNT(statement.getObject().asNode()) + " .\n";
   }
 
+  private static Definition withTopConceptOf(Definition definition, Map<VersionedConcept, Set<String>> topConceptOf) {
+    if (definition.type() != Kind.CONCEPT) return definition;
+    var key = new VersionedConcept(definition.uri(), sourceVersion(definition.sourceFile()));
+    var schemes = topConceptOf.get(key);
+    if (schemes == null) return definition;
+    var lines = new TreeSet<>(definition.rdf().lines().toList());
+    var concept = ResourceFactory.createResource(definition.uri());
+    for (String scheme : schemes) {
+      lines.add(line(ResourceFactory.createStatement(concept, SKOS.topConceptOf, ResourceFactory.createResource(scheme))).stripTrailing());
+    }
+    return new Definition(definition.uri(), definition.type(), definition.labels(), definition.comments(),
+        definition.ontology(), definition.sourceFile(), definition.fileSha256(), String.join("\n", lines) + "\n", definition.ontologyRdf());
+  }
+
   private static Sourced preferred(Sourced first, Sourced second) {
     if (first.declaresOwner() != second.declaresOwner()) return first.declaresOwner() ? first : second;
     return compareSources(first.definition().sourceFile(), second.definition().sourceFile()) <= 0 ? first : second;
+  }
+
+  private static String sourceVersion(String path) {
+    if (path.contains("/latest/")) return "latest";
+    var historical = VERSION_DIRECTORY.matcher(path);
+    return historical.find() ? historical.group(1) : "unversioned";
   }
 
   private static int compareSources(String a, String b) {

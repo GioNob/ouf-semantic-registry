@@ -32,6 +32,11 @@
       "type": "string",
       "minLength": 1
     },
+    "description": {
+      "description": "Optional secondary lexical evidence. The intent remains the source header.",
+      "type": "string",
+      "maxLength": 500
+    },
     "preferredLanguages": {
       "type": "array",
       "items": {
