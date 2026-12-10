@@ -3,6 +3,8 @@ package it.comune.trieste.ouf.semantic.api;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import it.comune.trieste.ouf.authorization.OwnerAuthorization;
+import it.comune.trieste.ouf.authorization.ServletAuthorization;
+import it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden;
 import it.comune.trieste.ouf.semantic.application.ProposalCommandService;
 import it.comune.trieste.ouf.semantic.application.ProposalObservation;
 import jakarta.servlet.http.HttpServletRequest;
@@ -63,13 +65,20 @@ public class ProposalCommandApi {
   }
   @JsonInclude(JsonInclude.Include.NON_NULL)
   public record SourceColumn(String fieldName,String sourceId){}
-  public record Adopt(@NotNull UUID requestId,@NotNull UUID candidateId){}
+  public record Adopt(UUID requestId,UUID candidateId,UUID assessRef,String analysisId){}
   @SemanticCapability("ouf.semantic.discovery.adopt") @PostMapping("/adopt")
   public Map<String,Object> adopt(@Valid @RequestBody Adopt body,
       @RequestHeader("Idempotency-Key") String key,HttpServletRequest request){
-    if(!(request.getAttribute(SemanticProposalReceiptFilter.VERIFIED) instanceof SemanticProposalReceiptVerifier.Verified))
+    if(!(request.getAttribute(SemanticProposalReceiptFilter.VERIFIED) instanceof SemanticProposalReceiptVerifier.Verified verified))
       throw new it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden("SEM_PROPOSAL_RECEIPT_INVALID");
-    return service.adopt(OwnerAuthorization.bind(request).principal(),key,body.requestId(),body.candidateId());
+    var principal=OwnerAuthorization.bind(request).principal();
+    if(body.assessRef()!=null) {
+      if(!principal.equals(verified.principal().context()))
+        throw new it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden("SEM_PROPOSAL_RECEIPT_INVALID");
+      return service.adoptAssessed(principal,key,body.analysisId(),body.assessRef(),verified.tableContext(),
+          TableDiscoveryDelegation.pinned(request),()->TableDiscoveryDelegation.active(request));
+    }
+    return service.adopt(principal,key,body.requestId(),body.candidateId());
   }
   public record Validate(@NotNull UUID revisionId,@NotNull @Min(0) Long expectedRowVersion){}
   @com.fasterxml.jackson.annotation.JsonTypeInfo(use=com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME,
@@ -185,7 +194,17 @@ public class ProposalCommandApi {
       return batches.read(tenant,actor.subject(),body.reviewContextRef(),body.reviewBatchId(),offset,body.expectedVersion());
     }
     var receipt=service.receiptIdentity(tenant,actor.subject(),body.commandKey());
-    actors.require(actor,switch(receipt.operation()){case "ADOPT"->"ouf.semantic.discovery.adopt";case "VALIDATE"->"ouf.semantic.review.prepare";case "REVIEW"->"ouf.semantic.approval.request";default->"ouf.semantic.propose";});
+    if(receipt.assessRef()!=null) {
+      var owner=ServletAuthorization.resolve(request);
+      String analysisId=service.receiptAnalysis(owner.principal(),receipt.assessRef());
+      try {
+        TableDiscoveryDelegation.requireAnalysisAdoption(request,owner,analysisId);
+      } catch(SecurityException denied) {
+        throw new Forbidden("SEM_CAPABILITY_REQUIRED:ouf.semantic.discovery.adopt");
+      }
+    } else {
+      actors.require(actor,switch(receipt.operation()){case "ADOPT"->"ouf.semantic.discovery.adopt";case "VALIDATE"->"ouf.semantic.review.prepare";case "REVIEW"->"ouf.semantic.approval.request";default->"ouf.semantic.propose";});
+    }
     if(receipt.reviewBatchId()!=null)
       return batches.read(tenant,actor.subject(),null,receipt.reviewBatchId(),0,body.expectedVersion());
     var current=observations.current(receipt.revisionId());

@@ -136,7 +136,16 @@ grep -Eq '^25:V25__discovery_candidate_pages\.sql:-?[0-9]+:true$' <<<"$new_histo
 grep -Eq '^26:V26__semantic_review_batch\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^27:V27__discovery_provider_slots\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^28:V28__governed_discovery_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
-[[ "$(cut -d: -f1 <<<"$new_history" | paste -sd,)" == "$(seq -s, 1 28)" ]]
+grep -Eq '^29:V29__table_discovery_assessment\.sql:-?[0-9]+:true$' <<<"$new_history" || {
+  echo "::error::Flyway history is missing a successful V29 table discovery assessment migration with a checksum"
+  exit 1
+}
+actual_versions="$(cut -d: -f1 <<<"$new_history" | paste -sd,)"
+expected_versions="$(seq -s, 1 29)"
+[[ "$actual_versions" == "$expected_versions" ]] || {
+  echo "::error::Expected Flyway SQL versions $expected_versions, found $actual_versions"
+  exit 1
+}
 exercise "$candidate" "$new_id" candidate
 retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-after.json').requestId")"
 [[ "$retry_after_request" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]

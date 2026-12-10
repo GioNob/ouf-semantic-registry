@@ -15,6 +15,9 @@ import org.springframework.stereotype.Component;
 /** Gateway/owner key only: MCP never receives this signing key. Discovery-only MAC domain; publication/adoption are excluded. */
 @Component
 public class SemanticDiscoveryDelegation {
+  static final String ROW_CLASSES = "ouf.semantic.discovery.row-classes";
+  static final String ASSESS = "ouf.semantic.discovery.assess";
+  static final int MAX_BODY_BYTES = 64 * 1024;
   private final ObjectMapper json;
   private final String issuer,audience,workload;
   private final byte[] key;
@@ -55,8 +58,9 @@ public class SemanticDiscoveryDelegation {
   }
   public PrincipalContext verify(String proof,String path,String capability,byte[] body) {
     try {
-      if(key.length!=64 || !Set.of("ouf.semantic.discovery","ouf.semantic.discovery.status","ouf.semantic.discovery.candidates").contains(capability)
-          ||proof==null||proof.length()>16384||body.length>65536)throw new SecurityException();
+      if(key.length!=64 || !Set.of("ouf.semantic.discovery","ouf.semantic.discovery.status","ouf.semantic.discovery.candidates",
+          ROW_CLASSES, ASSESS).contains(capability)
+          ||proof==null||proof.length()>16384||body.length>MAX_BODY_BYTES)throw new SecurityException();
       var parts=proof.split("\\.",-1);
       if(parts.length!=2||!parts[0].matches("[A-Za-z0-9_-]+")||!parts[1].matches("[A-Za-z0-9_-]+"))throw new SecurityException();
       var mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(key,"HmacSHA256"));

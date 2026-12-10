@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.*;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
+import it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -104,6 +105,35 @@ class OntopiaSchoolsIndexTest {
         });
     assertThat(mirror.search(query("metodo_coordinate", null, null, List.of("RIL","Geocodifica"))).getFirst().reasons())
         .anyMatch(reason -> reason.contains("SAMPLE_COMPATIBLE"));
+  }
+
+  @Test void ranksSchoolSiteBeforeInstitutionUsingReferenceAndSiteFlagColumns() throws IOException {
+    var columns = columns().toList();
+    var profileColumns = java.util.stream.IntStream.range(0, columns.size()).mapToObj(i -> {
+      var column = columns.get(i);
+      var type = column.samples().equals(List.of("Sì", "No")) ? DataType.BOOLEAN : DataType.STRING;
+      return new it.comune.trieste.ouf.semantic.application.TableDiscovery.Column(i, column.header(), type, 2L);
+    }).toList();
+    var input = new RowClassesRequest("school-fixture", new Profile("profile", 1, "table:0", "a".repeat(64), "b".repeat(64)),
+        "c".repeat(64), new ProfileSummary(2L, profileColumns), List.of());
+    var ontology = new TableOntology(mirror);
+    var classes = ontology.rowClasses(input);
+    assertThat(classes).isEqualTo(ontology.rowClasses(input));
+    assertThat(classes.recommendedRef()).isEqualTo(SCHOOL + "Sede");
+    assertThat(classes.candidates()).hasSizeLessThanOrEqualTo(5);
+    assertThat(classes.candidates().getFirst().evidence()).anySatisfy(evidence -> {
+      assertThat(evidence.code()).isEqualTo("REFERENCE_INSTITUTION_CODE");
+      assertThat(evidence.ordinal()).isEqualTo(14);
+    }).anySatisfy(evidence -> {
+      assertThat(evidence.code()).isEqualTo("REFERENCE_INSTITUTION_NAME");
+      assertThat(evidence.ordinal()).isEqualTo(15);
+    }).anySatisfy(evidence -> {
+      assertThat(evidence.code()).isEqualTo("SITE_FLAG");
+      assertThat(evidence.ordinal()).isIn(21, 22);
+    });
+    assertThat(classes.candidates()).filteredOn(c -> c.classRef().equals(SCHOOL + "IstituzioneScolastica"))
+        .singleElement().satisfies(c -> assertThat(c.gaps())
+            .contains("ROW_IDENTITY_DISTINCT_FROM_REFERENCE_INSTITUTION_UNRESOLVED"));
   }
 
   @Test void restrictsPropertiesToTheClassItsParentsAndOneRangeStep() {

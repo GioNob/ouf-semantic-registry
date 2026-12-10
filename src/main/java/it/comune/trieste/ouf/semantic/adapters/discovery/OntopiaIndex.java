@@ -12,7 +12,7 @@ import org.apache.jena.vocabulary.*;
 /** Search projection of the hash-verified N-Triples already stored in snapshot format 1. */
 final class OntopiaIndex {
   record Entry(OntopiaSnapshot.Definition definition, DiscoveryLexicalRanking.Term term, String localName,
-               Set<String> parents, Set<String> domains, boolean unsupportedDomain, Set<String> schemes,
+               Set<String> parents, Set<String> domains, boolean unsupportedDomain, boolean unsupportedRange, Set<String> schemes,
                Set<String> types, Set<String> values, List<String> versions) {
     String uri() { return definition.uri(); }
     String domainGap() {
@@ -76,6 +76,7 @@ final class OntopiaIndex {
   }
 
   Corpus corpus(String type) { return corpora.get(type); }
+  Entry classEntry(String iri) { return classes.get(iri); }
   Set<String> subclasses(String uri) { return Set.copyOf(subclasses.getOrDefault(uri, Set.of())); }
 
   String resolve(String rowClass, java.util.function.Predicate<String> admitted) {
@@ -165,6 +166,7 @@ final class OntopiaIndex {
       }
       return new Entry(definition, term, localName, iris(subject, RDFS.subClassOf), iris(subject, RDFS.domain),
           subject.listProperties(RDFS.domain).toList().stream().anyMatch(stmt -> !stmt.getObject().isURIResource()),
+          subject.listProperties(RDFS.range).toList().stream().anyMatch(stmt -> !stmt.getObject().isURIResource()),
           Set.copyOf(schemes), iris(subject, RDF.type), Set.copyOf(values), List.copyOf(versions));
     } finally {
       model.close();

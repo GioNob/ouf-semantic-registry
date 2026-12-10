@@ -50,6 +50,14 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   @Override public String providerId() { return ID; }
   @Override public boolean enabled() { return config.enabled(); }
 
+  OntopiaIndex tableIndex() { return index; }
+  boolean admits(String iri) { return config.admits(iri); }
+  String tableSource(OntopiaIndex.Entry entry) {
+    return OntopiaSnapshot.sourceLocation(config.provenanceBaseUrl(), snapshot.manifest().commit(),
+        entry.definition().sourceFile());
+  }
+  String tableRelease() { return snapshot == null ? null : snapshot.manifestSha256(); }
+
   /** Binds a completed local search to the release, token projection and active ranking policy. */
   public String checkpointIdentity() {
     if (missing) return "missing:" + config.manifestSha256().strip().toLowerCase(Locale.ROOT);
@@ -117,22 +125,34 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
 
   private Candidate candidate(OntopiaIndex.Entry entry, DiscoveryLexicalRanking.Match match) {
     var definition = entry.definition();
-    var manifest = snapshot.manifest();
-    String source = OntopiaSnapshot.sourceLocation(config.provenanceBaseUrl(), manifest.commit(), definition.sourceFile());
+    String source = tableSource(entry);
     var labels = new TreeMap<String, String>();
     definition.labels().forEach((language, values) -> {
       if (!values.isEmpty()) labels.put(language, values.getFirst());
     });
-    String lineage = triple(source, "providerId", ID) + triple(source, "commit", manifest.commit())
-        + triple(source, "fileSha256", definition.fileSha256())
-        + triple(source, "snapshotSha256", manifest.artifactSha256())
-        + triple(source, "manifestSha256", snapshot.manifestSha256()) + triple(source, "indexSha256", index.sha256);
     var gap = entry.domainGap();
     var gaps = gap == null ? List.<String>of() : List.of(gap);
     return new Candidate(definition.uri(), source, definition.type().name(), "HIGH",
         match.score(), List.of(match.reason()), gaps,
         definition.rdf().getBytes(StandardCharsets.UTF_8), "application/n-triples",
-        (lineage + Objects.toString(definition.ontologyRdf(), "")).getBytes(StandardCharsets.UTF_8), Map.copyOf(labels));
+        companion(entry).getBytes(StandardCharsets.UTF_8), Map.copyOf(labels));
+  }
+
+  String tableContentHash(OntopiaIndex.Entry entry) {
+    return OntopiaSnapshot.sha256(entry.definition().rdf().getBytes(StandardCharsets.UTF_8));
+  }
+  String tableCompanionHash(OntopiaIndex.Entry entry) {
+    return OntopiaSnapshot.sha256(companion(entry).getBytes(StandardCharsets.UTF_8));
+  }
+  private String companion(OntopiaIndex.Entry entry) {
+    var definition = entry.definition();
+    var manifest = snapshot.manifest();
+    String source = tableSource(entry);
+    return triple(source, "providerId", ID) + triple(source, "commit", manifest.commit())
+        + triple(source, "fileSha256", definition.fileSha256())
+        + triple(source, "snapshotSha256", manifest.artifactSha256())
+        + triple(source, "manifestSha256", snapshot.manifestSha256()) + triple(source, "indexSha256", index.sha256)
+        + Objects.toString(definition.ontologyRdf(), "");
   }
 
   private static String triple(String source, String property, String value) {

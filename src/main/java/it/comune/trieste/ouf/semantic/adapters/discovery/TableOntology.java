@@ -1,0 +1,239 @@
+package it.comune.trieste.ouf.semantic.adapters.discovery;
+
+import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
+
+import it.comune.trieste.ouf.semantic.application.GovernanceService;
+import java.util.*;
+import org.apache.jena.rdf.model.*;
+import org.apache.jena.riot.Lang;
+import org.apache.jena.riot.RDFParser;
+import org.apache.jena.vocabulary.*;
+import org.springframework.stereotype.Component;
+
+/** Asserted terms and subclass paths from the verified local release. */
+@Component
+public class TableOntology {
+  private static final String SCHOOL = OntopiaSnapshot.ONTO + "School/";
+  private final OntopiaMirrorProvider mirror;
+  private final Map<String, OntopiaIndex.Entry> properties;
+  private final Map<String, OntopiaIndex.Entry> relationships;
+
+  public TableOntology(OntopiaMirrorProvider mirror) {
+    this.mirror = mirror;
+    this.properties = entries("PROPERTY");
+    this.relationships = entries("RELATIONSHIP");
+  }
+
+  private Map<String, OntopiaIndex.Entry> entries(String kind) {
+    var entries = new HashMap<String, OntopiaIndex.Entry>();
+    var index = mirror.tableIndex();
+    if (index != null) {
+      var corpus = index.corpus(kind);
+      if (corpus != null) for (var entry : corpus.terms())
+        if (mirror.admits(entry.uri())) entries.put(entry.uri(), entry);
+    }
+    return Map.copyOf(entries);
+  }
+
+  public record Release(String ref, String sourceRef, String contentHash, String companionHash) {}
+  public record Term(String iri, String type, Set<String> rdfTypes, Set<String> domains, Set<String> ranges,
+                     boolean unsupportedDomain, boolean unsupportedRange, Release release) {
+    public boolean objectProperty() { return rdfTypes.contains(OWL.ObjectProperty.getURI()); }
+  }
+
+  public String generation() {
+    if (mirror.tableIndex() == null) throw new GovernanceService.Conflict("SEM_DISCOVERY_MIRROR_UNAVAILABLE");
+    return mirror.checkpointIdentity();
+  }
+
+  public boolean hasClass(String ref) {
+    return mirror.admits(ref) && mirror.tableIndex().classEntry(ref) != null;
+  }
+
+  public Term property(String ref) {
+    return property(ref, "PROPERTY");
+  }
+
+  public Term property(String ref, String type) {
+    var entry = switch (type) {
+      case "PROPERTY" -> properties.get(ref);
+      case "RELATIONSHIP" -> relationships.get(ref);
+      default -> null;
+    };
+    if (entry == null) return null;
+    return new Term(ref, entry.definition().type().name(), entry.types(), entry.domains(), entry.term().ranges(),
+        entry.unsupportedDomain(), entry.unsupportedRange(), new Release(mirror.tableRelease(), mirror.tableSource(entry),
+        mirror.tableContentHash(entry), mirror.tableCompanionHash(entry)));
+  }
+
+  public static Term assertedTerm(Model model, String ref, String type, Release release) {
+    var subject = model.getResource(ref);
+    var domains = objects(subject, RDFS.domain);
+    var ranges = objects(subject, RDFS.range);
+    return new Term(ref, type, iris(objects(subject, RDF.type)), iris(domains), iris(ranges),
+        domains.stream().anyMatch(node -> !node.isURIResource()),
+        ranges.stream().anyMatch(node -> !node.isURIResource()), release);
+  }
+
+  private static List<RDFNode> objects(Resource subject, Property predicate) {
+    return subject.listProperties(predicate).toList().stream().map(Statement::getObject).toList();
+  }
+  private static Set<String> iris(List<RDFNode> nodes) {
+    var result = new TreeSet<String>();
+    for (var node : nodes) if (node.isURIResource()) result.add(node.asResource().getURI());
+    return Collections.unmodifiableSet(result);
+  }
+
+  public record Triple(String subject, String predicate, String object, String release) {}
+
+  /** Empty proof is reflexive (or owl:Thing). Null means this release does not establish subtyping. */
+  public List<Triple> subclassProof(String child, String parent) {
+    if (child.equals(parent) || OWL.Thing.getURI().equals(parent)) return List.of();
+    record Path(String ref, List<Triple> proof) {}
+    var seen = new HashSet<String>();
+    var queue = new ArrayDeque<Path>();
+    queue.add(new Path(child, List.of()));
+    seen.add(child);
+    while (!queue.isEmpty()) {
+      var path = queue.removeFirst();
+      if (!hasClass(path.ref())) continue;
+      var entry = mirror.tableIndex().classEntry(path.ref());
+      for (String ref : new TreeSet<>(entry.parents())) {
+        if (!seen.add(ref)) continue;
+        var proof = new ArrayList<>(path.proof());
+        proof.add(new Triple(path.ref(), RDFS.subClassOf.getURI(), ref, mirror.tableRelease()));
+        if (ref.equals(parent)) return List.copyOf(proof);
+        queue.addLast(new Path(ref, proof));
+      }
+    }
+    return null;
+  }
+
+  public RowClasses rowClasses(RowClassesRequest request) {
+    generation();
+    var corpus = mirror.tableIndex().corpus("CLASS");
+    if (corpus == null) return new RowClasses(List.of(), null);
+    var columns = request.profileSummary().columns().stream().sorted(Comparator.comparing(Column::ordinal)).toList();
+    var matches = new HashMap<String, List<Evidence>>();
+    for (var column : columns) {
+      if (column.nonNullCount() == 0) continue;
+      for (var hit : exact(corpus, column.name()))
+        matches.computeIfAbsent(hit.uri(), ignored -> new ArrayList<>()).add(observation("COLUMN_CLASS_LABEL", column));
+    }
+    var hinted = new HashSet<String>();
+    for (String hint : request.hints()) for (var hit : exact(corpus, hint))
+      if (hinted.add(hit.uri())) matches.computeIfAbsent(hit.uri(), ignored -> new ArrayList<>())
+          .add(new Evidence("HINT_CLASS_LABEL", null, Map.of("hint", hint)));
+
+    var referenceCode = columns.stream().filter(TableOntology::institutionReference)
+        .filter(c -> columnKey(c).contains("codice")).findFirst();
+    var referenceName = columns.stream().filter(TableOntology::institutionReference)
+        .filter(c -> c.dataType() == DataType.STRING)
+        .filter(c -> {
+          String name = columnKey(c);
+          return name.equals("istitutoriferimento") || name.equals("istitutodiriferimento")
+              || name.contains("denominazione") || name.contains("nome");
+        }).findFirst();
+    var siteFlags = columns.stream().filter(c -> c.nonNullCount() > 0 && c.dataType() == DataType.BOOLEAN)
+        .filter(c -> {
+          var words = ItalianDiscoveryText.tokens(c.name());
+          return words.stream().anyMatch(w -> w.startsWith("sede") || w.startsWith("plesso") || w.startsWith("indicazionesede"));
+        }).limit(2).toList();
+    var localCode = columns.stream().filter(c -> c.nonNullCount() > 0)
+        .filter(c -> Set.of("codice_meccanografico", "codicescuola", "codice_scuola", "codiceistituto")
+            .contains(c.name().toLowerCase(Locale.ROOT))).findFirst();
+
+    record Ranked(OntopiaIndex.Entry entry, List<Evidence> evidence, List<String> gaps, int score) {}
+    var ranked = new ArrayList<Ranked>();
+    for (var entry : corpus.terms()) {
+      if (!mirror.admits(entry.uri())) continue;
+      var evidence = new ArrayList<>(matches.getOrDefault(entry.uri(), List.of()));
+      var gaps = new ArrayList<String>();
+      int score = evidence.stream().mapToInt(e -> e.ordinal() == null ? 1 : 2).sum();
+      boolean site = Set.of(SCHOOL + "Sede", SCHOOL + "Plesso", SCHOOL + "PlessoScolastico").contains(entry.uri());
+      boolean institution = (SCHOOL + "IstituzioneScolastica").equals(entry.uri());
+      if ((site || institution) && (referenceCode.isPresent() || referenceName.isPresent() || !siteFlags.isEmpty()
+          || localCode.isPresent())) {
+        referenceCode.ifPresent(c -> evidence.add(observation("REFERENCE_INSTITUTION_CODE", c)));
+        referenceName.ifPresent(c -> evidence.add(observation("REFERENCE_INSTITUTION_NAME", c)));
+        siteFlags.forEach(c -> evidence.add(observation("SITE_FLAG", c)));
+        localCode.ifPresent(c -> evidence.add(observation("ROW_SCHOOL_CODE", c)));
+        if (site) {
+          score += (referenceCode.isPresent() ? 3 : 0) + (referenceName.isPresent() ? 2 : 0) + 2 * siteFlags.size();
+          if (siteFlags.isEmpty()) gaps.add("SITE_FLAG_MISSING");
+          if (referenceCode.isEmpty() || referenceName.isEmpty()) gaps.add("REFERENCE_INSTITUTION_INCOMPLETE");
+        } else {
+          score += (localCode.isPresent() ? 1 : 0) + (referenceCode.isPresent() ? 2 : 0)
+              + (referenceName.isPresent() ? 1 : 0);
+          if (referenceCode.isPresent() || referenceName.isPresent() || !siteFlags.isEmpty())
+            gaps.add("ROW_IDENTITY_DISTINCT_FROM_REFERENCE_INSTITUTION_UNRESOLVED");
+        }
+        score = Math.max(1, score);
+      }
+      if (score == 0) continue;
+      ranked.add(new Ranked(entry, evidence.stream().limit(12).toList(), gaps, score));
+    }
+    ranked.sort(Comparator.comparingInt(Ranked::score).reversed().thenComparing(hit -> hit.entry().uri()));
+    String recommended = ranked.isEmpty() || ranked.getFirst().score() < 3
+        || (ranked.size() > 1 && ranked.get(1).score() == ranked.getFirst().score()) ? null : ranked.getFirst().entry().uri();
+    var candidates = ranked.stream().limit(5).map(hit -> {
+      var definition = definition(hit.entry());
+      if (definition.predicate().equals(RDF.type.getURI())) hit.gaps().add("CLASS_DESCRIPTION_MISSING");
+      return new RowClass(hit.entry().uri(), definition, hit.evidence(), List.copyOf(hit.gaps()));
+    }).toList();
+    return new RowClasses(candidates, recommended);
+  }
+
+  private static String columnKey(Column column) {
+    return String.join("", ItalianDiscoveryText.tokens(column.name()));
+  }
+
+  private static boolean institutionReference(Column column) {
+    String name = columnKey(column);
+    return column.nonNullCount() > 0 && name.contains("riferimento")
+        && (name.contains("istitut") || name.contains("circolo"));
+  }
+
+  private static List<OntopiaIndex.Entry> exact(OntopiaIndex.Corpus corpus, String text) {
+    var tokens = ItalianDiscoveryText.concepts(text, 16);
+    return corpus.matching(tokens).stream().filter(entry -> entry.term().localName().equals(tokens)
+        || entry.term().labels().stream().anyMatch(label -> label.tokens().equals(tokens))).toList();
+  }
+
+  private static Evidence observation(String code, Column column) {
+    return new Evidence(code, column.ordinal(), Map.of("name", column.name(), "dataType", column.dataType(),
+        "nonNullCount", column.nonNullCount()));
+  }
+
+  private Definition definition(OntopiaIndex.Entry entry) {
+    var model = ModelFactory.createDefaultModel();
+    try {
+      RDFParser.fromString(entry.definition().rdf()).lang(Lang.NTRIPLES).parse(model);
+      var subject = model.getResource(entry.uri());
+      for (var predicate : List.of(SKOS.definition, RDFS.comment, DCTerms.description, DC.description,
+          SKOS.prefLabel, RDFS.label, DCTerms.title, DC.title, SKOS.altLabel)) {
+        var quote = objects(subject, predicate).stream().filter(RDFNode::isLiteral).map(RDFNode::asLiteral)
+            .filter(value -> !value.getLexicalForm().isBlank())
+            .min(Comparator.comparingInt(TableOntology::languagePriority).thenComparing(Literal::getLexicalForm)
+                .thenComparing(Literal::getLanguage));
+        if (quote.isPresent()) return citation(entry, predicate, quote.get().getLexicalForm());
+      }
+      return citation(entry, RDF.type, subject.hasProperty(RDF.type, OWL.Class) ? OWL.Class.getURI() : RDFS.Class.getURI());
+    } finally {
+      model.close();
+    }
+  }
+
+  private Definition citation(OntopiaIndex.Entry entry, Property predicate, String value) {
+    return new Definition(value, predicate.getURI(), mirror.tableSource(entry), mirror.tableRelease(), entry.definition().fileSha256());
+  }
+
+  private static int languagePriority(Literal literal) {
+    return switch (literal.getLanguage().toLowerCase(Locale.ROOT).split("-", 2)[0]) {
+      case "it" -> 0;
+      case "en" -> 1;
+      case "" -> 2;
+      default -> 3;
+    };
+  }
+}

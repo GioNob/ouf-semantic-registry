@@ -40,6 +40,7 @@ expected.add('src/main/resources/db/migration/V25__discovery_candidate_pages.sql
 expected.add('src/main/resources/db/migration/V26__semantic_review_batch.sql')
 expected.add('src/main/resources/db/migration/V27__discovery_provider_slots.sql')
 expected.add('src/main/resources/db/migration/V28__governed_discovery_recovery.sql')
+expected.add('src/main/resources/db/migration/V29__table_discovery_assessment.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
 if actual != expected:
     raise SystemExit('file-first migration set changed; target compatibility review required')

@@ -28,9 +28,12 @@ public class ProposalCommandService {
   private final ReviewBatchService batches;
   private final ReviewBatchProperties batchProperties;
   private final ReviewBatchLocks batchLocks;
+  private final DiscoveryAssessmentService assessments;
   public ProposalCommandService(JdbcClient db,ObjectMapper json,ArtifactService artifacts,
       ValidationService validation,GovernanceService governance,InterchangeService interchange,CandidateAdoptionService adoption,
-      ReviewBatchService batches,ReviewBatchProperties batchProperties,ReviewBatchLocks batchLocks,ProposalObservation observation) {
+      ReviewBatchService batches,ReviewBatchProperties batchProperties,ReviewBatchLocks batchLocks,ProposalObservation observation,
+      DiscoveryAssessmentService assessments) {
+    this.assessments=assessments;
     this.observation=observation;
     this.batchProperties=batchProperties;
     this.batches=batches;this.batchLocks=batchLocks;
@@ -53,6 +56,58 @@ public class ProposalCommandService {
           if(!projection.equals(stored))projection.put("receiptSemantics","CURRENT_ADOPTION_REFERENCE");
           return projection;
         });
+  }
+  @Transactional(timeout=10)
+  public Map<String,Object> adoptAssessed(PrincipalContext principal,String key,String analysis,UUID ref,
+      TableDiscovery.CurrentContext context,DiscoveryAssessmentService.AuthorityGeneration generation,
+      Supplier<DiscoveryAssessmentService.AuthorityGeneration> active) {
+    if(principal.actorType()!=PrincipalContext.ActorType.HUMAN)
+      throw new GovernanceService.Forbidden("SEM_HUMAN_REQUIRED");
+    assessments.requireEnabled();
+    String scope=SemanticDiscoveryDelegation.jobSubject(principal,json);
+    return execute(principal.tenantId(),principal.subjectId(),key,"ADOPT",
+        Map.of("analysisId",analysis,"assessRef",ref,"jobSubject",scope),()->{
+          var receipt=assessments.requireFit(ref,analysis,scope,context,generation,active);
+          var binding=receipt.binding();
+          var candidate=binding.request().candidate();
+          Map<String,Object> result;
+          if(binding.published()!=null) {
+            var publication=binding.published();
+            result=new LinkedHashMap<>();
+            result.put("requestId",null);
+            result.put("candidateId",null);
+            result.put("artifactId",publication.artifactId());
+            result.put("semanticId",publication.semanticId());
+            result.put("semanticVersion",publication.semanticVersion());
+            result.put("revisionId",publication.revisionId());
+            result.put("publicationSetId",publication.publicationSetId());
+            result.put("expectedRowVersion",publication.rowVersion());
+            result.put("status","ACTIVE");
+          } else {
+            try {
+              result=resolveAdoptionChallenge(adoption.adopt(candidate.requestId(),candidate.candidateId(),scope,principal.subjectId()));
+            } catch (GovernanceService.Conflict conflict) {
+              if("CANDIDATE_EXPIRED".equals(conflict.getMessage()))
+                throw new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE");
+              throw conflict;
+            }
+            result.put("semanticVersion",db.sql("select semantic_version from ouf_sem.artifact_revision where revision_id=:id")
+                .param("id",result.get("revisionId")).query(String.class).single());
+          }
+          result.put("origin","ACTIVE".equals(result.get("status"))?"PUBLISHED":"DISCOVERY");
+          result.put("assessRef",receipt.ref());
+          result.put("targetOrdinal",binding.request().target().ordinal());
+          result.put("bindingHash",receipt.hash());
+          assessments.fenceAtCommit(generation,active,receipt.expiresAt());
+          return result;
+        },stored->{
+          var receipt=assessments.requireFit(ref,analysis,scope,context,generation,active);
+          if(receipt.binding().published()==null && "PUBLISHED".equals(stored.get("origin")))
+            assessments.requireCurrentPublication(receiptRevision(stored.get("revisionId")),
+                receiptRevision(stored.get("publicationSetId")));
+          assessments.fenceAtCommit(generation,active,receipt.expiresAt());
+          return stored;
+        },false);
   }
   private Map<String,Object> resolveAdoptionChallenge(Map<String,Object> result) {
     if(result.get("challengeId") instanceof UUID member &&
@@ -152,16 +207,22 @@ public class ProposalCommandService {
     if(!batchProperties.enabled()) throw new GovernanceService.Forbidden("SEM_REVIEW_BATCH_DISABLED");
     return execute(tenant,actor,key,"REVIEW",request,()->Map.of("reviewBatchId",batches.command(tenant,actor,request,correlation)));
   }
-  public record ReceiptIdentity(String operation,UUID revisionId,UUID reviewBatchId) {}
+  public record ReceiptIdentity(String operation,UUID revisionId,UUID reviewBatchId,UUID assessRef) {}
   public ReceiptIdentity receiptIdentity(String tenant,String principal,String key) {
     validKey(key);
     return db.sql("""
-        select operation,coalesce(result_json->>'revisionId',result_json->>'revision_id') revision,result_json->>'reviewBatchId' batch
+        select operation,coalesce(result_json->>'revisionId',result_json->>'revision_id') revision,
+          result_json->>'reviewBatchId' batch,cast(result_json->>'assessRef' as uuid) assess_ref
         from ouf_sem.proposal_command_receipt
         where tenant_id=:t and principal_id=:p and idempotency_key=:k and result_json is not null
         """).param("t",tenant).param("p",principal).param("k",key)
-        .query((rs,n)->new ReceiptIdentity(rs.getString("operation"),receiptRevision(rs.getString("revision")),receiptRevision(rs.getString("batch"))))
+        .query((rs,n)->new ReceiptIdentity(rs.getString("operation"),receiptRevision(rs.getString("revision")),
+            receiptRevision(rs.getString("batch")),rs.getObject("assess_ref",UUID.class)))
         .optional().orElseThrow(()->new NoSuchElementException("PROPOSAL_RECEIPT_NOT_FOUND"));
+  }
+
+  public String receiptAnalysis(PrincipalContext principal, UUID assessRef) {
+    return assessments.receiptAnalysis(assessRef,SemanticDiscoveryDelegation.jobSubject(principal,json));
   }
 
   public static UUID receiptRevision(Object value) {
@@ -196,6 +257,10 @@ public class ProposalCommandService {
   }
   private Map<String,Object> execute(String tenant,String principal,String key,String operation,Object payload,
       Supplier<Map<String,Object>> effects,UnaryOperator<Map<String,Object>> replay) {
+    return execute(tenant,principal,key,operation,payload,effects,replay,true);
+  }
+  private Map<String,Object> execute(String tenant,String principal,String key,String operation,Object payload,
+      Supplier<Map<String,Object>> effects,UnaryOperator<Map<String,Object>> replay,boolean refreshReviewOnReplay) {
     validKey(key);
     // Unique insert fences concurrent callers; all I/O here is local and transactional.
     String hash=db.sql("select encode(public.digest(convert_to(cast(:p as jsonb)::text,'UTF8'),'sha256'),'hex')")
@@ -211,13 +276,15 @@ public class ProposalCommandService {
         throw new GovernanceService.Conflict("IDEMPOTENCY_KEY_REUSE");
       if(row.get("result")==null)throw new GovernanceService.Conflict("PROPOSAL_RECONCILE_REQUIRED");
       var stored=decode(row.get("result"));
-      UUID batch=receiptRevision(stored.get("reviewBatchId"));
-      if(batch!=null) batchLocks.touchExpired(batch);
-      else {
-        UUID revision=receiptRevision(stored.getOrDefault("revisionId",stored.get("revision_id")));
-        if(revision!=null) {
-          var member=batchLocks.membership(revision);
-          if(member!=null) batchLocks.touchExpired(member);
+      if(refreshReviewOnReplay) {
+        UUID batch=receiptRevision(stored.get("reviewBatchId"));
+        if(batch!=null) batchLocks.touchExpired(batch);
+        else {
+          UUID revision=receiptRevision(stored.getOrDefault("revisionId",stored.get("revision_id")));
+          if(revision!=null) {
+            var member=batchLocks.membership(revision);
+            if(member!=null) batchLocks.touchExpired(member);
+          }
         }
       }
       return replay.apply(stored);

@@ -6,7 +6,7 @@ import java.util.*;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 
-/** Disposable CI database only: exercise upgrades through V28 using populated schemas. */
+/** Disposable CI database only: exercise upgrades through V29 using populated schemas. */
 class DiscoveryFileMigrationContinuityTest {
   @Test void predecessorReturnDefaultsIdentifyThePr75V26Image() throws Exception {
     var workflow=java.nio.file.Files.readAllLines(java.nio.file.Path.of(".github/workflows/module-ci.yml"));
@@ -191,16 +191,19 @@ class DiscoveryFileMigrationContinuityTest {
           legacyHold=seedV27RetryAfter(connection,"D429",true);
           crashHold=seedV27RetryAfter(connection,"D429CRASH",false);
         }
-        // Location reopening adds only V28 on the applied T2 schema.
+        // Location reopening applies V28 and V29 on the populated V27 schema.
         var reopened=Flyway.configure().dataSource(dbUrl,user,password).schemas("ouf_sem")
             .defaultSchema("ouf_sem").locations("classpath:db/migration").load();
-        assertThat(reopened.migrate().migrationsExecuted).isOne();
+        assertThat(reopened.migrate().migrationsExecuted).isEqualTo(2);
         assertThat(reopened.migrate().migrationsExecuted).isZero();
         reopened.validate();
         try(var connection=DriverManager.getConnection(dbUrl,user,password)) {
           var upgradedHistory=history(connection);
-          assertThat(upgradedHistory).hasSize(28);
+          assertThat(upgradedHistory).hasSize(29);
           assertThat(upgradedHistory.subList(0,27)).isEqualTo(t2History);
+          assertThat(upgradedHistory.get(27)).startsWith("28:V28__governed_discovery_recovery.sql:");
+          assertThat(upgradedHistory.get(28)).startsWith("29:V29__table_discovery_assessment.sql:");
+          assertThat(value(connection,"select count(*) from ouf_sem.discovery_assessment")).isEqualTo("0");
           assertThat(value(connection,"select count(*) from ouf_sem.discovery_job_traffic")).isEqualTo("0");
           assertThat(value(connection,published)).isEqualTo(beforeDescriptionUpgrade);
           assertThat(value(connection,"select count(*) from ouf_sem.discovery_request where fetch_denied_count<>0")).isEqualTo("0");

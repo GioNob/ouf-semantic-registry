@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.*;
 import it.comune.trieste.ouf.semantic.api.*;
+import it.comune.trieste.ouf.semantic.application.DiscoveryAssessmentService;
 import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService.CandidatePage;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService.CandidatePosition;
@@ -52,12 +53,14 @@ class SemanticDiscoveryMcpTest {
   }
   MockHttpServletRequest request(byte[] raw,String cap,String op,Set<String> grants) throws Exception {
     var req=new MockHttpServletRequest("POST",prefix+op);
+    req.setContent(raw);
     req.addHeader("X-OUF-Semantic-Discovery-Receipt",sign(receipt(raw,cap,prefix+op),"ouf-semantic-discovery-owner-v1."));
     TestAuthorization.bind(req,"reader","HUMAN",grants);
     if(!grants.isEmpty()) {
       var now=Instant.now();
       var descriptor=new it.comune.trieste.ouf.authorization.AuthorizationPolicy.CapabilityDescriptor(
-        cap,op.equals("request")?"COMMAND":"READ","ouf.semantic.discovery",Set.of(it.comune.trieste.ouf.authorization.PrincipalContext.ActorType.HUMAN));
+        cap,Set.of("request","assess").contains(op)?"COMMAND":"READ","ouf.semantic.discovery",
+        Set.of(it.comune.trieste.ouf.authorization.PrincipalContext.ActorType.HUMAN));
       var grant=new it.comune.trieste.ouf.authorization.AuthorizationPolicy.Grant(
         "discovery-fixture",cap,"tenant-a","reader",null,null,now.minusSeconds(60),now.plusSeconds(3600));
       var runtime=new it.comune.trieste.ouf.authorization.LocalAuthorization(java.time.Clock.systemUTC(),java.time.Duration.ofHours(1));
@@ -66,6 +69,32 @@ class SemanticDiscoveryMcpTest {
       req.getServletContext().setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME,runtime);
     }
     return req;
+  }
+  @Test void tableBridgeBindsTheTypedContextAndTheActiveBundle() throws Exception {
+    var service=mock(DiscoveryAssessmentService.class);
+    var api=new TableDiscoveryApi(verifier(),service,json);
+    String cap="ouf.semantic.discovery.assess",row="https://w3id.org/italia/onto/School/Sede";
+    var target=Map.of("ordinal",13,"subjectRef","school","path",List.of("urn:property"),
+        "transform",Map.of("id","IDENTITY","version",1,"args",Map.of()));
+    var envelope=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(body(cap,"COMMAND",
+        Map.of("analysisId","school-table","expectedRevision",3,"candidate",Map.of("termRef",UUID.randomUUID()),"target",target)));
+    var context=envelope.putObject("TableContext").put("catalogHash","b".repeat(64)).put("rowClassRef",row)
+        .put("targetContextDigest","c".repeat(64));
+    context.putObject("profile").put("profileId","schools").put("profileVersion",1).put("unitRef","table:0")
+        .put("schemaHash","d".repeat(64)).put("profileDigest","e".repeat(64));
+    context.putObject("targetProfile").put("ordinal",13).put("subjectRef","school").put("dataType","STRING")
+        .put("nonNullCount",2).put("invalidCount",0);
+    byte[] raw=json.writeValueAsBytes(envelope);
+    var signed=request(raw,cap,"assess",Set.of(cap));
+    api.assess(raw,signed);
+    verify(service).assess(argThat(p->p.subjectId().equals("reader")&&p.tenantId().equals("tenant-a")),
+        argThat(g->g.bundleId().equals("discovery-fixture")&&g.version()==1),any(),
+        argThat(a->a.target().ordinal()==13),argThat(c->c.rowClassRef().equals(row)&&c.targetProfile().nonNullCount()==2));
+    context.put("catalogHash","f".repeat(64));
+    var tampered=request(raw,cap,"assess",Set.of(cap));
+    byte[] changed=json.writeValueAsBytes(envelope);
+    assertThatThrownBy(()->api.assess(changed,tampered)).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(()->api.assess(raw,request(raw,cap,"assess",Set.of()))).isInstanceOf(SecurityException.class);
   }
   @Test void actualGatewayLuaDiscoveryReceiptsAreAcceptedAtJavaOwner() throws Exception {
     String gateway=System.getenv("OUF_DISCOVERY_GATEWAY_PAIRWISE_ROOT");
