@@ -1,0 +1,146 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelCatalog.*;
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
+import java.sql.Timestamp;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** An ordered stream per tenant. A failed head keeps its budget even when later releases arrive. */
+public final class RowModelOutbox {
+  private static final String PENDING = """
+      from ouf_sem.row_model_catalog_outbox
+      where tenant_id=? and state not in ('BASELINE','ACKED')
+      """;
+  private static final int[] DELAYS = {5, 15, 60, 300, 900};
+  private static final int CAPACITY = 256;
+  private static final int LEASE = 30;
+  private final JdbcTemplate db;
+  private final TransactionTemplate tx;
+  private final String tenant, destination;
+  private final Clock clock;
+
+  record Event(UUID eventId, Catalog catalog, String generation) {}
+  private record Entry(long epoch, Event event, String destination, String state,
+                       int attempts, Instant deadline, Instant next) {}
+
+  public RowModelOutbox(JdbcTemplate db, TransactionTemplate tx, String tenant, String destination, Clock clock) {
+    this.db = db;
+    this.tx = tx;
+    this.tenant = tenant;
+    this.destination = destination;
+    this.clock = clock;
+  }
+
+  private Entry first(String query) {
+    var entries = db.query("select * " + query, (rs, i) -> new Entry(rs.getLong("epoch"),
+        new Event(rs.getObject("event_id", UUID.class),
+            new Catalog(rs.getString("catalog_version"), rs.getObject("publication_set_id", UUID.class),
+                rs.getString("catalog_hash")), rs.getString("generation")),
+        rs.getString("destination_hash"), rs.getString("state"), rs.getInt("attempts"),
+        rs.getTimestamp("deadline").toInstant(), rs.getTimestamp("next_at").toInstant()), tenant);
+    return entries.isEmpty() ? null : entries.getFirst();
+  }
+
+  private Entry latest() {
+    return first("from ouf_sem.row_model_catalog_outbox where tenant_id=? order by epoch desc limit 1");
+  }
+
+  private boolean matches(Entry entry, Release release) {
+    return entry.event.catalog.equals(release.view().catalog())
+        && entry.event.generation.equals(release.view().generation());
+  }
+
+  void requireCurrent(Release release) {
+    var entry = latest();
+    if (entry == null || entry.epoch != release.pins().epoch() || !matches(entry, release)
+        || !destination.equals(entry.destination)) throw new Unavailable();
+  }
+
+  void observe(Release release) {
+    tx.executeWithoutResult(ignored -> {
+      // Includes the initially empty stream. No file parsing or remote work inside this transaction.
+      db.query("select pg_advisory_xact_lock(hashtextextended(?, 0))", rs -> { }, "row-model:" + tenant);
+      var prior = latest();
+      long epoch = release.pins().epoch();
+      if (prior != null) {
+        if (epoch <= prior.epoch) {
+          requireCurrent(release);
+          return;
+        }
+        if (!destination.equals(prior.destination) || pending() >= CAPACITY) throw new Unavailable();
+      }
+      var catalog = release.view().catalog();
+      Instant now = clock.instant();
+      db.update("""
+          insert into ouf_sem.row_model_catalog_outbox
+          (tenant_id,epoch,event_id,catalog_version,publication_set_id,catalog_hash,generation,
+           destination_hash,state,deadline,next_at) values (?,?,?,?,?,?,?,?,?,?,?)
+          """, tenant, epoch, UUID.randomUUID(), catalog.version(), catalog.publicationSetId(), catalog.hash(),
+          release.view().generation(), destination, prior == null || matches(prior, release) ? "BASELINE" : "READY",
+          Timestamp.from(now.plus(Duration.ofHours(24))), Timestamp.from(now));
+    });
+  }
+
+  int pending() { return db.queryForObject("select count(*) " + PENDING, Integer.class, tenant); }
+
+  int stopped() {
+    return db.queryForObject("select count(*) " + PENDING + " and state in ('BLOCKED','EXHAUSTED')",
+        Integer.class, tenant);
+  }
+
+  private Entry claim() {
+    return tx.execute(ignored -> {
+      var head = first(PENDING + " order by epoch limit 1 for update");
+      if (head == null || !Set.of("READY", "CLAIMED").contains(head.state)) return null;
+      var now = clock.instant();
+      if (now.isBefore(head.next)) return null;
+      if (!destination.equals(head.destination) || head.attempts >= 128 || now.plusSeconds(LEASE).isAfter(head.deadline)) {
+        db.update("update ouf_sem.row_model_catalog_outbox set state=? where event_id=?",
+            destination.equals(head.destination) ? "EXHAUSTED" : "BLOCKED", head.event.eventId);
+        return null;
+      }
+      // A crashed sender consumes an attempt. Reconciliation uses the original eventId at the owner.
+      var lease = now.plusSeconds(LEASE);
+      db.update("""
+          update ouf_sem.row_model_catalog_outbox set state='CLAIMED', attempts=attempts+1, next_at=?
+          where event_id=?
+          """, Timestamp.from(lease), head.event.eventId);
+      return new Entry(head.epoch, head.event, destination, "CLAIMED", head.attempts + 1, head.deadline, lease);
+    });
+  }
+
+  private void finish(Entry claim, String state, Instant next) {
+    db.update("""
+        update ouf_sem.row_model_catalog_outbox set state=?, next_at=?
+        where event_id=? and state='CLAIMED' and attempts=? and next_at>?
+        """, state, Timestamp.from(next), claim.event.eventId, claim.attempts, Timestamp.from(clock.instant()));
+  }
+
+  void deliver(RowModelGateway gateway) {
+    var claim = claim();
+    if (claim == null) return;
+    try {
+      gateway.catalogChanged(canonical(JSON.valueToTree(claim.event)).getBytes(UTF_8));
+    } catch (RowModelGateway.Unavailable transientFailure) {
+      long base = DELAYS[Math.min(claim.attempts, DELAYS.length) - 1] * 1000L;
+      Duration delay = Duration.ofMillis(base + ThreadLocalRandom.current().nextLong(base / 5 + 1));
+      if (transientFailure.retryAfter.compareTo(delay) > 0) delay = transientFailure.retryAfter;
+      var now = clock.instant();
+      if (claim.attempts >= 128 || delay.compareTo(Duration.between(now, claim.deadline.minusSeconds(LEASE))) > 0)
+        finish(claim, "EXHAUSTED", claim.deadline);
+      else finish(claim, "READY", now.plus(delay));
+      return;
+    } catch (RuntimeException blocked) {
+      finish(claim, "BLOCKED", clock.instant());
+      return;
+    }
+    finish(claim, "ACKED", clock.instant());
+  }
+}

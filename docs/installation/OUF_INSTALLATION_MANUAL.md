@@ -602,8 +602,57 @@ Con servizio abilitato, l'assenza del mirror verificato o di un pin di catalogo 
 impedisce l'inizializzazione. Un manifest difforme blocca la singola valutazione.
 
 Al cambio di release, ripetere la verifica e ottenere una nuova conferma. Per il ritorno,
-disabilitare il flag e riavviare. Nessuna migrazione o nuova rotta. Il controllo è locale e
+disabilitare il flag e riavviare. Il controllo locale da solo non apre rotte e
 non modifica la ricerca remota né le ricevute D-129. [Interfaccia e limiti](../TABLE_DISCOVERY.md#verifica-locale-dei-piani-d-135).
+
+### 14.6 Registro D-065 per il canale remoto D-135
+
+Richiede V30, `ouf.iam.enabled=true`, bundle attivo e i due flag row-model.
+Tutte le variabili nella tabella hanno prefisso `OUF_SEM_ROW_MODEL_`. I valori vuoti
+sono da configurare per l'installazione prima dell'attivazione. I percorsi di rete
+sono indirizzi di deployment HTTPS senza query, frammenti, credenziali o redirect.
+
+| Proprietà sotto `ouf.semantic.row-model` | Suffisso variabile | Default e vincoli |
+|---|---|---|
+| remote-enabled | REMOTE_ENABLED | `false`. Se attivo insieme a ENABLED, il file di release sostituisce il pin statico CATALOG_HASH del servizio locale. |
+| remote.tenant | TENANT | Vuoto. Un tenant per questa identità di servizio. |
+| remote.onboarding-client | ONBOARDING_CLIENT | Vuoto. Unico client SERVICE autorizzabile in ingresso. |
+| remote.release-file | RELEASE_FILE | Vuoto. Percorso assoluto, file di controllo in sola lettura, massimo 4096 byte. |
+| remote.catalog-file | CATALOG_FILE | Vuoto. Percorso assoluto al manifest completo di pubblicazione, massimo 2 MiB. |
+| remote.attest-uri | ATTEST_URI | Vuoto. Destinazione Gateway per `/attest`. |
+| remote.invalidate-uri | INVALIDATE_URI | Vuoto. Stessa origine Gateway, destinazione distinta per `/catalog-changed`. |
+| remote.token-endpoint | TOKEN_ENDPOINT | Vuoto. Issuer Client Credentials del workload Semantic. |
+| remote.client-id | CLIENT_ID | Vuoto. Identità Semantic distinta dal client Onboarding. |
+| remote.client-secret-file | CLIENT_SECRET_FILE | Vuoto. Percorso assoluto al mount protetto come per il workload di discovery. Registrare solo il riferimento al segreto. |
+
+Distribuire il mirror OntoPiA abilitato e il catalogo approvato. Montare separatamente
+il file di controllo dell'operatore con i soli campi `epoch` (intero positivo crescente),
+`catalogHash` (H del catalogo) e `mirrorManifestSha256` (64 cifre esadecimali minuscole).
+Sostituire atomicamente questo file per ultimo. Verificare che ogni replica osservi
+la medesima coppia prima del cambio successivo. Il nuovo indice è privato del canale
+row-model. Il mirror di discovery conserva i propri pin. Una coppia incoerente o
+un ritorno a un'epoca precedente blocca la lettura. Il primo caricamento registra
+la base. I cambi di hash o generazione creano un evento per tenant ed epoca osservata.
+
+Conservare `ouf_sem.row_model_catalog_outbox` nel backup transazionale. Contiene
+metadati del tenant e della release, digest di destinazione, UUID, stato, tentativi e tempi.
+Non contiene credenziali né modelli. Ripristinare insieme configurazione, pin, catalogo,
+mirror e storia Flyway. Spegnere entrambi i flag per il ritorno senza eliminare V30.
+Non reimpostare tentativi o scadenze. Una modifica dell'identità o destinazione richiede
+riconciliazione amministrativa prima della riattivazione.
+
+Ogni replica ammette due valutazioni simultanee per lasciare capacità alle letture
+di controllo. Un worker dedicato controlla la release ogni 5 secondi, un evento alla volta in ordine.
+Limite di 256 eventi pendenti per tenant. A saturazione si blocca l'ammissione della
+nuova release. Il destinatario deve deduplicare per eventId e rileggere il catalogo
+corrente anche se una notifica è storica. Lease di 30 secondi, chiamate token e
+Gateway limitate a 5 secondi ciascuna. Solo errori classificati transitori consentono
+nuovi tentativi con attese di 5/15/60/300/900 secondi più jitter fino al 20%,
+rispettando Retry-After. Massimo 128 tentativi entro 24 ore dalla creazione.
+Il primo evento BLOCKED o EXHAUSTED sospende la coda e richiede intervento.
+Controllare le metriche `ouf.semantic.row.model.catalog.ready`,
+`ouf.semantic.row.model.notifications.pending`, `.stopped` ed `.errors`.
+La disponibilità del catalogo resta distinta dalla vitalità del processo.
 
 ## 15. Esempio laboratorio — lifecycle InstallationConfiguration
 

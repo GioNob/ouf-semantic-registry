@@ -48,6 +48,18 @@ class ClientCredentialsTokenSourceTest {
     assertThat(authorization).isEqualTo("Bearer fixture.token");assertThat(tokenCalls).hasValue(1);assertThat(gatewayCalls).hasValue(2);
     assertThat(form).contains("grant_type=client_credentials","client_id=custom-client","client_secret=test-secret","scope=gateway.invoke");
   }
+  @Test void onlyDurableDeliveryOptsInToTransientIssuerClassification() {
+    status=503;
+    var tokens=source();
+    assertThatThrownBy(tokens::get).hasMessage("GATEWAY_TOKEN_REJECTED");
+    assertThatThrownBy(()->tokens.get(System.nanoTime()+Duration.ofSeconds(2).toNanos(),true))
+        .hasMessage("PROVIDER_HTTP_503");
+    status=403;
+    assertThatThrownBy(()->tokens.get(System.nanoTime()+Duration.ofSeconds(2).toNanos(),true))
+        .hasMessage("GATEWAY_TOKEN_REJECTED");
+    assertThat(tokenCalls).hasValue(3);
+    assertThat(gatewayCalls).hasValue(0);
+  }
   @Test void concurrentCallsObtainOneTokenAndRenewBeforeExpiry() throws Exception {
     var source=source();try(var executor=Executors.newFixedThreadPool(6)){
       List<Future<String>> calls=new ArrayList<>();for(int i=0;i<12;i++)calls.add(executor.submit(() -> source.get()));

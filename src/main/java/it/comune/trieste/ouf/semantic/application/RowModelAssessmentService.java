@@ -15,6 +15,7 @@ import org.springframework.stereotype.Service;
 /** Local assessment only. Does not issue adoption grants, attest THS or initiate an ingestion. */
 @Service
 @ConditionalOnProperty(name = "ouf.semantic.row-model.enabled", havingValue = "true")
+@ConditionalOnProperty(name = "ouf.semantic.row-model.remote-enabled", havingValue = "false", matchIfMissing = true)
 public final class RowModelAssessmentService {
   public enum Status { VERIFICATO_SU_SCHEMA, DA_RIVEDERE, BLOCKED, PASS }
   public record Binding(String profileHash, String planHash, String basisHash) {}
@@ -33,6 +34,8 @@ public final class RowModelAssessmentService {
     this.catalogHash = catalogHash;
     this.index = new RowModelIndex(mirror);
   }
+
+  String generation() { return index.generation(); }
 
   /** CSV columns are the owner's ordered projections, null for a missing cell. Never supply rows for SCHEMA. */
   public Receipt assess(byte[] document, byte[] catalog, Map<String, List<String>> csvColumns) {

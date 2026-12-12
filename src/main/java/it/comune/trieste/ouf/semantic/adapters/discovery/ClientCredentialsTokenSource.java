@@ -40,15 +40,19 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     return get(System.nanoTime()+Duration.ofSeconds(30).toNanos());
   }
   String get(long deadline) {
+    return get(deadline, false);
+  }
+  // Only callers with a persisted delivery budget opt in to transient issuer classifications.
+  String get(long deadline, boolean classifyIssuerFailures) {
     try {
       if(!refreshLock.tryLock(BoundedGatewayClient.remaining(deadline).toNanos(),java.util.concurrent.TimeUnit.NANOSECONDS))
         throw new ProviderFailure("PROVIDER_TIMEOUT");
     } catch(InterruptedException e){
       Thread.currentThread().interrupt();throw new ProviderFailure("PROVIDER_INTERRUPTED",e);
     }
-    try{return refresh(deadline);}finally{refreshLock.unlock();}
+    try{return refresh(deadline,classifyIssuerFailures);}finally{refreshLock.unlock();}
   }
-  private String refresh(long deadline){
+  private String refresh(long deadline,boolean classifyIssuerFailures){
     validate();
     try {
       // Custody changes and local rotation must also invalidate a cached token.
@@ -66,7 +70,13 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
           .header("Content-Type","application/x-www-form-urlencoded; charset=UTF-8")
           .POST(HttpRequest.BodyPublishers.ofString(form)).build();
       var response=BoundedResponseBody.send(http,request,cfg.maxResponseBytes());
-      if(response.statusCode()!=200)throw new ProviderFailure("GATEWAY_TOKEN_REJECTED");
+      if(response.statusCode()!=200){
+        if(classifyIssuerFailures){
+          var decision=ProviderFailurePolicy.http(response.statusCode(),response.headers().firstValue("Retry-After").orElse(null),clock);
+          if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)throw new ProviderFailure(decision);
+        }
+        throw new ProviderFailure("GATEWAY_TOKEN_REJECTED");
+      }
       if(!response.headers().firstValue("content-type").orElse("").split(";",2)[0].trim()
           .equalsIgnoreCase("application/json"))throw new ProviderFailure("GATEWAY_TOKEN_INVALID");
       JsonNode body=json.readTree(response.body());
@@ -84,7 +94,14 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
       credentialDigest=currentDigest;cached=token;return cached;
     }catch(ProviderFailure e){clear();throw e;}
     catch(InterruptedException e){clear();Thread.currentThread().interrupt();throw new ProviderFailure("PROVIDER_INTERRUPTED",e);}
-    catch(Exception e){clear();throw new ProviderFailure("GATEWAY_TOKEN_UNAVAILABLE");}
+    catch(Exception e){
+      clear();
+      if(classifyIssuerFailures){
+        var decision=ProviderFailurePolicy.exception(e);
+        if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)throw new ProviderFailure(decision);
+      }
+      throw new ProviderFailure("GATEWAY_TOKEN_UNAVAILABLE");
+    }
   }
   private void clear(){cached=null;refreshAt=null;credentialDigest=null;}
   private void validate() {

@@ -9,6 +9,11 @@ import java.util.Map;
 public final class RowModelMirror {
   private RowModelMirror() {}
 
+  public static OntopiaMirrorProperties settings(Path directory) throws IOException {
+    return new OntopiaMirrorProperties(true, directory, OntopiaMirrorProviderTest.manifestPin(directory),
+        null, java.util.List.of(OntopiaSnapshot.ONTO, OntopiaSnapshot.CV), 10);
+  }
+
   public static OntopiaMirrorProvider load(Path directory, String turtle) throws IOException {
     byte[] bytes = turtle.getBytes(StandardCharsets.UTF_8);
     var build = OntopiaSnapshotBuilder.build(

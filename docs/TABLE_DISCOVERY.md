@@ -54,6 +54,53 @@ geometrici senza prova del CRS restano bloccanti. Il contratto v1 espone ambiti 
 occorrenza e identità, ma manca una rappresentazione esplicita di `lista_da` e
 `ambito_lista` del prototipo. Non si deduce una lista locale da un nome di campo.
 
+## Valutazione remota D-135, ondata 1
+
+Percorso privato `/api/internal/v1/semantic/row-model`. Il Gateway media due POST.
+Il client Onboarding usa Client Credentials, attore SERVICE, tenant e client ammessi.
+L'SDK controlla scope, grant e generazione della policy attiva. In assenza di autorità
+il percorso è chiuso. L'installazione e i pin sono nel [registro D-065 §14.6](installation/OUF_INSTALLATION_MANUAL.md).
+
+| Operazione | Scope | Corpo ed esito |
+|---|---|---|
+| `/catalog` | `ouf.semantic.row-model.read` | Corpo vuoto. Restituisce `catalog={version,publicationSetId,hash}` e `generation` del mirror verificato. |
+| `/assess` | `ouf.semantic.row-model.assess` | Solo `practiceRef,analysisId,expectedVersion,basis`. I primi due sono UUID. La base è v1 senza `result`, con tenant, UUID analisi e catalogo coerenti. La risposta riporta `version,state,receiptRef` ricevuti da Onboarding. |
+| Onboarding `/attest` | `ouf.onboarding.row-model.attest` | Semantic invia `practiceRef,analysisId,expectedVersion,model,manifest,generation`. Il modello è la base con il solo `result` calcolato. Massimo 2 MiB senza troncamento. |
+| Onboarding `/catalog-changed` | `ouf.onboarding.row-model.invalidate` | Semantic invia `eventId,catalog,generation`. Ogni tentativo dello stesso evento conserva UUID e contenuto. Conferma di consegna HTTP 200 o 204. |
+
+Il controllo su `semantic.row-model` per assess richiede un grant specifico per
+`source.unitProfileRef.profileId` come resourceId o attributo sourceRef. Le esclusioni
+richiedono la stessa motivazione e la stessa baseline OPEN o ANONYMOUS delle altre foglie.
+Nessuna istanza viaggia nel comando. L'assenza dei valori CSV produce
+`VALUE_EVIDENCE_MISSING`. Il risultato di schema conserva gli obblighi di chiave,
+copertura, cardinalità e riconciliazione del grafo. Sulla candidata 3, Semantic
+ricalcola la base e lascia la conferma THS a Onboarding. Il canale non avvia lotti.
+
+Onboarding deve fissare la coppia restituita da `/catalog` e ricontrollarla prima
+dell'attestazione, della lettura e della conferma. La base v1 identifica il catalogo,
+ma il comando non trasporta la generazione attesa. Semantic verifica la propria
+release anche prima e dopo il callback. Solo Onboarding può respingere un cambio
+del solo mirror avvenuto tra la lettura iniziale e l'arrivo della bozza.
+In caso di esito incerto del POST sincrono, Onboarding deve riconciliare il proprio
+evento sulla stessa pratica, analisi, versione e impronta prima di ripresentare la base.
+Semantic non conserva modelli e non ripete autonomamente l'attestazione.
+
+## Liste native, specifica proposta per ouf.row-model.v2
+
+Negoziare la major fra Semantic, Onboarding e MCP prima di usare la nuova forma.
+Un lettore incompatibile blocca l'adozione. La v1 rimane chiusa e rifiuta `nativeList`.
+In v2, solo una foglia INCLUDE/FIT senza `valueMapRef` e senza lettore VALUE_MAP_V1
+può includere l'oggetto facoltativo e chiuso `leaf.nativeList`.
+
+| Forma esatta | Vincolo e identità da verificare al lotto |
+|---|---|
+| `{"kind":"LIST"}` oppure `{"kind":"LIST","scope":"…"}` | `lista_locale`. La lista è identificata dal campo e dal valore. Solo un `ambito_lista` attestato permette di sostituire il campo con uno scope condiviso. |
+| `{"kind":"CONCEPT","listField":"…"}` | `concetto_locale`. Il riferimento `lista_da` punta a un'altra foglia LIST, compare in `dependsOn` ed è nello stesso ambito di occorrenza. La voce è identificata dalla lista risolta e dal codice. |
+
+Onboarding compila i riferimenti, Semantic controlla forma, ambito e prova, MCP
+confronta il piano completo. Includere l'oggetto in H(plan) e nelle impronte dipendenti.
+La sola verifica dello schema lascia i valori come obbligo al lotto.
+
 ## Prova di appartenenza al catalogo
 
 Per `termRef` inviare `TableContext.catalogMembership = {version:1,siblings:[...]}`. `catalogHash` è la radice Merkle dello snapshot delle coppie ammesse `(revisionId, publicationSetId)`. Usare lo stesso digest per le classi e per gli assess dello stesso snapshot. All’adozione inviare il digest corrente. La ricerca dei pubblicati fornisce i pin da verificare prima di includerli nello snapshot. Semantic ricostruisce la foglia dalla revisione `ACTIVE` e dalla sua prova di pubblicazione. Se manca la prova di appartenenza o la radice differisce, la risposta è 404 `SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND`.
