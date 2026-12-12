@@ -7,20 +7,27 @@ import java.util.*;
 
 /** Cross-field invariants. A malformed document is distinct from a well-formed rejected plan. */
 final class RowModelProfile {
-  final boolean schema;
+  final boolean schema, v2;
+  final long rowCount;
+  final Set<String> included = new HashSet<>();
   final JsonNode plan;
+  final Map<String, String> pointRanges = new HashMap<>();
   final Map<String, JsonNode> evidence, nodes, groups, leaves, maps;
   final Map<String, JsonNode> columns = new LinkedHashMap<>();
   final Map<String, List<String>> values = new HashMap<>();
   final Map<String, Set<String>> arrays = new HashMap<>();
   final List<String> order = new ArrayList<>();
   final Set<String> keys = new HashSet<>();
-  private final Set<String> mandatory = new HashSet<>();
+  final Set<String> mandatory = new HashSet<>();
 
   RowModelProfile(JsonNode model, Map<String, List<String>> csvColumns) {
     var source = model.get("source");
+    v2 = V2.equals(model.path("contract").asText());
+    rowCount = source.at("/observed/rowCount").asLong();
     var projection = source.get("projection");
     schema = source.path("mode").asText().equals("SCHEMA");
+    if (v2) require(source.at("/unitProfileRef/unitRef").asText().startsWith(schema ? "collection:" : "table:"),
+        "UNIT_MODE");
     if (schema) {
       require(csvColumns.isEmpty(), "SCHEMA_INSTANCES");
       walk(projection.get("document"), "", true, Set.of());
@@ -35,7 +42,6 @@ final class RowModelProfile {
     leaves = index(plan.get("leaves"), "field");
     maps = index(plan.get("valueMaps"), "valueMapRef");
     require(columns.keySet().equals(leaves.keySet()), "LEAF_COVERAGE");
-    Set<String> included = new HashSet<>();
     Set<String> used = new HashSet<>();
     leaves.forEach((field, leaf) -> {
       if (include(leaf)) included.add(field);
@@ -45,6 +51,10 @@ final class RowModelProfile {
     groups(projection.path("key"), included);
     nodes(included);
     leaves.forEach(this::leaf);
+    if (v2) {
+      columns.values().forEach(RowModelV2Checks::scalar);
+      leaves.forEach(new RowModelV2Checks(this)::leaf);
+    }
     if (plan.has("change")) {
       var change = plan.get("change");
       var recheck = strings(change.get("recheck"));
@@ -82,7 +92,7 @@ final class RowModelProfile {
           boolean valid = switch (type) {
             case "string" -> value.isTextual();
             case "boolean" -> value.isBoolean();
-            default -> value.isIntegralNumber();
+            default -> value.isIntegralNumber() || v2 && type.equals("number") && value.isObject();
           };
           require(valid || value.isNull() && node.get("nullable").asBoolean(), "ENUM_TYPE");
         }
@@ -102,7 +112,7 @@ final class RowModelProfile {
       arrays.put(field, Set.of());
       mandatory.add(field);
       var counts = stats.get(field);
-      int rows = observed.get("rowCount").asInt();
+      long rows = observed.get("rowCount").asLong();
       long remaining = rows - counts.get("nullCount").asLong();
       long distinct = counts.get("distinctCount").asLong();
       require(distinct <= remaining && (remaining == 0) == (distinct == 0), "CSV_COUNTS");
@@ -137,6 +147,8 @@ final class RowModelProfile {
     for (var group : groups.values()) {
       var key = strings(group.path("key"));
       require(mandatory.containsAll(key) && included.containsAll(key), "RECORD_KEY");
+      if (v2 && include(group) && key.size() > 1)
+        for (String field : key) require(columns.get(field).path("enum").size() != 1, "KEY_NOT_MINIMAL");
       if (schema && include(group) && !declared.isEmpty()) require(declared.equals(group.get("key")), "DECLARED_KEY_ORDER");
       keys.addAll(key);
       if (group.get("when").isEmpty()) defaults++;
@@ -176,8 +188,19 @@ final class RowModelProfile {
           var key = strings(step.get("key"));
           require(included.containsAll(key), "NODE_KEY");
           for (String field : key) require(arrays.get(portion).containsAll(arrays.get(field)), "KEY_SCOPE");
+          if (v2) {
+            for (String field : key) {
+              var component = leaves.get(field);
+              require(!component.has("constructor") && !component.has("transformations")
+                  && !component.has("valueMapRef") && !component.has("nativeList"), "IDENTITY_INPUT");
+            }
+          }
           if (step.has("recordGroup")) {
             var target = groups.get(step.get("recordGroup").asText());
+            if (v2) require(target != null && target.path("classIri").equals(step.get("classIri"))
+                && (!step.has("identityScope") || step.get("identityScope").equals(target.get("scope")))
+                && (!new HashSet<>(key).equals(new HashSet<>(strings(target.path("key"))))
+                    || key.equals(strings(target.path("key")))), "RECORD_GROUP_IDENTITY");
             require(target != null && include(target) && signature(key).equals(signature(strings(target.get("key")))),
                 "RECORD_GROUP_REF");
           }
@@ -206,6 +229,11 @@ final class RowModelProfile {
     String name = target.get("node").asText();
     var node = nodes.get(name);
     require(node != null || plan.get("roots").has(name), "UNKNOWN_TARGET");
-    if (node != null) require(arrays.get(field).containsAll(arrays.get(node.get("portion").asText())), "TARGET_SCOPE");
+    if (node != null) {
+      String portion = node.get("portion").asText();
+      require(arrays.get(field).containsAll(arrays.get(portion)), "TARGET_SCOPE");
+      if (v2 && schema && !portion.isEmpty())
+        require(field.equals(portion) || field.startsWith(portion + "/"), "TARGET_PORTION");
+    }
   }
 }

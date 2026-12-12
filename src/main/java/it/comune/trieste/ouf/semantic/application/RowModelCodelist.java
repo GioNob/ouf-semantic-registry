@@ -1,0 +1,245 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import static it.comune.trieste.ouf.semantic.application.RowModelValues.trim;
+import static it.comune.trieste.ouf.semantic.application.RowModelNegotiation.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
+import java.util.*;
+
+final class RowModelCodelist {
+  private final RowModelCatalog.Release release;
+  private final Source source;
+  private final String tenant;
+  private final RowModelProofs proofs;
+  private final Map<String, JsonNode> maps;
+  private static final long SAFE = (1L << 53) - 1;
+
+  RowModelCodelist(RowModelCatalog.Release release, Source source, String tenant, RowModelProofs proofs) {
+    this.release = release;
+    this.source = source;
+    this.tenant = tenant;
+    this.proofs = proofs;
+    maps = index(read(release.manifest()).get("valueMaps"), "valueMapRef");
+  }
+
+  private static String text(JsonNode object, String field) {
+    String value = object.path(field).textValue();
+    require(value != null && !trim(value).isEmpty(), "CODELIST_" + field);
+    return value;
+  }
+
+  private record Observation(String code, String description, long count) {}
+  private record Coverage(long matched, long unmatched, long ambiguous) {
+    void write(ObjectNode out) {
+      out.put("matched", matched).put("unmatched", unmatched).put("ambiguous", ambiguous);
+    }
+  }
+  private record Match(Classification policy, JsonNode map, Coverage distinct, Coverage rows) {}
+
+  ObjectNode evaluate(ObjectNode request, boolean save) {
+    require(request.size() == 10 && text(request, "sourceId").equals(source.sourceId())
+        && text(request, "profileHash").matches("sha256:[0-9a-f]{64}")
+        && request.path("values").isArray() && !request.get("values").isEmpty(), "CODELIST_REQUEST");
+    RowModelRemote.uuid(request.path("analysisId"));
+    var view = release.view();
+    if (!JSON.valueToTree(view.catalog()).equals(request.get("catalog"))
+        || !view.generation().equals(request.path("generation").textValue())) throw new RowModelRemote.Stale();
+    String criterion = text(request, "criterion");
+    require(Set.of("NOTATION", "LABEL", "PAIR").contains(criterion), "CODELIST_CRITERION");
+    String field = text(request, "field"), property = text(request, "propertyIri"), period = text(request, "period");
+    boolean counts = request.get("values").get(0).has("count");
+    var observations = parse(request.get("values"), criterion, counts);
+    var candidates = new ArrayList<Match>();
+    var rejected = JSON.createArrayNode();
+    var policies = source.classifications() == null ? List.<Classification>of() : source.classifications();
+    boolean authorized = false;
+    for (var policy : policies) {
+      if (!field.equals(policy.field()) || !property.equals(policy.propertyIri())) continue;
+      if (!view.catalog().hash().equals(policy.catalogHash()) || !view.generation().equals(policy.generation())) continue;
+      require(policy.rangeIri() != null && policy.branch() != null && policy.level() != null
+          && policy.edition() != null && policy.evidenceRef() != null, "CODELIST_CONFIGURATION");
+      authorized = true;
+      JsonNode map = maps.get(policy.valueMapRef());
+      require(map != null, "MAP_PIN");
+      String scheme = scheme(map);
+      if (!period.equals(policy.period()) || criterion.equals("PAIR") && policy.descriptionField() == null) {
+        reject(rejected, scheme, "PERIOD_OR_CRITERION");
+        continue;
+      }
+      try {
+        var match = match(policy, map, scheme, observations, criterion);
+        candidates.add(match);
+        if (match.distinct.unmatched > 0) reject(rejected, scheme, "INCOMPLETE_COVERAGE");
+      } catch (RowModelIndex.Violation failure) {
+        reject(rejected, scheme, failure.code);
+      }
+    }
+    if (!authorized) throw new SecurityException();
+    var complete = candidates.stream().filter(m -> m.distinct.unmatched == 0).toList();
+    var selected = complete.size() == 1 ? complete.getFirst() : null;
+    if (complete.size() > 1) for (var candidate : complete) reject(rejected, scheme(candidate.map), "AMBIGUOUS_SCHEME");
+    var best = selected != null ? selected : candidates.stream()
+        .max(Comparator.comparingLong((Match m) -> m.distinct.matched).thenComparing(m -> m.policy.valueMapRef()))
+        .orElse(null);
+    long total = observations.stream().mapToLong(Observation::count).sum();
+    int size = (int) observations.stream().map(Observation::code).distinct().count();
+    var distinct = best == null ? new Coverage(0, size, 0) : complete.size() > 1 ? new Coverage(0, size, size) : best.distinct;
+    var rows = best == null ? new Coverage(0, total, 0) : complete.size() > 1 ? new Coverage(0, total, total) : best.rows;
+    var response = JSON.createObjectNode();
+    distinct.write(response);
+    response.set("rejected", rejected);
+    response.putNull("candidate");
+    var proof = request.deepCopy();
+    proof.remove("values");
+    proof.put("valuesHash", hash(JSON.valueToTree(observations))).put("basis", counts ? "DISTINCT" : "ENUM");
+    proof.put("policyHash", hash(JSON.valueToTree(source)));
+    var coverage = proof.putObject("coverage");
+    distinct.write(coverage);
+    coverage.set("rejected", rejected);
+    if (counts) rows.write(proof.putObject("rows"));
+    if (best != null) proof.set("definitionSha256", best.map.get("definitionSha256"));
+    String ref = save ? proofs.save(tenant, proof) : proofs.find(tenant, proof);
+    response.put("assessmentRef", ref);
+    if (selected != null) {
+      var candidate = response.putObject("candidate");
+      candidate.set("valueMap", selected.map);
+      var p = selected.policy;
+      var list = candidate.putObject("codelist").put("station", "CODELIST").put("propertyIri", property)
+          .put("rangeIri", p.rangeIri()).put("codelistRef", scheme(selected.map)).put("branch", p.branch())
+          .put("level", p.level()).put("edition", p.edition()).put("period", period).put("criterion", criterion)
+          .put("evidenceRef", p.evidenceRef()).put("assessmentRef", ref).put("basis", counts ? "DISTINCT" : "ENUM")
+          .put("unmatchedPolicy", "KEEP_RAW");
+      if (criterion.equals("PAIR")) list.put("descriptionField", p.descriptionField());
+      if (counts) rows.write(list.putObject("rows"));
+      list.set("sentinels", JSON.valueToTree(p.sentinels() == null ? List.of() : p.sentinels()));
+      list.set("rejected", rejected);
+      distinct.write(list);
+      RowModelJson.validateV2(list, "codelist");
+    }
+    return response;
+  }
+
+  private String scheme(JsonNode map) {
+    String suffix = "@" + release.view().catalog().publicationSetId();
+    String vocabulary = text(map, "targetVocabulary");
+    require(vocabulary.endsWith(suffix) && text(map, "valueMapRef").endsWith(suffix), "CODELIST_PIN");
+    return vocabulary.substring(0, vocabulary.length() - suffix.length());
+  }
+
+  private static void reject(ArrayNode rejected, String scheme, String reason) {
+    var item = JSON.createObjectNode().put("codelistRef", scheme).put("reason", reason);
+    for (var existing : rejected) if (existing.equals(item)) return;
+    rejected.add(item);
+  }
+
+  private static List<Observation> parse(JsonNode values, String criterion, boolean counts) {
+    var result = new ArrayList<Observation>();
+    long total = 0;
+    var seen = new HashSet<List<String>>();
+    for (var value : values) {
+      String code = trim(text(value, "code"));
+      String description = value.has("description") ? text(value, "description") : "";
+      require(!criterion.equals("PAIR") || !description.isEmpty(), "PAIR_DESCRIPTION");
+      require(value.size() == 1 + (counts ? 1 : 0) + (description.isEmpty() ? 0 : 1)
+          && value.has("count") == counts && (!counts || value.get("count").isIntegralNumber()), "CODELIST_VALUES");
+      long count = counts ? value.get("count").asLong() : 1;
+      require(count > 0 && count <= SAFE - total && seen.add(List.of(code, description)), "CODELIST_COUNTS");
+      total += count;
+      result.add(new Observation(code, description, count));
+    }
+    result.sort(Comparator.comparing(Observation::code).thenComparing(Observation::description));
+    return result;
+  }
+
+  private Match match(Classification policy, JsonNode map, String scheme, List<Observation> values, String criterion) {
+    RowModelJson.validateV2(map, "valueMap");
+    var entries = RowModelValues.codes(map);
+    var members = release.evaluator().second().vocabulary(policy.propertyIri(), policy.rangeIri(), scheme, policy.branch());
+    if (!members.keySet().containsAll(entries.values())) throw new RowModelIndex.Violation("CONCEPT_SCHEME", scheme);
+    var lookup = new HashMap<String, Set<String>>();
+    members.forEach((iri, tokens) -> {
+      var keys = criterion.equals("LABEL") ? tokens.labels() : tokens.notations();
+      for (String key : keys) lookup.computeIfAbsent(trim(key), ignored -> new HashSet<>()).add(iri);
+    });
+    if (policy.sentinels() != null) for (String sentinel : policy.sentinels())
+      if (!entries.containsKey(sentinel) || !Set.of(entries.get(sentinel)).equals(lookup.get(sentinel)))
+        throw new RowModelIndex.Violation("SENTINEL_UNRESOLVED", scheme);
+    var missing = new HashSet<String>();
+    var ambiguous = new HashSet<String>();
+    var weights = new HashMap<String, Long>();
+    for (var value : values) {
+      String code = value.code;
+      weights.merge(code, value.count, Long::sum);
+      var choices = lookup.getOrDefault(code, Set.of());
+      if (choices.size() > 1 || choices.size() == 1 && !value.description.isEmpty()
+          && !members.get(choices.iterator().next()).labels().contains(value.description)) ambiguous.add(code);
+      if (choices.size() != 1 || !Objects.equals(choices.iterator().next(), entries.get(code))
+          || ambiguous.contains(code)) missing.add(code);
+    }
+    long matched = 0, unmatched = 0, ambiguousRows = 0;
+    for (var item : weights.entrySet()) {
+      if (missing.contains(item.getKey())) unmatched += item.getValue();
+      else matched += item.getValue();
+      if (ambiguous.contains(item.getKey())) ambiguousRows += item.getValue();
+    }
+    return new Match(policy, map, new Coverage(weights.size() - missing.size(), missing.size(), ambiguous.size()),
+        new Coverage(matched, unmatched, ambiguousRows));
+  }
+
+  void attestations(RowModelProfile profile) {
+    profile.leaves.forEach((field, leaf) -> {
+      var scope = leaf.at("/nativeList/scope");
+      boolean point = "POINT_FROM_LAT_LON_V1".equals(leaf.at("/constructor/constructorId").textValue());
+      if (!point && scope.isMissingNode()) return;
+      var hashes = strings(leaf.get("evidenceRefs")).stream().filter(id -> profile.kind(id).equals("ATTESTED"))
+          .map(profile.evidence::get).map(RowModelJson::hash).toList();
+      if (point) {
+        if (source.points() == null) return;
+        for (var pin : source.points()) {
+          if (field.equals(pin.field()) && leaf.at("/target/propertyIri").asText().equals(pin.propertyIri())
+              && hashes.contains(pin.evidenceHash()) && pin.rangeIri() != null)
+            require(profile.pointRanges.put(field, pin.rangeIri()) == null, "POINT_AMBIGUOUS");
+        }
+      } else {
+        require(source.sharedLists() != null && source.sharedLists().stream().anyMatch(pin ->
+            field.equals(pin.field()) && scope.asText().equals(pin.scope()) && hashes.contains(pin.evidenceHash())),
+            "LIST_ATTESTATION");
+      }
+    });
+  }
+
+  void verify(JsonNode model, RowModelProfile profile) {
+    attestations(profile);
+    profile.leaves.forEach((field, leaf) -> {
+      if (!leaf.has("codelist") || !profile.schema && !profile.values.keySet().containsAll(profile.included)) return;
+      var list = leaf.get("codelist");
+      var request = JSON.createObjectNode().put("field", field).put("generation", release.view().generation())
+          .put("sourceId", source.sourceId()).put("profileHash", hash(model.get("source")));
+      for (var key : List.of("analysisId", "catalog")) request.set(key, model.get(key));
+      for (var key : List.of("propertyIri", "criterion", "period")) request.set(key, list.get(key));
+      var values = request.putArray("values");
+      String description = list.path("descriptionField").textValue();
+      if (profile.schema) {
+        // Independent enums do not attest a pairing.
+        require(description == null && list.path("basis").asText().equals("ENUM"), "PAIR_UNPROVEN");
+        for (var value : profile.columns.get(field).path("enum"))
+          if (!value.isNull()) values.addObject().set("code", value);
+      } else {
+        var frequencies = new LinkedHashMap<ObjectNode, Long>();
+        for (int i = 0; i < profile.rowCount; i++) {
+          String raw = profile.values.get(field).get(i);
+          if (raw == null) continue;
+          var item = JSON.createObjectNode().put("code", trim(raw));
+          if (description != null) item.put("description", profile.values.get(description).get(i));
+          frequencies.merge(item, 1L, Long::sum);
+        }
+        frequencies.forEach((item, count) -> values.add(item.deepCopy().put("count", count.longValue())));
+      }
+      var candidate = evaluate(request, false).get("candidate");
+      require(candidate.isObject() && canonical(list).equals(canonical(candidate.get("codelist")))
+          && profile.maps.get(leaf.get("valueMapRef").asText()).equals(candidate.path("valueMap")), "CODELIST_PROOF");
+    });
+  }
+}

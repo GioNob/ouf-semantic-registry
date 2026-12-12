@@ -26,25 +26,30 @@ final class RowModelValues {
     long total = 0;
     for (var entry : profile.maps.entrySet()) {
       var map = entry.getValue();
-      var definition = map.get("definition");
-      require(map.get("targetVocabulary").equals(definition.get("targetVocabulary")), "MAP_VOCABULARY");
-      String canonical = canonical(definition);
-      int bytes = canonical.getBytes(StandardCharsets.UTF_8).length;
-      require(bytes <= 786432, "MAP_SIZE");
-      total += bytes;
-      require(SemanticReadService.definitionSha256(canonical).equals(map.get("definitionSha256").asText()), "MAP_DIGEST");
+      var codes = codes(map);
+      total += canonical(map.get("definition")).getBytes(StandardCharsets.UTF_8).length;
       require(map.equals(published.get(entry.getKey())), "MAP_PIN");
-      var codes = new LinkedHashMap<String, String>();
-      String last = null;
-      for (var item : definition.get("entries")) {
-        String code = item.get("code").asText();
-        require((last == null || last.compareTo(code) < 0) && code.equals(trim(code)), "MAP_CODES");
-        codes.put(code, item.get("concept").asText());
-        last = code;
-      }
       mappings.put(entry.getKey(), codes);
     }
     require(total <= 1048576, "MAP_BUNDLE");
+  }
+
+  static Map<String, String> codes(JsonNode map) {
+    var definition = map.get("definition");
+    require(map.get("targetVocabulary").equals(definition.get("targetVocabulary")), "MAP_VOCABULARY");
+    String canonical = canonical(definition);
+    int bytes = canonical.getBytes(StandardCharsets.UTF_8).length;
+    require(bytes <= 786432, "MAP_SIZE");
+    require(SemanticReadService.definitionSha256(canonical).equals(map.get("definitionSha256").asText()), "MAP_DIGEST");
+    var codes = new LinkedHashMap<String, String>();
+    String last = null;
+    for (var item : definition.get("entries")) {
+      String code = item.get("code").asText();
+      require((last == null || last.compareTo(code) < 0) && code.equals(trim(code)), "MAP_CODES");
+      codes.put(code, item.get("concept").asText());
+      last = code;
+    }
+    return codes;
   }
 
   void verify(String field, JsonNode leaf, Set<String> subjects) {
@@ -61,7 +66,18 @@ final class RowModelValues {
       if (AssessmentRules.missingValues(values.stream().filter(value -> present(value, reader)).count()))
         throw new Violation("VALUE_EVIDENCE_MISSING", field);
     }
-    if (reader.equals("VALUE_MAP_V1")) {
+    if (leaf.has("nativeList")) {
+      if (leaf.get("nativeList").has("listField")) {
+        for (String owner : subjects) index.nativeConcept(property, owner);
+        if (!profile.schema) {
+          var lists = profile.values.get(leaf.at("/nativeList/listField").asText());
+          for (int i = 0; i < profile.rowCount; i++) if (present(profile.values.get(field).get(i), "CODE")
+              && (lists == null || !present(lists.get(i), "CODE"))) throw new Violation("LIST_MISSING", field);
+        }
+      }
+      return;
+    }
+    if (reader.equals("VALUE_MAP_V1") || reader.equals("VALUE_MAP_V2")) {
       vocabulary(field, leaf.get("valueMapRef").asText(), property, subjects, inverse(target));
       return;
     }
@@ -69,6 +85,10 @@ final class RowModelValues {
       throw new Violation("OBJECT_RESOLUTION_REQUIRED", field);
     var ranges = new TreeSet<String>();
     for (String owner : subjects) ranges.addAll(index.literal(property, owner, inverse(target)));
+    if (leaf.has("constructor")) {
+      construct(field, leaf, ranges);
+      return;
+    }
     DataType actual = output(reader);
     if (actual == UNKNOWN) throw new Violation("TRANSFORM_UNSUPPORTED", reader);
     if (!profile.schema) {
@@ -76,7 +96,7 @@ final class RowModelValues {
       int position = 0;
       for (String value : profile.values.get(field)) {
         position++;
-        if (present(value, reader) && !valid(value, actual, reader)) bad.add(position);
+        if (present(value, reader) && !valid(transform(value, leaf), actual, reader)) bad.add(position);
       }
       if (!bad.isEmpty()) throw new Violation("TARGET_VALUES_INVALID",
           field + " " + bad + ": Classe, percorso o valori incompatibili nelle righe indicate.");
@@ -86,9 +106,69 @@ final class RowModelValues {
       if (actual != expected && !(actual == INTEGER && expected == DECIMAL))
         throw new Violation("RANGE_TYPE_INCOMPATIBLE", field + " " + range);
     }
-    for (var value : column.path("enum")) if (!value.isNull() && present(value.asText(), reader)
-        && !valid(value.asText(), actual, reader))
+    for (var value : column.path("enum")) if (!value.isNull() && (value.isObject() || present(value.asText(), reader))
+        && !valid(transform(value.isObject() ? value.get("decimal").asText() : value.asText(), leaf), actual, reader))
       throw new Violation("ENUM_VALUE_INVALID", field);
+  }
+
+  private static String transform(String raw, JsonNode leaf) {
+    for (var operation : leaf.path("transformations")) {
+      var out = new StringBuilder();
+      String op = operation.asText();
+      boolean space = false;
+      for (int i = 0; i < raw.length(); i++) {
+        char c = raw.charAt(i);
+        if (op.equals("SPACES_V1") && UCharacter.isUWhiteSpace(c)) {
+          space = !out.isEmpty();
+          continue;
+        }
+        if (space) out.append(' ');
+        space = false;
+        if (op.equals("UPPER_ASCII_V1") && c >= 'a' && c <= 'z') c -= 32;
+        if (op.equals("LOWER_ASCII_V1") && c >= 'A' && c <= 'Z') c += 32;
+        out.append(c);
+      }
+      raw = out.toString();
+    }
+    return raw;
+  }
+
+  private void construct(String field, JsonNode leaf, Set<String> ranges) {
+    var constructor = leaf.get("constructor");
+    boolean point = constructor.get("constructorId").asText().equals("POINT_FROM_LAT_LON_V1");
+    if (!point) {
+      for (String range : ranges) if (AssessmentRules.literalType(range) != STRING)
+        throw new Violation("RANGE_TYPE_INCOMPATIBLE", field);
+      return;
+    }
+    if (!profile.pointRanges.containsKey(field)) throw new Violation("CRS_UNPROVEN", field);
+    if (!ranges.equals(Set.of(profile.pointRanges.get(field)))) throw new Violation("POINT_RANGE", field);
+    if (!profile.schema) {
+      var args = constructor.get("inputs");
+      var first = profile.values.get(args.get(0).get("fieldName").asText());
+      var second = profile.values.get(args.get(1).get("fieldName").asText());
+      if (first == null || second == null) throw new Violation("VALUE_EVIDENCE_MISSING", field);
+      for (int i = 0; i < first.size(); i++)
+        if ((first.get(i) == null) != (second.get(i) == null)) throw new Violation("POINT_INCOMPLETE", field);
+    }
+    for (var input : constructor.get("inputs")) {
+      String name = input.get("fieldName").asText();
+      String reader = input.get("reader").asText();
+      int bound = input.get("role").asText().equals("lat") ? 90 : 180;
+      if (profile.schema) {
+        for (var value : profile.columns.get(name).path("enum")) if (!value.isNull())
+          coordinate(value.isObject() ? value.get("decimal").asText() : value.asText(), reader, bound, field);
+      } else {
+        var cells = profile.values.get(name);
+        if (cells == null) throw new Violation("VALUE_EVIDENCE_MISSING", field);
+        for (var value : cells) if (value != null) coordinate(value, reader, bound, field);
+      }
+    }
+  }
+
+  private static void coordinate(String raw, String reader, int bound, String field) {
+    if (!valid(raw, DECIMAL, reader) || new java.math.BigDecimal(trim(raw).replace(',', '.')).abs()
+        .compareTo(java.math.BigDecimal.valueOf(bound)) > 0) throw new Violation("POINT_COORDINATE", field);
   }
 
   private void vocabulary(String field, String pin, String property, Set<String> subjects, boolean inverse) {
@@ -99,7 +179,7 @@ final class RowModelValues {
     for (String concept : new LinkedHashSet<>(entries.values()))
       for (String owner : subjects) index.concept(property, owner, inverse, scheme, concept);
     for (var value : profile.columns.get(field).path("enum"))
-      if (!value.isNull() && !entries.containsKey(value.asText())) throw new Violation("ENUM_COVERAGE", field);
+      if (!value.isNull() && !entries.containsKey(profile.leaves.get(field).has("codelist") ? trim(value.asText()) : value.asText())) throw new Violation("ENUM_COVERAGE", field);
     if (!profile.schema) for (String cell : profile.values.get(field))
       if (present(cell, "VALUE_MAP_V1") && !entries.containsKey(trim(cell))) throw new Violation("VALUE_COVERAGE", field);
   }
@@ -138,7 +218,7 @@ final class RowModelValues {
     return value != null && (reader.equals("IDENTITY") || !trim(value).isEmpty());
   }
 
-  private static String trim(String value) {
+  static String trim(String value) {
     int start = 0, end = value.length();
     while (start < end && UCharacter.isUWhiteSpace(value.codePointAt(start))) start++;
     while (start < end && UCharacter.isUWhiteSpace(value.codePointBefore(end))) end--;

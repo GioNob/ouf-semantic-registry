@@ -100,6 +100,59 @@ class RowModelOutboxRuntimeTest {
     assertThat(restart(36000).pending()).isEqualTo(2);
   }
 
+  @Test void renewalKeepsIdentityHistoryAndFencesConcurrentOperators() throws Exception {
+    db.update("update ouf_sem.row_model_catalog_outbox set attempts=128 where tenant_id=? and epoch=2", tenant);
+    restart(1).deliver(gateway);
+    UUID id = db.queryForObject("select event_id from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2",
+        UUID.class, tenant);
+    assertThatThrownBy(() -> restart(2).renew(id, "review", "operator", () -> { throw new SecurityException(); }))
+        .isInstanceOf(SecurityException.class);
+    assertThat(state()).isEqualTo("EXHAUSTED/128");
+    java.util.concurrent.Callable<Boolean> task = () -> {
+      try {
+        restart(3).renew(id, "review", "operator", () -> UUID.randomUUID().toString());
+        return true;
+      } catch (RowModelRemote.Stale conflict) { return false; }
+    };
+    try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+      var results = pool.invokeAll(List.of(task, task));
+      assertThat(List.of(results.getFirst().get(), results.getLast().get())).containsExactlyInAnyOrder(true, false);
+    }
+    assertThat(state()).isEqualTo("READY/0");
+    assertThat(db.queryForObject("""
+        select cumulative_attempts from ouf_sem.row_model_catalog_recovery where event_id=? and recovery_session=1
+        """, Long.class, id)).isEqualTo(128L);
+    restart(4).deliver(gateway);
+    verify(gateway).catalogChanged(argThat(body -> id.toString().equals(read(body).path("eventId").asText())));
+    assertThat(state()).isEqualTo("ACKED/1");
+  }
+
+  @Test void proofDeduplicationSurvivesRestartAndIsTenantBound() {
+    var proof = JSON.createObjectNode().put("generation", "a".repeat(64));
+    String ref = new RowModelProofs(db).save(tenant, proof);
+    assertThat(new RowModelProofs(db).save(tenant, proof)).isEqualTo(ref);
+    assertThatThrownBy(() -> new RowModelProofs(db).find(UUID.randomUUID().toString(), proof))
+        .isInstanceOf(RowModelRemote.Stale.class);
+    assertThatThrownBy(() -> new RowModelProofs(db).find(tenant, proof.put("generation", "b".repeat(64))))
+        .isInstanceOf(RowModelRemote.Stale.class);
+  }
+
+  @Test void renewalNeverShortensRetryAfterAndBlockedIsNotRenewable() {
+    db.update("update ouf_sem.row_model_catalog_outbox set attempts=127 where tenant_id=? and epoch=2", tenant);
+    var event = db.queryForObject("select event_id from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2",
+        UUID.class, tenant);
+    doThrow(new RowModelGateway.Unavailable(Duration.ofHours(5))).doThrow(new RowModelGateway.Rejected())
+        .when(gateway).catalogChanged(any());
+    restart(0).deliver(gateway);
+    restart(1).renew(event, "restore", "operator", () -> "decision");
+    restart(17999).deliver(gateway);
+    verify(gateway).catalogChanged(any());
+    restart(18000).deliver(gateway);
+    assertThat(state()).isEqualTo("BLOCKED/1");
+    assertThatThrownBy(() -> restart(18001).renew(event, "retry", "operator", () -> "decision"))
+        .isInstanceOf(RowModelRemote.Stale.class);
+  }
+
   @Test void deadlineIncludesAttemptAndCannotRestart() {
     restart(86400 - 10).deliver(gateway);
     restart(86401).deliver(gateway);

@@ -91,11 +91,25 @@ public class SemanticIamSecurityConfiguration {
     };
   }
 
+  static org.springframework.security.web.csrf.CookieCsrfTokenRepository recoveryCsrfTokens() {
+    var tokens = org.springframework.security.web.csrf.CookieCsrfTokenRepository.withHttpOnlyFalse();
+    tokens.setCookieName("__Host-OUF-SEM-XSRF");
+    tokens.setCookieCustomizer(cookie -> cookie.path("/").secure(true).sameSite("Strict"));
+    return tokens;
+  }
+
+  static boolean requiresRecoveryCsrf(HttpServletRequest request) {
+    return "POST".equals(request.getMethod())
+        && request.getRequestURI().equals(request.getContextPath() + RowModelRecoveryApi.PATH);
+  }
+
   @Bean
   SecurityFilterChain semanticIamSecurityFilterChain(
       HttpSecurity http,
       Converter<Jwt,? extends AbstractAuthenticationToken> converter) throws Exception {
-    http.csrf(csrf->csrf.disable());
+    http.csrf(csrf -> csrf.csrfTokenRepository(recoveryCsrfTokens())
+        .csrfTokenRequestHandler(new org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler())
+        .requireCsrfProtectionMatcher(SemanticIamSecurityConfiguration::requiresRecoveryCsrf));
     http.sessionManagement(session->session.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
     http.authorizeHttpRequests(auth->auth.anyRequest().permitAll());
     http.oauth2ResourceServer(oauth->oauth.jwt(jwt->jwt.jwtAuthenticationConverter(converter)));

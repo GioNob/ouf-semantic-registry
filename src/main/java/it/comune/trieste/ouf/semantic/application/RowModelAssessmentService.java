@@ -27,19 +27,28 @@ public final class RowModelAssessmentService {
 
   private final RowModelIndex index;
   private final String catalogHash;
+  private final RowModelIndex second;
+
+  RowModelIndex second() { return second; }
 
   public RowModelAssessmentService(OntopiaMirrorProvider mirror,
       @Value("${ouf.semantic.row-model.catalog-hash:}") String catalogHash) {
     require(catalogHash.matches("sha256:[0-9a-f]{64}"), "CATALOG_PIN_REQUIRED");
     this.catalogHash = catalogHash;
     this.index = new RowModelIndex(mirror);
+    this.second = index.forV2();
   }
 
   String generation() { return index.generation(); }
 
   /** CSV columns are the owner's ordered projections, null for a missing cell. Never supply rows for SCHEMA. */
   public Receipt assess(byte[] document, byte[] catalog, Map<String, List<String>> csvColumns) {
+    return assess(document, catalog, csvColumns, null);
+  }
+
+  Receipt assess(byte[] document, byte[] catalog, Map<String, List<String>> csvColumns, RowModelCodelist codes) {
     var model = read(document);
+    require(V2.equals(model.path("contract").asText()) == (codes != null), "ROW_MODEL_NEGOTIATION");
     validate(model);
     var manifest = read(catalog);
     JsonNode pin = model.get("catalog");
@@ -49,7 +58,8 @@ public final class RowModelAssessmentService {
     var binding = binding(model);
     var profile = new RowModelProfile(model, csvColumns);
     if (model.has("result")) checkPrior(model.get("result"), binding, profile);
-    var result = new RowModelRules(index, profile, manifest).evaluate(binding);
+    if (codes != null) codes.verify(model, profile);
+    var result = new RowModelRules(profile.v2 ? second : index, profile, manifest).evaluate(binding);
     return new Receipt(index.generation(), catalogHash, result);
   }
 
@@ -57,7 +67,7 @@ public final class RowModelAssessmentService {
     require(assess(document, catalog, csvColumns).equals(receipt), "STALE_BINDING");
   }
 
-  private static Binding binding(ObjectNode model) {
+  static Binding binding(ObjectNode model) {
     var source = model.get("source");
     var projection = JSON.createObjectNode();
     projection.set("schemaVersion", source.get("schemaVersion"));

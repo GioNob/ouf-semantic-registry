@@ -72,10 +72,21 @@ public final class RowModelApi {
   @PostMapping(value = "/assess", consumes = "application/json")
   @SemanticCapability(ASSESS)
   public ObjectNode assess(HttpServletRequest request) throws IOException {
+    return evaluate(request, false);
+  }
+
+  @PostMapping(value = "/codelist", consumes = "application/json")
+  @SemanticCapability(ASSESS)
+  public ObjectNode codelist(HttpServletRequest request) throws IOException {
+    return evaluate(request, true);
+  }
+
+  private ObjectNode evaluate(HttpServletRequest request, boolean codelist) throws IOException {
     var authority = authorize(request, ASSESS);
     if (!assessments.tryAcquire()) throw new Busy();
     try {
       byte[] body = request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1);
+      if (codelist) return remote.codelist(body, settings.tenant(), authority);
       return remote.assess(body, settings.tenant(), authority);
     } finally {
       assessments.release();

@@ -2,8 +2,9 @@ package it.comune.trieste.ouf.semantic.ports;
 
 import java.time.Duration;
 
-/** Only the two owner callbacks. Neither route allows a caller-selected destination or scope. */
+/** Only owner callbacks. No route allows a caller-selected destination or scope. */
 public interface RowModelGateway {
+  byte[] csvEvidence(byte[] body);
   byte[] attest(byte[] body);
   void catalogChanged(byte[] body);
 

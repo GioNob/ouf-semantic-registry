@@ -17,9 +17,13 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = {"ouf.semantic.row-model.enabled", "ouf.semantic.row-model.remote-enabled",
     "ouf.iam.enabled"}, havingValue = "true")
-@EnableConfigurationProperties(RowModelRemoteProperties.class)
+@EnableConfigurationProperties({RowModelRemoteProperties.class, RowModelNegotiation.class})
 public class RowModelRemoteConfiguration {
-  @Bean RowModelGateway rowModelGateway(RowModelRemoteProperties properties, ObjectMapper json) {
+  @Bean RowModelGateway rowModelGateway(RowModelRemoteProperties properties, ObjectMapper json,
+      RowModelNegotiation negotiation) {
+    if (negotiation.v2Enabled() && (!properties.attestUri().getRawPath().endsWith("/api/internal/v2/onboarding/row-model/attest")
+        || !properties.invalidateUri().getRawPath().endsWith("/api/internal/v2/onboarding/row-model/catalog-changed")))
+      throw new IllegalArgumentException("ROW_MODEL_CALLBACK_CONFIGURATION");
     return new RowModelGatewayClient(properties, json);
   }
 
@@ -35,8 +39,9 @@ public class RowModelRemoteConfiguration {
     return new RowModelCatalog(properties.releaseFile(), properties.catalogFile(), mirror, outbox);
   }
 
-  @Bean RowModelRemote rowModelRemote(RowModelCatalog catalog, RowModelGateway gateway) {
-    return new RowModelRemote(catalog, gateway);
+  @Bean RowModelRemote rowModelRemote(RowModelCatalog catalog, RowModelGateway gateway,
+      RowModelNegotiation negotiation, JdbcTemplate db) {
+    return new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db));
   }
 
   @Bean(destroyMethod = "close")

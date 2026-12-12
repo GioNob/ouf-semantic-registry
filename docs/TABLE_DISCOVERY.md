@@ -85,7 +85,36 @@ In caso di esito incerto del POST sincrono, Onboarding deve riconciliare il prop
 evento sulla stessa pratica, analisi, versione e impronta prima di ripresentare la base.
 Semantic non conserva modelli e non ripete autonomamente l'attestazione.
 
-## Liste native, specifica proposta per ouf.row-model.v2
+## Verifica remota ouf.row-model.v2
+
+Il [profilo di installazione](installation/OUF_INSTALLATION_MANUAL.md#147-d-135-ondata-2-profilo-privato-semantic)
+è spento di default. La forma [v2](../contracts/ouf.row-model.v2/ouf.row-model.v2.schema.json)
+usa le rotte private di catalogo e verifica del § precedente. Per entrambe le versioni
+`/attest` conferma con `version,state,receiptRef,next`. Semantic controlla l'esito
+`ouf.next-step.v1` DONE, ROW_MODEL_RECORDED, SUCCEEDED e il messaggio, poi restituisce
+solo i primi tre campi. Un errore di trasporto richiede riconciliazione in Onboarding.
+
+`POST /api/internal/v1/semantic/row-model/codelist` richiede il medesimo SERVICE, scope
+`ouf.semantic.row-model.assess` e grant di fonte di `/assess`. Il comando contiene
+`analysisId,sourceId,profileHash,catalog,generation,field,propertyIri,criterion,values,period`.
+I distinti autorizzati hanno `code`, eventuale `description` e, per file o lotto,
+`count` positivo per ogni voce. La risposta contiene `assessmentRef,matched,unmatched,ambiguous,rejected,candidate`.
+Un solo candidato completo consente di restituire la coppia codelist e valueMap.
+A parità di prova si riusa la ricevuta. La valutazione del piano ricalcola l'universo
+e verifica il digest e la ricevuta. Due enum indipendenti non provano le coppie PAIR.
+Le nuove voci restano da sottoporre a THS. Nessuna adozione automatica.
+
+Solo CSV v2 usa `ouf.onboarding.row-model.evidence.read` su `/csv-evidence`.
+La richiesta riporta `practiceRef,analysisId,expectedVersion,profileHash,offset,limit`.
+Ogni pagina restituisce `profileHash,offset,columns,nextOffset`. Controllare che il
+profilo autorizzi tutte e sole le colonne INCLUDE. Il client richiede 512 righe per
+pagina, fino a 4096 pagine, 2 MiB per pagina e 32 MiB complessivi in memoria sul filo.
+Oltre i limiti interrompe con 413. Le pagine non costituiscono checkpoint durevoli.
+Un nuovo tentativo autorizzato rilegge lo snapshot da zero. Le frequenze includono
+le stringhe originali e contano i nulli a parte. Una prova incompleta impedisce PASS.
+Gli obblighi DEFERRED di SCHEMA restano a Ingestion e UDP.
+
+### Liste native
 
 Negoziare la major fra Semantic, Onboarding e MCP prima di usare la nuova forma.
 Un lettore incompatibile blocca l'adozione. La v1 rimane chiusa e rifiuta `nativeList`.
