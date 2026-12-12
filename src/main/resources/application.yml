@@ -28,6 +28,7 @@ ouf:
   semantic:
     row-model:
       v2-enabled: ${OUF_SEM_ROW_MODEL_V2_ENABLED:false}
+      csv-key-file: ${OUF_SEM_ROW_MODEL_CSV_KEY_FILE:}
       enabled: ${OUF_SEM_ROW_MODEL_ENABLED:false}
       catalog-hash: ${OUF_SEM_ROW_MODEL_CATALOG_HASH:}
       remote-enabled: ${OUF_SEM_ROW_MODEL_REMOTE_ENABLED:false}

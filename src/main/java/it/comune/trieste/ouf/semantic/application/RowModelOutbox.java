@@ -105,7 +105,7 @@ public final class RowModelOutbox {
   }
 
   public void renew(UUID eventId, String reason, String actor, java.util.function.Supplier<String> authorize) {
-    require(reason != null && !reason.isBlank() && reason.length() <= 512, "RETRY_REASON");
+    require(reason != null && !reason.isBlank() && reason.codePointCount(0, reason.length()) <= 512, "RETRY_REASON");
     var expected = first(PENDING + " order by epoch limit 1");
     if (expected == null || !expected.event.eventId.equals(eventId) || !"EXHAUSTED".equals(expected.state))
       throw new RowModelRemote.Stale();

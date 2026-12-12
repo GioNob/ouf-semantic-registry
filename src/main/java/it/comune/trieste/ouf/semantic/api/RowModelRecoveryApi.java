@@ -23,11 +23,26 @@ public final class RowModelRecoveryApi {
     this.settings = settings;
   }
 
+  // Resource-server bearer requests may bypass the framework CSRF matcher.
+  static void requireToken(HttpServletRequest request) {
+    var headers = java.util.Collections.list(request.getHeaders("X-XSRF-TOKEN"));
+    if (headers.size() != 1 || request.getHeader("X-CSRF-TOKEN") != null || request.getCookies() == null)
+      throw new SecurityException();
+    var cookies = java.util.Arrays.stream(request.getCookies())
+        .filter(c -> "__Host-OUF-SEM-XSRF".equals(c.getName())).toList();
+    String token = headers.getFirst();
+    if (cookies.size() != 1 || !token.matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+        || !token.equals(cookies.getFirst().getValue())) throw new SecurityException();
+  }
+
   @PostMapping(value = PATH, consumes = "application/json")
   @SemanticCapability(RETRY)
   public ResponseEntity<Void> retry(HttpServletRequest request) throws IOException {
     try {
       if (!request.getRequestURI().equals(request.getContextPath() + PATH)) throw new SecurityException();
+      if (!(request.getAttribute(ServletAuthorization.TRUSTED_PRINCIPAL) instanceof TrustedPrincipal))
+        throw new SecurityException();
+      requireToken(request);
       var owner = OwnerAuthorization.bind(request);
       var actor = owner.principal();
       if (actor.actorType() != PrincipalContext.ActorType.HUMAN || !settings.tenant().equals(actor.tenantId())

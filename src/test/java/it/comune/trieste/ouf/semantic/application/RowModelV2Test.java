@@ -23,8 +23,11 @@ class RowModelV2Test {
   private final RowModelCatalog catalog = mock(RowModelCatalog.class);
   private final RowModelGateway owner = mock(RowModelGateway.class);
   private final RowModelProofs store = mock(RowModelProofs.class);
+  private final RowModelCsvStore csv = mock(RowModelCsvStore.class);
   private final Set<String> persisted = new HashSet<>();
   private RowModelRemote remote;
+  private RowModelNegotiation.Source source;
+  private ObjectNode proof;
   private ObjectNode basis, expected, sent;
   private String tenant;
   private int pages;
@@ -61,16 +64,19 @@ class RowModelV2Test {
     var policy = new RowModelNegotiation.Classification(hash(manifest), generation, sample.get("field").asText(),
         list.get("propertyIri").asText(), list.get("rangeIri").asText(), sample.get("valueMapRef").asText(),
         list.get("branch").asText(), list.get("level").asText(), list.get("edition").asText(),
-        list.get("period").asText(), "/nome", list.get("evidenceRef").asText(), List.of());
+        list.get("period").asText(), "/nome", list.get("evidenceRef").asText(), List.of(), null);
     var lists = vector("casi-riferimento/liste").get("model");
     var shared = new RowModelNegotiation.SharedList(lists.at("/plan/leaves/1/field").asText(),
         lists.at("/plan/leaves/1/nativeList/scope").asText(), hash(lists.at("/evidence/1")));
-    var source = new RowModelNegotiation.Source(basis.at("/source/sourceId").asText(),
+    source = new RowModelNegotiation.Source(basis.at("/source/sourceId").asText(),
         UUID.fromString(basis.at("/source/unitProfileRef/profileId").asText()), 1,
-        List.of(V2, "ouf.mapping-bundle.v1", "ouf.lot-outcome.v1"), List.of(policy), List.of(shared), List.of());
-    remote = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of(source)), store);
+        basis.at("/source/unitProfileRef/unitRef").asText(), basis.at("/source/unitProfileRef/schemaHash").asText(),
+        hash(basis.get("source")), List.of(V2, "ouf.mapping-bundle.v1", "ouf.lot-outcome.v1"), List.of(policy), List.of(shared), List.of());
+    remote = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of(source)), store, csv);
+    when(csv.open(any(), any())).thenReturn(new RowModelCsvStore.Claim("scope", "pin", UUID.randomUUID(), 1,
+        java.time.Instant.MAX, new RowModelCsvStore.Cursor(0, 0, 0)));
     when(store.save(eq(tenant), any())).thenAnswer(call -> {
-      var proof = call.getArgument(1, ObjectNode.class);
+      proof = call.getArgument(1, ObjectNode.class);
       assertThat(proof.has("values")).isFalse();
       persisted.add(hash(proof));
       return list.get("assessmentRef").asText();
@@ -248,6 +254,208 @@ class RowModelV2Test {
     })).isInstanceOf(SecurityException.class);
     assertThat(pages).isOne();
     verify(owner, never()).attest(any());
+  }
+
+  @Test void realSourceIsTheOnlyV2GrantAndUnitPinIsIndependentOfProjection() throws Exception {
+    prepare("casi-riferimento/prima");
+    var grants = new ArrayList<String>();
+    remote.codelist(bytes(codes()), tenant, grants::add);
+    remote.assess(command(), tenant, grants::add);
+    assertThat(grants).hasSize(5).containsOnly(source.sourceId());
+    var wrong = codes().put("profileHash", hash(manifest));
+    assertThatThrownBy(() -> remote.codelist(bytes(wrong), tenant, grants::add)).isInstanceOf(SecurityException.class);
+    ((ObjectNode) basis.at("/source/unitProfileRef")).put("schemaHash", hash(manifest));
+    assertThatThrownBy(this::assess).isInstanceOf(SecurityException.class);
+    var updated = new RowModelNegotiation.Source(source.sourceId(), source.profileId(), 1, source.unitRef(),
+        hash(manifest), hash(basis.get("source")), source.contracts(), List.of(), List.of(), List.of());
+    assertThat(new RowModelNegotiation(true, List.of(updated)).check(basis)).isEqualTo(updated);
+    ((ObjectNode) basis.get("source")).put("sourceId", "foreign");
+    assertThatThrownBy(this::assess).isInstanceOf(SecurityException.class);
+    verify(owner, times(1)).attest(any());
+  }
+
+  private ObjectNode pairRequest() {
+    var pair = codes().put("criterion", "PAIR");
+    ((ObjectNode) pair.at("/values/0")).put("description", "Blu");
+    ((ObjectNode) pair.at("/values/1")).put("description", "Rosso");
+    return pair;
+  }
+
+  @Test void schemaPairMustResolveAttestedRelationWithEveryEnumCode() throws Exception {
+    prepare("casi-riferimento/prima");
+    var request = pairRequest();
+    assertThat(remote.codelist(bytes(request), tenant, id -> {}).get("candidate").isNull()).isTrue();
+    assertThat(proof.at("/coverage/rejected/0/reason").asText()).isEqualTo("PAIR_UNPROVEN");
+    var evidence = ((ArrayNode) basis.get("evidence")).addObject().put("kind", "ATTESTED")
+        .put("id", "pair").put("ref", "synthetic:pair").put("detail", "Relazione completa.");
+    var leaf = (ObjectNode) basis.at("/plan/leaves/1");
+    leaf.putArray("dependsOn").add("/nome");
+    ((ArrayNode) leaf.get("evidenceRefs")).add("pair");
+    var pairs = List.of(new RowModelNegotiation.Pair("R", "Rosso"), new RowModelNegotiation.Pair("B", "Blu"));
+    var relation = new RowModelNegotiation.PairRelation(hash(request.get("values")), hash(evidence), pairs);
+    var p = source.classifications().getFirst();
+    var policy = new RowModelNegotiation.Classification(p.catalogHash(), generation, p.field(), p.propertyIri(),
+        p.rangeIri(), p.valueMapRef(), p.branch(), p.level(), p.edition(), p.period(), "/nome", "pair", List.of(), relation);
+    var configured = new RowModelNegotiation.Source(source.sourceId(), source.profileId(), 1, source.unitRef(),
+        source.schemaHash(), source.profileHash(), source.contracts(), List.of(policy), List.of(), List.of());
+    // The conformance manifest has only notations. The owner mirror also provides approved labels.
+    var mirror = RowModelMirror.synthetic(manifest.path("turtle").asText() + """
+        v:blu skos:prefLabel "Blu" .
+        v:rosso skos:prefLabel "Rosso" .
+        """, generation);
+    var labels = new RowModelAssessmentService(mirror, hash(manifest));
+    when(catalog.snapshot()).thenReturn(new RowModelCatalog.Release(null, release.view(), bytes(manifest), labels));
+    remote = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of(configured)), store, csv);
+    var incomplete = pairRequest();
+    ((ArrayNode) incomplete.get("values")).remove(1);
+    assertThat(remote.codelist(bytes(incomplete), tenant, id -> {}).get("candidate").isNull()).isTrue();
+    var candidate = remote.codelist(bytes(request), tenant, id -> {}).at("/candidate/codelist");
+    assertThat(candidate.path("descriptionField").asText()).isEqualTo("/nome");
+    assertThat(candidate.has("rows")).isFalse();
+    leaf.set("codelist", candidate);
+    expected.set("binding", JSON.valueToTree(RowModelAssessmentService.binding(basis)));
+    assertThat(assess().path("state").asText()).isEqualTo("VERIFICATO_SU_SCHEMA");
+    evidence.put("ref", "synthetic:foreign");
+    assertThatIllegalArgumentException().isThrownBy(this::assess).withMessage("PAIR_UNPROVEN");
+    leaf.putArray("dependsOn");
+    assertThatIllegalArgumentException().isThrownBy(this::assess).withMessage("INPUT_DEPENDENCY");
+    verify(owner, never()).csvEvidence(any());
+    verify(owner, times(1)).attest(any());
+  }
+
+  @Test void filePairMustBeOnTheSameRowEvenWhenBothColumnHistogramsMatch() throws Exception {
+    prepare("casi-riferimento/csv");
+    var file = (ObjectNode) basis.at("/source/observed");
+    file.put("fileHash", "sha256:" + SemanticReadService.definitionSha256("sigla;titolo\nM01;B\nM02;R\n"));
+    ((ObjectNode) file.at("/columns/titolo")).put("frequenciesHash", hash(JSON.createObjectNode().put("B", 1).put("R", 1)));
+    var p = source.classifications().getFirst();
+    var policy = new RowModelNegotiation.Classification(p.catalogHash(), generation, "titolo", p.propertyIri(),
+        p.rangeIri(), p.valueMapRef(), p.branch(), p.level(), p.edition(), p.period(), "sigla", "file", List.of(), null);
+    var profileHash = hash(basis.get("source"));
+    var configured = new RowModelNegotiation.Source(source.sourceId(), source.profileId(), 1, source.unitRef(),
+        source.schemaHash(), profileHash, source.contracts(), List.of(policy), List.of(), List.of());
+    var mirror = RowModelMirror.synthetic(manifest.path("turtle").asText() + """
+        v:blu skos:prefLabel "M01" .
+        v:rosso skos:prefLabel "M02" .
+        """, generation);
+    var labels = new RowModelAssessmentService(mirror, hash(manifest));
+    when(catalog.snapshot()).thenReturn(new RowModelCatalog.Release(null, release.view(), bytes(manifest), labels));
+    remote = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of(configured)), store, csv);
+    var request = JSON.createObjectNode().put("sourceId", source.sourceId()).put("profileHash", profileHash)
+        .put("generation", generation).put("field", "titolo").put("criterion", "PAIR")
+        .put("propertyIri", p.propertyIri()).put("period", p.period());
+    for (String key : List.of("analysisId", "catalog")) request.set(key, basis.get(key));
+    var values = request.putArray("values");
+    values.addObject().put("code", "R").put("description", "M02").put("count", 1);
+    values.addObject().put("code", "B").put("description", "M01").put("count", 1);
+    var candidate = remote.codelist(bytes(request), tenant, id -> {}).get("candidate");
+    assertThat(candidate.at("/codelist/rows/matched").asInt()).isEqualTo(2);
+    var leaf = (ObjectNode) basis.at("/plan/leaves/1");
+    leaf.put("reader", "VALUE_MAP_V2").put("valueMapRef", p.valueMapRef());
+    leaf.set("codelist", candidate.get("codelist"));
+    leaf.putArray("dependsOn").add("sigla");
+    ((ObjectNode) leaf.get("target")).put("role", "CONCEPT").put("propertyIri", p.propertyIri());
+    ((ArrayNode) basis.at("/plan/valueMaps")).add(candidate.get("valueMap"));
+    expected.set("binding", JSON.valueToTree(RowModelAssessmentService.binding(basis)));
+    var page = JSON.createObjectNode().put("profileHash", profileHash).put("offset", 0).putNull("nextOffset");
+    var columns = page.putObject("columns");
+    columns.putArray("sigla").add("M01").add("M02");
+    columns.putArray("titolo").add("B").add("R");
+    doReturn(bytes(page)).when(owner).csvEvidence(any());
+    assertThat(assess().path("state").asText()).isEqualTo("PASS");
+    columns.putArray("sigla").add("M02").add("M01");
+    doReturn(bytes(page)).when(owner).csvEvidence(any());
+    assertThatThrownBy(this::assess).isInstanceOf(RowModelRemote.Stale.class);
+    verify(owner, times(1)).attest(any());
+  }
+
+  @Test void integrationPairsUseTheClosedTenMembersAndCanonicalDigest() throws Exception {
+    prepare("casi-riferimento/prima");
+    var request = codes().put("criterion", "PAIR");
+    request.putArray("values").addObject().put("code", "02").put("description", "Verde");
+    ((ArrayNode) request.get("values")).addObject().put("code", "01").put("description", "Blu");
+    assertThat(request.size()).isEqualTo(10);
+    assertThat(remote.codelist(bytes(request), tenant, id -> {}).get("candidate").isNull()).isTrue();
+    assertThat(proof.path("valuesHash").asText())
+        .isEqualTo("sha256:9c4c6d30c4765857b96a84abf2e4464101bb728748b55cd52d28908d2efdb27d");
+    request.put("descriptionField", "/nome");
+    assertThatIllegalArgumentException().isThrownBy(() -> remote.codelist(bytes(request), tenant, id -> {}));
+    verifyNoInteractions(owner);
+  }
+
+  @Test void incompatiblePairsHaveOneDistinctAndBothFrequencies() throws Exception {
+    prepare("casi-riferimento/prima");
+    var request = pairRequest();
+    ((ObjectNode) request.at("/values/0")).put("count", 3);
+    ((ObjectNode) request.at("/values/1")).put("code", "B").put("count", 5);
+    var result = remote.codelist(bytes(request), tenant, id -> {});
+    assertThat(result.get("candidate").isNull()).isTrue();
+    assertThat(result.path("unmatched").asLong()).isOne();
+    assertThat(result.path("ambiguous").asLong()).isOne();
+    assertThat(proof.at("/rows/ambiguous").asLong()).isEqualTo(8);
+    assertThat(proof.at("/rows/unmatched").asLong()).isEqualTo(8);
+    assertThat(proof.path("distinctHash").asText()).isEqualTo(hash(JSON.createArrayNode().add("B")));
+    assertThat(proof.has("values")).isFalse();
+    var review = codes();
+    review.putArray("values").addObject().put("code", "Z").put("count", 1);
+    remote.codelist(bytes(review), tenant, id -> {});
+    assertThat(proof.get("distinctHash")).isEqualTo(vector("esempi/esito").findValue("distinctHash"));
+    assertThatThrownBy(this::assess).isInstanceOf(RowModelRemote.Stale.class);
+    verifyNoInteractions(owner);
+  }
+
+  @Test void interruptedShortPageResumesAtPersistedOffsetAfterFreshGrant() throws Exception {
+    prepare("casi-riferimento/csv");
+    var command = command();
+    String pin = hash(basis.get("source"));
+    var first = JSON.createObjectNode().put("offset", 0).put("profileHash", pin).put("nextOffset", 1);
+    var columns = first.putObject("columns");
+    columns.putArray("sigla").add("M01");
+    columns.putArray("titolo").add("Luce");
+    var second = JSON.createObjectNode().put("offset", 1).put("profileHash", pin).putNull("nextOffset");
+    columns = second.putObject("columns");
+    columns.putArray("sigla").add("M02");
+    columns.putArray("titolo").add("Ombra");
+    var delay = java.time.Duration.ofHours(5);
+    doReturn(bytes(first)).doThrow(new RowModelGateway.Unavailable(delay)).doReturn(bytes(second))
+        .when(owner).csvEvidence(any());
+    when(csv.pause(any(), eq(delay))).thenReturn(delay);
+    assertThatThrownBy(() -> remote.assess(command, tenant, id -> {})).isInstanceOf(RowModelGateway.Unavailable.class);
+    verify(csv).append(any(), eq(new RowModelCsvStore.Cursor(0, 0, 0)), eq(1L), eq(bytes(first)));
+    verify(owner, never()).attest(any());
+    assertThatThrownBy(() -> remote.assess(command, tenant, id -> { throw new SecurityException(); }))
+        .isInstanceOf(SecurityException.class);
+    verify(csv, never()).load(any(), anyInt());
+    var resume = new RowModelCsvStore.Claim("scope", "pin", UUID.randomUUID(), 2, java.time.Instant.MAX,
+        new RowModelCsvStore.Cursor(1, 1, bytes(first).length));
+    when(csv.open(any(), any())).thenReturn(resume);
+    when(csv.load(resume, 0)).thenReturn(bytes(first));
+    assertThat(remote.assess(command, tenant, id -> assertThat(id).isEqualTo(source.sourceId()))
+        .path("state").asText()).isEqualTo("PASS");
+    var requests = org.mockito.ArgumentCaptor.forClass(byte[].class);
+    verify(owner, times(3)).csvEvidence(requests.capture());
+    assertThat(requests.getAllValues().stream().map(body -> read(body).path("offset").asInt()).toList())
+        .containsExactly(0, 1, 1);
+    verify(csv).complete(resume);
+    verify(owner).attest(any());
+  }
+
+  @Test void noOversizeOrTruncatedPrefixCanPass() throws Exception {
+    prepare("casi-riferimento/csv");
+    doReturn(new byte[RowModelRemote.LIMIT + 1]).when(owner).csvEvidence(any());
+    assertThatThrownBy(this::assess).isInstanceOf(RowModelRemote.TooLarge.class);
+    verify(owner, never()).attest(any());
+    var page = JSON.createObjectNode().put("profileHash", hash(basis.get("source"))).put("offset", 0).putNull("nextOffset");
+    var columns = page.putObject("columns");
+    columns.putArray("sigla").add("M01");
+    columns.putArray("titolo").add("Luce");
+    doReturn(bytes(page)).when(owner).csvEvidence(any());
+    assertThat(assess().path("state").asText()).isEqualTo("BLOCKED");
+    assertThat(sent.at("/model/result/rules").findValuesAsText("code")).contains("VALUE_EVIDENCE_MISSING");
+    columns.putArray("excluded").add("extra");
+    doReturn(bytes(page)).when(owner).csvEvidence(any());
+    assertThatIllegalArgumentException().isThrownBy(this::assess).withMessage("CSV_COLUMNS");
+    verify(owner, times(1)).attest(any());
   }
 
   @Test void unionAllowsSubclassButConflictingOrDeprecatedTypesFail() {

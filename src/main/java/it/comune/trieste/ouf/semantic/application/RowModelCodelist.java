@@ -50,6 +50,7 @@ final class RowModelCodelist {
     require(Set.of("NOTATION", "LABEL", "PAIR").contains(criterion), "CODELIST_CRITERION");
     String field = text(request, "field"), property = text(request, "propertyIri"), period = text(request, "period");
     boolean counts = request.get("values").get(0).has("count");
+    require(counts || "collection:0".equals(source.unitRef()), "CSV_FREQUENCIES_REQUIRED");
     var observations = parse(request.get("values"), criterion, counts);
     var candidates = new ArrayList<Match>();
     var rejected = JSON.createArrayNode();
@@ -64,8 +65,14 @@ final class RowModelCodelist {
       JsonNode map = maps.get(policy.valueMapRef());
       require(map != null, "MAP_PIN");
       String scheme = scheme(map);
-      if (!period.equals(policy.period()) || criterion.equals("PAIR") && policy.descriptionField() == null) {
+      if (!period.equals(policy.period()) || criterion.equals("PAIR")
+          && (policy.descriptionField() == null || policy.descriptionField().isBlank()
+              || field.equals(policy.descriptionField()))) {
         reject(rejected, scheme, "PERIOD_OR_CRITERION");
+        continue;
+      }
+      if (!counts && criterion.equals("PAIR") && !observations.equals(relation(policy))) {
+        reject(rejected, scheme, "PAIR_UNPROVEN");
         continue;
       }
       try {
@@ -93,7 +100,8 @@ final class RowModelCodelist {
     response.putNull("candidate");
     var proof = request.deepCopy();
     proof.remove("values");
-    proof.put("valuesHash", hash(JSON.valueToTree(observations))).put("basis", counts ? "DISTINCT" : "ENUM");
+    proof.put("valuesHash", hash(values(observations, counts))).put("basis", counts ? "DISTINCT" : "ENUM");
+    proof.put("distinctHash", hash(JSON.valueToTree(observations.stream().map(Observation::code).distinct().toList())));
     proof.put("policyHash", hash(JSON.valueToTree(source)));
     var coverage = proof.putObject("coverage");
     distinct.write(coverage);
@@ -153,6 +161,50 @@ final class RowModelCodelist {
     return result;
   }
 
+  private static ArrayNode values(List<Observation> observations, boolean counts) {
+    var values = JSON.createArrayNode();
+    for (var item : observations) {
+      var value = values.addObject().put("code", item.code);
+      if (!item.description.isEmpty()) value.put("description", item.description);
+      if (counts) value.put("count", item.count);
+    }
+    return values;
+  }
+
+  // The relation is independent of the command, nested under the admitted source and release.
+  private static List<Observation> relation(Classification policy) {
+    var proof = policy.relation();
+    if (proof == null || proof.values() == null || proof.evidenceHash() == null
+        || !proof.evidenceHash().matches("sha256:[0-9a-f]{64}")) return List.of();
+    var pairs = parse(JSON.valueToTree(proof.values()), "PAIR", false);
+    return hash(values(pairs, false)).equals(proof.pairsHash()) ? pairs : List.of();
+  }
+
+  private ArrayNode schemaPairs(JsonNode list, String field, RowModelProfile profile) {
+    String ref = list.path("evidenceRef").asText();
+    String description = list.path("descriptionField").asText();
+    var policies = source.classifications() == null ? List.<Classification>of() : source.classifications();
+    var matches = policies.stream().filter(p -> field.equals(p.field()) && ref.equals(p.evidenceRef())
+        && release.view().catalog().hash().equals(p.catalogHash()) && release.view().generation().equals(p.generation())
+        && list.path("propertyIri").asText().equals(p.propertyIri()) && list.path("period").asText().equals(p.period())
+        && profile.leaves.get(field).path("valueMapRef").asText().equals(p.valueMapRef())
+        && description.equals(p.descriptionField()) && p.relation() != null
+        && hash(profile.evidence.get(ref)).equals(p.relation().evidenceHash())).toList();
+    require(matches.size() == 1, "PAIR_UNPROVEN");
+    var pairs = relation(matches.getFirst());
+    var codes = new HashSet<String>();
+    for (var value : profile.columns.get(field).path("enum")) if (!value.isNull())
+      require(codes.add(trim(value.textValue())), "PAIR_ENUM");
+    var descriptions = profile.columns.get(description).path("enum");
+    require(!pairs.isEmpty() && codes.size() == pairs.size(), "PAIR_COVERAGE");
+    var allowed = new HashSet<String>();
+    for (var value : descriptions) if (value.isTextual()) allowed.add(value.textValue());
+    for (var pair : pairs)
+      require(codes.remove(pair.code) && (descriptions.isMissingNode() || allowed.contains(pair.description)),
+          "PAIR_COVERAGE");
+    return values(pairs, false);
+  }
+
   private Match match(Classification policy, JsonNode map, String scheme, List<Observation> values, String criterion) {
     RowModelJson.validateV2(map, "valueMap");
     var entries = RowModelValues.codes(map);
@@ -169,10 +221,13 @@ final class RowModelCodelist {
     var missing = new HashSet<String>();
     var ambiguous = new HashSet<String>();
     var weights = new HashMap<String, Long>();
+    var descriptions = new HashMap<String, String>();
     for (var value : values) {
       String code = value.code;
       weights.merge(code, value.count, Long::sum);
       var choices = lookup.getOrDefault(code, Set.of());
+      var previous = descriptions.putIfAbsent(code, value.description);
+      if (previous != null && !previous.equals(value.description)) ambiguous.add(code);
       if (choices.size() > 1 || choices.size() == 1 && !value.description.isEmpty()
           && !members.get(choices.iterator().next()).labels().contains(value.description)) ambiguous.add(code);
       if (choices.size() != 1 || !Objects.equals(choices.iterator().next(), entries.get(code))
@@ -222,11 +277,12 @@ final class RowModelCodelist {
       var values = request.putArray("values");
       String description = list.path("descriptionField").textValue();
       if (profile.schema) {
-        // Independent enums do not attest a pairing.
-        require(description == null && list.path("basis").asText().equals("ENUM"), "PAIR_UNPROVEN");
-        for (var value : profile.columns.get(field).path("enum"))
+        require(list.path("basis").asText().equals("ENUM"), "CODELIST_BASIS");
+        if (description != null) values.addAll(schemaPairs(list, field, profile));
+        else for (var value : profile.columns.get(field).path("enum"))
           if (!value.isNull()) values.addObject().set("code", value);
       } else {
+        require(list.path("basis").asText().equals("DISTINCT"), "CODELIST_BASIS");
         var frequencies = new LinkedHashMap<ObjectNode, Long>();
         for (int i = 0; i < profile.rowCount; i++) {
           String raw = profile.values.get(field).get(i);

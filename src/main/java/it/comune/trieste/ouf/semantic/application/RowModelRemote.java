@@ -14,19 +14,25 @@ public final class RowModelRemote {
   public static final class Stale extends RuntimeException {}
 
   @FunctionalInterface
-  public interface Authority { void require(String profileId); }
+  public interface Authority {
+    void require(String sourceRef);
+    default String policyPin() { return ""; }
+  }
 
   private final RowModelCatalog catalog;
   private final RowModelGateway gateway;
 
   private final RowModelNegotiation negotiation;
   private final RowModelProofs proofs;
+  private final RowModelCsvStore csv;
 
   public RowModelRemote(RowModelCatalog catalog, RowModelGateway gateway) {
-    this(catalog, gateway, new RowModelNegotiation(false, List.of()), null);
+    this(catalog, gateway, new RowModelNegotiation(false, List.of()), null, null);
   }
 
-  RowModelRemote(RowModelCatalog catalog, RowModelGateway gateway, RowModelNegotiation negotiation, RowModelProofs proofs) {
+  RowModelRemote(RowModelCatalog catalog, RowModelGateway gateway, RowModelNegotiation negotiation, RowModelProofs proofs,
+      RowModelCsvStore csv) {
+    this.csv = csv;
     this.negotiation = negotiation;
     this.proofs = proofs;
     this.catalog = catalog;
@@ -50,12 +56,13 @@ public final class RowModelRemote {
     if (!negotiation.v2Enabled()) throw new SecurityException();
     if (input.length > LIMIT) throw new TooLarge();
     var request = read(input);
-    var source = negotiation.source(request.path("sourceId").asText());
-    authority.require(source.profileId().toString());
+    var source = negotiation.source(request.path("sourceId").textValue(), request.path("profileHash").textValue());
+    authority.require(source.sourceId());
     var release = catalog.snapshot();
     var result = new RowModelCodelist(release, source, tenant, proofs).evaluate(request, true);
     if (release != catalog.snapshot()) throw new Stale();
-    authority.require(source.profileId().toString());
+    authority.require(source.sourceId());
+    if (canonical(result).getBytes(UTF_8).length > LIMIT) throw new TooLarge();
     return result;
   }
 
@@ -70,13 +77,11 @@ public final class RowModelRemote {
     require(!basis.has("result") && uuid(command.path("analysisId")).equals(basis.path("analysisId").textValue()),
         "ASSESS_BASIS");
     if (!tenant.equals(basis.path("tenant").textValue())) throw new SecurityException();
-    String profile = uuid(basis.at("/source/unitProfileRef/profileId"));
-    authority.require(profile);
     boolean second = V2.equals(basis.path("contract").textValue());
-    if (second) {
-      negotiation.check(basis);
-      validate(basis);
-    }
+    var source = second ? negotiation.check(basis) : null;
+    String sourceRef = second ? source.sourceId() : uuid(basis.at("/source/unitProfileRef/profileId"));
+    authority.require(sourceRef);
+    if (second) validate(basis);
     for (var leaf : basis.at("/plan/leaves")) {
       if (!Set.of("OPEN", "ANONYMOUS").contains(leaf.path("dataAccessLabel").asText())
           || !leaf.path("accessReason").isTextual() || leaf.get("accessReason").textValue().isBlank())
@@ -84,19 +89,21 @@ public final class RowModelRemote {
     }
     var release = catalog.snapshot();
     if (!JSON.valueToTree(release.view().catalog()).equals(basis.get("catalog"))) throw new Stale();
-    var codes = second ? new RowModelCodelist(release, negotiation.source(basis.at("/source/sourceId").asText()),
-        tenant, proofs) : null;
-    Map<String, List<String>> columns = Map.of();
+    var codes = second ? new RowModelCodelist(release, source, tenant, proofs) : null;
+    var document = canonical(basis).getBytes(UTF_8);
+    RowModelAssessmentService.Receipt receipt;
     if (second && "CSV".equals(basis.at("/source/mode").textValue())) {
       var draft = new RowModelProfile(basis, Map.of());
       codes.attestations(draft);
       var binding = RowModelAssessmentService.binding(basis);
-      columns = RowModelCsv.readPages(gateway, command, binding.profileHash(), draft, () -> {
-        authority.require(profile);
+      receipt = RowModelCsv.assess(gateway, command, binding.profileHash(), draft, () -> {
+        authority.require(sourceRef);
         if (release != catalog.snapshot()) throw new Stale();
-      });
+      }, csv, release.view().generation(), hash(JSON.valueToTree(List.of(source, authority.policyPin()))),
+          columns -> release.evaluator().assess(document, release.manifest(), columns, codes));
+    } else {
+      receipt = release.evaluator().assess(document, release.manifest(), Map.of(), codes);
     }
-    var receipt = release.evaluator().assess(canonical(basis).getBytes(UTF_8), release.manifest(), columns, codes);
     if (!receipt.generation().equals(release.view().generation())
         || !receipt.catalogHash().equals(release.view().catalog().hash())) throw new Stale();
     var model = basis.deepCopy();
@@ -110,10 +117,10 @@ public final class RowModelRemote {
     if (body.length > LIMIT) throw new TooLarge();
 
     if (release != catalog.snapshot()) throw new Stale();
-    authority.require(profile);
+    authority.require(sourceRef);
     byte[] response = gateway.attest(body);
     if (release != catalog.snapshot()) throw new Stale();
-    authority.require(profile);
+    authority.require(sourceRef);
     try {
       var ack = read(response);
       var next = ack.path("next");

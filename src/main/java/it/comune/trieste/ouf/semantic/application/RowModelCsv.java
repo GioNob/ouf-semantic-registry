@@ -10,23 +10,59 @@ import java.util.*;
 final class RowModelCsv {
   private static final int PAGE = 512;
 
-  static Map<String, List<String>> readPages(RowModelGateway gateway, ObjectNode command, String profileHash,
-      RowModelProfile profile, Runnable fence) {
+  static RowModelAssessmentService.Receipt assess(RowModelGateway gateway, ObjectNode command, String profileHash,
+      RowModelProfile profile, Runnable fence, RowModelCsvStore store, String generation, String policyHash,
+      java.util.function.Function<Map<String, List<String>>, RowModelAssessmentService.Receipt> evaluate) {
     require(!profile.schema, "SCHEMA_INSTANCES");
-    if (profile.rowCount == 0 || profile.included.isEmpty()) return Map.of();
+    if (profile.rowCount == 0 || profile.included.isEmpty()) return evaluate.apply(Map.of());
     var request = command.deepCopy();
-    request.remove("basis");
-    request.put("profileHash", profileHash).put("limit", PAGE);
+    var basis = request.remove("basis");
+    var scope = request.deepCopy().put("tenant", basis.path("tenant").asText());
+    var pin = scope.deepCopy().put("profileHash", profileHash).put("generation", generation)
+        .put("fileHash", basis.at("/source/observed/fileHash").asText()).put("policyHash", policyHash)
+        .put("basisHash", hash(basis));
+    pin.set("columns", JSON.valueToTree(new TreeSet<>(profile.included)));
+    fence.run();
+    var claim = store.open(hash(scope), hash(pin));
+    try {
+      var result = collect(gateway, request.put("profileHash", profileHash).put("limit", PAGE),
+          profileHash, profile, fence, store, claim);
+      fence.run();
+      // Verify the whole population before releasing the claim, even after a restart.
+      var receipt = evaluate.apply(result);
+      fence.run();
+      store.complete(claim);
+      return receipt;
+    } catch (RowModelGateway.Unavailable transientFailure) {
+      throw new RowModelGateway.Unavailable(store.pause(claim, transientFailure.retryAfter));
+    } catch (RuntimeException invalid) {
+      store.discard(claim, "BLOCKED");
+      throw invalid;
+    }
+  }
+
+  private static Map<String, List<String>> collect(RowModelGateway gateway, ObjectNode request, String profileHash,
+      RowModelProfile profile, Runnable fence, RowModelCsvStore store, RowModelCsvStore.Claim claim) {
     var result = new LinkedHashMap<String, List<String>>();
     for (String field : profile.included) result.put(field, new ArrayList<>());
-    long offset = 0, bytes = 0;
+    long offset = 0;
+    int bytes = 0;
     for (int page = 0; page < 4096; page++) {
       fence.run();
-      var raw = gateway.csvEvidence(canonical(request.put("offset", offset)).getBytes(UTF_8));
+      boolean cached = page < claim.cursor().pages();
+      var cursor = new RowModelCsvStore.Cursor(page, offset, bytes);
+      byte[] raw;
+      if (cached) raw = store.load(claim, page);
+      else {
+        if (page == claim.cursor().pages()) require(cursor.equals(claim.cursor()), "CSV_CURSOR");
+        store.check(claim);
+        raw = gateway.csvEvidence(canonical(request.put("offset", offset)).getBytes(UTF_8));
+      }
       fence.run();
       if (raw == null || raw.length == 0) return Map.of();
+      if (raw.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
       bytes += raw.length;
-      if (raw.length > RowModelRemote.LIMIT || bytes > 32L * 1024 * 1024) throw new RowModelRemote.TooLarge();
+      if (bytes > 32 * 1024 * 1024) throw new RowModelRemote.TooLarge();
       var response = read(raw);
       var columns = response.path("columns");
       require(response.size() == 4 && response.has("nextOffset") && columns.isObject()
@@ -46,8 +82,12 @@ final class RowModelCsv {
       }
       var next = response.get("nextOffset");
       offset += size;
-      if (next.isNull()) return offset == profile.rowCount ? result : Map.of();
+      if (next.isNull()) {
+        require(!cached, "CSV_CURSOR");
+        return offset == profile.rowCount ? result : Map.of();
+      }
       require(size > 0 && offset < profile.rowCount && next.isIntegralNumber() && next.asLong() == offset, "CSV_OFFSET");
+      if (!cached) store.append(claim, cursor, offset, raw);
     }
     throw new RowModelRemote.TooLarge();
   }

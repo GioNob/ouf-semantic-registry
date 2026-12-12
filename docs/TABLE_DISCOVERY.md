@@ -68,7 +68,7 @@ il percorso è chiuso. L'installazione e i pin sono nel [registro D-065 §14.6](
 | Onboarding `/attest` | `ouf.onboarding.row-model.attest` | Semantic invia `practiceRef,analysisId,expectedVersion,model,manifest,generation`. Il modello è la base con il solo `result` calcolato. Massimo 2 MiB senza troncamento. |
 | Onboarding `/catalog-changed` | `ouf.onboarding.row-model.invalidate` | Semantic invia `eventId,catalog,generation`. Ogni tentativo dello stesso evento conserva UUID e contenuto. Conferma di consegna HTTP 200 o 204. |
 
-Il controllo su `semantic.row-model` per assess richiede un grant specifico per
+Il controllo v1 su `semantic.row-model` per assess richiede un grant specifico per
 `source.unitProfileRef.profileId` come resourceId o attributo sourceRef. Le esclusioni
 richiedono la stessa motivazione e la stessa baseline OPEN o ANONYMOUS delle altre foglie.
 Nessuna istanza viaggia nel comando. L'assenza dei valori CSV produce
@@ -94,6 +94,12 @@ usa le rotte private di catalogo e verifica del § precedente. Per entrambe le v
 `ouf.next-step.v1` DONE, ROW_MODEL_RECORDED, SUCCEEDED e il messaggio, poi restituisce
 solo i primi tre campi. Un errore di trasporto richiede riconciliazione in Onboarding.
 
+Per v2 il grant specifico riguarda `sourceId`, come `resourceId` o attributo
+`sourceRef`. Semantic risolve la regola di installazione nel tenant del client
+Onboarding usando fonte e `profileHash=H(source)`. Su `/assess` confronta anche
+l'intero `unitProfileRef`. Il pin di schema dell'unità può differire da H della
+proiezione. Un grant generico o per il solo UUID del profilo non basta.
+
 `POST /api/internal/v1/semantic/row-model/codelist` richiede il medesimo SERVICE, scope
 `ouf.semantic.row-model.assess` e grant di fonte di `/assess`. Il comando contiene
 `analysisId,sourceId,profileHash,catalog,generation,field,propertyIri,criterion,values,period`.
@@ -102,6 +108,13 @@ I distinti autorizzati hanno `code`, eventuale `description` e, per file o lotto
 Un solo candidato completo consente di restituire la coppia codelist e valueMap.
 A parità di prova si riusa la ricevuta. La valutazione del piano ricalcola l'universo
 e verifica il digest e la ricevuta. Due enum indipendenti non provano le coppie PAIR.
+Per PAIR su SCHEMA il repertorio deve contenere una relazione attestata, con
+prova ATTESTED referenziata dalla foglia e copertura di ogni codice non nullo.
+Le coppie arrivano senza frequenze. Semantic le ricostruisce dalla relazione
+senza chiedere istanze. Per file e lotto le frequenze riguardano le coppie,
+mentre H dei distinti riguarda i soli codici ripuliti e ordinati per UTF-16.
+Una descrizione incompatibile rende ambiguo il codice con tutto il suo peso.
+Un riesame di residui da solo non prova la copertura della nuova base.
 Le nuove voci restano da sottoporre a THS. Nessuna adozione automatica.
 
 Solo CSV v2 usa `ouf.onboarding.row-model.evidence.read` su `/csv-evidence`.
@@ -109,9 +122,14 @@ La richiesta riporta `practiceRef,analysisId,expectedVersion,profileHash,offset,
 Ogni pagina restituisce `profileHash,offset,columns,nextOffset`. Controllare che il
 profilo autorizzi tutte e sole le colonne INCLUDE. Il client richiede 512 righe per
 pagina, fino a 4096 pagine, 2 MiB per pagina e 32 MiB complessivi in memoria sul filo.
-Oltre i limiti interrompe con 413. Le pagine non costituiscono checkpoint durevoli.
-Un nuovo tentativo autorizzato rilegge lo snapshot da zero. Le frequenze includono
-le stringhe originali e contano i nulli a parte. Una prova incompleta impedisce PASS.
+Una pagina corta avanza del numero effettivo di righe. Semantic salva insieme
+pagina intermedia cifrata e cursore. Una risposta transitoria restituisce 503
+con `Retry-After`. Solo una nuova richiesta autorizzata può riprendere la lettura.
+Il controllo copre tenant, pratica, analisi, versione attesa, H del profilo,
+file, colonne INCLUDE, base, generazione, configurazione e bundle IAM.
+Semantic ricontrolla le pagine e confronta le frequenze degli originali e i
+conteggi dei nulli a lettura finita. Una prova mancante produce
+`VALUE_EVIDENCE_MISSING`. Nessun prefisso consente PASS.
 Gli obblighi DEFERRED di SCHEMA restano a Ingestion e UDP.
 
 ### Liste native

@@ -106,6 +106,7 @@ public class SemanticIamSecurityConfiguration {
   @Bean
   SecurityFilterChain semanticIamSecurityFilterChain(
       HttpSecurity http,
+      @Value("${ouf.semantic.row-model.v2-enabled:false}") boolean recovery,
       Converter<Jwt,? extends AbstractAuthenticationToken> converter) throws Exception {
     http.csrf(csrf -> csrf.csrfTokenRepository(recoveryCsrfTokens())
         .csrfTokenRequestHandler(new org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler())
@@ -113,7 +114,7 @@ public class SemanticIamSecurityConfiguration {
     http.sessionManagement(session->session.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
     http.authorizeHttpRequests(auth->auth.anyRequest().permitAll());
     http.oauth2ResourceServer(oauth->oauth.jwt(jwt->jwt.jwtAuthenticationConverter(converter)));
-    http.addFilterAfter(new TrustedBearerPrincipalBridgeFilter(),BearerTokenAuthenticationFilter.class);
+    http.addFilterAfter(new TrustedBearerPrincipalBridgeFilter(recovery),BearerTokenAuthenticationFilter.class);
     return http.build();
   }
 
@@ -177,12 +178,24 @@ public class SemanticIamSecurityConfiguration {
   }
 
   static final class TrustedBearerPrincipalBridgeFilter extends OncePerRequestFilter {
+    private final boolean recovery;
+    TrustedBearerPrincipalBridgeFilter(boolean recovery) { this.recovery = recovery; }
     @Override protected void doFilterInternal(HttpServletRequest request,HttpServletResponse response,FilterChain chain)
         throws ServletException,IOException {
       var authentication=SecurityContextHolder.getContext().getAuthentication();
       if(authentication!=null&&authentication.isAuthenticated()
-          &&authentication.getPrincipal() instanceof TrustedPrincipal principal)
+          &&authentication.getPrincipal() instanceof TrustedPrincipal principal) {
         request.setAttribute(ServletAuthorization.TRUSTED_PRINCIPAL,principal);
+        if (recovery && "GET".equals(request.getMethod())
+            && request.getRequestURI().startsWith(request.getContextPath() + "/api/trusted-human/v1/")
+            && principal.context().actorType() == PrincipalContext.ActorType.HUMAN
+            && principal.context().scopes().contains(RowModelRecoveryApi.RETRY)
+            && request.getAttribute(org.springframework.security.web.csrf.CsrfToken.class.getName())
+                instanceof org.springframework.security.web.csrf.CsrfToken csrf) {
+          csrf.getToken(); // Materialize the deferred cookie on the trusted same-origin surface.
+          response.setHeader("Cache-Control", "no-store");
+        }
+      }
       chain.doFilter(request,response);
     }
   }

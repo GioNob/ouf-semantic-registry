@@ -98,9 +98,11 @@ final class RowModelV2Checks {
     if (leaf.has("codelist")) {
       var list = leaf.get("codelist");
       String id = list.get("evidenceRef").asText();
+      boolean pair = "PAIR".equals(list.path("criterion").textValue());
+      String kind = profile.schema ? (pair ? "ATTESTED" : "DECLARED") : "OBSERVED";
       require(text(field) && list.get("propertyIri").equals(leaf.at("/target/propertyIri"))
-          && strings(leaf.get("evidenceRefs")).contains(id)
-          && profile.kind(id).equals(profile.schema ? "DECLARED" : "OBSERVED"), "CODELIST_PIN");
+          && strings(leaf.get("evidenceRefs")).contains(id) && profile.kind(id).equals(kind), "CODELIST_PIN");
+      require(list.has("descriptionField") == pair, "PAIR_FIELD");
       if (list.has("descriptionField")) {
         String input = list.get("descriptionField").asText();
         dependency(field, input, deps);
