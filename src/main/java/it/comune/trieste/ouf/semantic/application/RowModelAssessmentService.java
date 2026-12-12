@@ -1,0 +1,90 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
+import java.util.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.stereotype.Service;
+
+/** Local assessment only. Does not issue adoption grants, attest THS or initiate an ingestion. */
+@Service
+@ConditionalOnProperty(name = "ouf.semantic.row-model.enabled", havingValue = "true")
+public final class RowModelAssessmentService {
+  public enum Status { VERIFICATO_SU_SCHEMA, DA_RIVEDERE, BLOCKED, PASS }
+  public record Binding(String profileHash, String planHash, String basisHash) {}
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  public record Rule(String code, String status, String severity, String owner, String phase,
+                     List<String> fields, List<String> proof, String counterexample, String obligation) {}
+  public record Result(Status status, Binding binding, List<Rule> rules) {}
+  public record Receipt(String generation, String catalogHash, Result result) {}
+
+  private final RowModelIndex index;
+  private final String catalogHash;
+
+  public RowModelAssessmentService(OntopiaMirrorProvider mirror,
+      @Value("${ouf.semantic.row-model.catalog-hash:}") String catalogHash) {
+    require(catalogHash.matches("sha256:[0-9a-f]{64}"), "CATALOG_PIN_REQUIRED");
+    this.catalogHash = catalogHash;
+    this.index = new RowModelIndex(mirror);
+  }
+
+  /** CSV columns are the owner's ordered projections, null for a missing cell. Never supply rows for SCHEMA. */
+  public Receipt assess(byte[] document, byte[] catalog, Map<String, List<String>> csvColumns) {
+    var model = read(document);
+    validate(model);
+    var manifest = read(catalog);
+    JsonNode pin = model.get("catalog");
+    require(catalogHash.equals(hash(manifest)) && catalogHash.equals(pin.get("hash").textValue())
+        && pin.get("publicationSetId").equals(manifest.get("publicationSetId"))
+        && pin.get("version").equals(manifest.get("version")), "CATALOG_HASH");
+    var binding = binding(model);
+    var profile = new RowModelProfile(model, csvColumns);
+    if (model.has("result")) checkPrior(model.get("result"), binding, profile);
+    var result = new RowModelRules(index, profile, manifest).evaluate(binding);
+    return new Receipt(index.generation(), catalogHash, result);
+  }
+
+  public void requireCurrent(Receipt receipt, byte[] document, byte[] catalog, Map<String, List<String>> csvColumns) {
+    require(assess(document, catalog, csvColumns).equals(receipt), "STALE_BINDING");
+  }
+
+  private static Binding binding(ObjectNode model) {
+    var source = model.get("source");
+    var projection = JSON.createObjectNode();
+    projection.set("schemaVersion", source.get("schemaVersion"));
+    projection.set("projection", source.get("projection"));
+    require(hash(projection).equals(source.path("schemaHash").asText()), "SCHEMA_HASH");
+    var basis = model.deepCopy();
+    basis.remove("result");
+    return new Binding(hash(source), hash(model.get("plan")), hash(basis));
+  }
+
+  private static void checkPrior(JsonNode result, Binding binding, RowModelProfile profile) {
+    require(result.get("binding").equals(JSON.valueToTree(binding)), "STALE_BINDING");
+    var rules = result.get("rules");
+    if (result.has("approval")) {
+      var approval = result.get("approval");
+      require(binding.basisHash().equals(approval.get("basisHash").asText()), "STALE_APPROVAL");
+      require(hash(rules).equals(approval.get("rulesHash").asText()), "STALE_RULES");
+    }
+    var pending = new HashSet<String>();
+    for (var rule : rules) {
+      require(profile.columns.keySet().containsAll(strings(rule.get("fields"))), "RULE_FIELD");
+      boolean deferred = "DEFERRED".equals(rule.get("status").asText());
+      for (String id : strings(rule.path("proof"))) {
+        require(profile.evidence.containsKey(id), "RULE_PROOF");
+        require(profile.kind(id).equals("DEFERRED") == deferred, "PROOF_KIND");
+      }
+      if (deferred) pending.add(rule.path("code").asText() + "/" + rule.path("owner").asText()
+          + "/" + rule.path("phase").asText());
+    }
+    if (profile.schema) for (var obligation : RowModelRules.BASE)
+      require(pending.contains(obligation.code() + "/" + obligation.owner() + "/" + obligation.phase()), "LOT_OBLIGATIONS");
+  }
+}

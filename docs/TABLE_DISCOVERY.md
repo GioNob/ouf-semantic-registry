@@ -20,6 +20,40 @@ Per le due nuove route interne usare `X-OUF-Semantic-Discovery-Receipt`, proof v
 
 Lo stesso comando autorizzato con la stessa chiave restituisce la ricevuta originale dopo i controlli correnti, inclusa la prova di pubblicazione per ogni esito `PUBLISHED`. Una chiave con un altro intento dà 409 `IDEMPOTENCY_KEY_REUSE`. Scadenza, cambio di profilo, catalogo, classe, release, prova di pubblicazione o generazione attiva danno 409 `SEM_ASSESS_BINDING_STALE`. Il passaggio alle regole `d129-assess-v2` richiede un nuovo assess per le ricevute v1. L’adozione di un verdetto diverso da `FIT` dà 409 `SEM_ASSESS_FIT_REQUIRED`. Una ricevuta fuori da scope o analisi dà 404 `SEM_ASSESS_RECEIPT_NOT_FOUND`. `proposal.read` per `commandKey` richiede anche il grant di adozione corrente sull’`analysisId` della ricevuta. Con flag spento il nuovo percorso dà 403 `SEM_REVIEW_BATCH_DISABLED` a una richiesta autorizzata. [Firma e riconciliazione del canale proposte](DISCOVERY_ADOPTION.md)
 
+## Verifica locale dei piani D-135
+
+Il servizio Spring `RowModelAssessmentService` è condizionato dal [flag D-065 §14.5](installation/OUF_INSTALLATION_MANUAL.md#145-registro-d-065-per-la-verifica-locale-dei-piani-d-135).
+È un'interfaccia interna di calcolo. Non concede accesso, adozione o pubblicazione.
+
+* `assess(document, catalog, csvColumns)` riceve i byte UTF-8 della base da valutare
+  (documento senza `result`) o della fotografia completa, e i byte del manifest fissato.
+  Il produttore autorizzato deve fornire le prove della fonte e i riferimenti differiti.
+  Con SCHEMA passare una mappa vuota. Con CSV passare le colonne osservate in ordine di riga,
+  con `null` per le celle assenti. Il produttore verifica i byte del file e l'ordine.
+  Semantic confronta conteggi e impronte delle frequenze, poi controlla i valori inclusi.
+  I dati non vengono scritti nel registro.
+* Un documento malformato o un'impronta difforme causa un errore di contratto.
+  Il servizio rivaluta sempre il piano, anche se la fotografia contiene un esito favorevole.
+  La ricevuta contiene generazione del mirror, digest del catalogo e `result` del
+  [contratto v1](../contracts/ouf.row-model.v1/CONTRATTO.md).
+  Ogni prova rinvia a `evidence` nella base vincolata. I passi sono numerati da uno,
+  nell'ordine di visita dei nodi dopo i padri. In SCHEMA rimangono differiti chiavi,
+  coperture, cardinalità e grafo, anche quando il piano va rivisto.
+* `requireCurrent` ripete l'assessment con il materiale corrente e confronta l'intera
+  ricevuta. Le impronte di una conferma preesistente sono controllate solo per coerenza.
+  La verifica del mandato, della provenienza delle prove e della ricevuta THS richiede
+  il canale owner. Solo Onboarding può portare la pratica in `ATTESA_LOTTO`.
+  Le ricevute non sono utilizzabili come `assessRef` di D-129.
+
+Il catalogo deve contenere `version`, `publicationSetId` e le mappe pubblicate
+`valueMaps` usate dal piano. L'edizione del vocabolario è nel pin completo della mappa.
+Le asserzioni RDF provengono esclusivamente dall'indice locale. La verifica riguarda
+le destinazioni scelte, mentre per le alternative si controllano titolare e ambito.
+Le espressioni RDF non risolte, i terminali oggetto senza risoluzione e i lettori
+geometrici senza prova del CRS restano bloccanti. Il contratto v1 espone ambiti di
+occorrenza e identità, ma manca una rappresentazione esplicita di `lista_da` e
+`ambito_lista` del prototipo. Non si deduce una lista locale da un nome di campo.
+
 ## Prova di appartenenza al catalogo
 
 Per `termRef` inviare `TableContext.catalogMembership = {version:1,siblings:[...]}`. `catalogHash` è la radice Merkle dello snapshot delle coppie ammesse `(revisionId, publicationSetId)`. Usare lo stesso digest per le classi e per gli assess dello stesso snapshot. All’adozione inviare il digest corrente. La ricerca dei pubblicati fornisce i pin da verificare prima di includerli nello snapshot. Semantic ricostruisce la foglia dalla revisione `ACTIVE` e dalla sua prova di pubblicazione. Se manca la prova di appartenenza o la radice differisce, la risposta è 404 `SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND`.

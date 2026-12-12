@@ -587,6 +587,24 @@ la descrizione e la compatibilità del tipo. La ricerca nazionale senza contesto
 normalizza il peso dei valori sulla scala lessicale.
 
 
+### 14.5 Registro D-065 per la verifica locale dei piani (D-135)
+
+| Proprietà Spring | Variabile | Default | Uso |
+|---|---|---|---|
+| `ouf.semantic.row-model.enabled` | `OUF_SEM_ROW_MODEL_ENABLED` | `false` | Registra il servizio interno di valutazione `ouf.row-model.v1` all'avvio. Indipendente da `review-batch`. |
+| `ouf.semantic.row-model.catalog-hash` | `OUF_SEM_ROW_MODEL_CATALOG_HASH` | vuoto | Se abilitato, richiede `sha256:` e 64 cifre esadecimali minuscole. Usare H del manifest completo del catalogo approvato. |
+
+Registrare insieme il digest del catalogo, il pin del [mirror locale](../ONTOPIA_MIRROR.md),
+i namespace ammessi e la versione del modulo. I digest sono pubblici. Distribuire i due pin come
+coppia verificata per la stessa release. Il digest del catalogo si calcola sul JSON canonico e
+quello del mirror sui byte del suo manifest. Non usare il catalogo sintetico dei test in esercizio.
+Con servizio abilitato, l'assenza del mirror verificato o di un pin di catalogo ben formato
+impedisce l'inizializzazione. Un manifest difforme blocca la singola valutazione.
+
+Al cambio di release, ripetere la verifica e ottenere una nuova conferma. Per il ritorno,
+disabilitare il flag e riavviare. Nessuna migrazione o nuova rotta. Il controllo è locale e
+non modifica la ricerca remota né le ricevute D-129. [Interfaccia e limiti](../TABLE_DISCOVERY.md#verifica-locale-dei-piani-d-135).
+
 ## 15. Esempio laboratorio — lifecycle InstallationConfiguration
 
 Nel laboratorio Netcup la futura revisione di installazione deve rappresentare, come esempio concreto e non come default di prodotto:

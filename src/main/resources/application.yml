@@ -26,6 +26,9 @@ server:
   port: ${PORT:8080}
 ouf:
   semantic:
+    row-model:
+      enabled: ${OUF_SEM_ROW_MODEL_ENABLED:false}
+      catalog-hash: ${OUF_SEM_ROW_MODEL_CATALOG_HASH:}
     review-batch:
       enabled: ${OUF_SEM_REVIEW_BATCH_ENABLED:false}
       max-items: ${OUF_SEM_REVIEW_BATCH_MAX_ITEMS:100}
