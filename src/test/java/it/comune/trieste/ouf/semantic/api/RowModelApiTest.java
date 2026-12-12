@@ -119,7 +119,13 @@ class RowModelApiTest {
       csrf.setRequestHandler(new org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler());
       var bridge = new SemanticIamSecurityConfiguration.TrustedBearerPrincipalBridgeFilter(true);
       csrf.doFilter(req, response, (r, s) -> bridge.doFilter(r, s, new org.springframework.mock.web.MockFilterChain()));
-      assertThat(response.getHeader("Set-Cookie")).contains("__Host-OUF-SEM-XSRF=", "Path=/", "Secure", "SameSite=Strict");
+      // Servlet 6: SameSite is a cookie attribute, serialized by the container (not by the mock header).
+      var cookie = response.getCookie("__Host-OUF-SEM-XSRF");
+      assertThat(cookie).isNotNull();
+      assertThat(cookie.getSecure()).isTrue();
+      assertThat(cookie.getPath()).isEqualTo("/");
+      assertThat(cookie.getDomain()).isNull();
+      assertThat(cookie.getAttribute("SameSite")).isEqualTo("Strict");
       assertThat(req.getSession(false)).isNull();
     } finally {
       org.springframework.security.core.context.SecurityContextHolder.clearContext();
