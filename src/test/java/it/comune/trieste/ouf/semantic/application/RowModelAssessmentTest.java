@@ -26,6 +26,7 @@ class RowModelAssessmentTest {
   private static RowModelAssessmentService service;
 
   @BeforeAll static void load() throws Exception {
+    RowModelParity.inventory();
     catalog = Files.readAllBytes(ROOT.resolve("catalogo.json"));
     pin = hash(read(catalog));
     turtle = read(catalog).get("turtle").asText();
@@ -70,6 +71,8 @@ class RowModelAssessmentTest {
     var original = model.remove("result");
     var receipt = service.assess(bytes(model), catalog, rows);
     var result = receipt.result();
+    RowModelParity.compare("v1", name, read(Files.readAllBytes(ROOT.resolve("casi-riferimento/" + name + ".json"))),
+        JSON.valueToTree(result));
     assertThat(result.status().name()).isEqualTo(expected.get("verification").asText());
     assertThat(JSON.<JsonNode>valueToTree(result.binding())).isEqualTo(original.get("binding"));
     var failures = result.rules().stream().filter(r -> "FAIL".equals(r.status())).toList();

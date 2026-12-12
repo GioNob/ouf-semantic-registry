@@ -31,11 +31,18 @@ class RowModelApiTest {
   }
 
   @Test void catalogRequiresServiceTenantClientScopeAndFreshPolicy() throws Exception {
+    var body = request(client, "SERVICE", Set.of(READ));
+    body.setMethod("POST");
+    body.setContent(new byte[]{' ', ' '});
+    assertThatIllegalArgumentException().isThrownBy(() -> api.catalog(body));
+    verifyNoInteractions(remote);
     when(remote.catalog(any())).thenAnswer(call -> {
       call.getArgument(0, RowModelRemote.Authority.class).require(null);
       return null;
     });
-    api.catalog(request(client, "SERVICE", Set.of(READ)));
+    var empty = request(client, "SERVICE", Set.of(READ));
+    empty.setMethod("POST");
+    api.catalog(empty);
     assertThatThrownBy(() -> api.catalog(request(client, "HUMAN", Set.of(READ)))).isInstanceOf(SecurityException.class);
     assertThatThrownBy(() -> api.catalog(request("other", "SERVICE", Set.of(READ)))).isInstanceOf(SecurityException.class);
     assertThatThrownBy(() -> api.catalog(request(client, "SERVICE", Set.of(ASSESS)))).isInstanceOf(SecurityException.class);

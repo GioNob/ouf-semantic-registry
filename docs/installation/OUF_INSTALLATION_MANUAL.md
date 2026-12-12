@@ -656,6 +656,30 @@ La disponibilità del catalogo resta distinta dalla vitalità del processo.
 
 ### 14.7 D-135 ondata 2, profilo privato Semantic
 
+#### D-065 ? qualifica e rotazione sprint 05 / 31
+
+Nessun nuovo archivio di servizio n? parametro applicativo. Per [le prove isolate](../ROW_MODEL_QUALIFICATION.md) registrare anche le seguenti voci.
+
+| Voce e tipo | Contenuto e segreti | Cattura e ripristino |
+|---|---|---|
+| OUF_SEM_ROW_MODEL_CSV_KEY_FILE, percorso assoluto | Riferimento versionato al file binario segreto di 32 byte, mai il contenuto nel profilo | Catturare il riferimento, custodire la versione nel sistema di segreti separato. Rimontare la medesima versione in sola lettura su tutte le repliche prima di riaprire. |
+| V32 checkpoint e pagine PostgreSQL | Metadati di sessione, digest, scadenze, cursore e pagine cifrate, contenuto riservato. Nessuna chiave | Backup consistente del DB con V30?V32. In ripristino verificare versione della chiave, pin, tentativi e autorit? ancora validi. Nessun recupero automatico su deriva. |
+| RETURN_OFFLINE, booleano, RETURN_POSTGRES_IMAGE e RETURN_NODE_IMAGE, riferimenti immagine | Parametri del solo test D-080, senza credenziali | Registrare valori e digest nel rapporto di esecuzione. Ripetere con immagini verificate gi? locali e RETURN_OFFLINE=true. |
+| row.load, booleano JVM e target/row-load-{false,true}.csv | Banco disabilitato di default, soli indici sintetici, nomi fase e tempi o tipo di errore, senza segreti | Conservare campioni minimizzati con revisione e seme nel rapporto di prova. Rigenerabili su DB usa e getta, mai ripristinare in esercizio. |
+| SPRINT_FIXTURES e SYNTHETIC_TEST_LOG, percorsi del comando di prova | Directory dei JSON e log Maven sintetico locale, senza dati o variabili di installazione | Archiviare solo matrice minimizzata e H. Ricostruire da contratti e run corrispondenti. |
+
+Con Deploy 37 bloccare nuove sessioni e separare le repliche in rotazione dal traffico. Rilevare soltanto conteggi aggregati
+
+```sql
+select state, count(*) from ouf_sem.row_model_csv_checkpoint group by state;
+select count(*) from ouf_sem.row_model_csv_page;
+```
+
+Drenare con vecchia versione fino a zero READING, PAUSED e pagine, oppure mantenere gli scope e i relativi scrittori isolati con la versione precedente. Nessuna sostituzione a caldo. Distribuire insieme il nuovo riferimento, verificare ACL, identit? di versione fuori banda e riavvio di ogni replica prima della riammissione. Mai stampare file, celle, token o digest della chiave. Tenere la chiave precedente custodita finch? esistono checkpoint o copie recuperabili che la richiedono. Per il ritorno isolare prima ogni nuova sessione incompatibile e rimontare la versione corretta. Ripetere l'autorizzazione, conservare la scadenza originale e controllare il primo offset.
+
+Un errore di autenticazione della prima pagina impedisce il subentro e lascia il checkpoint intatto. Isolare la replica e riconciliare chiave e integrit? senza retry automatico. Prima della prima pagina manca una prova crittografica locale di uguaglianza fra repliche. Il controllo di distribuzione di 37 resta necessario. Non concedere mai l'accesso a una pagina sulla sola base della chiave.
+
+
 `ouf.semantic.row-model.v2-enabled` (`OUF_SEM_ROW_MODEL_V2_ENABLED`) vale `false` per default.
 Richiede il canale del §14.6. Configurare IAM, mTLS del workload e rotte private Gateway prima
 di abilitare il profilo concordato. L'URI di attestazione deve terminare in

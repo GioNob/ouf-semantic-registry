@@ -60,14 +60,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
           .header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
       var response = BoundedResponseBody.send(http, request, tokens == evidence ? 2 * 1024 * 1024 : 65536);
       if (v2) requireCertificate(response);
-      int status = response.statusCode();
-      var decision = ProviderFailurePolicy.http(status, response.headers().firstValue("Retry-After").orElse(null),
-          Clock.systemUTC());
-      if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT) throw new Unavailable(decision.retryAfter());
-      if ((!receipt || tokens == evidence) && status == 204) return response.body();
-      if (status != 200 || receipt && !response.headers().firstValue("Content-Type").orElse("")
-          .split(";", 2)[0].strip().equalsIgnoreCase("application/json")) throw new Rejected();
-      return response.body();
+      return accept(response, receipt, tokens == evidence);
     } catch (Unavailable e) {
       throw e;
     } catch (InterruptedException e) {
@@ -80,5 +73,16 @@ public final class RowModelGatewayClient implements RowModelGateway {
       if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT) throw new Unavailable(decision.retryAfter());
       throw new Rejected();
     }
+  }
+
+  static byte[] accept(HttpResponse<byte[]> response, boolean receipt, boolean evidence) {
+    int status = response.statusCode();
+    var decision = ProviderFailurePolicy.http(status, response.headers().firstValue("Retry-After").orElse(null),
+        Clock.systemUTC());
+    if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT) throw new Unavailable(decision.retryAfter());
+    if ((!receipt || evidence) && status == 204) return response.body();
+    if (status != 200 || receipt && !response.headers().firstValue("Content-Type").orElse("")
+        .split(";", 2)[0].strip().equalsIgnoreCase("application/json")) throw new Rejected();
+    return response.body();
   }
 }

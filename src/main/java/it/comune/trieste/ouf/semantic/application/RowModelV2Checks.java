@@ -70,7 +70,7 @@ final class RowModelV2Checks {
       require(text(field) && leaf.path("verdict").asText().equals("FIT"), "LIST_TYPE");
       if (list.has("listField")) {
         String input = list.get("listField").asText();
-        dependency(field, input, deps);
+        require(deps.contains(input) && profile.arrays.get(field).equals(profile.arrays.get(input)), "LIST_DEPENDENCY");
         require("LIST".equals(profile.leaves.get(input).at("/nativeList/kind").asText()), "LIST_DEPENDENCY");
       } else {
         require(deps.isEmpty() && "urn:ns:dcterms:identifier".equals(leaf.at("/target/propertyIri").asText()), "LIST_TARGET");

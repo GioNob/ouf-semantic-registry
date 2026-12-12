@@ -40,7 +40,7 @@ final class RowModelCodelist {
 
   ObjectNode evaluate(ObjectNode request, boolean save) {
     require(request.size() == 10 && text(request, "sourceId").equals(source.sourceId())
-        && text(request, "profileHash").matches("sha256:[0-9a-f]{64}")
+        && text(request, "profileHash").equals(source.profileHash())
         && request.path("values").isArray() && !request.get("values").isEmpty(), "CODELIST_REQUEST");
     RowModelRemote.uuid(request.path("analysisId"));
     var view = release.view();
@@ -202,6 +202,8 @@ final class RowModelCodelist {
     for (var pair : pairs)
       require(codes.remove(pair.code) && (descriptions.isMissingNode() || allowed.contains(pair.description)),
           "PAIR_COVERAGE");
+    if (!descriptions.isMissingNode())
+      require(allowed.equals(new HashSet<>(pairs.stream().map(Observation::description).toList())), "PAIR_COVERAGE");
     return values(pairs, false);
   }
 
@@ -294,7 +296,9 @@ final class RowModelCodelist {
         frequencies.forEach((item, count) -> values.add(item.deepCopy().put("count", count.longValue())));
       }
       var candidate = evaluate(request, false).get("candidate");
-      require(candidate.isObject() && canonical(list).equals(canonical(candidate.get("codelist")))
+      require(candidate.isObject() && list.path("matched").asLong() == candidate.at("/codelist/matched").asLong(),
+          "CODELIST_COVERAGE");
+      require(canonical(list).equals(canonical(candidate.get("codelist")))
           && profile.maps.get(leaf.get("valueMapRef").asText()).equals(candidate.path("valueMap")), "CODELIST_PROOF");
     });
   }

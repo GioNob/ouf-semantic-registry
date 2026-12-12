@@ -18,7 +18,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 class RowModelV2Test {
   private static final Path ROOT = Path.of("contracts/ouf.row-model.v2");
   private static ObjectNode manifest;
-  private static RowModelCatalog.Release release;
+  static RowModelCatalog.Release release;
   private static String generation;
   private final RowModelCatalog catalog = mock(RowModelCatalog.class);
   private final RowModelGateway owner = mock(RowModelGateway.class);
@@ -37,11 +37,7 @@ class RowModelV2Test {
   }
 
   @BeforeAll static void verifyInventoryBeforeBuildingIndex() throws Exception {
-    var inventory = vector("impronte");
-    assertThat(inventory.size()).isEqualTo(51);
-    for (var entry : inventory.properties())
-      assertThat(hash(read(Files.readAllBytes(ROOT.resolve(entry.getKey()))))).as(entry.getKey())
-          .isEqualTo(entry.getValue().asText());
+    RowModelParity.inventory();
     manifest = vector("catalogo");
     generation = vector("esempi/bundle-attesa").get("generation").asText();
     var mirror = RowModelMirror.synthetic(manifest.get("turtle").asText(), generation);
@@ -166,6 +162,9 @@ class RowModelV2Test {
     else assertThat(pages).isEqualTo(2);
     for (var rule : expected.get("rules")) if (!"PASS".equals(rule.get("status").asText()))
       assertThat(sent.at("/model/result/rules").findValuesAsText("code")).contains(rule.get("code").asText());
+    if (name.startsWith("casi-riferimento/")) {
+      RowModelParity.compare("v2", name.substring(name.indexOf('/') + 1), vector(name), sent.at("/model/result"));
+    } else assertThat(sent.at("/model/result/rules").findValuesAsText("status")).doesNotContain("FAIL");
   }
 
   @ParameterizedTest
@@ -173,7 +172,14 @@ class RowModelV2Test {
   void rejectsBadPlans(String name) throws Exception {
     prepare("esempi/no-" + name);
     if (name.equals("copertura")) remote.codelist(bytes(codes()), tenant, id -> {});
-    assertThatIllegalArgumentException().isThrownBy(this::assess);
+    var reason = vector("esempi/motivi").path("no-" + name + ".json").get("error").asText();
+    var failure = Assertions.assertThrows(IllegalArgumentException.class, this::assess);
+    assertThat(failure).as(name).isNotNull();
+    if (reason.equals("SCHEMA")) assertThat(failure.getMessage()).startsWith("$");
+    else assertThat(failure.getMessage()).isEqualTo(reason);
+    if (name.equals("ambigui") || name.equals("residui"))
+      assertThat(failure.getMessage()).isEqualTo("$.plan.leaves[1].codelist."
+          + (name.equals("ambigui") ? "ambiguous" : "unmatched") + ":const");
     verify(owner, never()).attest(any());
   }
 
@@ -298,6 +304,12 @@ class RowModelV2Test {
         p.rangeIri(), p.valueMapRef(), p.branch(), p.level(), p.edition(), p.period(), "/nome", "pair", List.of(), relation);
     var configured = new RowModelNegotiation.Source(source.sourceId(), source.profileId(), 1, source.unitRef(),
         source.schemaHash(), source.profileHash(), source.contracts(), List.of(policy), List.of(), List.of());
+    var invalid = JSON.<ObjectNode>valueToTree(configured);
+    ((ObjectNode) invalid.at("/classifications/0/relation")).put("pairsHash", source.profileHash());
+    var badPin = new RowModelNegotiation(true, List.of(JSON.treeToValue(invalid, RowModelNegotiation.Source.class)));
+    var divergent = new RowModelRemote(catalog, owner, badPin, store, csv);
+    assertThat(divergent.codelist(bytes(request), tenant, id -> {}).get("candidate").isNull()).isTrue();
+    assertThat(proof.at("/coverage/rejected/0/reason").asText()).isEqualTo("PAIR_UNPROVEN");
     // The conformance manifest has only notations. The owner mirror also provides approved labels.
     var mirror = RowModelMirror.synthetic(manifest.path("turtle").asText() + """
         v:blu skos:prefLabel "Blu" .
@@ -491,5 +503,120 @@ class RowModelV2Test {
     var off = new RowModelRemote(catalog, owner);
     assertThatThrownBy(() -> off.assess(command(), tenant, id -> {})).isInstanceOf(SecurityException.class);
     verifyNoInteractions(owner, store, catalog);
+  }
+
+  @Test void frozenClassificationCannotBeEditedAfterTheProposal() throws Exception {
+    prepare("casi-riferimento/prima");
+    var request = codes();
+    var candidate = remote.codelist(bytes(request), tenant, id -> {}).at("/candidate/codelist");
+    var leaf = (ObjectNode) basis.at("/plan/leaves/1");
+    assertThat(canonical(candidate)).isEqualTo(canonical(leaf.get("codelist")));
+    for (String member : List.of("rangeIri", "codelistRef", "branch", "level", "edition", "sentinels")) {
+      var changed = (ObjectNode) candidate.deepCopy();
+      if (member.equals("sentinels")) changed.putArray(member).add("R");
+      else changed.put(member, "urn:fixture:changed");
+      leaf.set("codelist", changed);
+      assertThatIllegalArgumentException().as(member).isThrownBy(this::assess).withMessage("CODELIST_PROOF");
+    }
+    leaf.set("codelist", candidate);
+    var otherPeriod = codes().put("period", "unknown");
+    assertThat(remote.codelist(bytes(otherPeriod), tenant, id -> {}).get("candidate").isNull()).isTrue();
+    assertThatThrownBy(() -> remote.codelist(bytes(codes().put("propertyIri", "urn:fixture:changed")), tenant, id -> {}))
+        .isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> remote.codelist(bytes(codes().put("profileHash", source.schemaHash())), tenant, id -> {}))
+        .isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> remote.codelist(bytes(codes().put("profileHash", hash(JSON.valueToTree(source)))), tenant, id -> {}))
+        .isInstanceOf(SecurityException.class);
+    verifyNoInteractions(owner);
+  }
+
+  @Test void independentEnumsAreNotAnAttestedPair() throws Exception {
+    prepare("casi-riferimento/prima");
+    var src = (ObjectNode) basis.get("source");
+    ((ObjectNode) src.at("/projection/document/properties/nome")).putArray("enum").add("Blu").add("Rosso");
+    var schema = JSON.createObjectNode();
+    schema.set("schemaVersion", src.get("schemaVersion"));
+    schema.set("projection", src.get("projection"));
+    src.put("schemaHash", hash(schema));
+    var policy = JSON.<ObjectNode>valueToTree(source).put("profileHash", hash(src));
+    var current = JSON.treeToValue(policy, RowModelNegotiation.Source.class);
+    var rules = new RowModelNegotiation(true, List.of(current));
+    assertThat(rules.check(basis)).isEqualTo(current);
+    var service = new RowModelRemote(catalog, owner, rules, store, csv);
+    assertThat(service.codelist(bytes(pairRequest()), tenant, id -> {}).get("candidate").isNull()).isTrue();
+    assertThat(proof.at("/coverage/rejected/0/reason").asText()).isEqualTo("PAIR_UNPROVEN");
+    verifyNoInteractions(owner);
+  }
+
+  @Test void downgradeUnknownFieldsAndAmbiguousUnitFailBeforeCallbacks() throws Exception {
+    prepare("casi-riferimento/prima");
+    var node = JSON.<ObjectNode>valueToTree(source);
+    var other = JSON.treeToValue(node.deepCopy().put("sourceId", "other"), RowModelNegotiation.Source.class);
+    var ambiguous = new RowModelNegotiation(true, List.of(source, other));
+    assertThatThrownBy(() -> ambiguous.check(basis)).isInstanceOf(SecurityException.class);
+    for (String last : List.of("ouf.lot-outcome.v2", "ouf.row-model.v1")) {
+      node.putArray("contracts").add(V2).add("ouf.mapping-bundle.v1").add(last);
+      var mixed = new RowModelNegotiation(true, List.of(JSON.treeToValue(node, RowModelNegotiation.Source.class)));
+      assertThatThrownBy(() -> mixed.check(basis)).isInstanceOf(SecurityException.class);
+    }
+    basis.put("extra", "ignored");
+    assertThatIllegalArgumentException().isThrownBy(this::assess);
+    basis.remove("extra");
+    basis.put("contract", "ouf.row-model.v1");
+    assertThatIllegalArgumentException().isThrownBy(this::assess);
+    verifyNoInteractions(owner);
+  }
+
+  @Test void ownerReconcilesAmbiguousAttestAndRejectsChangedReplay() throws Exception {
+    prepare("casi-riferimento/array");
+    var request = read(command());
+    var ledger = new HashMap<String, String>();
+    var attempts = new java.util.concurrent.atomic.AtomicInteger();
+    doAnswer(call -> {
+      sent = read(call.getArgument(0, byte[].class));
+      var id = sent.get("practiceRef").asText() + "/" + sent.get("analysisId").asText() + "/" + sent.get("expectedVersion");
+      var prior = ledger.putIfAbsent(id, hash(sent));
+      if (prior != null && !prior.equals(hash(sent))) throw new RowModelGateway.Rejected();
+      if (attempts.incrementAndGet() == 1) throw new RowModelGateway.Unavailable(java.time.Duration.ofSeconds(5));
+      return bytes(ack().put("receiptRef", id));
+    }).when(owner).attest(any());
+    assertThatThrownBy(() -> remote.assess(bytes(request), tenant, id -> {})).isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThat(ledger).hasSize(1);
+    assertThat(attempts.get()).isOne();
+    var result = remote.assess(bytes(request), tenant, id -> {});
+    assertThat(result.size()).isEqualTo(3);
+    assertThat(result.has("next")).isFalse();
+    ((ObjectNode) request.at("/basis/plan/leaves/0")).put("reason", "changed");
+    assertThatThrownBy(() -> remote.assess(bytes(request), tenant, id -> {})).isInstanceOf(RowModelGateway.Rejected.class);
+    assertThat(ledger).hasSize(1);
+    verify(owner, never()).csvEvidence(any());
+  }
+
+  @Test void intentAndBothLotsUseTheSameBasisAndPublishedMap() throws Exception {
+    prepare("casi-riferimento/prima");
+    var intent = vector("intento");
+    var proposal = intent.get("propose");
+    assertThat(proposal.get("basisHash").asText()).isEqualTo(hash(basis));
+    assertThat(intent.at("/reconcile/requestHash").asText()).isEqualTo(hash(JSON.createArrayNode().add("PROPOSE").add(proposal)));
+    assertThat(vector("casi-riferimento/rettifica").at("/model/plan/change/previousBasisHash")).isEqualTo(proposal.get("basisHash"));
+    var list = remote.codelist(bytes(codes()), tenant, id -> {}).get("candidate");
+    var map = RowModelValues.codes(list.get("valueMap"));
+    for (String lot : List.of("lotto-sintetico", "lotto-duplicato")) {
+      var input = vector(lot);
+      var expectedRows = input.get("expected");
+      assertThat(input.path("records").size()).isEqualTo(expectedRows.size());
+      for (int i = 0; i < expectedRows.size(); i++) {
+        var value = input.get("records").get(i).get("tono");
+        var item = expectedRows.get(i);
+        assertThat(value).isEqualTo(item.get("original"));
+        var resolved = map.get(RowModelValues.trim(value.asText()));
+        assertThat(resolved).isEqualTo(item.path("concept").textValue());
+        if (resolved == null) {
+          assertThat(item.get("reason").asText()).isEqualTo("UNRESOLVED_CODE");
+          assertThat(list.at("/codelist/unmatchedPolicy").asText()).isEqualTo("KEEP_RAW");
+        }
+      }
+    }
+    verifyNoInteractions(owner);
   }
 }

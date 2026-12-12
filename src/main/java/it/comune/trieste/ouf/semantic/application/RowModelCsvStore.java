@@ -38,7 +38,14 @@ final class RowModelCsvStore {
   private Timestamp now() { return Timestamp.from(clock.instant()); }
 
   Claim open(String scope, String pin) {
-    if (key == null) throw new SecurityException();
+    if (key == null || !"AES".equals(key.getAlgorithm())) throw new SecurityException();
+    byte[] material = key.getEncoded();
+    if (material == null) throw new SecurityException();
+    try {
+      if (material.length != 32) throw new SecurityException();
+    } finally {
+      java.util.Arrays.fill(material, (byte) 0);
+    }
     var claim = tx.execute(status -> {
       db.query("select pg_advisory_xact_lock(hashtextextended('row-model-csv-admission',0))", rs -> {});
       var rows = db.query("""
@@ -74,6 +81,9 @@ final class RowModelCsvStore {
         stop(scope, "EXHAUSTED");
         return null;
       }
+      // Check custody before taking over a prefix. A mismatched replica must not
+      // consume an attempt or cause the original worker's encrypted pages to be erased.
+      if (old.cursor.pages > 0) java.util.Arrays.fill(unseal(old, 0), (byte) 0);
       db.update("""
           update ouf_sem.row_model_csv_checkpoint set state='READING',attempt=attempt+1,next_at=? where scope_hash=?
           """, lease, scope);
@@ -99,6 +109,10 @@ final class RowModelCsvStore {
 
   byte[] load(Claim claim, int page) {
     check(claim);
+    return unseal(claim, page);
+  }
+
+  private byte[] unseal(Claim claim, int page) {
     var sealed = db.queryForList("""
         select sealed from ouf_sem.row_model_csv_page where scope_hash=? and page_index=?
         """, byte[].class, claim.scope, page);
