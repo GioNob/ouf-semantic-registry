@@ -19,6 +19,13 @@ final class AssessmentRules {
 
   record Result(Verdict verdict, List<Evidence> evidence, List<String> gaps, List<String> reasons) {}
 
+  // A row-model result never qualifies as a D-129 FIT receipt.
+  static RowModelAssessmentService.Status rowModelStatus(boolean schema, boolean failed) {
+    if (schema) return failed ? RowModelAssessmentService.Status.DA_RIVEDERE
+        : RowModelAssessmentService.Status.VERIFICATO_SU_SCHEMA;
+    return failed ? RowModelAssessmentService.Status.BLOCKED : RowModelAssessmentService.Status.PASS;
+  }
+
   static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
                          boolean releaseAdmitted) {
     var rules = new AssessmentRules();
@@ -36,7 +43,7 @@ final class AssessmentRules {
     if (!"IDENTITY".equals(target.transform().id()) || target.transform().version() != 1
         || !target.transform().args().isEmpty()) gap("TRANSFORM_UNSUPPORTED");
     else evidence.add(new Evidence("IDENTITY_TRANSFORM", target.ordinal(), Map.of("version", 1)));
-    if (profile.nonNullCount() == 0) gap("VALUE_EVIDENCE_MISSING");
+    if (missingValues(profile.nonNullCount())) gap("VALUE_EVIDENCE_MISSING");
     if (profile.invalidCount() != 0) reject("TARGET_VALUES_INVALID");
     evidence.add(new Evidence("TYPED_TARGET_PROFILE", target.ordinal(), Map.of("dataType", profile.dataType(),
         "nonNullCount", profile.nonNullCount(), "invalidCount", profile.invalidCount(),
@@ -122,8 +129,10 @@ final class AssessmentRules {
     }
   }
 
-  private void literalRange(String range, DataType actual) {
-    var expected = switch (range) {
+  static boolean missingValues(long nonNullCount) { return nonNullCount == 0; }
+
+  static DataType literalType(String range) {
+    return switch (range) {
       case XSD + "string" -> DataType.STRING;
       case XSD + "integer" -> DataType.INTEGER;
       case XSD + "decimal" -> DataType.DECIMAL;
@@ -134,6 +143,10 @@ final class AssessmentRules {
       case XSD + "anyURI" -> DataType.URI;
       default -> DataType.UNKNOWN;
     };
+  }
+
+  private void literalRange(String range, DataType actual) {
+    var expected = literalType(range);
     if (expected == DataType.UNKNOWN) gap("DATATYPE_RANGE_UNSUPPORTED");
     else if (actual == DataType.UNKNOWN) gap("TARGET_TYPE_UNRESOLVED");
     else if (actual != expected && !(actual == DataType.INTEGER && expected == DataType.DECIMAL))

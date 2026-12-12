@@ -140,13 +140,25 @@ grep -Eq '^29:V29__table_discovery_assessment\.sql:-?[0-9]+:true$' <<<"$new_hist
   echo "::error::Flyway history is missing a successful V29 table discovery assessment migration with a checksum"
   exit 1
 }
+grep -Eq '^30:V30__row_model_catalog_outbox\.sql:-?[0-9]+:true$' <<<"$new_history"
 actual_versions="$(cut -d: -f1 <<<"$new_history" | paste -sd,)"
-expected_versions="$(seq -s, 1 29)"
+expected_versions="$(seq -s, 1 30)"
 [[ "$actual_versions" == "$expected_versions" ]] || {
   echo "::error::Expected Flyway SQL versions $expected_versions, found $actual_versions"
   exit 1
 }
 exercise "$candidate" "$new_id" candidate
+[[ "$(sql 'select count(*) from ouf_sem.row_model_catalog_outbox')" == 0 ]]
+# No callbacks. Retain the identity and finite budget of a paused notification across predecessor return.
+catalog_checkpoint="$(sql "insert into ouf_sem.row_model_catalog_outbox
+  (tenant_id,epoch,event_id,catalog_version,publication_set_id,catalog_hash,generation,
+   destination_hash,state,attempts,deadline,next_at)
+  values(gen_random_uuid()::text,2,gen_random_uuid(),'fixture',gen_random_uuid(),'sha256:'||repeat('a',64),
+         repeat('b',64),repeat('c',64),'READY',3,now()+interval '1 hour',now()+interval '5 minutes')
+  returning event_id::text")"
+catalog_state() { sql "select to_jsonb(o) from ouf_sem.row_model_catalog_outbox o where event_id='$catalog_checkpoint'"; }
+catalog_before="$(catalog_state)"
+[[ -n "$catalog_before" ]]
 retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-after.json').requestId")"
 [[ "$retry_after_request" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
 retry_after_checkpoint="$(exhausted_retry_after)"
@@ -157,6 +169,7 @@ docker stop "$candidate" >/dev/null
 
 # Restart the same container. No migration, clean, snapshot restore or SQL repair.
 exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
+[[ "$(catalog_state)" == "$catalog_before" ]]
 [[ "$(history)" == "$new_history" && "$(db_identity)" == "$database" ]]
 [[ "$(exhausted_retry_after)" == "$retry_after_checkpoint" ]] || {
   echo "::error::The exhausted Retry-After hold changed after predecessor return"

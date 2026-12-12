@@ -1,0 +1,211 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.util.*;
+
+/** Cross-field invariants. A malformed document is distinct from a well-formed rejected plan. */
+final class RowModelProfile {
+  final boolean schema;
+  final JsonNode plan;
+  final Map<String, JsonNode> evidence, nodes, groups, leaves, maps;
+  final Map<String, JsonNode> columns = new LinkedHashMap<>();
+  final Map<String, List<String>> values = new HashMap<>();
+  final Map<String, Set<String>> arrays = new HashMap<>();
+  final List<String> order = new ArrayList<>();
+  final Set<String> keys = new HashSet<>();
+  private final Set<String> mandatory = new HashSet<>();
+
+  RowModelProfile(JsonNode model, Map<String, List<String>> csvColumns) {
+    var source = model.get("source");
+    var projection = source.get("projection");
+    schema = source.path("mode").asText().equals("SCHEMA");
+    if (schema) {
+      require(csvColumns.isEmpty(), "SCHEMA_INSTANCES");
+      walk(projection.get("document"), "", true, Set.of());
+      require(mandatory.containsAll(strings(projection.get("key"))), "API_KEY");
+    } else {
+      csv(projection, source.get("observed"), csvColumns);
+    }
+    plan = model.get("plan");
+    evidence = index(model.get("evidence"), "id");
+    nodes = index(plan.get("nodes"), "id");
+    groups = index(plan.get("groups"), "id");
+    leaves = index(plan.get("leaves"), "field");
+    maps = index(plan.get("valueMaps"), "valueMapRef");
+    require(columns.keySet().equals(leaves.keySet()), "LEAF_COVERAGE");
+    Set<String> included = new HashSet<>();
+    Set<String> used = new HashSet<>();
+    leaves.forEach((field, leaf) -> {
+      if (include(leaf)) included.add(field);
+      if (leaf.has("valueMapRef")) used.add(leaf.get("valueMapRef").asText());
+    });
+    require(used.equals(maps.keySet()), "MAP_REFERENCE");
+    groups(projection.path("key"), included);
+    nodes(included);
+    leaves.forEach(this::leaf);
+    if (plan.has("change")) {
+      var change = plan.get("change");
+      var recheck = strings(change.get("recheck"));
+      require(change.get("previousRevision").asInt() < model.get("revision").asInt()
+          && recheck.containsAll(strings(change.get("fields"))) && columns.keySet().containsAll(recheck), "REVIEW_SCOPE");
+      for (var pair : change.get("newCollisions")) require(columns.keySet().containsAll(strings(pair)), "COLLISION_REF");
+    }
+  }
+
+  private void walk(JsonNode node, String path, boolean required, Set<String> scope) {
+    arrays.put(path, scope);
+    boolean present = required && !node.get("nullable").asBoolean();
+    String type = node.get("type").asText();
+    switch (type) {
+      case "object" -> {
+        var fields = node.get("properties");
+        var names = new HashSet<>(strings(node.get("required")));
+        require(names.stream().allMatch(fields::has), "UNKNOWN_REQUIRED");
+        fields.properties().forEach(entry -> {
+          String key = entry.getKey();
+          String pointer = path + "/" + key.replace("~", "~0").replace("/", "~1");
+          walk(entry.getValue(), pointer, present && names.contains(key), scope);
+        });
+      }
+      case "array" -> {
+        require(node.path("maxItems").asLong(Long.MAX_VALUE) >= node.get("minItems").asLong(), "ARRAY_BOUNDS");
+        var nested = new HashSet<>(scope);
+        nested.add(path);
+        walk(node.get("items"), path + "/*", false, Set.copyOf(nested));
+      }
+      default -> {
+        columns.put(path, node);
+        if (present) mandatory.add(path);
+        for (var value : node.path("enum")) {
+          boolean valid = switch (type) {
+            case "string" -> value.isTextual();
+            case "boolean" -> value.isBoolean();
+            default -> value.isIntegralNumber();
+          };
+          require(valid || value.isNull() && node.get("nullable").asBoolean(), "ENUM_TYPE");
+        }
+      }
+    }
+  }
+
+  private void csv(JsonNode projection, JsonNode observed, Map<String, List<String>> csvColumns) {
+    require(!projection.get("delimiter").equals(projection.get("quote")), "CSV_DIALECT");
+    projection.get("columns").properties().forEach(item -> columns.put(item.getKey(), item.getValue()));
+    var stats = observed.get("columns");
+    require(columns.keySet().equals(new HashSet<>(strings(projection.get("header"))))
+        && stats.size() == columns.size() && columns.keySet().stream().allMatch(stats::has)
+        && columns.keySet().containsAll(csvColumns.keySet()), "CSV_HEADER");
+    arrays.put("", Set.of());
+    for (String field : columns.keySet()) {
+      arrays.put(field, Set.of());
+      mandatory.add(field);
+      var counts = stats.get(field);
+      int rows = observed.get("rowCount").asInt();
+      long remaining = rows - counts.get("nullCount").asLong();
+      long distinct = counts.get("distinctCount").asLong();
+      require(distinct <= remaining && (remaining == 0) == (distinct == 0), "CSV_COUNTS");
+      if (!csvColumns.containsKey(field)) continue;
+      var cells = new ArrayList<>(csvColumns.get(field));
+      require(cells.size() == rows, "CSV_COUNTS");
+      var frequencies = new HashMap<String, Integer>();
+      int nonNull = 0;
+      for (String value : cells) if (value != null) {
+        frequencies.merge(value, 1, Integer::sum);
+        nonNull++;
+      }
+      require(nonNull == remaining && distinct == frequencies.size()
+          && hash(JSON.valueToTree(frequencies)).equals(counts.get("frequenciesHash").asText()), "CSV_FREQUENCIES");
+      values.put(field, cells);
+    }
+  }
+
+  static boolean include(JsonNode row) { return row.path("action").asText().equals("INCLUDE"); }
+  String kind(String id) { return evidence.get(id).get("kind").asText(); }
+
+  private void proofs(JsonNode row) {
+    for (String ref : strings(row.get("evidenceRefs"))) {
+      require(evidence.containsKey(ref), "EVIDENCE_REF");
+      require(!kind(ref).equals("DEFERRED"), "PENDING_EVIDENCE");
+    }
+  }
+
+  private void groups(JsonNode declared, Set<String> included) {
+    require(groups.values().stream().anyMatch(RowModelProfile::include), "NO_RECORD_GROUP");
+    int defaults = 0;
+    for (var group : groups.values()) {
+      var key = strings(group.path("key"));
+      require(mandatory.containsAll(key) && included.containsAll(key), "RECORD_KEY");
+      if (schema && include(group) && !declared.isEmpty()) require(declared.equals(group.get("key")), "DECLARED_KEY_ORDER");
+      keys.addAll(key);
+      if (group.get("when").isEmpty()) defaults++;
+    }
+    require(defaults <= 1, "DUPLICATE_DEFAULT");
+    for (var group : groups.values()) for (var condition : group.get("when")) {
+      String field = condition.get("field").asText();
+      require(columns.containsKey(field) && !keys.contains(field) && arrays.get(field).isEmpty(), "GROUP_CONDITION");
+      var enumeration = columns.get(field).path("enum");
+      if (!enumeration.isEmpty()) require(strings(enumeration).containsAll(strings(condition.get("in"))), "GROUP_ENUM");
+    }
+  }
+
+  private void nodes(Set<String> included) {
+    var roots = plan.get("roots");
+    var resolved = new HashSet<String>();
+    for (String name : nodes.keySet()) {
+      require(!roots.has(name), "ROOT_SHADOW");
+      var chain = new LinkedHashSet<String>();
+      String parent = name;
+      while (!roots.has(parent) && !resolved.contains(parent)) {
+        require(nodes.containsKey(parent), "UNKNOWN_PARENT");
+        require(chain.add(parent), "NODE_CYCLE");
+        parent = nodes.get(parent).get("parent").asText();
+      }
+      for (String id : chain.reversed()) {
+        var node = nodes.get(id);
+        proofs(node);
+        String portion = node.get("portion").asText();
+        require(arrays.containsKey(portion), "NODE_PORTION");
+        var ancestor = nodes.get(node.get("parent").asText());
+        if (ancestor != null) {
+          String base = ancestor.get("portion").asText();
+          require(base.equals(portion) || portion.startsWith(base + "/"), "NODE_SCOPE");
+        }
+        for (var step : node.get("path")) {
+          var key = strings(step.get("key"));
+          require(included.containsAll(key), "NODE_KEY");
+          for (String field : key) require(arrays.get(portion).containsAll(arrays.get(field)), "KEY_SCOPE");
+          if (step.has("recordGroup")) {
+            var target = groups.get(step.get("recordGroup").asText());
+            require(target != null && include(target) && signature(key).equals(signature(strings(target.get("key")))),
+                "RECORD_GROUP_REF");
+          }
+        }
+        order.add(id);
+        resolved.add(id);
+      }
+    }
+  }
+
+  List<String> signature(List<String> key) {
+    return key.stream().map(field -> columns.get(field).get("type").asText()).toList();
+  }
+
+  private void leaf(String field, JsonNode leaf) {
+    proofs(leaf);
+    for (String dep : strings(leaf.get("dependsOn"))) {
+      require(columns.containsKey(dep) && !field.equals(dep), "DEPENDENCY_REF");
+      require(arrays.get(field).containsAll(arrays.get(dep)), "ARRAY_DEPENDENCY");
+    }
+    if (include(leaf)) owner(field, leaf.get("target"));
+    for (var choice : leaf.get("alternatives")) owner(field, choice.get("target"));
+  }
+
+  private void owner(String field, JsonNode target) {
+    String name = target.get("node").asText();
+    var node = nodes.get(name);
+    require(node != null || plan.get("roots").has(name), "UNKNOWN_TARGET");
+    if (node != null) require(arrays.get(field).containsAll(arrays.get(node.get("portion").asText())), "TARGET_SCOPE");
+  }
+}

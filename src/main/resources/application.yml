@@ -26,6 +26,20 @@ server:
   port: ${PORT:8080}
 ouf:
   semantic:
+    row-model:
+      enabled: ${OUF_SEM_ROW_MODEL_ENABLED:false}
+      catalog-hash: ${OUF_SEM_ROW_MODEL_CATALOG_HASH:}
+      remote-enabled: ${OUF_SEM_ROW_MODEL_REMOTE_ENABLED:false}
+      remote:
+        tenant: ${OUF_SEM_ROW_MODEL_TENANT:}
+        onboarding-client: ${OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT:}
+        release-file: ${OUF_SEM_ROW_MODEL_RELEASE_FILE:}
+        catalog-file: ${OUF_SEM_ROW_MODEL_CATALOG_FILE:}
+        attest-uri: ${OUF_SEM_ROW_MODEL_ATTEST_URI:}
+        invalidate-uri: ${OUF_SEM_ROW_MODEL_INVALIDATE_URI:}
+        token-endpoint: ${OUF_SEM_ROW_MODEL_TOKEN_ENDPOINT:}
+        client-id: ${OUF_SEM_ROW_MODEL_CLIENT_ID:}
+        client-secret-file: ${OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE:}
     review-batch:
       enabled: ${OUF_SEM_REVIEW_BATCH_ENABLED:false}
       max-items: ${OUF_SEM_REVIEW_BATCH_MAX_ITEMS:100}

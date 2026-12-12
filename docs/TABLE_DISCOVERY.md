@@ -20,6 +20,87 @@ Per le due nuove route interne usare `X-OUF-Semantic-Discovery-Receipt`, proof v
 
 Lo stesso comando autorizzato con la stessa chiave restituisce la ricevuta originale dopo i controlli correnti, inclusa la prova di pubblicazione per ogni esito `PUBLISHED`. Una chiave con un altro intento dà 409 `IDEMPOTENCY_KEY_REUSE`. Scadenza, cambio di profilo, catalogo, classe, release, prova di pubblicazione o generazione attiva danno 409 `SEM_ASSESS_BINDING_STALE`. Il passaggio alle regole `d129-assess-v2` richiede un nuovo assess per le ricevute v1. L’adozione di un verdetto diverso da `FIT` dà 409 `SEM_ASSESS_FIT_REQUIRED`. Una ricevuta fuori da scope o analisi dà 404 `SEM_ASSESS_RECEIPT_NOT_FOUND`. `proposal.read` per `commandKey` richiede anche il grant di adozione corrente sull’`analysisId` della ricevuta. Con flag spento il nuovo percorso dà 403 `SEM_REVIEW_BATCH_DISABLED` a una richiesta autorizzata. [Firma e riconciliazione del canale proposte](DISCOVERY_ADOPTION.md)
 
+## Verifica locale dei piani D-135
+
+Il servizio Spring `RowModelAssessmentService` è condizionato dal [flag D-065 §14.5](installation/OUF_INSTALLATION_MANUAL.md#145-registro-d-065-per-la-verifica-locale-dei-piani-d-135).
+È un'interfaccia interna di calcolo. Non concede accesso, adozione o pubblicazione.
+
+* `assess(document, catalog, csvColumns)` riceve i byte UTF-8 della base da valutare
+  (documento senza `result`) o della fotografia completa, e i byte del manifest fissato.
+  Il produttore autorizzato deve fornire le prove della fonte e i riferimenti differiti.
+  Con SCHEMA passare una mappa vuota. Con CSV passare le colonne osservate in ordine di riga,
+  con `null` per le celle assenti. Il produttore verifica i byte del file e l'ordine.
+  Semantic confronta conteggi e impronte delle frequenze, poi controlla i valori inclusi.
+  I dati non vengono scritti nel registro.
+* Un documento malformato o un'impronta difforme causa un errore di contratto.
+  Il servizio rivaluta sempre il piano, anche se la fotografia contiene un esito favorevole.
+  La ricevuta contiene generazione del mirror, digest del catalogo e `result` del
+  [contratto v1](../contracts/ouf.row-model.v1/CONTRATTO.md).
+  Ogni prova rinvia a `evidence` nella base vincolata. I passi sono numerati da uno,
+  nell'ordine di visita dei nodi dopo i padri. In SCHEMA rimangono differiti chiavi,
+  coperture, cardinalità e grafo, anche quando il piano va rivisto.
+* `requireCurrent` ripete l'assessment con il materiale corrente e confronta l'intera
+  ricevuta. Le impronte di una conferma preesistente sono controllate solo per coerenza.
+  La verifica del mandato, della provenienza delle prove e della ricevuta THS richiede
+  il canale owner. Solo Onboarding può portare la pratica in `ATTESA_LOTTO`.
+  Le ricevute non sono utilizzabili come `assessRef` di D-129.
+
+Il catalogo deve contenere `version`, `publicationSetId` e le mappe pubblicate
+`valueMaps` usate dal piano. L'edizione del vocabolario è nel pin completo della mappa.
+Le asserzioni RDF provengono esclusivamente dall'indice locale. La verifica riguarda
+le destinazioni scelte, mentre per le alternative si controllano titolare e ambito.
+Le espressioni RDF non risolte, i terminali oggetto senza risoluzione e i lettori
+geometrici senza prova del CRS restano bloccanti. Il contratto v1 espone ambiti di
+occorrenza e identità, ma manca una rappresentazione esplicita di `lista_da` e
+`ambito_lista` del prototipo. Non si deduce una lista locale da un nome di campo.
+
+## Valutazione remota D-135, ondata 1
+
+Percorso privato `/api/internal/v1/semantic/row-model`. Il Gateway media due POST.
+Il client Onboarding usa Client Credentials, attore SERVICE, tenant e client ammessi.
+L'SDK controlla scope, grant e generazione della policy attiva. In assenza di autorità
+il percorso è chiuso. L'installazione e i pin sono nel [registro D-065 §14.6](installation/OUF_INSTALLATION_MANUAL.md).
+
+| Operazione | Scope | Corpo ed esito |
+|---|---|---|
+| `/catalog` | `ouf.semantic.row-model.read` | Corpo vuoto. Restituisce `catalog={version,publicationSetId,hash}` e `generation` del mirror verificato. |
+| `/assess` | `ouf.semantic.row-model.assess` | Solo `practiceRef,analysisId,expectedVersion,basis`. I primi due sono UUID. La base è v1 senza `result`, con tenant, UUID analisi e catalogo coerenti. La risposta riporta `version,state,receiptRef` ricevuti da Onboarding. |
+| Onboarding `/attest` | `ouf.onboarding.row-model.attest` | Semantic invia `practiceRef,analysisId,expectedVersion,model,manifest,generation`. Il modello è la base con il solo `result` calcolato. Massimo 2 MiB senza troncamento. |
+| Onboarding `/catalog-changed` | `ouf.onboarding.row-model.invalidate` | Semantic invia `eventId,catalog,generation`. Ogni tentativo dello stesso evento conserva UUID e contenuto. Conferma di consegna HTTP 200 o 204. |
+
+Il controllo su `semantic.row-model` per assess richiede un grant specifico per
+`source.unitProfileRef.profileId` come resourceId o attributo sourceRef. Le esclusioni
+richiedono la stessa motivazione e la stessa baseline OPEN o ANONYMOUS delle altre foglie.
+Nessuna istanza viaggia nel comando. L'assenza dei valori CSV produce
+`VALUE_EVIDENCE_MISSING`. Il risultato di schema conserva gli obblighi di chiave,
+copertura, cardinalità e riconciliazione del grafo. Sulla candidata 3, Semantic
+ricalcola la base e lascia la conferma THS a Onboarding. Il canale non avvia lotti.
+
+Onboarding deve fissare la coppia restituita da `/catalog` e ricontrollarla prima
+dell'attestazione, della lettura e della conferma. La base v1 identifica il catalogo,
+ma il comando non trasporta la generazione attesa. Semantic verifica la propria
+release anche prima e dopo il callback. Solo Onboarding può respingere un cambio
+del solo mirror avvenuto tra la lettura iniziale e l'arrivo della bozza.
+In caso di esito incerto del POST sincrono, Onboarding deve riconciliare il proprio
+evento sulla stessa pratica, analisi, versione e impronta prima di ripresentare la base.
+Semantic non conserva modelli e non ripete autonomamente l'attestazione.
+
+## Liste native, specifica proposta per ouf.row-model.v2
+
+Negoziare la major fra Semantic, Onboarding e MCP prima di usare la nuova forma.
+Un lettore incompatibile blocca l'adozione. La v1 rimane chiusa e rifiuta `nativeList`.
+In v2, solo una foglia INCLUDE/FIT senza `valueMapRef` e senza lettore VALUE_MAP_V1
+può includere l'oggetto facoltativo e chiuso `leaf.nativeList`.
+
+| Forma esatta | Vincolo e identità da verificare al lotto |
+|---|---|
+| `{"kind":"LIST"}` oppure `{"kind":"LIST","scope":"…"}` | `lista_locale`. La lista è identificata dal campo e dal valore. Solo un `ambito_lista` attestato permette di sostituire il campo con uno scope condiviso. |
+| `{"kind":"CONCEPT","listField":"…"}` | `concetto_locale`. Il riferimento `lista_da` punta a un'altra foglia LIST, compare in `dependsOn` ed è nello stesso ambito di occorrenza. La voce è identificata dalla lista risolta e dal codice. |
+
+Onboarding compila i riferimenti, Semantic controlla forma, ambito e prova, MCP
+confronta il piano completo. Includere l'oggetto in H(plan) e nelle impronte dipendenti.
+La sola verifica dello schema lascia i valori come obbligo al lotto.
+
 ## Prova di appartenenza al catalogo
 
 Per `termRef` inviare `TableContext.catalogMembership = {version:1,siblings:[...]}`. `catalogHash` è la radice Merkle dello snapshot delle coppie ammesse `(revisionId, publicationSetId)`. Usare lo stesso digest per le classi e per gli assess dello stesso snapshot. All’adozione inviare il digest corrente. La ricerca dei pubblicati fornisce i pin da verificare prima di includerli nello snapshot. Semantic ricostruisce la foglia dalla revisione `ACTIVE` e dalla sua prova di pubblicazione. Se manca la prova di appartenenza o la radice differisce, la risposta è 404 `SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND`.
