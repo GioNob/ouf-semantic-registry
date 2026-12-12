@@ -12,6 +12,23 @@ import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.Test;
 
 class RowModelGatewayClientTest {
+  @Test void catalogAcknowledgementIsFinalOnlyFor200Or204() {
+    HttpResponse<byte[]> response = mock(HttpResponse.class);
+    when(response.headers()).thenReturn(java.net.http.HttpHeaders.of(java.util.Map.of(), (k,v) -> true));
+    for (int status : new int[]{200, 204}) {
+      when(response.statusCode()).thenReturn(status);
+      RowModelGatewayClient.accept(response, false, false);
+      assertThatThrownBy(() -> RowModelGatewayClient.accept(response, true, false))
+          .isInstanceOf(RowModelGateway.Rejected.class);
+    }
+    when(response.statusCode()).thenReturn(202);
+    assertThatThrownBy(() -> RowModelGatewayClient.accept(response, false, false))
+        .isInstanceOf(RowModelGateway.Rejected.class);
+    when(response.statusCode()).thenReturn(429);
+    assertThatThrownBy(() -> RowModelGatewayClient.accept(response, false, false))
+        .isInstanceOf(RowModelGateway.Unavailable.class);
+  }
+
   @Test void requireTheActualLocalCertificateOfTheCallbackSession() throws Exception {
     HttpResponse<?> response = mock(HttpResponse.class);
     when(response.sslSession()).thenReturn(Optional.empty());

@@ -26,6 +26,11 @@ public record RowModelNegotiation(boolean v2Enabled, List<Source> sources) {
         && profileHash.equals(s.profileHash())).toList();
     if (matches.size() != 1) throw new SecurityException();
     var source = matches.getFirst();
+    // The signed native unit must resolve to one rule, even when two
+    // different source ids or profile digests were accidentally distributed.
+    if (sources.stream().filter(s -> Objects.equals(s.profileId(), source.profileId())
+        && s.profileVersion() == source.profileVersion() && Objects.equals(s.unitRef(), source.unitRef())
+        && Objects.equals(s.schemaHash(), source.schemaHash())).count() != 1) throw new SecurityException();
     if (!List.of(V2, "ouf.mapping-bundle.v1", "ouf.lot-outcome.v1").equals(source.contracts())
         || source.profileId() == null || source.profileVersion() < 1
         || source.schemaHash() == null || !source.schemaHash().matches("sha256:[0-9a-f]{64}")

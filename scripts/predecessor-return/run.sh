@@ -27,9 +27,15 @@ note "Candidate $GITHUB_SHA, image $new_id"
 
 # All runtime containers share only the database container's loopback interface.
 # Fetch support images before entering the isolated qualification scenario.
-postgres_image=postgres:17-alpine
-node_image=node:22-alpine
-for image in "$postgres_image" "$node_image"; do docker pull "$image" >/dev/null; done
+postgres_image="${RETURN_POSTGRES_IMAGE:-postgres:17-alpine}"
+node_image="${RETURN_NODE_IMAGE:-node:22-alpine}"
+for image in "$postgres_image" "$node_image"; do
+  if [[ "${RETURN_OFFLINE:-false}" == true ]]; then
+    docker image inspect "$image" >/dev/null
+  else
+    docker pull "$image" >/dev/null
+  fi
+done
 docker run --pull=never -d --network none --name "$db" \
   -e POSTGRES_DB=semantic -e POSTGRES_USER=semantic -e POSTGRES_PASSWORD=ci-only "$postgres_image" >/dev/null
 shared=(--pull=never --network "container:$db")
@@ -60,13 +66,14 @@ docker run -d "${shared[@]}" --name "$fixture" "${fixture_mounts[@]}" \
   -v "$tmp/fixture:/fixture:ro" -v "$tmp/private:/private:ro" -v "$tmp/state:/state" \
   "$node_image" node /driver/fixture.mjs serve >/dev/null
 
+test_db=(-e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e OUF_SEM_DB_USER=semantic -e OUF_SEM_DB_PASSWORD=ci-only)
 create_app() {
   local name="$1" image="$2"
   shift 2
   docker create "${shared[@]}" --name "$name" -v "$tmp/fixture:/fixture:ro" \
     -e SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/application.properties \
     -e SPRING_FLYWAY_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_GROUP_CUTOVER_INCLUDE=livenessState,readinessState,db \
-    -e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e OUF_SEM_DB_USER=semantic -e OUF_SEM_DB_PASSWORD=ci-only \
+    "${test_db[@]}" \
     -e OUF_SCHEMA_GOV_ENABLED=true -e OUF_DISCOVERY_WORKER_ENABLED=true -e OUF_DISCOVERY_WORKER_DELAY=500ms \
     -e OUF_SCHEMA_GOV_GATEWAY_BASE_URL=https://127.0.0.1:9443 -e OUF_SCHEMA_GOV_SEARCH_PATH=/search -e OUF_SCHEMA_GOV_FETCH_PATH=/fetch \
     -e OUF_SCHEMA_GOV_GATEWAY_AUTH_ENABLED=true -e OUF_SCHEMA_GOV_TOKEN_ENDPOINT=https://127.0.0.1:9443/token \
@@ -159,16 +166,23 @@ catalog_checkpoint="$(sql "insert into ouf_sem.row_model_catalog_outbox
          repeat('b',64),repeat('c',64),'READY',3,now()+interval '1 hour',now()+interval '5 minutes')
   returning event_id::text")"
 catalog_state() { sql "select to_jsonb(o) from ouf_sem.row_model_catalog_outbox o where event_id='$catalog_checkpoint'"; }
-sql "insert into ouf_sem.row_model_codelist_proof(tenant_id,digest,assessment_ref,proof)
-  select tenant_id,'sha256:'||repeat('d',64),gen_random_uuid()::text,'{}'::jsonb
-  from ouf_sem.row_model_catalog_outbox where event_id='$catalog_checkpoint'"
+candidate_classes="$tmp/new-sql"
+"$JAVA_HOME_21_X64/bin/javac" -proc:none -cp "$candidate_classes/classes:$candidate_classes/lib/*" \
+  -d "$candidate_classes/classes" "$here/RowModelCandidate.java"
+docker run --rm "${shared[@]}" -v "$candidate_classes:/migration:ro" \
+  -v "$root/contracts/ouf.row-model.v2:/vectors:ro" \
+  "${test_db[@]}" \
+  --entrypoint java "$new_id" -cp '/migration/classes:/migration/lib/*' \
+  it.comune.trieste.ouf.semantic.application.RowModelCandidate /vectors
 proof_state() { sql "select to_jsonb(p) from ouf_sem.row_model_codelist_proof p"; }
-sql "insert into ouf_sem.row_model_csv_checkpoint
-  (scope_hash,snapshot_hash,state,attempt,next_at,deadline,page_count,next_offset,byte_count)
-  values ('fixture','pin','PAUSED',3,now()+interval '5 minutes',now()+interval '1 hour',1,100,64);
-  insert into ouf_sem.row_model_csv_page values ('fixture',0,gen_random_bytes(92))"
-csv_state() { sql "select to_jsonb(c),to_jsonb(p) from ouf_sem.row_model_csv_checkpoint c
-  join ouf_sem.row_model_csv_page p using(scope_hash) where c.scope_hash='fixture'"; }
+csv_state() {
+  sql "select to_jsonb(c) from ouf_sem.row_model_csv_checkpoint c
+    where c.scope_hash='denied' and c.state='BLOCKED' and c.attempt=1
+      and not exists(select 1 from ouf_sem.row_model_csv_page)
+      and not exists(select 1 from ouf_sem.row_model_csv_checkpoint where state in ('READING','PAUSED'))"
+}
+[[ "$(sql 'select count(*) from ouf_sem.row_model_codelist_proof')" == 1 ]]
+note "Candidate wrote a deduplicated V31 proof, resumed and drained V32, preserved a blocked scope."
 csv_before="$(csv_state)"
 [[ -n "$csv_before" ]]
 proof_before="$(proof_state)"

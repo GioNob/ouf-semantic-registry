@@ -71,6 +71,13 @@ def prepare(directory, destination, predecessor):
     lib.mkdir()
     with ZipFile(jar) as package:
         for entry in package.infolist():
+            if not predecessor and re.fullmatch(
+                    r"BOOT-INF/classes/(?:it/comune/trieste/ouf/semantic/[\w/$]+\.class|ouf\.row-model\.v[12]\.schema\.json)",
+                    entry.filename):
+                target = destination / "classes" / entry.filename.removeprefix("BOOT-INF/classes/")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(package.read(entry))
+                continue
             if re.fullmatch(r"BOOT-INF/lib/[\w.+-]+\.jar", entry.filename):
                 # Run the Flyway engine and JDBC driver shipped with this image.
                 (lib / Path(entry.filename).name).write_bytes(package.read(entry))

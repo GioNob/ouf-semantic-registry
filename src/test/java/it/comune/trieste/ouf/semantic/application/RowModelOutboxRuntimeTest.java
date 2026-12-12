@@ -53,6 +53,7 @@ class RowModelOutboxRuntimeTest {
 
   @Test void ownerDeduplicatesAfterLongOutageAndRestart() {
     var sent = new ArrayList<String>();
+    var committed = new HashMap<String, String>();
     doAnswer(call -> {
       assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
       var payload = read(call.getArgument(0, byte[].class));
@@ -61,6 +62,8 @@ class RowModelOutboxRuntimeTest {
       assertThat(payload.get("catalog")).isEqualTo(JSON.<com.fasterxml.jackson.databind.JsonNode>valueToTree(release(2).view().catalog()));
       assertThat(payload.path("generation").asText()).isEqualTo(release(2).view().generation());
       sent.add(canonical(payload));
+      var prior = committed.putIfAbsent(payload.get("eventId").asText(), hash(payload));
+      if (prior != null) assertThat(prior).isEqualTo(hash(payload));
       if (sent.size() == 1) throw new RowModelGateway.Unavailable(Duration.ofHours(5));
       return null;
     }).when(gateway).catalogChanged(any());
@@ -70,6 +73,7 @@ class RowModelOutboxRuntimeTest {
     restart(18000).deliver(gateway);
     restart(18001).deliver(gateway);
     assertThat(sent).hasSize(2).containsOnly(sent.getFirst());
+    assertThat(committed).hasSize(1);
     assertThat(state()).isEqualTo("ACKED/2");
   }
 
@@ -105,6 +109,8 @@ class RowModelOutboxRuntimeTest {
     restart(1).deliver(gateway);
     UUID id = db.queryForObject("select event_id from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2",
         UUID.class, tenant);
+    for (String invalid : List.of("   ", "a".repeat(513)))
+      assertThatIllegalArgumentException().isThrownBy(() -> restart(2).renew(id, invalid, "operator", () -> "decision"));
     assertThatThrownBy(() -> restart(2).renew(id, "review", "operator", () -> { throw new SecurityException(); }))
         .isInstanceOf(SecurityException.class);
     assertThat(state()).isEqualTo("EXHAUSTED/128");
