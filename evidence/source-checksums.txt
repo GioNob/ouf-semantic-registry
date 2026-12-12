@@ -265,7 +265,7 @@ c59e027dac6b63ffae73c7502853bb922806fc4336812b037d0ea03ae4b789b7  src/test/java/
 943b101fb8b98e4548ffa21811345f0620d5798108ac3922ca4e7aae8e09675c  src/test/java/it/comune/trieste/ouf/semantic/api/NativeIssuedWorkloadAdmission.java
 25577221b647145f6c9fb0d2f8e6c88bd294ee15097088459a6e21428481d5d6  src/test/java/it/comune/trieste/ouf/semantic/api/OntopiaPublicationRuntimeTest.java
 b7e392aa4dfc26b601c885b72f32966f383a6380f5e2274aea5bbb785100749f  src/test/java/it/comune/trieste/ouf/semantic/api/ReferenceBatchBodyTest.java
-ab76d2e12deed10c65c2de9cf102cb6d406f1b4cb0ec7826eaf951ed1de48bdc  src/test/java/it/comune/trieste/ouf/semantic/api/RowModelApiTest.java
+80285808b734e1003f5c5460512b8a0ab092fb866034008c7989fc8bf4e27f28  src/test/java/it/comune/trieste/ouf/semantic/api/RowModelApiTest.java
 2e5ac1242a1540303f3de39a58fdce5051d4e3be5beff45a0e0c4c46fdad01db  src/test/java/it/comune/trieste/ouf/semantic/api/SemanticProposalReceiptHttpTest.java
 a7af890d9a5ea35f3a3358ec60f56f31ed4654ae1e4fa56246c125ab2a4a8845  src/test/java/it/comune/trieste/ouf/semantic/api/SemanticProposalReceiptVerifierTest.java
 2318e4747e8ba36bb50da8b61f0583686240c4fa073cb26ba2cb85a5a935214a  src/test/java/it/comune/trieste/ouf/semantic/application/CandidateDescriptionTest.java
