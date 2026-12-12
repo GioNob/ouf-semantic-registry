@@ -141,8 +141,10 @@ grep -Eq '^29:V29__table_discovery_assessment\.sql:-?[0-9]+:true$' <<<"$new_hist
   exit 1
 }
 grep -Eq '^30:V30__row_model_catalog_outbox\.sql:-?[0-9]+:true$' <<<"$new_history"
+grep -Eq '^31:V31__row_model_proofs_and_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
+grep -Eq '^32:V32__row_model_csv_checkpoint\.sql:-?[0-9]+:true$' <<<"$new_history"
 actual_versions="$(cut -d: -f1 <<<"$new_history" | paste -sd,)"
-expected_versions="$(seq -s, 1 30)"
+expected_versions="$(seq -s, 1 32)"
 [[ "$actual_versions" == "$expected_versions" ]] || {
   echo "::error::Expected Flyway SQL versions $expected_versions, found $actual_versions"
   exit 1
@@ -157,6 +159,20 @@ catalog_checkpoint="$(sql "insert into ouf_sem.row_model_catalog_outbox
          repeat('b',64),repeat('c',64),'READY',3,now()+interval '1 hour',now()+interval '5 minutes')
   returning event_id::text")"
 catalog_state() { sql "select to_jsonb(o) from ouf_sem.row_model_catalog_outbox o where event_id='$catalog_checkpoint'"; }
+sql "insert into ouf_sem.row_model_codelist_proof(tenant_id,digest,assessment_ref,proof)
+  select tenant_id,'sha256:'||repeat('d',64),gen_random_uuid()::text,'{}'::jsonb
+  from ouf_sem.row_model_catalog_outbox where event_id='$catalog_checkpoint'"
+proof_state() { sql "select to_jsonb(p) from ouf_sem.row_model_codelist_proof p"; }
+sql "insert into ouf_sem.row_model_csv_checkpoint
+  (scope_hash,snapshot_hash,state,attempt,next_at,deadline,page_count,next_offset,byte_count)
+  values ('fixture','pin','PAUSED',3,now()+interval '5 minutes',now()+interval '1 hour',1,100,64);
+  insert into ouf_sem.row_model_csv_page values ('fixture',0,gen_random_bytes(92))"
+csv_state() { sql "select to_jsonb(c),to_jsonb(p) from ouf_sem.row_model_csv_checkpoint c
+  join ouf_sem.row_model_csv_page p using(scope_hash) where c.scope_hash='fixture'"; }
+csv_before="$(csv_state)"
+[[ -n "$csv_before" ]]
+proof_before="$(proof_state)"
+[[ -n "$proof_before" ]]
 catalog_before="$(catalog_state)"
 [[ -n "$catalog_before" ]]
 retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-after.json').requestId")"
@@ -169,6 +185,8 @@ docker stop "$candidate" >/dev/null
 
 # Restart the same container. No migration, clean, snapshot restore or SQL repair.
 exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
+[[ "$(csv_state)" == "$csv_before" ]]
+[[ "$(proof_state)" == "$proof_before" ]]
 [[ "$(catalog_state)" == "$catalog_before" ]]
 [[ "$(history)" == "$new_history" && "$(db_identity)" == "$database" ]]
 [[ "$(exhausted_retry_after)" == "$retry_after_checkpoint" ]] || {

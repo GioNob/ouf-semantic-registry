@@ -28,6 +28,7 @@ class RowModelRemoteTest {
   private final class Onboarding implements RowModelGateway {
     RowModelCatalog.View pinned;
     final List<ObjectNode> received = new ArrayList<>();
+    @Override public byte[] csvEvidence(byte[] bytes) { throw new AssertionError("no CSV in v1"); }
     @Override public byte[] attest(byte[] bytes) {
       var message = read(bytes);
       assertThat(message.size()).isEqualTo(6);
@@ -46,6 +47,9 @@ class RowModelRemoteTest {
       received.add(message);
       return JSON.createObjectNode().put("version", message.get("expectedVersion").asLong() + 1)
           .put("state", result.get("status").asText()).put("receiptRef", UUID.randomUUID().toString())
+          .<ObjectNode>set("next", JSON.createObjectNode().put("contract", "ouf.next-step.v1")
+              .put("action", "DONE").put("reasonCode", "ROW_MODEL_RECORDED")
+              .put("outcome", "SUCCEEDED").put("userMessage", "Verifica registrata."))
           .toString().getBytes(UTF_8);
     }
     @Override public void catalogChanged(byte[] body) { fail("unexpected notification"); }

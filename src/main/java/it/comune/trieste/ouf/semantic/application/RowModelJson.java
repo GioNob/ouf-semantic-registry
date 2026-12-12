@@ -9,7 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.regex.Pattern;
 
-/** Only the local, frozen v1 schema is interpreted. No schema or reference comes from the caller. */
+/** Only the two frozen local schemas are interpreted. No schema or reference comes from the caller. */
 final class RowModelJson {
   private static final long MAX_INTEGER = (1L << 53) - 1;
   static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
@@ -18,18 +18,25 @@ final class RowModelJson {
       .disable(JsonWriteFeature.WRITE_HEX_UPPER_CASE).build())
       .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
       .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
-  private static final JsonNode SCHEMA = schema();
-  private static final JsonNode BASIS = basis();
+  static final String V2 = "ouf.row-model.v2";
+  private static final JsonNode SCHEMA = schema("ouf.row-model.v1");
+  private static final JsonNode BASIS = basis(SCHEMA);
 
-  private static JsonNode basis() {
-    var basis = SCHEMA.deepCopy();
+  private static class Second {
+    static final JsonNode ROOT = schema(V2);
+    static final JsonNode MODEL = ROOT.at("/oneOf/1");
+    static final JsonNode BASIS = basis(MODEL);
+  }
+
+  private static JsonNode basis(JsonNode shape) {
+    var basis = shape.deepCopy();
     var required = (com.fasterxml.jackson.databind.node.ArrayNode) basis.get("required");
     required.remove(strings(required).indexOf("result"));
     return basis;
   }
 
-  private static JsonNode schema() {
-    try (var in = RowModelJson.class.getResourceAsStream("/ouf.row-model.v1.schema.json")) {
+  private static JsonNode schema(String name) {
+    try (var in = RowModelJson.class.getResourceAsStream("/" + name + ".schema.json")) {
       return JSON.readTree(Objects.requireNonNull(in));
     } catch (IOException e) {
       throw new IllegalStateException("ROW_MODEL_SCHEMA", e);
@@ -87,10 +94,18 @@ final class RowModelJson {
     return values;
   }
 
+  static void validateV2(JsonNode value, String definition) {
+    var root = Second.ROOT;
+    String error = violation(root, value, root.path("$defs").get(definition), "$");
+    if (error != null) throw new IllegalArgumentException(error);
+  }
+
   static void validate(ObjectNode model) {
     // Assessment accepts the pre-result basis too. Never synthesize observations or a prior result.
     var schema = model.has("result") ? SCHEMA : BASIS;
-    String error = violation(model, schema, "$");
+    boolean second = V2.equals(model.path("contract").textValue());
+    var shape = second ? (model.has("result") ? Second.MODEL : Second.BASIS) : schema;
+    String error = violation(second ? Second.ROOT : SCHEMA, model, shape, "$");
     if (error != null) throw new IllegalArgumentException(error);
   }
 
@@ -106,21 +121,22 @@ final class RowModelJson {
     };
   }
 
-  private static boolean matches(JsonNode value, JsonNode schema) {
-    return violation(value, schema, "$") == null;
+  private static boolean matches(JsonNode root, JsonNode value, JsonNode schema) {
+    return violation(root, value, schema, "$") == null;
   }
 
   // Keywords used by the document (referenceCase is a test-only wrapper).
-  private static String violation(JsonNode v, JsonNode s, String path) {
+  private static String violation(JsonNode root, JsonNode v, JsonNode s, String path) {
     if (s.isBoolean()) return s.booleanValue() ? null : path + ":additionalProperties";
     if (s.has("$ref")) {
-      String error = violation(v, SCHEMA.at(s.get("$ref").textValue().substring(1)), path);
+      String error = violation(root, v, root.at(s.get("$ref").textValue().substring(1)), path);
       if (error != null) return error;
     }
     var types = s.path("type");
     if (types.isTextual() && !type(v, types.textValue())
         || types.isArray() && strings(types).stream().noneMatch(t -> type(v, t))) return path + ":type";
-    if (s.has("const") && !s.get("const").equals(v)) return path + ":const";
+    if (s.has("const") && !s.get("const").equals(v)
+        && !(s.get("const").isIntegralNumber() && v.isIntegralNumber() && s.get("const").asLong() == v.asLong())) return path + ":const";
     if (s.has("enum") && (!v.isTextual() || !strings(s.get("enum")).contains(v.textValue()))) return path + ":enum";
     if (v.isTextual()) {
       String text = v.textValue();
@@ -137,12 +153,12 @@ final class RowModelJson {
       for (var k : s.path("required")) if (!v.has(k.asText())) return path + ":required";
       for (var entry : v.properties()) {
         String key = entry.getKey();
-        if (s.has("propertyNames") && !matches(JSON.getNodeFactory().textNode(key), s.get("propertyNames")))
+        if (s.has("propertyNames") && !matches(root, JSON.getNodeFactory().textNode(key), s.get("propertyNames")))
           return path + ":propertyNames";
         var rule = s.path("properties").get(key);
         if (rule == null) rule = s.get("additionalProperties");
         if (rule != null) {
-          String error = violation(entry.getValue(), rule, path + "." + key);
+          String error = violation(root, entry.getValue(), rule, path + "." + key);
           if (error != null) return error;
         }
       }
@@ -155,24 +171,24 @@ final class RowModelJson {
       for (int i = 0; i < v.size(); i++) {
         if (s.path("uniqueItems").asBoolean() && !seen.add(v.get(i))) return path + ":uniqueItems";
         if (s.has("items")) {
-          String error = violation(v.get(i), s.get("items"), path + "[" + i + "]");
+          String error = violation(root, v.get(i), s.get("items"), path + "[" + i + "]");
           if (error != null) return error;
         }
-        if (s.has("contains") && matches(v.get(i), s.get("contains"))) found = true;
+        if (s.has("contains") && matches(root, v.get(i), s.get("contains"))) found = true;
       }
       if (s.has("contains") && !found) return path + ":contains";
     }
-    if (s.has("not") && matches(v, s.get("not"))) return path + ":not";
+    if (s.has("not") && matches(root, v, s.get("not"))) return path + ":not";
     for (String keyword : List.of("oneOf", "anyOf")) if (s.has(keyword)) {
       int count = 0;
-      for (var option : s.get(keyword)) if (matches(v, option)) count++;
+      for (var option : s.get(keyword)) if (matches(root, v, option)) count++;
       if (count == 0 || count > 1 && keyword.equals("oneOf")) return path + ":" + keyword;
     }
     for (var rule : s.path("allOf")) {
-      String error = violation(v, rule, path);
+      String error = violation(root, v, rule, path);
       if (error != null) return error;
     }
-    if (s.has("if") && matches(v, s.get("if"))) return violation(v, s.get("then"), path);
+    if (s.has("if") && matches(root, v, s.get("if"))) return violation(root, v, s.get("then"), path);
     return null;
   }
 }

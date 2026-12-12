@@ -28,7 +28,7 @@ public final class RowModelOutbox {
 
   record Event(UUID eventId, Catalog catalog, String generation) {}
   private record Entry(long epoch, Event event, String destination, String state,
-                       int attempts, Instant deadline, Instant next) {}
+                       int attempts, Instant deadline, Instant next, long session) {}
 
   public RowModelOutbox(JdbcTemplate db, TransactionTemplate tx, String tenant, String destination, Clock clock) {
     this.db = db;
@@ -44,7 +44,7 @@ public final class RowModelOutbox {
             new Catalog(rs.getString("catalog_version"), rs.getObject("publication_set_id", UUID.class),
                 rs.getString("catalog_hash")), rs.getString("generation")),
         rs.getString("destination_hash"), rs.getString("state"), rs.getInt("attempts"),
-        rs.getTimestamp("deadline").toInstant(), rs.getTimestamp("next_at").toInstant()), tenant);
+        rs.getTimestamp("deadline").toInstant(), rs.getTimestamp("next_at").toInstant(), rs.getLong("recovery_session")), tenant);
     return entries.isEmpty() ? null : entries.getFirst();
   }
 
@@ -95,6 +95,47 @@ public final class RowModelOutbox {
         Integer.class, tenant);
   }
 
+  public record RetryCommand(UUID eventId, String reason) {}
+
+  public static RetryCommand retryCommand(byte[] bytes) {
+    require(bytes.length <= 8192, "RETRY_SIZE");
+    var command = read(bytes);
+    require(command.size() == 2 && command.path("reason").isTextual(), "RETRY_COMMAND");
+    return new RetryCommand(UUID.fromString(RowModelRemote.uuid(command.path("eventId"))), command.get("reason").textValue());
+  }
+
+  public void renew(UUID eventId, String reason, String actor, java.util.function.Supplier<String> authorize) {
+    require(reason != null && !reason.isBlank() && reason.codePointCount(0, reason.length()) <= 512, "RETRY_REASON");
+    var expected = first(PENDING + " order by epoch limit 1");
+    if (expected == null || !expected.event.eventId.equals(eventId) || !"EXHAUSTED".equals(expected.state))
+      throw new RowModelRemote.Stale();
+    tx.executeWithoutResult(ignored -> {
+      var head = first(PENDING + " order by epoch limit 1 for update");
+      if (head == null || head.session != expected.session || !head.event.eventId.equals(eventId) || !"EXHAUSTED".equals(head.state)
+          || !destination.equals(head.destination)) throw new RowModelRemote.Stale();
+      String decision = authorize.get();
+      if (decision == null || decision.isBlank()) throw new SecurityException();
+      var now = clock.instant();
+      var deadline = now.plus(Duration.ofHours(24));
+      if (head.next.isAfter(deadline.minusSeconds(LEASE))) throw new RowModelRemote.Stale();
+      int inserted = db.update("""
+          insert into ouf_sem.row_model_catalog_recovery
+          (event_id,recovery_session,actor,decision_ref,reason,exhausted_attempts,exhausted_deadline,
+           cumulative_attempts,granted_at,attempt_limit,deadline)
+          select event_id,recovery_session+1,?,?,?,attempts,deadline,previous_attempts+attempts,?,128,?
+          from ouf_sem.row_model_catalog_outbox where event_id=? and tenant_id=? and recovery_session=?
+          on conflict do nothing
+          """, actor, decision, reason, Timestamp.from(now), Timestamp.from(deadline), eventId, tenant, head.session);
+      if (inserted != 1 || db.update("""
+          update ouf_sem.row_model_catalog_outbox
+          set state='READY', recovery_session=recovery_session+1, previous_attempts=previous_attempts+attempts,
+              attempts=0, deadline=?, next_at=greatest(next_at,?)
+          where event_id=? and tenant_id=? and state='EXHAUSTED' and recovery_session=?
+          """, Timestamp.from(deadline), Timestamp.from(now), eventId, tenant, head.session) != 1)
+        throw new RowModelRemote.Stale();
+    });
+  }
+
   private Entry claim() {
     return tx.execute(ignored -> {
       var head = first(PENDING + " order by epoch limit 1 for update");
@@ -112,15 +153,15 @@ public final class RowModelOutbox {
           update ouf_sem.row_model_catalog_outbox set state='CLAIMED', attempts=attempts+1, next_at=?
           where event_id=?
           """, Timestamp.from(lease), head.event.eventId);
-      return new Entry(head.epoch, head.event, destination, "CLAIMED", head.attempts + 1, head.deadline, lease);
+      return new Entry(head.epoch, head.event, destination, "CLAIMED", head.attempts + 1, head.deadline, lease, head.session);
     });
   }
 
   private void finish(Entry claim, String state, Instant next) {
     db.update("""
         update ouf_sem.row_model_catalog_outbox set state=?, next_at=?
-        where event_id=? and state='CLAIMED' and attempts=? and next_at>?
-        """, state, Timestamp.from(next), claim.event.eventId, claim.attempts, Timestamp.from(clock.instant()));
+        where event_id=? and state='CLAIMED' and attempts=? and recovery_session=? and next_at>?
+        """, state, Timestamp.from(next), claim.event.eventId, claim.attempts, claim.session, Timestamp.from(clock.instant()));
   }
 
   void deliver(RowModelGateway gateway) {
@@ -133,9 +174,11 @@ public final class RowModelOutbox {
       Duration delay = Duration.ofMillis(base + ThreadLocalRandom.current().nextLong(base / 5 + 1));
       if (transientFailure.retryAfter.compareTo(delay) > 0) delay = transientFailure.retryAfter;
       var now = clock.instant();
-      if (claim.attempts >= 128 || delay.compareTo(Duration.between(now, claim.deadline.minusSeconds(LEASE))) > 0)
-        finish(claim, "EXHAUSTED", claim.deadline);
-      else finish(claim, "READY", now.plus(delay));
+      if (claim.attempts >= 128 || delay.compareTo(Duration.between(now, claim.deadline.minusSeconds(LEASE))) > 0) {
+        // An unrepresentable hold must never be shortened into a renewable budget.
+        if (delay.compareTo(Duration.ofDays(365000)) > 0) finish(claim, "BLOCKED", now);
+        else finish(claim, "EXHAUSTED", now.plus(delay));
+      } else finish(claim, "READY", now.plus(delay));
       return;
     } catch (RuntimeException blocked) {
       finish(claim, "BLOCKED", clock.instant());

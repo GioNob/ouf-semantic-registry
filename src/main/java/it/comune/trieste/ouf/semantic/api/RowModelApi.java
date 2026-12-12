@@ -22,9 +22,11 @@ public final class RowModelApi {
   static final String ASSESS = "ouf.semantic.row-model.assess";
   private final RowModelRemote remote;
   private final RowModelRemoteProperties settings;
+  private final boolean v2;
   private final Semaphore assessments = new Semaphore(2);
 
-  public RowModelApi(RowModelRemote remote, RowModelRemoteProperties settings) {
+  public RowModelApi(RowModelRemote remote, RowModelRemoteProperties settings, RowModelNegotiation negotiation) {
+    this.v2 = negotiation.v2Enabled();
     this.remote = remote;
     this.settings = settings;
   }
@@ -36,13 +38,21 @@ public final class RowModelApi {
         || !settings.onboardingClient().equals(actor.servicePrincipalId())
         || !settings.tenant().equals(actor.tenantId()) || !actor.scopes().contains(capability))
       throw new SecurityException();
+    if (v2 && (!actor.scopes().equals(java.util.Set.of(capability)) || !request.isSecure()
+        || !(request.getAttribute("jakarta.servlet.request.X509Certificate")
+            instanceof java.security.cert.X509Certificate[] chain) || chain.length == 0 || chain[0] == null))
+      throw new SecurityException();
     var pinned = TableDiscoveryDelegation.pinned(request);
-    return profile -> {
-      if (!pinned.equals(TableDiscoveryDelegation.active(request))) throw new SecurityException();
-      var resource = new ResourceContext("semantic.row-model", profile, actor.tenantId(), null,
-          profile == null ? Map.of("module", "SEMANTIC") : Map.of("module", "SEMANTIC", "sourceRef", profile));
-      owner.require(capability, resource);
-      if (ASSESS.equals(capability)) requireSourceGrant(request, actor, resource);
+    return new RowModelRemote.Authority() {
+      @Override public String policyPin() { return pinned.sha256(); }
+
+      @Override public void require(String sourceRef) {
+        if (!pinned.equals(TableDiscoveryDelegation.active(request))) throw new SecurityException();
+        var resource = new ResourceContext("semantic.row-model", sourceRef, actor.tenantId(), null,
+            sourceRef == null ? Map.of("module", "SEMANTIC") : Map.of("module", "SEMANTIC", "sourceRef", sourceRef));
+        owner.require(capability, resource);
+        if (ASSESS.equals(capability)) requireSourceGrant(request, actor, resource);
+      }
     };
   }
 
@@ -72,10 +82,21 @@ public final class RowModelApi {
   @PostMapping(value = "/assess", consumes = "application/json")
   @SemanticCapability(ASSESS)
   public ObjectNode assess(HttpServletRequest request) throws IOException {
+    return evaluate(request, false);
+  }
+
+  @PostMapping(value = "/codelist", consumes = "application/json")
+  @SemanticCapability(ASSESS)
+  public ObjectNode codelist(HttpServletRequest request) throws IOException {
+    return evaluate(request, true);
+  }
+
+  private ObjectNode evaluate(HttpServletRequest request, boolean codelist) throws IOException {
     var authority = authorize(request, ASSESS);
     if (!assessments.tryAcquire()) throw new Busy();
     try {
       byte[] body = request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1);
+      if (codelist) return remote.codelist(body, settings.tenant(), authority);
       return remote.assess(body, settings.tenant(), authority);
     } finally {
       assessments.release();

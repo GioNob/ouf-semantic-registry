@@ -40,6 +40,7 @@ final class RowModelRules {
     var proofs = profile.leaves.values().stream().flatMap(leaf -> strings(leaf.get("evidenceRefs")).stream())
         .distinct().filter(id -> profile.kind(id).equals(profile.schema ? "DECLARED" : "OBSERVED")).toList();
     require(!proofs.isEmpty(), "SOURCE_EVIDENCE_MISSING");
+    if (profile.v2) check("GROUP_PARTITION", "ROW", List.of(), proofs, new RowModelV2Checks(profile)::groups);
     var roots = profile.plan.get("roots");
     String record = roots.get("record").asText();
     check("RECORD_CLASS", "ROW", List.of(), proofs, () -> {
@@ -84,6 +85,17 @@ final class RowModelRules {
           var group = profile.groups.get(step.get("recordGroup").asText());
           index.recordClass(group.get("classIri").asText(), next);
         }
+        if (profile.v2 && !profile.schema && !step.get("key").isEmpty()) {
+          var key = strings(step.get("key"));
+          for (int i = 0; i < profile.rowCount; i++) {
+            int row = i;
+            if (!profile.values.keySet().containsAll(key)) throw new Violation("VALUE_EVIDENCE_MISSING", id);
+            long missing = key.stream().filter(k -> RowModelValues.trim(
+                Objects.toString(profile.values.get(k).get(row), "")).isEmpty()).count();
+            if (missing > 0 && !(missing == key.size() && step.get("optionalKey").asBoolean()))
+              throw new Violation("NODE_KEY_INCOMPLETE", id);
+          }
+        }
         if (step.has("identityScope")) identity(node, step, proofs);
       });
       if (!valid) return;
@@ -100,6 +112,10 @@ final class RowModelRules {
     var signature = new Identity(step.get("classIri").asText(), profile.signature(strings(key)));
     var previous = identities.putIfAbsent(scope, signature);
     if (previous != null && !previous.equals(signature)) throw new Violation("IDENTITY_SCOPE", scope);
+    if (profile.v2) for (var group : profile.groups.values()) {
+      if (!scope.equals(group.path("scope").textValue())) continue;
+      if (!group.path("id").equals(step.get("recordGroup"))) throw new Violation("IDENTITY_SCOPE", scope);
+    }
     while (node != null) {
       for (var prior : node.get("path")) {
         if (prior == step) break;

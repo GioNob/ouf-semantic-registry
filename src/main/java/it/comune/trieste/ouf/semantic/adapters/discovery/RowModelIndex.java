@@ -12,8 +12,18 @@ public final class RowModelIndex {
   private final Map<String, Map<String, OntopiaIndex.Entry>> terms = new HashMap<>();
   private final Map<OntopiaIndex.Entry, Boolean> deprecated = new ConcurrentHashMap<>();
   private final String generation;
+  private final RowModelOntology ontology;
+
+  private RowModelIndex(RowModelIndex base) {
+    terms.putAll(base.terms);
+    generation = base.generation;
+    ontology = new RowModelOntology();
+  }
+
+  public RowModelIndex forV2() { return new RowModelIndex(this); }
 
   public RowModelIndex(OntopiaMirrorProvider mirror) {
+    ontology = null;
     var index = mirror.tableIndex();
     generation = mirror.checkpointIdentity();
     if (index == null || generation == null) throw new IllegalStateException("SEM_DISCOVERY_MIRROR_UNAVAILABLE");
@@ -57,7 +67,35 @@ public final class RowModelIndex {
     return entry;
   }
 
-  public void checkClass(String iri) { active("CLASS", iri); }
+  public void checkClass(String iri) {
+    active("CLASS", iri);
+    if (ontology != null) consistent(Set.of(iri));
+  }
+
+  private void consistent(Set<String> types) {
+    var queue = new ArrayDeque<>(types);
+    var classes = new HashSet<String>();
+    while (!queue.isEmpty()) {
+      var type = queue.removeFirst();
+      if (!terms.get("CLASS").containsKey(type) || !classes.add(type)) continue;
+      queue.addAll(active("CLASS", type).parents());
+    }
+    for (var type : classes)
+      if (!Collections.disjoint(ontology.facts(active("CLASS", type)).disjoint(), classes))
+        throw new Violation("DISJOINT_CLASSES", type);
+  }
+
+  private void expressions(Set<String> types, List<Set<String>> groups, String code) {
+    consistent(types);
+    for (var alternatives : groups) {
+      boolean compatible = false;
+      for (String constraint : alternatives) {
+        if (!OWL.Thing.getURI().equals(constraint) && !SKOS.Concept.getURI().equals(constraint)) checkClass(constraint);
+        if (types.stream().anyMatch(type -> subtype(type, constraint))) compatible = true;
+      }
+      if (!compatible) throw new Violation(code, alternatives.iterator().next());
+    }
+  }
 
   private boolean subtype(String child, String parent) {
     if (OWL.Thing.getURI().equals(parent)) return true;
@@ -92,6 +130,12 @@ public final class RowModelIndex {
     if (object != property.types().contains(OWL.ObjectProperty.getURI())
         || object == property.types().contains(OWL.DatatypeProperty.getURI()))
       throw new Violation("PROPERTY_KIND_INCOMPATIBLE", iri);
+    if (ontology != null) {
+      var facts = ontology.facts(property);
+      if (facts.domains().isEmpty()) throw new Violation("DOMAIN_UNRESOLVED", iri);
+      if (facts.ranges().isEmpty()) throw new Violation("RANGE_UNRESOLVED", iri);
+      return property;
+    }
     if (property.unsupportedDomain() || property.domains().isEmpty()) throw new Violation("DOMAIN_UNRESOLVED", iri);
     if (property.unsupportedRange() || property.term().ranges().isEmpty()) throw new Violation("RANGE_UNRESOLVED", iri);
     return property;
@@ -99,6 +143,12 @@ public final class RowModelIndex {
 
   private void link(String iri, String owner, Set<String> target, boolean inverse) {
     var property = property(iri, true);
+    if (ontology != null) {
+      var facts = ontology.facts(property);
+      expressions(inverse ? target : Set.of(owner), facts.domains(), "DOMAIN_NOT_ESTABLISHED");
+      expressions(inverse ? Set.of(owner) : target, facts.ranges(), "RANGE_NOT_ESTABLISHED");
+      return;
+    }
     fits(inverse ? target : Set.of(owner), property.domains(), "DOMAIN_NOT_ESTABLISHED");
     fits(inverse ? Set.of(owner) : target, property.term().ranges(), "RANGE_NOT_ESTABLISHED");
   }
@@ -111,8 +161,63 @@ public final class RowModelIndex {
   public Set<String> literal(String iri, String owner, boolean inverse) {
     if (inverse) throw new Violation("INVERSE_LITERAL", iri);
     var property = property(iri, false);
+    if (ontology != null) {
+      var facts = ontology.facts(property);
+      expressions(Set.of(owner), facts.domains(), "DOMAIN_NOT_ESTABLISHED");
+      var ranges = new TreeSet<String>();
+      for (var group : facts.ranges()) {
+        if (group.size() != 1) throw new Violation("RANGE_UNRESOLVED", iri);
+        ranges.addAll(group);
+      }
+      return ranges;
+    }
     fits(Set.of(owner), property.domains(), "DOMAIN_NOT_ESTABLISHED");
     return property.term().ranges();
+  }
+
+  public void nativeConcept(String iri, String owner) {
+    var facts = ontology.facts(property(iri, true));
+    if (!facts.vocabularies().isEmpty() || facts.ranges().stream().noneMatch(r -> r.contains(SKOS.Concept.getURI())))
+      throw new Violation("NATIVE_LIST_RANGE", iri);
+    link(iri, owner, Set.of(SKOS.Concept.getURI()), false);
+  }
+
+  public record Tokens(Set<String> notations, Set<String> labels) {}
+
+  /** Inspect the entire branch, including concepts omitted by the proposed map. */
+  public Map<String, Tokens> vocabulary(String iri, String range, String scheme, String branch) {
+    var facts = ontology.facts(property(iri, true));
+    active("VOCABULARY", scheme);
+    if (!facts.vocabularies().isEmpty() && !facts.vocabularies().equals(Set.of(scheme)))
+      throw new Violation("VOCABULARY_CONSTRAINT", iri);
+    if (!range.equals(SKOS.Concept.getURI())) checkClass(range);
+    expressions(Set.of(range), facts.ranges(), "RANGE_NOT_ESTABLISHED");
+    if (range.equals(OWL.Thing.getURI())) throw new Violation("RANGE_UNSPECIFIC", iri);
+    var members = new HashMap<String, Tokens>();
+    for (var entry : terms.get("CONCEPT").values()) {
+      if (!entry.schemes().contains(scheme) || deprecated.computeIfAbsent(entry, RowModelIndex::deprecated)) continue;
+      if (entry.types().stream().noneMatch(t -> subtype(t, range))) continue;
+      if (!scheme.equals(branch) && !inBranch(entry, scheme, branch)) continue;
+      consistent(entry.types());
+      var tokens = ontology.facts(entry);
+      members.put(entry.uri(), new Tokens(tokens.notations(), tokens.labels()));
+    }
+    return members;
+  }
+
+  private boolean inBranch(OntopiaIndex.Entry entry, String scheme, String branch) {
+    var queue = new ArrayDeque<String>();
+    var seen = new HashSet<String>();
+    queue.add(entry.uri());
+    while (!queue.isEmpty()) {
+      var iri = queue.removeFirst();
+      if (!seen.add(iri)) continue;
+      var node = active("CONCEPT", iri);
+      if (!node.schemes().contains(scheme)) continue;
+      if (iri.equals(branch)) return true;
+      queue.addAll(ontology.facts(node).broader());
+    }
+    return false;
   }
 
   public void concept(String iri, String owner, boolean inverse, String scheme, String concept) {

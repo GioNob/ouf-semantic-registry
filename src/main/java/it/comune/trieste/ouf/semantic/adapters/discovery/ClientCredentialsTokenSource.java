@@ -21,6 +21,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
   private final Clock clock;
   private final HttpClient http;
   private final boolean loopbackFixture;
+  private final boolean exactScope;
   private String cached;
   private Instant refreshAt;
   private byte[] credentialDigest;
@@ -31,7 +32,15 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
   ClientCredentialsTokenSource(GatewayOAuthProperties cfg, ObjectMapper json) {
     this(cfg,json,Clock.systemUTC(),false);
   }
+  ClientCredentialsTokenSource(GatewayOAuthProperties cfg,ObjectMapper json,boolean exactScope) {
+    this(cfg,json,Clock.systemUTC(),false,exactScope);
+  }
   ClientCredentialsTokenSource(GatewayOAuthProperties cfg,ObjectMapper json,Clock clock,boolean loopbackFixture) {
+    this(cfg,json,clock,loopbackFixture,false);
+  }
+  private ClientCredentialsTokenSource(GatewayOAuthProperties cfg,ObjectMapper json,Clock clock,boolean loopbackFixture,
+      boolean exactScope) {
+    this.exactScope=exactScope;
     this.cfg=cfg;this.json=json;this.clock=clock;this.loopbackFixture=loopbackFixture;
     this.http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
         .followRedirects(HttpClient.Redirect.NEVER).build();
@@ -87,6 +96,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
           || !token.matches("[A-Za-z0-9._~+/-]{1,16384}={0,2}")
           || !expires.isIntegralNumber() || !expires.canConvertToInt()
           || expires.intValue()<=0 || expires.intValue()>86400
+          || exactScope && !granted.equals(Set.of(cfg.scope()))
           || !granted.containsAll(Arrays.asList(cfg.scope().split(" +"))))
         throw new ProviderFailure("GATEWAY_TOKEN_INVALID");
       refreshAt=started.plusSeconds(expires.intValue()).minus(cfg.refreshSkew());

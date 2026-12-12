@@ -607,7 +607,7 @@ non modifica la ricerca remota né le ricevute D-129. [Interfaccia e limiti](../
 
 ### 14.6 Registro D-065 per il canale remoto D-135
 
-Richiede V30, `ouf.iam.enabled=true`, bundle attivo e i due flag row-model.
+Richiede V31, `ouf.iam.enabled=true`, bundle attivo e i due flag row-model.
 Tutte le variabili nella tabella hanno prefisso `OUF_SEM_ROW_MODEL_`. I valori vuoti
 sono da configurare per l'installazione prima dell'attivazione. I percorsi di rete
 sono indirizzi di deployment HTTPS senza query, frammenti, credenziali o redirect.
@@ -653,6 +653,82 @@ Il primo evento BLOCKED o EXHAUSTED sospende la coda e richiede intervento.
 Controllare le metriche `ouf.semantic.row.model.catalog.ready`,
 `ouf.semantic.row.model.notifications.pending`, `.stopped` ed `.errors`.
 La disponibilità del catalogo resta distinta dalla vitalità del processo.
+
+### 14.7 D-135 ondata 2, profilo privato Semantic
+
+`ouf.semantic.row-model.v2-enabled` (`OUF_SEM_ROW_MODEL_V2_ENABLED`) vale `false` per default.
+Richiede il canale del §14.6. Configurare IAM, mTLS del workload e rotte private Gateway prima
+di abilitare il profilo concordato. L'URI di attestazione deve terminare in
+`/api/internal/v2/onboarding/row-model/attest`. La lettura delle prove usa la stessa origine
+e lo stesso percorso con ultimo segmento `csv-evidence`. Il client HTTP usa il contesto TLS
+della JVM e verifica il certificato locale della sessione sui callback v2.
+Imporre mTLS al Gateway prima di accettare il corpo e sul connettore verso Semantic.
+Il runtime richiede HTTPS, catena client del container e scope SERVICE esatto quando
+v2 è abilitato. Qualificare anche la corrispondenza tra certificati e workload.
+Il limite richiesta è 65536 byte per `csv-evidence` e `catalog-changed`, 2 MiB per
+`assess`, `attest` e `codelist`.
+
+La lista `ouf.semantic.row-model.sources` è vuota per default. Ogni voce autorizza un solo
+`sourceId` nel tenant di `remote.tenant`, un UUID `profileId`, un intero `profileVersion`
+positivo, `unitRef` (`collection:0` o `table:0`), il pin nativo `schemaHash`,
+`profileHash=H(source)` e `contracts` nell'ordine
+`ouf.row-model.v2`, `ouf.mapping-bundle.v1`, `ouf.lot-outcome.v1`. O fissa la terna alla
+creazione di una pratica nuova. Non convertire le pratiche precedenti. Per la versione
+corrente configurare solo le attestazioni governate che seguono.
+
+| Lista per fonte | Prova di configurazione |
+|---|---|
+| `classifications` | `catalogHash,generation,field,propertyIri,rangeIri,valueMapRef,branch,level,edition,period,evidenceRef`. Ramo e livello attestano il perimetro della mappa congelata. `descriptionField` per PAIR e `sentinels` per i codici speciali. Indicare il repertorio intero solo se ammesso e `atemporal` solo se attestato. |
+| `sharedLists` | `field,scope,evidenceHash` per una lista condivisa. |
+| `points` | `field,propertyIri,rangeIri,evidenceHash` per il tipo geometrico e la prova del CRS geografico. |
+
+Per PAIR su SCHEMA aggiungere `relation` alla classificazione. I membri sono
+`values` (coppie complete `code,description`), `pairsHash` ed `evidenceHash`.
+Calcolare `pairsHash` come H dell'array senza count, dopo la pulizia esterna del
+codice, ordinato per codice e descrizione UTF-16. Per
+`[{"code":"01","description":"Blu"},{"code":"02","description":"Verde"}]`
+vale `sha256:9c4c6d30c4765857b96a84abf2e4464101bb728748b55cd52d28908d2efdb27d`.
+La classificazione eredita i pin di fonte e unità. `evidenceRef` deve risolvere
+l'attestazione della relazione e comparire in `evidenceRefs`. Includere la
+dipendenza testuale `descriptionField` nella stessa occorrenza.
+
+`evidenceHash` è H dell'intero oggetto ATTESTED approvato. Aggiornare le copie di
+configurazione in modo coordinato dopo ogni cambio. Conservare nel backup V31
+`row_model_codelist_proof` (digest protetti e coperture), `row_model_catalog_recovery`
+(operatore, decisione, motivazione, limiti e storico) e l'outbox con sessione e cumulativo.
+Per D-080 bloccare nuove richieste, drenare o isolare le pratiche e le notifiche, spegnere
+anche i due flag remoti del §14.6, fermare i worker e tornare sullo stesso DB popolato.
+Mantenere tabelle, storico, pin e sessioni per la ripresa. La prova in
+`scripts/predecessor-return/run.sh` verifica la permanenza della prova e dei checkpoint.
+
+V32 aggiunge `row_model_csv_checkpoint` e `row_model_csv_page`. Per `table:0` montare
+in sola lettura, con ACL riservata al servizio, un file regolare di 32 byte casuali
+per AES-256-GCM. Configurare il percorso assoluto in `ouf.semantic.row-model.csv-key-file`
+(`OUF_SEM_ROW_MODEL_CSV_KEY_FILE`). Custodire la chiave separatamente dal DB, uguale
+fra repliche e riavvii. Drenare o isolare prima di ruotarla. Non inserire chiavi,
+CSV o prove di produzione nel repository o nei log.
+
+La capacità è di 32 letture attive o sospese per DB. Ogni sessione dura al massimo
+24 ore e ammette 128 tentativi inclusi i crash, con lease di 30 secondi rinnovato
+per pagina. Attese di 5, 15, 60, 300 e 900 secondi più jitter fino al 20%,
+rispettando eventuali attese superiori di Onboarding. A ogni ripresa riautorizzare
+l'intero snapshot. In caso di deriva, lettura conclusa o scadenza, eliminare le
+pagine temporanee. Mantenere la fonte originale presso Onboarding. Monitorare
+`ouf.semantic.row.model.csv.paused` e `ouf.semantic.row.model.csv.stopped`.
+BLOCKED ed EXHAUSTED richiedono intervento. Il riarmo seguente riguarda solo
+le notifiche di catalogo.
+
+Solo HUMAN autorizzato nel tenant con scope e capability `ouf.semantic.row-model.retry`
+può inviare `POST /trusted-human/v1/semantic/row-model/catalog-changed/retry`, JSON
+`{eventId,reason}`, motivazione 1–512 caratteri senza segreti. Spring Security verifica
+il cookie Secure SameSite Strict `__Host-OUF-SEM-XSRF` con l'header `X-XSRF-TOKEN`.
+Prima del POST usare una GET trusted autorizzata della stessa origine sotto
+`/api/trusted-human/v1/` con bearer HUMAN e scope retry per emettere il cookie.
+Trasmettere il bearer e un solo header CSRF, senza `X-CSRF-TOKEN`. Limite 8192 byte.
+L'operazione restituisce 204 solo dopo il commit. Vale per la testa EXHAUSTED,
+con destinazione invariata. Conserva eventId e Retry-After, apre al massimo 128 tentativi
+in 24 ore e impedisce ai worker di sessioni precedenti di concludere un nuovo tentativo.
+In caso di 409 rileggere lo stato operativo prima di una nuova decisione.
 
 ## 15. Esempio laboratorio — lifecycle InstallationConfiguration
 

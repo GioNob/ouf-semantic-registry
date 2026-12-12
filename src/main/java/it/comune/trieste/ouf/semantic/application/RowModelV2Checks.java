@@ -1,0 +1,200 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import static it.comune.trieste.ouf.semantic.application.RowModelProfile.include;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Violation;
+import java.math.BigDecimal;
+import java.util.*;
+
+final class RowModelV2Checks {
+  private static final Set<String> LIMITS = Set.of("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf");
+
+  static BigDecimal exact(JsonNode token) {
+    if (token.isIntegralNumber()) return BigDecimal.valueOf(token.longValue());
+    require(token.path("decimal").isTextual(), "DECIMAL_TYPE");
+    var number = new BigDecimal(token.get("decimal").textValue());
+    require(number.precision() <= 38 && number.scale() <= 18 && (number.scale() > 0
+        || number.abs().compareTo(BigDecimal.valueOf(9007199254740991L)) > 0), "DECIMAL_RANGE");
+    return number;
+  }
+
+  static void scalar(JsonNode column) {
+    boolean number = column.path("type").asText().equals("number");
+    var limits = new HashMap<String, BigDecimal>();
+    for (var entry : column.path("constraints").properties()) {
+      require(!entry.getValue().isObject() || number && LIMITS.contains(entry.getKey()), "DECIMAL_CONSTRAINT");
+      if (number && LIMITS.contains(entry.getKey())) limits.put(entry.getKey(), exact(entry.getValue()));
+    }
+    if (!number) return;
+    var step = limits.get("multipleOf");
+    require(step == null || step.signum() > 0, "DECIMAL_STEP");
+    for (var lo : List.of("minimum", "exclusiveMinimum")) for (var hi : List.of("maximum", "exclusiveMaximum"))
+      if (limits.containsKey(lo) && limits.containsKey(hi)) {
+        int cmp = limits.get(lo).compareTo(limits.get(hi));
+        require(cmp < 0 || cmp == 0 && lo.equals("minimum") && hi.equals("maximum"), "DECIMAL_BOUNDS");
+      }
+    var seen = new TreeSet<BigDecimal>();
+    for (var token : column.path("enum")) if (!token.isNull()) {
+      var value = exact(token);
+      require(seen.add(value), "DECIMAL_DUPLICATE");
+      limits.forEach((name, bound) -> {
+        int cmp = value.compareTo(bound);
+        require(switch (name) {
+          case "minimum" -> cmp >= 0;
+          case "maximum" -> cmp <= 0;
+          case "exclusiveMinimum" -> cmp > 0;
+          case "exclusiveMaximum" -> cmp < 0;
+          default -> value.remainder(bound).signum() == 0;
+        }, "DECIMAL_ENUM");
+      });
+    }
+  }
+
+  private final RowModelProfile profile;
+  RowModelV2Checks(RowModelProfile profile) { this.profile = profile; }
+
+  private boolean text(String field) { return profile.columns.get(field).path("type").asText().equals("string"); }
+
+  private void dependency(String field, String input, List<String> deps) {
+    require(deps.contains(input) && profile.arrays.get(field).equals(profile.arrays.get(input)), "INPUT_DEPENDENCY");
+  }
+
+  void leaf(String field, JsonNode leaf) {
+    if (!include(leaf)) return;
+    var deps = strings(leaf.get("dependsOn"));
+    for (String dep : deps) require(include(profile.leaves.get(dep)), "EXCLUDED_DEPENDENCY");
+    if (leaf.has("nativeList")) {
+      var list = leaf.get("nativeList");
+      require(text(field) && leaf.path("verdict").asText().equals("FIT"), "LIST_TYPE");
+      if (list.has("listField")) {
+        String input = list.get("listField").asText();
+        dependency(field, input, deps);
+        require("LIST".equals(profile.leaves.get(input).at("/nativeList/kind").asText()), "LIST_DEPENDENCY");
+      } else {
+        require(deps.isEmpty() && "urn:ns:dcterms:identifier".equals(leaf.at("/target/propertyIri").asText()), "LIST_TARGET");
+        if (list.has("scope")) {
+          require(strings(leaf.get("evidenceRefs")).stream().anyMatch(id -> profile.kind(id).equals("ATTESTED")),
+              "LIST_ATTESTATION");
+        }
+      }
+    }
+    if (leaf.has("transformations")) require(text(field), "TRANSFORM_TYPE");
+    if (leaf.has("constructor")) {
+      var constructor = leaf.get("constructor");
+      boolean point = "POINT_FROM_LAT_LON_V1".equals(constructor.path("constructorId").asText());
+      var seen = new HashSet<String>();
+      var roles = new HashSet<String>();
+      for (var arg : constructor.get("inputs")) {
+        String input = arg.get("fieldName").asText();
+        if (!input.equals(field)) dependency(field, input, deps);
+        require(seen.add(input) && (point ? !profile.columns.get(input).path("type").asText().equals("boolean")
+            : text(input)), "INPUT_DEPENDENCY");
+        roles.add(arg.path("role").asText());
+      }
+      require(seen.contains(field) && (!point || roles.equals(Set.of("lat", "lon"))), "INPUT_DEPENDENCY");
+    }
+    if (leaf.has("codelist")) {
+      var list = leaf.get("codelist");
+      String id = list.get("evidenceRef").asText();
+      boolean pair = "PAIR".equals(list.path("criterion").textValue());
+      String kind = profile.schema ? (pair ? "ATTESTED" : "DECLARED") : "OBSERVED";
+      require(text(field) && list.get("propertyIri").equals(leaf.at("/target/propertyIri"))
+          && strings(leaf.get("evidenceRefs")).contains(id) && profile.kind(id).equals(kind), "CODELIST_PIN");
+      require(list.has("descriptionField") == pair, "PAIR_FIELD");
+      if (list.has("descriptionField")) {
+        String input = list.get("descriptionField").asText();
+        dependency(field, input, deps);
+        require(text(input), "PAIR_FIELD");
+      }
+    }
+  }
+
+  // A residual group is selected only when no explicit conjunction matched.
+  void groups() {
+    var conditions = new LinkedHashMap<String, Map<String, Set<String>>>();
+    String fallback = null;
+    var dimensions = new TreeSet<String>();
+    for (var item : profile.groups.entrySet()) {
+      var tests = new HashMap<String, Set<String>>();
+      for (var when : item.getValue().get("when")) {
+        String field = when.get("field").asText();
+        require(include(profile.leaves.get(field)), "EXCLUDED_CONDITION");
+        var values = new HashSet<>(strings(when.get("in")));
+        if (tests.containsKey(field)) values.retainAll(tests.get(field));
+        require(!values.isEmpty(), "GROUP_EMPTY");
+        tests.put(field, values);
+        dimensions.add(field);
+      }
+      if (tests.isEmpty()) fallback = item.getKey();
+      else conditions.put(item.getKey(), tests);
+    }
+    if (!profile.schema) {
+      csvGroups(conditions, fallback);
+      return;
+    }
+    // Count disjoint rectangles in the product of closed domains without enumerating records.
+    var domains = new HashMap<String, Integer>();
+    for (String field : dimensions) {
+      var column = profile.columns.get(field);
+      var enumeration = column.path("enum");
+      var values = new HashSet<String>();
+      if (enumeration.isEmpty()) {
+        for (var test : conditions.values()) values.addAll(test.getOrDefault(field, Set.of()));
+      } else for (var value : enumeration) if (!value.isNull()) values.add(value.asText());
+      domains.put(field, values.size() + (enumeration.isEmpty() || !profile.mandatory.contains(field) ? 1 : 0));
+    }
+    var covered = java.math.BigInteger.ZERO;
+    var previous = new ArrayList<Map<String, Set<String>>>();
+    for (var test : conditions.values()) {
+      for (var other : previous) if (test.keySet().stream().noneMatch(k -> other.containsKey(k)
+          && Collections.disjoint(test.get(k), other.get(k)))) throw new Violation("GROUP_OVERLAP", "when");
+      previous.add(test);
+      covered = covered.add(volume(domains, test));
+    }
+    if (fallback == null && !covered.equals(volume(domains, Map.of()))) throw new Violation("GROUP_GAP", "when");
+  }
+
+  private java.math.BigInteger volume(Map<String, Integer> domains, Map<String, Set<String>> test) {
+    var result = java.math.BigInteger.ONE;
+    for (String field : domains.keySet()) result = result.multiply(java.math.BigInteger.valueOf(
+        test.containsKey(field) ? test.get(field).size() : domains.get(field)));
+    return result;
+  }
+
+  private void csvGroups(Map<String, Map<String, Set<String>>> tests, String fallback) {
+    if (!profile.values.keySet().containsAll(profile.included)) throw new Violation("VALUE_EVIDENCE_MISSING", "CSV");
+    var identities = new HashMap<String, Set<List<String>>>();
+    var represented = new BitSet();
+    for (int i = 0; i < profile.rowCount; i++) {
+      int row = i;
+      String group = null;
+      for (var entry : tests.entrySet()) if (entry.getValue().entrySet().stream()
+          .allMatch(e -> e.getValue().contains(profile.values.get(e.getKey()).get(row)))) {
+        if (group != null) throw new Violation("GROUP_OVERLAP", "when");
+        group = entry.getKey();
+      }
+      if (group == null) group = fallback;
+      if (group == null) throw new Violation("GROUP_GAP", "when");
+      if (!include(profile.groups.get(group))) continue;
+      represented.set(row);
+      var key = strings(profile.groups.get(group).path("key"));
+      if (key.isEmpty()) continue;
+      var identity = key.stream().map(k -> RowModelValues.trim(Objects.toString(profile.values.get(k).get(row), ""))).toList();
+      if (identity.contains("") || !identities.computeIfAbsent(group, ignored -> new HashSet<>()).add(identity))
+        throw new Violation("KEY_COMPLETENESS_UNIQUENESS", group);
+    }
+    for (var node : profile.nodes.values()) for (var step : node.get("path")) if (step.has("recordGroup")) {
+      String target = step.get("recordGroup").asText();
+      var key = strings(step.get("key"));
+      for (int i = represented.nextSetBit(0); i >= 0; i = represented.nextSetBit(i + 1)) {
+        int row = i;
+        var reference = key.stream().map(k -> RowModelValues.trim(Objects.toString(profile.values.get(k).get(row), ""))).toList();
+        if (step.get("optionalKey").asBoolean() && reference.stream().allMatch(String::isEmpty)) continue;
+        if (!identities.getOrDefault(target, Set.of()).contains(reference))
+          throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
+      }
+    }
+  }
+}

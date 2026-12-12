@@ -33,6 +33,10 @@
       <directory>contracts/ouf.row-model.v1</directory>
       <includes><include>ouf.row-model.v1.schema.json</include></includes>
     </resource>
+    <resource>
+      <directory>contracts/ouf.row-model.v2</directory>
+      <includes><include>ouf.row-model.v2.schema.json</include></includes>
+    </resource>
   </resources>
   <plugins><plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId>
     <executions><execution><goals><goal>build-info</goal></goals></execution></executions>
