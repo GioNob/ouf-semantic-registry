@@ -16,6 +16,7 @@ import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.boot.context.properties.source.ConfigurationPropertyName;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.boot.context.properties.source.ConfigurationPropertyState;
+import org.springframework.boot.origin.OriginLookup;
 import org.springframework.boot.origin.TextResourceOrigin;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -132,10 +133,15 @@ class SemanticInstallConfiguration {
     for (var source : ConfigurationPropertySources.get(env)) {
       // Pool-specific properties can override even a correctly bound datasource.
       require(source.containsDescendantOf(pool) != ConfigurationPropertyState.PRESENT, pool.toString());
+      if (found) continue;
       var property = source.getConfigurationProperty(password);
-      if (found || property == null) continue;
-      if (!(property.getOrigin() instanceof TextResourceOrigin origin)) throw invalidConfig(PASSWORD);
-      require(property.getValue() instanceof String value && !value.isBlank() && !value.contains("${"), PASSWORD);
+      if (property == null) continue;
+      // Relaxed binding selects the winner. Only its own literal key can prove the file origin.
+      if (!(OriginLookup.getOrigin(source.getUnderlyingSource(), PASSWORD) instanceof TextResourceOrigin origin)) {
+        throw invalidConfig(PASSWORD);
+      }
+      require(property.getValue() instanceof String value && !value.isBlank() && !value.contains("${")
+          && value.equals(env.getProperty(PASSWORD)), PASSWORD);
       try {
         // A ConfigData resource wrapper need not advertise isFile(). Verify the actual local file identity.
         URI uri = origin.getResource().getURI();

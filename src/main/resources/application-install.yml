@@ -1,5 +1,7 @@
 # Task 23 owns migration. The application role only validates the existing history.
 spring:
+  # Import the exact C3 variable. If absent, preflight rejects the missing projection.
+  config.import: "${SPRING_CONFIG_ADDITIONAL_LOCATION:}"
   flyway.enabled: false
 server.port: ${SERVER_PORT:}
 management.endpoint.health.group.readiness.include: readinessState,db

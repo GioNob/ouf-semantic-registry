@@ -48,6 +48,7 @@ import org.springframework.boot.context.TypeExcludeFilter;
 import org.springframework.boot.context.properties.source.ConfigurationPropertyName;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.boot.env.PropertiesPropertySourceLoader;
+import org.springframework.boot.origin.OriginLookup;
 import org.springframework.boot.origin.TextResourceOrigin;
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -67,6 +68,7 @@ import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandl
 
 @ExtendWith(OutputCaptureExtension.class)
 class SemanticEmptyStartTest {
+  private static final String PASSWORD = "spring.datasource.password";
   private static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
   @TempDir Path directory;
   private Path binding;
@@ -132,13 +134,50 @@ class SemanticEmptyStartTest {
   @Test void bootstrapUsesOnlyTheProjectedEnvironment() throws Exception {
     var values = synthetic();
     var env = environment(values);
-    var failure = catchThrowable(() -> preflight(env));
-    assertThat(env.getSystemEnvironment().equals(values)).as("isolated Spring environment").isTrue();
-    assertThat(env.containsProperty("OUF_SEM_DB_PASSWORD")).isFalse();
-    assertThat(env.getProperty("spring.datasource.url")).isEqualTo(values.get("OUF_SEM_DB_URL"));
-    assertThat(env.getProperty("spring.datasource.username")).isEqualTo(values.get("OUF_SEM_DB_USER"));
-    checkWinningFile(env, binding);
-    assertThat(failure).isNull();
+    try (var context = new GenericApplicationContext()) {
+      initialize(context, env);
+      assertThat(env.getActiveProfiles()).contains("install", "file-first");
+      assertThat(env.getSystemEnvironment().equals(values)).as("isolated Spring environment").isTrue();
+      assertThat(env.containsProperty("OUF_SEM_DB_PASSWORD")).isFalse();
+      assertThat(env.getProperty("spring.datasource.url")).isEqualTo(values.get("OUF_SEM_DB_URL"));
+      assertThat(env.getProperty("spring.datasource.username")).isEqualTo(values.get("OUF_SEM_DB_USER"));
+      assertThat(markers.contains(env.getProperty(PASSWORD))).as("effective private value").isTrue();
+      checkWinningFile(env, binding);
+      validate(context);
+    }
+  }
+
+  @Test void identicalOverrideCannotBorrowThePrivateFileOrigin() throws Exception {
+    var env = environment(synthetic());
+    try (var context = new GenericApplicationContext()) {
+      initialize(context, env);
+      validate(context);
+      var sources = env.getPropertySources();
+      sources.addFirst(new MapPropertySource("shadow", Map.of(PASSWORD, env.getRequiredProperty(PASSWORD))));
+      assertThat(checkedFailure(() -> validate(context))).hasMessage("code=SEM_INSTALL_INVALID field=" + PASSWORD);
+      sources.remove("shadow");
+      validate(context);
+    }
+  }
+
+  @Test void relaxedSpellingInThePrivateFileCannotReplaceTheLiteralKey() throws Exception {
+    var values = synthetic();
+    assertThat(binding.toFile().setWritable(true)).isTrue();
+    Files.writeString(binding, Files.readString(binding).replace(PASSWORD, "spring.datasource.pass-word"));
+    assertThat(binding.toFile().setReadOnly()).isTrue();
+    rejected(values, PASSWORD);
+  }
+
+  @Test void lowerPriorityPoolSettingsRemainForbiddenAfterTheWinningFile() throws Exception {
+    var env = environment(synthetic());
+    try (var context = new GenericApplicationContext()) {
+      initialize(context, env);
+      validate(context);
+      env.getPropertySources().addLast(new MapPropertySource("pool",
+          Map.of("spring.datasource.hikari.maximum-pool-size", "2")));
+      assertThat(checkedFailure(() -> validate(context)))
+          .hasMessage("code=SEM_INSTALL_INVALID field=spring.datasource.hikari");
+    }
   }
 
   private static void preflight(Map<String, Object> values) {
@@ -147,11 +186,19 @@ class SemanticEmptyStartTest {
 
   private static void preflight(StandardServletEnvironment env) {
     try (var context = new GenericApplicationContext()) {
-      context.setEnvironment(env);
-      new ConfigDataApplicationContextInitializer().initialize(context);
-      SemanticInstallConfiguration.installPreflight(context.getEnvironment())
-          .postProcessBeanFactory(context.getBeanFactory());
+      initialize(context, env);
+      validate(context);
     }
+  }
+
+  private static void initialize(GenericApplicationContext context, StandardServletEnvironment env) {
+    context.setEnvironment(env);
+    new ConfigDataApplicationContextInitializer().initialize(context);
+  }
+
+  private static void validate(GenericApplicationContext context) {
+    SemanticInstallConfiguration.installPreflight(context.getEnvironment())
+        .postProcessBeanFactory(context.getBeanFactory());
   }
 
   private Map<String, Object> synthetic() throws IOException {
@@ -177,12 +224,14 @@ class SemanticEmptyStartTest {
   }
 
   private TextResourceOrigin checkWinningFile(StandardServletEnvironment env, Path expected) throws IOException {
-    var key = ConfigurationPropertyName.of("spring.datasource.password");
+    var key = ConfigurationPropertyName.of(PASSWORD);
     for (var source : ConfigurationPropertySources.get(env)) {
       var property = source.getConfigurationProperty(key);
       if (property == null) continue;
       assertThat(markers.contains(property.getValue())).as("literal from the fixture").isTrue();
-      if (!(property.getOrigin() instanceof TextResourceOrigin origin)) throw new AssertionError("Missing text origin");
+      if (!(OriginLookup.getOrigin(source.getUnderlyingSource(), PASSWORD) instanceof TextResourceOrigin origin)) {
+        throw new AssertionError("Missing text origin for the literal key on the winning source");
+      }
       assertThat(Files.isSameFile(expected, Path.of(origin.getResource().getURI()))).as("winning file").isTrue();
       return origin;
     }
