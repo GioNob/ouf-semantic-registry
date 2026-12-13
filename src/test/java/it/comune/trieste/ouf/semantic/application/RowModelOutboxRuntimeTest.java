@@ -51,6 +51,21 @@ class RowModelOutboxRuntimeTest {
         """, String.class, tenant);
   }
 
+  @Test void matchingEpochAloneCannotAuthorizeADifferentCatalogOrGeneration() {
+    var queue = restart(0);
+    var current = release(2);
+    var catalog = current.view().catalog();
+    var otherCatalog = new Catalog(catalog.version(), UUID.randomUUID(), catalog.hash());
+    queue.deliver(gateway, new Revision(2, new View(otherCatalog, current.view().generation())));
+    queue.deliver(gateway, new Revision(2, new View(catalog, release(1).view().generation())));
+    queue.deliver(gateway, new Revision(1, current.view()));
+    verifyNoInteractions(gateway);
+    assertThat(state()).isEqualTo("READY/0");
+    queue.deliver(gateway, current.revision());
+    verify(gateway).catalogChanged(any());
+    assertThat(state()).isEqualTo("ACKED/1");
+  }
+
   @Test void ownerDeduplicatesAfterLongOutageAndRestart() {
     var sent = new ArrayList<String>();
     var committed = new HashMap<String, String>();
@@ -67,11 +82,11 @@ class RowModelOutboxRuntimeTest {
       if (sent.size() == 1) throw new RowModelGateway.Unavailable(Duration.ofHours(5));
       return null;
     }).when(gateway).catalogChanged(any());
-    restart(0).deliver(gateway);
-    restart(17999).deliver(gateway);
+    restart(0).deliver(gateway, release(2).revision());
+    restart(17999).deliver(gateway, release(2).revision());
     assertThat(sent).hasSize(1);
-    restart(18000).deliver(gateway);
-    restart(18001).deliver(gateway);
+    restart(18000).deliver(gateway, release(2).revision());
+    restart(18001).deliver(gateway, release(2).revision());
     assertThat(sent).hasSize(2).containsOnly(sent.getFirst());
     assertThat(committed).hasSize(1);
     assertThat(state()).isEqualTo("ACKED/2");
@@ -82,13 +97,13 @@ class RowModelOutboxRuntimeTest {
     doThrow(new RowModelGateway.Rejected()).when(denied).catalogChanged(any());
     var late = restart(0);
     doAnswer(call -> {
-      restart(1).deliver(denied);
+      restart(1).deliver(denied, release(2).revision());
       verifyNoInteractions(denied);
-      restart(31).deliver(denied);
+      restart(31).deliver(denied, release(2).revision());
       return null;
     }).when(gateway).catalogChanged(any());
-    late.deliver(gateway);
-    restart(3600).deliver(denied);
+    late.deliver(gateway, release(2).revision());
+    restart(3600).deliver(denied, release(2).revision());
     verify(denied).catalogChanged(any());
     assertThat(state()).isEqualTo("BLOCKED/2");
   }
@@ -96,9 +111,9 @@ class RowModelOutboxRuntimeTest {
   @Test void finiteBudgetsAndBlockedHeadSurviveNewReleases() {
     db.update("update ouf_sem.row_model_catalog_outbox set attempts=127 where tenant_id=? and epoch=2", tenant);
     doThrow(new RowModelGateway.Unavailable(Duration.ZERO)).when(gateway).catalogChanged(any());
-    restart(1).deliver(gateway);
+    restart(1).deliver(gateway, release(2).revision());
     restart(2).observe(release(3));
-    restart(36000).deliver(gateway);
+    restart(36000).deliver(gateway, release(3).revision());
     verify(gateway).catalogChanged(any());
     assertThat(state()).isEqualTo("EXHAUSTED/128");
     assertThat(restart(36000).pending()).isEqualTo(2);
@@ -106,7 +121,7 @@ class RowModelOutboxRuntimeTest {
 
   @Test void renewalKeepsIdentityHistoryAndFencesConcurrentOperators() throws Exception {
     db.update("update ouf_sem.row_model_catalog_outbox set attempts=128 where tenant_id=? and epoch=2", tenant);
-    restart(1).deliver(gateway);
+    restart(1).deliver(gateway, release(2).revision());
     UUID id = db.queryForObject("select event_id from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2",
         UUID.class, tenant);
     for (String invalid : List.of("   ", "a".repeat(513)))
@@ -128,7 +143,7 @@ class RowModelOutboxRuntimeTest {
     assertThat(db.queryForObject("""
         select cumulative_attempts from ouf_sem.row_model_catalog_recovery where event_id=? and recovery_session=1
         """, Long.class, id)).isEqualTo(128L);
-    restart(4).deliver(gateway);
+    restart(4).deliver(gateway, release(2).revision());
     verify(gateway).catalogChanged(argThat(body -> id.toString().equals(read(body).path("eventId").asText())));
     assertThat(state()).isEqualTo("ACKED/1");
   }
@@ -149,19 +164,19 @@ class RowModelOutboxRuntimeTest {
         UUID.class, tenant);
     doThrow(new RowModelGateway.Unavailable(Duration.ofHours(5))).doThrow(new RowModelGateway.Rejected())
         .when(gateway).catalogChanged(any());
-    restart(0).deliver(gateway);
+    restart(0).deliver(gateway, release(2).revision());
     restart(1).renew(event, "restore", "operator", () -> "decision");
-    restart(17999).deliver(gateway);
+    restart(17999).deliver(gateway, release(2).revision());
     verify(gateway).catalogChanged(any());
-    restart(18000).deliver(gateway);
+    restart(18000).deliver(gateway, release(2).revision());
     assertThat(state()).isEqualTo("BLOCKED/1");
     assertThatThrownBy(() -> restart(18001).renew(event, "retry", "operator", () -> "decision"))
         .isInstanceOf(RowModelRemote.Stale.class);
   }
 
   @Test void deadlineIncludesAttemptAndCannotRestart() {
-    restart(86400 - 10).deliver(gateway);
-    restart(86401).deliver(gateway);
+    restart(86400 - 10).deliver(gateway, release(2).revision());
+    restart(86401).deliver(gateway, release(2).revision());
     verifyNoInteractions(gateway);
     assertThat(state()).isEqualTo("EXHAUSTED/0");
   }
@@ -178,10 +193,18 @@ class RowModelOutboxRuntimeTest {
         where tenant_id=? and epoch=2
         """, tenant);
     assertThat(queue.pending()).isEqualTo(256);
-    assertThatThrownBy(() -> queue.observe(release(258))).isInstanceOf(Unavailable.class);
-    queue.deliver(gateway);
+    var full = Assertions.assertThrows(AdmissionFull.class, () -> queue.observe(release(258)));
+    assertThat(full.validated).isEqualTo(release(258).revision());
+    var other = restart(0);
+    var competing = new Release(release(258).pins(), release(259).view(), null, null);
+    var waiting = Assertions.assertThrows(AdmissionFull.class, () -> other.observe(competing));
+    queue.deliver(gateway, full.validated);
     assertThat(queue.pending()).isEqualTo(255);
     queue.observe(release(258));
+    assertThat(queue.pending()).isEqualTo(256);
+    // Both replicas validated epoch 258 while full, but only one generation was admitted.
+    other.deliver(gateway, waiting.validated);
+    verify(gateway).catalogChanged(any());
     assertThat(queue.pending()).isEqualTo(256);
   }
 }

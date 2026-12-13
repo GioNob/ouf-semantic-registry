@@ -187,8 +187,10 @@ class RowModelLoadTest {
               } finally {
                 permits.release();
               }
+              // Each synthetic stream was seeded with its own random publication ID.
+              var fixture = outbox.currentRevision();
               start = System.nanoTime();
-              outbox.deliver(counterpart);
+              outbox.deliver(counterpart, fixture);
               require(outbox.pending() == 0, "LOAD_ACK");
               sample("localAck", start);
             } catch (RuntimeException failed) {

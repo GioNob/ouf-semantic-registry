@@ -57,16 +57,24 @@ public final class RowModelOutbox {
         && entry.event.generation.equals(release.view().generation());
   }
 
-  void requireCurrent(Release release) {
+  Revision currentRevision() {
     var entry = latest();
-    if (entry == null || entry.epoch != release.pins().epoch() || !matches(entry, release)
-        || !destination.equals(entry.destination)) throw new Unavailable();
+    if (entry == null || !destination.equals(entry.destination)) throw new Unavailable();
+    return new Revision(entry.epoch, new View(entry.event.catalog, entry.event.generation));
+  }
+
+  void requireCurrent(Release release) {
+    if (!currentRevision().equals(release.revision())) throw new Unavailable();
+  }
+
+  private void lockStream() {
+    // Serialize admission and claim even when the stream is initially empty.
+    db.query("select pg_advisory_xact_lock(hashtextextended(?, 0))", rs -> { }, "row-model:" + tenant);
   }
 
   void observe(Release release) {
     tx.executeWithoutResult(ignored -> {
-      // Includes the initially empty stream. No file parsing or remote work inside this transaction.
-      db.query("select pg_advisory_xact_lock(hashtextextended(?, 0))", rs -> { }, "row-model:" + tenant);
+      lockStream();
       var prior = latest();
       long epoch = release.pins().epoch();
       if (prior != null) {
@@ -74,7 +82,8 @@ public final class RowModelOutbox {
           requireCurrent(release);
           return;
         }
-        if (!destination.equals(prior.destination) || pending() >= CAPACITY) throw new Unavailable();
+        if (!destination.equals(prior.destination)) throw new Unavailable();
+        if (pending() >= CAPACITY) throw new AdmissionFull(release.revision());
       }
       var catalog = release.view().catalog();
       Instant now = clock.instant();
@@ -136,10 +145,16 @@ public final class RowModelOutbox {
     });
   }
 
-  private Entry claim() {
+  private Entry claim(Revision validated) {
     return tx.execute(ignored -> {
+      lockStream();
       var head = first(PENDING + " order by epoch limit 1 for update");
       if (head == null || !Set.of("READY", "CLAIMED").contains(head.state)) return null;
+      // Check the stream's latest revision, not the historical event at the FIFO head.
+      // A newer validated release can drain a full stream while awaiting admission.
+      var current = currentRevision();
+      if (!current.equals(validated) && (current.epoch() >= validated.epoch() || pending() < CAPACITY))
+        return null;
       var now = clock.instant();
       if (now.isBefore(head.next)) return null;
       if (!destination.equals(head.destination) || head.attempts >= 128 || now.plusSeconds(LEASE).isAfter(head.deadline)) {
@@ -164,8 +179,8 @@ public final class RowModelOutbox {
         """, state, Timestamp.from(next), claim.event.eventId, claim.attempts, claim.session, Timestamp.from(clock.instant()));
   }
 
-  void deliver(RowModelGateway gateway) {
-    var claim = claim();
+  void deliver(RowModelGateway gateway, Revision validated) {
+    var claim = claim(validated);
     if (claim == null) return;
     try {
       gateway.catalogChanged(canonical(JSON.valueToTree(claim.event)).getBytes(UTF_8));

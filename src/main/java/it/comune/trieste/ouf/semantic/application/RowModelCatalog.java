@@ -13,8 +13,16 @@ public final class RowModelCatalog {
   public record Catalog(String version, UUID publicationSetId, String hash) {}
   public record View(Catalog catalog, String generation) {}
   record Pins(long epoch, String catalogHash, String mirrorManifestSha256) {}
-  record Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator) {}
-  public static final class Unavailable extends RuntimeException {}
+  record Revision(long epoch, View view) {}
+  record Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator) {
+    Revision revision() { return new Revision(pins.epoch(), view); }
+  }
+  public static class Unavailable extends RuntimeException {}
+  // Only after load, pin recheck and destination verification. Reads still return 503.
+  static final class AdmissionFull extends Unavailable {
+    final Revision validated;
+    AdmissionFull(Revision validated) { this.validated = validated; }
+  }
 
   private final Path releaseFile, catalogFile;
   private final OntopiaMirrorProperties mirror;
@@ -70,6 +78,8 @@ public final class RowModelCatalog {
         return cached;
       }
       return refresh(pins, manifest, parsed);
+    } catch (AdmissionFull full) {
+      throw full;
     } catch (IOException | RuntimeException invalid) {
       throw new Unavailable();
     }
