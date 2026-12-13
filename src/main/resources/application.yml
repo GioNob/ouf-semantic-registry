@@ -114,4 +114,4 @@ ouf:
 ---
 spring:
   config.activate.on-profile: dev
-  datasource.url: ${OUF_SEM_DB_URL:jdbc:postgresql://127.0.0.1:5432/ouf_semantic}
+  datasource.url: ${OUF_SEM_DB_URL:jdbc:postgresql://localhost:5432/ouf_semantic}

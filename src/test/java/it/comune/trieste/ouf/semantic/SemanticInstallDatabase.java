@@ -4,6 +4,8 @@ import java.net.URI;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
@@ -22,8 +24,10 @@ final class SemanticInstallDatabase implements AutoCloseable {
   private final DataSource control;
   final String url;
 
-  SemanticInstallDatabase(DataSource control) throws SQLException {
+  SemanticInstallDatabase(DataSource control, Set<String> markers) throws SQLException {
     this.control = control;
+    // Migration can fail before the application projection is created.
+    markers.addAll(List.of(password, migrationPassword, ownerPassword));
     try (var connection = control.getConnection()) {
       var metadata = connection.getMetaData();
       if (metadata.getDatabaseMajorVersion() != 17) throw new AssertionError("PostgreSQL 17 required");

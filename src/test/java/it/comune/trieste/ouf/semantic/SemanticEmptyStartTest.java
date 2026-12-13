@@ -10,6 +10,8 @@ import it.comune.trieste.ouf.semantic.application.DiscoveryWorker;
 import it.comune.trieste.ouf.semantic.application.ReviewBatchProperties;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
 import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -22,11 +24,14 @@ import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.FlywayException;
 import org.junit.jupiter.api.AfterEach;
@@ -48,6 +53,7 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 import org.springframework.core.type.classreading.MetadataReader;
@@ -61,10 +67,10 @@ class SemanticEmptyStartTest {
   private static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
   @TempDir Path directory;
   private Path binding;
-  private String marker;
+  private final Set<String> markers = new HashSet<>();
 
   private Map<String, Object> projection(String url, String user, String password) throws IOException {
-    marker = password;
+    markers.add(password);
     binding = directory.resolve("private.properties");
     Files.writeString(binding, "spring.datasource.password=" + password + "\n");
     assertThat(binding.toFile().setReadOnly()).isTrue();
@@ -82,7 +88,29 @@ class SemanticEmptyStartTest {
 
   @AfterEach void checkOutput(CapturedOutput output) {
     if (binding != null && Files.exists(binding)) assertThat(binding.toFile().setWritable(true)).isTrue();
-    if (marker != null) assertThat(output.getAll().contains(marker)).as("private value logged").isFalse();
+    checkRedaction(output.getAll());
+  }
+
+  private void checkRedaction(String text) {
+    // Keep both the text and the matching credential out of assertion diagnostics.
+    assertThat(markers.stream().anyMatch(text::contains)).as("private value exposed").isFalse();
+  }
+
+  private Throwable checkedFailure(ThrowingCallable action) {
+    var failure = catchThrowable(action);
+    assertThat(failure).isNotNull();
+    var trace = new StringWriter();
+    failure.printStackTrace(new PrintWriter(trace));
+    checkRedaction(trace.toString());
+    return failure;
+  }
+
+  private Throwable startupFailure(Map<String, Object> values) {
+    return checkedFailure(() -> {
+      try (var ignored = start(values)) {
+        // Close any unexpectedly started context before checkedFailure fails the test.
+      }
+    });
   }
 
   private static StandardServletEnvironment environment(Map<String, Object> values) {
@@ -95,8 +123,12 @@ class SemanticEmptyStartTest {
   }
 
   private static void preflight(Map<String, Object> values) {
+    preflight(environment(values));
+  }
+
+  private static void preflight(StandardServletEnvironment env) {
     try (var context = new GenericApplicationContext()) {
-      context.setEnvironment(environment(values));
+      context.setEnvironment(env);
       new ConfigDataApplicationContextInitializer().initialize(context);
       SemanticInstallConfiguration.installPreflight(context.getEnvironment())
           .postProcessBeanFactory(context.getBeanFactory());
@@ -108,15 +140,14 @@ class SemanticEmptyStartTest {
   }
 
   private void rejected(Map<String, Object> values, String field) {
-    var error = catchThrowable(() -> preflight(values));
-    assertThat(error).isNotNull();
-    assertThat(error.getMessage().contains(marker)).isFalse();
+    var error = checkedFailure(() -> preflight(values));
     assertThat(error.getMessage()).isEqualTo("code=SEM_INSTALL_INVALID field=" + field);
   }
 
   @Test void requiresPrivateReadOnlyFileAndHonoursWinningSource() throws Exception {
     var values = synthetic();
     preflight(values);
+    markers.add("invalid-override");
     values.put("SPRING_DATASOURCE_PASSWORD", "invalid-override");
     rejected(values, "spring.datasource.password");
     values.remove("SPRING_DATASOURCE_PASSWORD");
@@ -127,10 +158,35 @@ class SemanticEmptyStartTest {
     rejected(values, "spring.datasource.password");
     assertThat(binding.toFile().setWritable(true)).isTrue();
     Files.delete(binding);
-    assertThat(catchThrowable(() -> preflight(values))).isInstanceOf(
+    assertThat(checkedFailure(() -> preflight(values))).isInstanceOf(
         org.springframework.boot.context.config.ConfigDataNotFoundException.class);
     values.remove("SPRING_CONFIG_ADDITIONAL_LOCATION");
     rejected(values, "spring.config.additional-location");
+  }
+
+  @Test void preExistingProfileCannotSupplyItsOwnPrivateLocation() throws Exception {
+    var values = synthetic();
+    values.remove("SPRING_CONFIG_ADDITIONAL_LOCATION");
+    values.put("SPRING_CONFIG_LOCATION", "classpath:/," + directory.toUri());
+    assertThat(binding.toFile().setWritable(true)).isTrue();
+    binding = Files.move(binding, directory.resolve("application-install.properties"));
+    Files.writeString(binding, "spring.config.additional-location=" + binding.toUri() + "\n",
+        java.nio.file.StandardOpenOption.APPEND);
+    assertThat(binding.toFile().setReadOnly()).isTrue();
+    var env = environment(values);
+    var failure = checkedFailure(() -> preflight(env));
+    // Prove the existing profile really was loaded, even without the C3 projection.
+    assertThat(env.getProperty("spring.config.additional-location")).isEqualTo(binding.toUri().toString());
+    assertThat(markers.contains(env.getProperty("spring.datasource.password"))).isTrue();
+    assertThat(failure).hasMessage("code=SEM_INSTALL_INVALID field=spring.config.additional-location");
+  }
+
+  @Test void higherPrioritySourceCannotReplaceProjectedLocationEvenWithSamePath() throws Exception {
+    var env = environment(synthetic());
+    env.getPropertySources().addBefore(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+        new MapPropertySource("override", Map.of("spring.config.additional-location", binding.toUri().toString())));
+    var failure = checkedFailure(() -> preflight(env));
+    assertThat(failure).hasMessage("code=SEM_INSTALL_INVALID field=spring.config.additional-location");
   }
 
   @Test void requiresExplicitDatabaseIdentityAndPort() throws Exception {
@@ -149,11 +205,7 @@ class SemanticEmptyStartTest {
       var url = "jdbc:postgresql://" + URI.create(origin(listener.getLocalPort())).getRawAuthority() + "/fixture";
       var values = projection(url, "fixture", UUID.randomUUID().toString());
       values.put("OUF_DISCOVERY_WORKER_ENABLED", "true");
-      var failure = catchThrowable(() -> {
-        try (var ignored = start(values)) {
-          throw new AssertionError("Unexpected startup");
-        }
-      });
+      var failure = startupFailure(values);
       assertThat(failure).hasMessageContaining("code=SEM_INSTALL_INVALID field=ouf.semantic.discovery-worker.enabled");
       listener.setSoTimeout(200);
       assertThat(catchThrowable(() -> listener.accept().close())).isInstanceOf(java.net.SocketTimeoutException.class);
@@ -201,18 +253,38 @@ class SemanticEmptyStartTest {
   class PostgreSql {
     @Autowired DataSource control;
 
+    @ParameterizedTest
+    @ValueSource(strings = {"audit_event", "semantic_publication_member", "audit_insert"})
+    void incompleteDraftSchemaBlocksStartupWithValidHistory(String missing) throws Exception {
+      try (var fixture = new SemanticInstallDatabase(control, markers)) {
+        fixture.prepare(null);
+        var flyway = fixture.flyway();
+        flyway.migrate();
+        fixture.grantApplicationAccess();
+        try (var connection = flyway.getConfiguration().getDataSource().getConnection();
+             var ddl = connection.createStatement()) {
+          if (missing.equals("audit_insert")) {
+            ddl.execute("revoke insert on ouf_sem.audit_event from " + fixture.application);
+          } else {
+            ddl.execute("alter table ouf_sem." + missing + " rename to omitted_table");
+          }
+        }
+        flyway.validate();
+        var values = projection(fixture.url, fixture.application, fixture.password);
+        var failure = startupFailure(values);
+        assertThat(failure).hasRootCauseMessage("code=SEM_INSTALL_INVALID field=storage.databases.schema");
+        flyway.validate();
+      }
+    }
+
     @Test void pendingMigrationBlocksReadinessWithoutAdvancingHistory() throws Exception {
-      try (var fixture = new SemanticInstallDatabase(control)) {
+      try (var fixture = new SemanticInstallDatabase(control, markers)) {
         fixture.prepare(null);
         var current = fixture.flyway();
         Flyway.configure().configuration(current.getConfiguration()).target("28").load().migrate();
         fixture.grantApplicationAccess();
         var values = projection(fixture.url, fixture.application, fixture.password);
-        var failure = catchThrowable(() -> {
-          try (var ignored = start(values)) {
-            throw new AssertionError("Unexpected startup");
-          }
-        });
+        var failure = startupFailure(values);
         assertThat(failure).hasRootCauseMessage("code=SEM_INSTALL_INVALID field=storage.databases.migrations");
         assertThat(current.info().current().getVersion().toString()).isEqualTo("28");
       }
@@ -221,9 +293,9 @@ class SemanticEmptyStartTest {
     @ParameterizedTest
     @ValueSource(strings = {"pg_trgm", "pgcrypto"})
     void migrationCannotInstallMissingExtension(String missing) throws Exception {
-      try (var fixture = new SemanticInstallDatabase(control)) {
+      try (var fixture = new SemanticInstallDatabase(control, markers)) {
         fixture.prepare(missing);
-        var failure = catchThrowable(() -> fixture.flyway().migrate());
+        var failure = checkedFailure(() -> fixture.flyway().migrate());
         assertThat(failure).isInstanceOf(FlywayException.class).hasRootCauseInstanceOf(SQLException.class);
         Throwable cause = failure;
         while (cause.getCause() != null) cause = cause.getCause();
@@ -243,7 +315,7 @@ class SemanticEmptyStartTest {
         exchange.close();
       });
       gateway.start();
-      try (var fixture = new SemanticInstallDatabase(control)) {
+      try (var fixture = new SemanticInstallDatabase(control, markers)) {
         fixture.prepare(null);
         var flyway = fixture.flyway();
         assertThat(flyway.info().applied()).isEmpty();

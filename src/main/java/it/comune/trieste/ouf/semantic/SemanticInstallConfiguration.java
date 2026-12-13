@@ -21,6 +21,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
 import org.springframework.core.env.ConfigurableEnvironment;
+import org.springframework.core.env.StandardEnvironment;
+import org.springframework.core.env.SystemEnvironmentPropertySource;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
@@ -79,9 +81,25 @@ class SemanticInstallConfiguration {
     }
   }
 
+  private static String projectedLocation(ConfigurableEnvironment env) {
+    var system = env.getPropertySources().get(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
+    if (!(system instanceof SystemEnvironmentPropertySource variables)
+        || !(variables.getSource().get("SPRING_CONFIG_ADDITIONAL_LOCATION") instanceof String location)
+        || !location.startsWith("file:/")) throw invalidConfig(LOCATION);
+
+    // ConfigData may already contain the same path. Only the C3 projection may win.
+    var key = ConfigurationPropertyName.of(LOCATION);
+    for (var source : ConfigurationPropertySources.get(env)) {
+      var property = source.getConfigurationProperty(key);
+      if (property == null) continue;
+      require(source.getUnderlyingSource() == system && location.equals(property.getValue()), LOCATION);
+      return location;
+    }
+    throw invalidConfig(LOCATION);
+  }
+
   private static void checkBinding(ConfigurableEnvironment env) {
-    String location = env.getProperty(LOCATION, "");
-    require(location.startsWith("file:/"), LOCATION);
+    String location = projectedLocation(env);
     Path file;
     try {
       file = Path.of(URI.create(location));
@@ -126,10 +144,22 @@ class SemanticInstallConfiguration {
       var db = JdbcClient.create(source);
       boolean ready = db.sql("""
           select current_user::text = :role
-             and to_regclass('ouf_sem.flyway_schema_history') is not null
-             and to_regclass('ouf_sem.semantic_artifact') is not null
-             and to_regclass('ouf_sem.artifact_revision') is not null
+             and has_schema_privilege(current_user, 'ouf_sem', 'USAGE')
              and not has_schema_privilege(current_user, 'ouf_sem', 'CREATE')
+             and not exists (
+               select 1 from (values
+                 ('ouf_sem.flyway_schema_history', 'SELECT'),
+                 ('ouf_sem.semantic_artifact', 'SELECT'),
+                 ('ouf_sem.semantic_artifact', 'INSERT'),
+                 ('ouf_sem.artifact_revision', 'SELECT'),
+                 ('ouf_sem.artifact_revision', 'INSERT'),
+                 ('ouf_sem.audit_event', 'INSERT'),
+                 ('ouf_sem.artifact_active_revision', 'SELECT'),
+                 ('ouf_sem.semantic_publication_member', 'SELECT'),
+                 ('ouf_sem.semantic_publication_set', 'SELECT')
+               ) as required(relation_name, access_mode)
+               where has_table_privilege(current_user, to_regclass(relation_name), access_mode) is not true
+             )
              and (select count(*) from pg_extension
                   where extnamespace = 'public'::regnamespace and extname in ('pg_trgm', 'pgcrypto')) = 2
           """).param("role", env.getRequiredProperty("OUF_SEM_DB_USER")).query(Boolean.class).single();

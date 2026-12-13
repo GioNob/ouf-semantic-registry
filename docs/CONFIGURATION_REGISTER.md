@@ -7,8 +7,10 @@ Il generatore proietta `SPRING_PROFILES_ACTIVE=install`. Il gruppo attiva anche
 `dev` conserva la connessione locale di sviluppo. Per installare servono
 `OUF_SEM_DB_URL` (JDBC PostgreSQL con host, porta e nome DB), `OUF_SEM_DB_USER`
 (ruolo applicativo), `SERVER_PORT` e `SPRING_CONFIG_ADDITIONAL_LOCATION`.
-Quest'ultima proprietà identifica un singolo file `file:/<percorso-assoluto>.properties`
-obbligatorio. Il file contiene `spring.datasource.password` come valore letterale.
+La variabile di ambiente `SPRING_CONFIG_ADDITIONAL_LOCATION` deve essere la sorgente
+effettiva di `spring.config.additional-location` e indicare un singolo file
+`file:/<percorso-assoluto>.properties` obbligatorio. Il file contiene
+`spring.datasource.password` come valore letterale.
 La password deve provenire da quel file anche dopo la risoluzione delle precedenze
 Spring. Nessuna credenziale nella URL, negli argomenti o nell'ambiente. Per TLS
 il profilo accetta `sslmode=verify-full` e il percorso opzionale `sslrootcert`.
@@ -35,7 +37,11 @@ collocazione di Gateway e MCP restano nel profilo di sito.
    `ouf_sem` e registra versioni, checksum ed esito. Nessun predecessore richiesto.
 2. Il ruolo applicativo legge storia e schema senza diritto di creazione in
    `ouf_sem`. Per la prova interna legge i dati e inserisce artefatto, revisione e
-   audit. L'avvio valida Flyway e non esegue migrazioni. Una deriva blocca l'avvio.
+   audit. Prima della readiness, l'avvio verifica i privilegi di lettura sulla
+   storia e sulle tabelle di rilettura e ricerca DRAFT, compresi i riferimenti
+   alle pubblicazioni, e i privilegi di inserimento sulle tre tabelle di scrittura.
+   Verifica anche la storia Flyway senza eseguire migrazioni. Una tabella o un
+   privilegio richiesto mancante blocca l'avvio anche con storia valida.
 3. Verificare `/actuator/health/liveness` e `/actuator/health/readiness`.
    La seconda sonda include il DB. Rileggere la bozza, cercarla come `DRAFT`
    e verificarne l'assenza tra gli `ACTIVE`. Il test usa i servizi interni.
