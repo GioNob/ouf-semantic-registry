@@ -77,6 +77,30 @@ Se al claim manca il proprietario di un job ancora eseguibile, il worker blocca 
 con SEM_DISCOVERY_STATE_INVALID. Prima di avanzare la generazione chiude nello stesso
 commit i tentativi abbandonati che superano le verifiche di identità e generazione.
 
+### Esaurimento al claim storico V28
+
+Il claim V28 può portare il job a PENDING/PAUSED_EXHAUSTED incrementando solo
+worker_generation. In manutenzione si accetta anche la generazione immediatamente
+precedente se la lease del job è nulla, il limite persistito di tentativi è raggiunto
+o il budget temporale è scaduto, e busy_until è nullo o scaduto. Devono coincidere
+soggetto, provider, request_id, token corrente e generazione su dipendenza e tentativo.
+Un altro proprietario, un tentativo successivo sul provider o una generazione di
+esecuzione successiva per il job impediscono questa riconciliazione.
+Il worker chiude STARTED come LEASE_EXPIRED con PROVIDER_RESULT_UNPROVEN e libera
+la dipendenza senza restituire il tentativo consumato. Il job resta in pausa.
+
+### Prenotazioni storiche già chiuse
+
+Prima di applicare la scadenza V28, sia in manutenzione sia in ammissione, il worker
+verifica sotto lock la dipendenza ACTIVE senza esecutore. Il predecessore addebitava
+anche i provider mai raggiunti e chiudeva i loro tentativi con DEFERRED senza codice.
+Solo se tutte le generazioni addebitate nella sessione sono consecutive e provano
+questa chiusura, senza incidente né cooldown, la dipendenza passa a RETRY_WAIT
+senza scadenza. La cronologia, il profilo e cumulative_attempts restano invariati.
+La prima lettura effettiva parte da un tentativo, anche se la vecchia prenotazione
+aveva raggiunto il limite. Con prove incomplete, letture precedenti nella sessione,
+incidente o cooldown restano in vigore il budget e la normale scadenza V28.
+
 ### Regola write-ahead
 
 L'invio esterno e il commit PostgreSQL sono operazioni distinte. Prima di chiamare il
@@ -116,7 +140,12 @@ rilascia il proprietario e blocca il job senza pubblicare un insieme incompleto.
 
 Quando il piano prevede il mirror con ripiego nazionale, un risultato locale definitivo
 esclude solo Schema.gov. Tutte le altre sorgenti pianificate restano obbligatorie e il
-risultato del mirror entra nel checkpoint se restano altri passi. La pubblicazione richiede
+risultato del mirror entra nel checkpoint se restano altri passi. Ogni risultato locale
+definitivo intermedio salva checkpointIdentity nel proprio elemento di completedSteps,
+coperto da stepDigest anche dopo i passi successivi. Prima di riprendere, se il mirror
+è abilitato, un'identità diversa o assente nel passo storico porta a FAILED/BLOCKED
+con ONTOPIA_INDEX_CHANGED senza altre letture né pubblicazione. A mirror disabilitato
+il passo confermato resta valido. La pubblicazione richiede
 un piano residuo vuoto. La cronologia precedente senza checkpoint richiede la rilettura. L'astensione del
 mirror conserva diagnostica e identità in mirrorResidual e richiede Schema.gov. Se il mirror
 rimane abilitato la sua identità deve coincidere. Una ripresa nazionale non riparte dal mirror.

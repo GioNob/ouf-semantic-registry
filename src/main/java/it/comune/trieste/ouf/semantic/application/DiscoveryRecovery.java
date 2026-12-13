@@ -38,17 +38,33 @@ final class DiscoveryRecovery {
   }
 
   // The predecessor could drop the owner row on slot exhaustion. Only retirement
-  // may accept its absence. A competing owner always vetoes the transition.
+  // may accept its absence. V28 also advanced the job fence on exhaustion
+  // without moving the attached attempt. Require evidence of that exact exit.
   private static final String OPEN_FOR_JOB="""
       ouf_sem.discovery_dependency d
       join ouf_sem.discovery_attempt a using(scope_subject,provider_id,generation)
       left join ouf_sem.discovery_provider_owner o using(scope_subject,provider_id)
       where d.scope_subject=r.created_by_subject and d.active_request=r.request_id and d.state='ACTIVE'
         and (d.request_generation=r.worker_generation
-          or (r.state='CANCELLED' and d.request_generation=r.worker_generation-1))
+          or (r.state='CANCELLED' and d.request_generation=r.worker_generation-1)
+          or (r.state='PENDING' and r.recovery_state='PAUSED_EXHAUSTED' and r.lease_until is null
+            and d.request_generation=r.worker_generation-1
+            and (r.attempt_count>=r.recovery_attempt_limit or r.budget_deadline<=clock_timestamp())
+            and (d.busy_until is null or d.busy_until<=clock_timestamp())
+            and not exists(select from ouf_sem.discovery_attempt newer
+              where newer.scope_subject=d.scope_subject and newer.provider_id=d.provider_id
+                and newer.generation>d.generation)
+            and not exists(select from ouf_sem.discovery_attempt newer
+              where newer.request_id=r.request_id and newer.request_generation>d.request_generation)))
         and a.request_id=r.request_id and a.request_generation=d.request_generation
         and a.completed_at is null and a.outcome is null and (a.code is null or a.code in ('RESERVED','RESUMING'))
         and (o.request_id is null or o.request_id=r.request_id)
+      """;
+
+  // An unverified attached owner is neither releasable nor maintenance work.
+  private static final String DETACHED_OWNER="""
+      not exists(select from ouf_sem.discovery_dependency d
+        where d.active_request=o.request_id and d.scope_subject=o.scope_subject and d.provider_id=o.provider_id)
       """;
 
   // Never run the compatibility sweeper against an attached attempt. First
@@ -61,9 +77,9 @@ final class DiscoveryRecovery {
           and r.budget_deadline<=clock_timestamp())
         or ((r.state in ('CANCELLED','FAILED','SUCCEEDED') or r.recovery_state='PAUSED_EXHAUSTED')
           and (exists(select from %s) or exists(select from ouf_sem.discovery_provider_owner o
-            where o.request_id=r.request_id and o.scope_subject=r.created_by_subject)))
+            where o.request_id=r.request_id and o.scope_subject=r.created_by_subject and %s)))
         order by r.budget_deadline,r.request_id for update of r skip locked limit 1
-        """.formatted(OPEN_FOR_JOB)).query().listOfRows();
+        """.formatted(OPEN_FOR_JOB,DETACHED_OWNER)).query().listOfRows();
     if(rows.isEmpty())return;
     Job job=new Job(rows.getFirst());
     lockScope(job);
@@ -93,14 +109,33 @@ final class DiscoveryRecovery {
 
   void expireOne(){
     db.sql("""
-        with due as (
-          select scope_subject,provider_id from ouf_sem.discovery_dependency
-          where state in ('ACTIVE','RETRY_WAIT') and active_request is null
-            and budget_deadline<=clock_timestamp()
-          order by budget_deadline,dependency_id for update skip locked limit 1
-        )
-        select ouf_sem.expire_discovery_dependency(scope_subject,provider_id,:limit) from due
-        """).param("limit",policy.maxAttempts()).query().listOfRows();
+        select scope_subject,provider_id,state from ouf_sem.discovery_dependency
+        where state in ('ACTIVE','RETRY_WAIT') and active_request is null
+          and budget_deadline<=clock_timestamp()
+        order by budget_deadline,dependency_id for update skip locked limit 1
+        """).query().listOfRows().forEach(this::expireLocked);
+  }
+
+  // Both entry points hold the dependency lock. V28 charged every reservation,
+  // even a sibling never reached. Prove the entire charged suffix by its PK.
+  private void expireLocked(Map<String,Object> dependency){
+    String actor=(String)dependency.get("scope_subject");
+    String provider=(String)dependency.get("provider_id");
+    if("ACTIVE".equals(dependency.get("state")) && db.sql("""
+        update ouf_sem.discovery_dependency d set state='RETRY_WAIT',budget_deadline=null
+        where d.scope_subject=? and d.provider_id=? and d.state='ACTIVE'
+          and d.active_request is null and d.request_generation is null and d.busy_until is null
+          and d.incident_id is null and d.next_attempt_at is null and d.retry_not_before is null
+          and not exists(select from ouf_sem.discovery_incident i
+            where i.scope_subject=d.scope_subject and i.provider_id=d.provider_id and i.state='OPEN')
+          and d.attempts>0 and d.attempts=(
+            select count(*) from ouf_sem.discovery_attempt a
+            where a.scope_subject=d.scope_subject and a.provider_id=d.provider_id
+              and a.generation>d.generation-d.attempts and a.generation<=d.generation
+              and a.completed_at is not null and a.outcome='DEFERRED' and a.code is null and a.incident_id is null)
+        """).param(actor).param(provider).update()==1)return;
+    db.sql("select ouf_sem.expire_discovery_dependency(?,?,?)")
+        .param(actor).param(provider).param(policy.maxAttempts()).query().singleRow();
   }
 
   // Hash the JSONB representation on both sides, independent of Java map order.
@@ -234,7 +269,7 @@ final class DiscoveryRecovery {
   }
 
   void release(Job job){
-    db.sql("delete from ouf_sem.discovery_provider_owner where request_id=? and scope_subject=?")
+    db.sql("delete from ouf_sem.discovery_provider_owner o where request_id=? and scope_subject=? and "+DETACHED_OWNER)
         .param(job.id()).param(job.actor()).update();
   }
 
@@ -254,14 +289,12 @@ final class DiscoveryRecovery {
   // Inspect the complete phase without creating attempts for unvisited siblings.
   private Denial admission(Job job,String provider){
     var existing=db.sql("""
-        select generation from ouf_sem.discovery_dependency where scope_subject=? and provider_id=? for update
-        """).param(job.actor()).param(provider).query(Long.class).optional();
+        select scope_subject,provider_id,state,active_request,budget_deadline from ouf_sem.discovery_dependency
+        where scope_subject=? and provider_id=? for update
+        """).param(job.actor()).param(provider).query().listOfRows();
     if(existing.isEmpty())return null;
-    db.sql("""
-        select ouf_sem.expire_discovery_dependency(scope_subject,provider_id,?)
-        from ouf_sem.discovery_dependency where scope_subject=? and provider_id=? and active_request is null
-          and budget_deadline is not null
-        """).param(policy.maxAttempts()).param(job.actor()).param(provider).query().listOfRows();
+    var dependency=existing.getFirst();
+    if(dependency.get("active_request")==null && dependency.get("budget_deadline")!=null)expireLocked(dependency);
     return db.sql("""
         select d.state,i.code,d.active_request,o.request_id,
           greatest(d.next_attempt_at,d.retry_not_before)>clock_timestamp() as cooling,
@@ -296,9 +329,8 @@ final class DiscoveryRecovery {
             select from ouf_sem.discovery_dependency d join ouf_sem.discovery_attempt a using(scope_subject,provider_id,generation)
             where d.scope_subject=o.scope_subject and d.provider_id=o.provider_id and a.request_id=o.request_id
               and a.completed_at is not null and a.outcome in ('SUCCESS','DEFERRED'))))
-          and not exists(select from ouf_sem.discovery_dependency d
-            where d.active_request=o.request_id and d.scope_subject=o.scope_subject and d.provider_id=o.provider_id)
-        """).param("actor",job.actor()).param("id",job.id()).update();
+          and %s
+        """.formatted(DETACHED_OWNER)).param("actor",job.actor()).param("id",job.id()).update();
     for(String provider:phase.stream().sorted().toList()){
       Denial denied=admission(job,provider);
       if(denied!=null){

@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.application;
 
 import static it.comune.trieste.ouf.semantic.application.DiscoveryRecovery.*;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
@@ -284,7 +285,8 @@ public class DiscoveryService {
     } finally {model.close();}
   }
   private record Step(String provider,List<Map<String,Object>> candidates,int invalid,int bound,int denied,
-      int excluded,Map<String,Integer> namespaces,SemanticDiscoveryProvider.SearchDiagnostics diagnostics){
+      int excluded,Map<String,Integer> namespaces,SemanticDiscoveryProvider.SearchDiagnostics diagnostics,
+      @JsonInclude(JsonInclude.Include.NON_NULL) String checkpointIdentity){
     int size(){return candidates.size()+invalid+bound+denied;}
     boolean unavailable(){return diagnostics!=null && OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(diagnostics.code());}
     boolean abstains(){return size()==0 && (unavailable() || diagnostics==null || NO_CANDIDATE.equals(diagnostics.code()));}
@@ -302,11 +304,7 @@ public class DiscoveryService {
     var saved=mirrorResidual(policy);
     var completed=new ArrayList<Step>();
     if(saved!=null){
-      var active=selected.get(OntopiaMirrorProvider.ID);
-      if(active!=null && (!(active instanceof OntopiaMirrorProvider mirror)
-          || !saved.identity().equals(mirror.checkpointIdentity())))
-        throw new IllegalStateException("ONTOPIA_INDEX_CHANGED");
-      completed.add(new Step(OntopiaMirrorProvider.ID,List.of(),0,0,0,saved.excluded(),Map.of(),saved.diagnostics()));
+      completed.add(new Step(OntopiaMirrorProvider.ID,List.of(),0,0,0,saved.excluded(),Map.of(),saved.diagnostics(),saved.identity()));
       history.add(SchemaGovProvider.ID);
     }
     List<String> residual=null;
@@ -323,6 +321,11 @@ public class DiscoveryService {
     }catch(JsonProcessingException | IllegalArgumentException | NullPointerException e){throw new IllegalStateException(INVALID,e);}
     var done=new HashSet<String>();
     for(var step:completed){
+      if(DiscoverySourcePolicy.mirrorId(step.provider()) && selected.containsKey(step.provider())){
+        if(!(selected.get(step.provider()) instanceof OntopiaMirrorProvider mirror)
+            || step.checkpointIdentity()==null || !step.checkpointIdentity().equals(mirror.checkpointIdentity()))
+          throw new IllegalStateException("ONTOPIA_INDEX_CHANGED");
+      }
       if(!done.add(step.provider()) || !history.contains(step.provider()) || step.size()>64
           || step.candidates().stream().anyMatch(c->!step.provider().equals(c.get("provider"))))
         throw new IllegalStateException(INVALID);
@@ -462,7 +465,7 @@ public class DiscoveryService {
       if(local && !fallback)plan.remaining().removeIf(DiscoverySourcePolicy::national);
       boolean last=plan.remaining().isEmpty();
       var job=lease.job();
-      var checkpoint=last?null:checkpoint(plan,fallback && provider instanceof OntopiaMirrorProvider mirror?mirror:null);
+      var checkpoint=last?null:checkpoint(plan,fallback?step:null);
       transition(lease,()->{
         if(local && !fallback)DiscoveryRecovery.started(db,recovery,lease,true);
         finishProvider(lease,reading.optionalFailure());
@@ -490,17 +493,16 @@ public class DiscoveryService {
     });
   }
 
-  private String checkpoint(Plan plan,OntopiaMirrorProvider fallback){
+  private String checkpoint(Plan plan,Step fallback){
     var payload=new LinkedHashMap<String,Object>();
     payload.put("remainingProviders",plan.remaining().stream().map(SemanticDiscoveryProvider::providerId).toList());
     payload.put("completedSteps",plan.completed().stream()
         .filter(item->!DiscoverySourcePolicy.mirrorId(item.provider()) ||
             !(plan.savedMirror() || plan.localFirst() && item.abstains())).toList());
     if(fallback!=null){
-      var step=plan.completed().getLast();
-      var saved=new MirrorResidual(fallback.checkpointIdentity(),step.diagnostics(),step.excluded());
+      var saved=new MirrorResidual(fallback.checkpointIdentity(),fallback.diagnostics(),fallback.excluded());
       payload.put("mirrorResidual",saved);
-      payload.put("searchDiagnostics",Map.of(step.provider(),step.diagnostics()));
+      payload.put("searchDiagnostics",Map.of(fallback.provider(),fallback.diagnostics()));
     }
     return write(payload);
   }
@@ -549,7 +551,8 @@ public class DiscoveryService {
       item.put("mediaType",c.mediaType());item.put("bytes",Base64.getEncoder().encodeToString(c.content()));candidates.add(item);
     }
     return new Reading(new Step(lease.provider(),candidates,invalid,bound,result.fetchDenied(),
-        response.namespaceExcluded(),response.excludedNamespaces(),result.diagnostics()),traffic.optionalFailure());
+        response.namespaceExcluded(),response.excludedNamespaces(),result.diagnostics(),
+        provider instanceof OntopiaMirrorProvider mirror?mirror.checkpointIdentity():null),traffic.optionalFailure());
   }
 
   private Map<String,Object> finishProvider(Lease lease,ProviderFailurePolicy.Decision decision){
