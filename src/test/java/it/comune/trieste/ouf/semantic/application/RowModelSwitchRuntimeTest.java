@@ -20,7 +20,6 @@ import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicBoolean;
 import javax.crypto.KeyGenerator;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,6 +36,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.web.context.WebApplicationContext;
 
 /** D-138. Each run closes the web context and its scheduler, never the isolated database. */
@@ -60,7 +60,12 @@ class RowModelSwitchRuntimeTest {
   private final IsolatedSemanticDatabase database = new IsolatedSemanticDatabase();
   private final RowModelGateway gateway = mock(RowModelGateway.class);
   private final List<UUID> sent = new CopyOnWriteArrayList<>();
-  private final List<Boolean> validatedAtSend = new CopyOnWriteArrayList<>();
+  private record Validation(long epoch, String version, boolean full) {
+    Validation(RowModelCatalog.Revision revision, boolean full) {
+      this(revision.epoch(), revision.view().catalog().version(), full);
+    }
+  }
+  private final List<Validation> validatedAtSend = new CopyOnWriteArrayList<>();
   private WebApplicationContextRunner runner;
   private Path catalog, pins;
   private String mirrorPin;
@@ -115,6 +120,10 @@ class RowModelSwitchRuntimeTest {
   }
 
   private void publish(int epoch) throws Exception {
+    publish(epoch, catalog, pins);
+  }
+
+  private void publish(int epoch, Path catalog, Path pins) throws Exception {
     var data = manifest().put("version", "release-" + epoch);
     Files.writeString(catalog, canonical(data));
     Files.writeString(pins, JSON.createObjectNode().put("epoch", epoch).put("catalogHash", hash(data))
@@ -127,7 +136,7 @@ class RowModelSwitchRuntimeTest {
 
   private void boot(boolean enabled, Check check) {
     var cycle = new CountDownLatch(1);
-    var validated = new AtomicBoolean();
+    var validated = new ThreadLocal<Validation>();
     runner.withPropertyValues("OUF_SEM_ROW_MODEL_ENABLED=" + enabled,
             "OUF_SEM_ROW_MODEL_REMOTE_ENABLED=" + enabled, "OUF_SEM_ROW_MODEL_V2_ENABLED=" + enabled)
         .withInitializer(context -> context.addBeanFactoryPostProcessor(factory -> {
@@ -144,20 +153,26 @@ class RowModelSwitchRuntimeTest {
                 }).when(gateway).catalogChanged(any());
                 return gateway;
               }
-              if (bean instanceof RowModelOutbox outbox) {
-                var observed = spy(outbox);
+              if (bean instanceof RowModelCatalog local) {
+                var observed = spy(local);
                 doAnswer(call -> {
-                  // A fresh context reaches observe only after load and the final pin recheck,
-                  // including when admission subsequently finds the outbox full.
-                  validated.set(true);
-                  return call.callRealMethod();
-                }).when(observed).observe(any());
+                  validated.remove();
+                  try {
+                    var release = (RowModelCatalog.Release) call.callRealMethod();
+                    validated.set(new Validation(release.revision(), false));
+                    return release;
+                  } catch (RowModelCatalog.AdmissionFull full) {
+                    validated.set(new Validation(full.validated, true));
+                    throw full;
+                  }
+                }).when(observed).snapshot();
                 return observed;
               }
               if (bean instanceof RowModelCsvStore store) {
                 var observed = spy(store);
                 doAnswer(call -> {
                   var value = call.callRealMethod();
+                  validated.remove();
                   cycle.countDown(); // last DB operation of a real notification cycle
                   return value;
                 }).when(observed).stopped();
@@ -309,8 +324,39 @@ class RowModelSwitchRuntimeTest {
         await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
             assertThat(states(db)).containsExactly("BASELINE/0", "ACKED/1", "ACKED/1"));
         assertThat(sent).containsExactlyElementsOf(expected);
-        assertThat(validatedAtSend).containsExactly(true, true);
+        assertThat(validatedAtSend).hasSize(2).containsOnly(new Validation(3, "release-3", false));
       }
+    });
+  }
+
+  @Test void replicaCannotClaimAReleasePublishedAfterItsLocalValidation() throws Exception {
+    publish(3);
+    boot(true, (context, db, http) -> {
+      // Drive the two workers synchronously, with separate mounts and a shared tenant stream.
+      context.getBean("rowModelNotifications", AutoCloseable.class).close();
+      var a = context.getBean(RowModelOutbox.class);
+      var b = new RowModelRemoteConfiguration().rowModelOutbox(db,
+          context.getBean(PlatformTransactionManager.class), context.getBean(RowModelRemoteProperties.class));
+      var otherCatalog = temp.resolve("catalog-b.json");
+      var otherPins = temp.resolve("release-b.json");
+      publish(4, otherCatalog, otherPins);
+      var replicaB = new RowModelCatalog(otherPins, otherCatalog, RowModelMirror.settings(temp.resolve("mirror")), b);
+
+      var validatedA = context.getBean(RowModelCatalog.class).snapshot();
+      assertThat(validatedA.pins().epoch()).isEqualTo(3L);
+      assertThat(states(db)).containsExactly("BASELINE/0");
+      var validatedB = replicaB.snapshot();
+      assertThat(validatedB.pins().epoch()).isEqualTo(4L);
+      assertThat(states(db)).containsExactly("BASELINE/0", "READY/0");
+      var queued = snapshot(db);
+
+      a.deliver(gateway, validatedA.revision());
+      verifyNoInteractions(gateway);
+      assertThat(snapshot(db)).isEqualTo(queued);
+      var gatewayB = mock(RowModelGateway.class);
+      b.deliver(gatewayB, validatedB.revision());
+      verify(gatewayB).catalogChanged(any());
+      assertThat(states(db)).containsExactly("BASELINE/0", "ACKED/1");
     });
   }
 
@@ -330,7 +376,7 @@ class RowModelSwitchRuntimeTest {
     publish(258);
     boot(true, (context, db, http) -> {
       assertThat(sent).startsWith(expected.getFirst());
-      assertThat(validatedAtSend).containsOnly(true);
+      assertThat(validatedAtSend).startsWith(new Validation(258, "release-258", true));
       checkCatalog(http, 200);
       assertThat(db.queryForObject("select max(epoch) from ouf_sem.row_model_catalog_outbox", Long.class))
           .isEqualTo(258L);
@@ -348,7 +394,7 @@ class RowModelSwitchRuntimeTest {
       await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
           assertThat(states(db)).containsExactly("BASELINE/0", "ACKED/1", "ACKED/1"));
       assertThat(sent).containsExactlyElementsOf(expected);
-      assertThat(validatedAtSend).containsExactly(true, true);
+      assertThat(validatedAtSend).hasSize(2).containsOnly(new Validation(3, "release-3", false));
       assertThatThrownBy(() -> context.getBean(RowModelCsvStore.class).open("revoked", "snapshot"))
           .isInstanceOf(RowModelRemote.Stale.class);
       before = snapshot(db);
