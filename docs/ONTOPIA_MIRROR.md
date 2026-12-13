@@ -54,22 +54,18 @@ Per lo stesso soggetto e la stessa chiave, il replay restituisce lo stato del jo
 * Il lettore verifica i dati originari e ricalcola la colonna con gli ID salvati in `provider_policy.legacyProviderIds`, anche se cambia l'inventario. Per le righe senza versione prova le selezioni complete e non vuote delle policy note sull'inventario disponibile, con mirror spento e acceso. Rifiuta versioni sconosciute, metadati parziali e combinazioni non ricostruibili.
 * `provider_policy.admittedProviderIds` registra le sorgenti abilitate alla creazione. `discovery_attempt` conserva i tentativi. Il campo `sourceProviderIds` dell'evento `DISCOVERY_COMPLETED` registra le sorgenti consultate per il risultato. Include il mirror se si è astenuto e lo esclude se lo snapshot era assente.
 
-Il worker usa la configurazione attiva alla presa in carico. Il checkpoint del mirror conserva l'astensione, la diagnostica e le esclusioni anche a mirror spento. Un retry nazionale salta il mirror anche se è stato appena acceso. La prenotazione di un provider conserva la titolarità del lavoro, ma i candidati rimangono in memoria fino alla pubblicazione. Il worker prenota quindi le sorgenti residue prima di ripetere entro budget tutte le letture non pubblicate. Candidati ed evento vengono pubblicati insieme una sola volta.
+Il worker applica la [macchina a stati della ripresa](DISCOVERY_RECOVERY.md) alla configurazione attiva al claim. Una sorgente per volta produce un risultato duraturo. Il passo successivo può partire solo dopo il rilascio del precedente. Un retry nazionale salta il mirror anche se è stato appena acceso.
 
 | Condizione alla ripresa | Esito |
 |---|---|
-| Checkpoint valido e Schema.gov selezionato | Prosegue su Schema.gov senza ripetere la ricerca locale |
+| Passo salvato, anche a sorgente spenta | Conserva risultato ed esclusioni senza rilettura |
 | Mirror ancora selezionato con identità diversa dal checkpoint | `BLOCKED` con `ONTOPIA_INDEX_CHANGED` |
-| Checkpoint incoerente | `BLOCKED` con `SEM_DISCOVERY_STATE_INVALID` |
-| Manca una sorgente già prenotata o il passo nazionale richiesto dal checkpoint | `BLOCKED` con `SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE` |
+| Checkpoint, titolarità o generazioni incoerenti | `BLOCKED` con `SEM_DISCOVERY_STATE_INVALID` |
+| Sorgente necessaria non più selezionata, compreso il passo nazionale dopo un'astensione | `BLOCKED` con `SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE` |
 | Nessuna sorgente abilitata | `BLOCKED` con `SEM_DISCOVERY_NO_ENABLED_PROVIDER` |
-| Tentativo parcheggiato con titolarità o generazioni incoerenti | `BLOCKED` con `SEM_DISCOVERY_STATE_INVALID`, senza modificare il tentativo non verificato |
-| Crash dopo la ripresa da `SEM_DISCOVERY_PROVIDER_SLOT_BUSY` | Se la lease ripristinata è scaduta, V28 registra `LEASE_EXPIRED` e addebita un nuovo tentativo entro il budget residuo |
-| Altra dipendenza esaurita o prossima attesa oltre la scadenza del job | `PAUSED_EXHAUSTED` con riconciliazione dei tentativi parcheggiati verificati nella stessa transazione |
-
-Dopo l'astensione del mirror il worker prenota insieme tutte le sorgenti residue. Se una sorgente è occupata, annulla le nuove prenotazioni del gruppo e l'addebito provvisorio prima di attendere. Il checkpoint locale rimane valido. Se una versione precedente ha lasciato una prenotazione inattiva per una lettura conclusa ma mai pubblicata, il worker la libera prima di attendere Schema.gov. La cronologia dei tentativi conserva l'obbligo di rileggere la sorgente.
-
-In caso di blocco o esaurimento durante l'attesa di uno slot, il worker verifica soggetto, proprietario, generazioni e tentativo aperto. Solo `busy_until` nullo indica un tentativo parcheggiato. Il worker registra `DEFERRED` con la causa, conserva la scadenza originale in `provider_policy.deferredSlots` e libera la prenotazione logica. La dipendenza resta in `RETRY_WAIT` con contatori e limiti invariati. Solo per la contesa senza incidenti, errori precedenti o attese del provider, la scadenza del job concluso viene rimossa dalla pianificazione della dipendenza per evitare un esaurimento spurio in V28. Gli incidenti aperti conservano la propria scadenza. Nessun successo viene attribuito al provider.
+| Attesa di slot o fermo prima del primo invio | Conserva il conteggio e verifica il tempo residuo |
+| Lease scaduta dopo una lettura senza checkpoint | `LEASE_EXPIRED` e rilettura entro il budget originale |
+| Altra dipendenza esaurita o prossima attesa oltre la scadenza del job | `PAUSED_EXHAUSTED` con riconciliazione dei tentativi verificati nello stesso commit |
 
 Un job bloccato resta visibile come `FAILED` con `recoveryState=BLOCKED`. Un nuovo invio della stessa richiesta non lo riattiva. Il worker storico #85 non conosce questa regola di ripresa. Il ritorno 47 parte dalla 46 a mirror spento. Per il ritorno 49 dopo la 48 con mirror acceso occorre il worker corretto.
 

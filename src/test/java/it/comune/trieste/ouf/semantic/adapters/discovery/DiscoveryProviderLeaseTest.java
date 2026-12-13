@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -235,6 +236,29 @@ class DiscoveryProviderLeaseTest {
     assertThat(count("select count(*) from ouf_sem.audit_event where event_type='DISCOVERY_COMPLETED'")).isZero();
   }
 
+  @Test void stoppedBeforeFirstSendDoesNotSpendTheOnlyAttempt(){
+    var stopped=new AssertionError("process lost before slot acquisition");
+    var client=new BoundedGatewayClient(config.connectTimeout(),()->{throw stopped;});
+    var initial=worker(client);
+    UUID id=queue(initial,"scope-before-send");
+    db.sql("update ouf_sem.discovery_request set recovery_attempt_limit=1 where request_id=?").param(id).update();
+    assertThatThrownBy(initial::executeOne).isSameAs(stopped);
+    assertThat(count("select attempt_count from ouf_sem.discovery_request")).isZero();
+    assertThat(count("select cumulative_attempts from ouf_sem.discovery_dependency")).isZero();
+    assertThat(count("select count(*) from ouf_sem.discovery_attempt where code='RESERVED'")).isOne();
+    advance(121);
+    server.createContext("/search",x->respond(x,true,false,200));
+    server.createContext("/fetch",x->respond(x,false,false,200));
+    assertThat(worker().executeOne()).isOne();
+    assertThat(state(id)).isEqualTo("SUCCEEDED");
+    assertThat(count("select attempt_count from ouf_sem.discovery_request")).isOne();
+    assertThat(count("select cumulative_attempts from ouf_sem.discovery_dependency")).isOne();
+    assertThat(db.sql("select outcome from ouf_sem.discovery_attempt order by generation").query(String.class).list())
+        .containsExactly("DEFERRED","SUCCESS");
+    assertThat(count("select count(*) from ouf_sem.discovery_incident")).isZero();
+    assertThat(searches).hasValue(1);
+  }
+
   @Test @DisplayName("SEM-55F-03 late physical response cannot publish candidates")
   void lateResponse() throws Exception {
     server.createContext("/search",x->respond(x,true,false,200));
@@ -347,9 +371,9 @@ class DiscoveryProviderLeaseTest {
     assertThat(searches).hasValue(1);
   }
 
-  @ParameterizedTest @ValueSource(booleans={false,true})
+  @ParameterizedTest @CsvSource({"false,2","true,2","false,3601"})
   @DisplayName("SEM-55F-01 denied GET consumes no fetch quota")
-  void deniedFetch(boolean waitExceedsBudget) throws Exception {
+  void deniedFetch(boolean waitExceedsBudget,int downtime) throws Exception {
     var fetchReady=new CountDownLatch(1);
     var allowFetch=new CountDownLatch(1);
     var credentials=new AtomicInteger();
@@ -411,7 +435,23 @@ class DiscoveryProviderLeaseTest {
       }
     }finally{allowFetch.countDown();release.countDown();}
     assertThat(second.get(10,TimeUnit.SECONDS)).isOne();
-    advance(2);
+    advance(downtime);
+    if(downtime>3600){
+      assertThat(a.executeOne()).isZero();
+      assertThat(db.sql("""
+          select r.recovery_state,r.attempt_count,a.outcome,d.state,d.budget_deadline,d.active_request,d.cumulative_attempts
+          from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+          join ouf_sem.discovery_dependency d using(scope_subject,provider_id,generation) where r.request_id=?
+          """).param(original).query().singleRow()).containsEntry("recovery_state","PAUSED_EXHAUSTED")
+          .containsEntry("attempt_count",128).containsEntry("outcome","DEFERRED").containsEntry("state","RETRY_WAIT")
+          .containsEntry("budget_deadline",null).containsEntry("active_request",null).containsEntry("cumulative_attempts",1L);
+      assertThat(count("select count(*) from ouf_sem.discovery_incident")).isZero();
+      assertThat(count("select count(*) from ouf_sem.discovery_provider_owner")).isZero();
+      UUID next=queue(a,"tenant-a/subject-a");
+      assertThat(a.executeOne()).isOne();
+      assertThat(state(next)).isEqualTo("SUCCEEDED");
+      return;
+    }
     if(waitExceedsBudget){
       assertThat(a.executeOne()).isZero();
       return;

@@ -19,15 +19,17 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
   private final TransactionTemplate transactions;
   private final ProviderCapacityProfile profile;
   private final DiscoveryRecoveryPolicy recovery;
+  private final DiscoveryRecovery.Lease lease;
   private final UUID job;
   private final long generation, token;
   private final String provider;
   private ProviderFailurePolicy.Decision optionalFailure;
 
   JobDiscoveryTraffic(JdbcClient db, TransactionTemplate transactions, ProviderCapacityProfile profile,
-      DiscoveryRecoveryPolicy recovery,UUID job, long generation, String provider, long token) {
-    this.db=db;this.transactions=transactions;this.profile=profile;this.recovery=recovery;this.job=job;
-    this.generation=generation;this.provider=provider;this.token=token;
+      DiscoveryRecoveryPolicy recovery,DiscoveryRecovery.Lease lease) {
+    this.db=db;this.transactions=transactions;this.profile=profile;this.recovery=recovery;this.lease=lease;
+    this.job=lease.job().id();this.generation=lease.job().generation();
+    this.provider=lease.provider();this.token=lease.token();
   }
 
   @Override public void optionalBackoff(String code, Duration delay) {
@@ -88,7 +90,9 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
         if(remaining.isEmpty() || remaining.get()<1)throw new Stale();
         var maximum=Duration.ofMillis(remaining.get()).minusNanos(System.nanoTime()-checkedAt);
         if(maximum.toMillis()<1)throw new Stale();
-        return start.apply(timeout.compareTo(maximum)<0?timeout:maximum);
+        T accepted=start.apply(timeout.compareTo(maximum)<0?timeout:maximum);
+        DiscoveryRecovery.started(db,recovery,lease,true);
+        return accepted;
       });
     }
     @Override public void finish(Outcome outcome, Duration retryAfter) {
