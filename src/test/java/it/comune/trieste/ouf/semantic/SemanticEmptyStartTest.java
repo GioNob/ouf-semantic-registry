@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -42,13 +43,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.context.TypeExcludeFilter;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
-import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
@@ -56,10 +54,10 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
-import org.springframework.core.env.SystemEnvironmentPropertySource;
 import org.springframework.core.type.classreading.MetadataReader;
 import org.springframework.core.type.classreading.MetadataReaderFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.web.context.support.StandardServletEnvironment;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
@@ -115,12 +113,26 @@ class SemanticEmptyStartTest {
   }
 
   private static StandardServletEnvironment environment(Map<String, Object> values) {
-    var env = new StandardServletEnvironment();
-    // The test runner's control database and the installed application's environment are independent.
-    String name = StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME;
-    env.getPropertySources().replace(name, new SystemEnvironmentPropertySource(name, values));
+    // Spring also exposes getSystemEnvironment() as a bean, independently of property lookup.
+    // Both views must see only the application projection, never the CI control database.
+    var projection = Map.copyOf(values);
+    var env = new StandardServletEnvironment() {
+      @Override public Map<String, Object> getSystemEnvironment() {
+        return projection;
+      }
+    };
     ConfigurationPropertySources.attach(env);
     return env;
+  }
+
+  @Test void bootstrapUsesOnlyTheProjectedEnvironment() throws Exception {
+    var values = synthetic();
+    var env = environment(values);
+    preflight(env);
+    assertThat(env.getSystemEnvironment().equals(values)).as("isolated Spring environment").isTrue();
+    assertThat(env.containsProperty("OUF_SEM_DB_PASSWORD")).isFalse();
+    assertThat(env.getProperty("spring.datasource.url")).isEqualTo(values.get("OUF_SEM_DB_URL"));
+    assertThat(env.getProperty("spring.datasource.username")).isEqualTo(values.get("OUF_SEM_DB_USER"));
   }
 
   private static void preflight(Map<String, Object> values) {
@@ -283,20 +295,27 @@ class SemanticEmptyStartTest {
     app.setEnvironment(environment(values));
     app.setRegisterShutdownHook(false);
     // A standalone SpringApplication must not discover other tests' provider and IAM fixtures.
-    app.addInitializers(context -> context.getBeanFactory().registerSingleton("excludeTestFixtures",
-        new TypeExcludeFilter() {
-          @Override public boolean match(MetadataReader reader, MetadataReaderFactory factory) {
-            return reader.getAnnotationMetadata().hasAnnotation(TestConfiguration.class.getName());
-          }
-        }));
+    app.addInitializers(context -> context.getBeanFactory()
+        .registerSingleton("excludeTestFixtures", new TestFixtureFilter()));
     return app.run();
   }
 
-  // Reuse only the isolated harness datasource. Never pass its credentials to the runtime.
+  private static final class TestFixtureFilter extends TypeExcludeFilter {
+    @Override public boolean match(MetadataReader reader, MetadataReaderFactory factory) {
+      return reader.getAnnotationMetadata().hasAnnotation(TestConfiguration.class.getName());
+    }
+
+    @Override public boolean equals(Object other) { return other instanceof TestFixtureFilter; }
+    @Override public int hashCode() { return TestFixtureFilter.class.hashCode(); }
+  }
+
   @Nested
-  @SpringBootTest(classes = DataSourceAutoConfiguration.class, webEnvironment = SpringBootTest.WebEnvironment.NONE)
   class PostgreSql {
-    @Autowired DataSource control;
+    // Use the suite's disposable PostgreSQL harness without caching a second Spring context or pool.
+    private final DataSource control = new DriverManagerDataSource(
+        Objects.requireNonNull(System.getenv("OUF_SEM_DB_URL"), "isolated PostgreSQL fixture required"),
+        Objects.requireNonNull(System.getenv("OUF_SEM_DB_USER"), "fixture user required"),
+        Objects.requireNonNull(System.getenv("OUF_SEM_DB_PASSWORD"), "fixture credential required"));
 
     @ParameterizedTest
     @ValueSource(strings = {"audit_event", "semantic_publication_member"})
@@ -366,8 +385,10 @@ class SemanticEmptyStartTest {
         assertThat(failure).isInstanceOf(FlywayException.class).hasRootCauseInstanceOf(SQLException.class);
         Throwable cause = failure;
         while (cause.getCause() != null) cause = cause.getCause();
-        assertThat(((SQLException) cause).getSQLState()).isEqualTo("42501");
-        assertThat(failure.getMessage()).contains(missing);
+        // Flyway can omit SQL details from its wrapper. Check the actual PostgreSQL denial.
+        var denied = (SQLException) cause;
+        assertThat(denied.getSQLState()).isEqualTo("42501");
+        assertThat(denied.getMessage()).contains(missing);
       }
     }
 
