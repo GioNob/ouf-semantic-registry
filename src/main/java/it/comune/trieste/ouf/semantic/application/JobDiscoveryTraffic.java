@@ -77,22 +77,29 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
     Slot(UUID id){this.id=id;}
 
     @Override public <T> T dispatch(Duration timeout, Function<Duration,T> start) {
-      // Fence enqueue and record its accepted-send count before releasing the lock.
-      // A failed commit leaves the earlier durable reservation open.
+      // Write ahead. Even a crash in sendAsync must leave a charged attempt.
+      transactions.execute(tx->{
+        if(!ownerValid() || !transition("RESERVED","IN_FLIGHT"))throw new Stale();
+        DiscoveryRecovery.started(db,recovery,lease,true);
+        return null;
+      });
+      // Reacquire the fence after commit. Only enqueue under it, never await
+      // the HTTP response here. A rollback cannot undo the previous charge.
       return transactions.execute(tx->{
         if(!ownerValid())throw new Stale();
         long checkedAt=System.nanoTime();
         var remaining=db.sql("""
-            update ouf_sem.discovery_provider_slot set outcome='IN_FLIGHT'
-            where reservation=? and outcome='RESERVED' and expires_at>clock_timestamp()
-            returning floor(extract(epoch from expires_at-clock_timestamp())*1000)::bigint
-            """).param(id).query(Long.class).optional();
+            select floor(extract(epoch from s.expires_at-clock_timestamp())*1000)::bigint
+            from ouf_sem.discovery_provider_slot s join ouf_sem.discovery_attempt a
+              on a.request_id=s.request_id and a.request_generation=s.worker_generation
+                and a.generation=s.dependency_generation and a.provider_id=?
+            where s.reservation=? and s.outcome='IN_FLIGHT' and a.code is null
+              and a.completed_at is null and a.outcome is null for update of s
+            """).param(provider).param(id).query(Long.class).optional();
         if(remaining.isEmpty() || remaining.get()<1)throw new Stale();
         var maximum=Duration.ofMillis(remaining.get()).minusNanos(System.nanoTime()-checkedAt);
         if(maximum.toMillis()<1)throw new Stale();
-        T accepted=start.apply(timeout.compareTo(maximum)<0?timeout:maximum);
-        DiscoveryRecovery.started(db,recovery,lease,true);
-        return accepted;
+        return start.apply(timeout.compareTo(maximum)<0?timeout:maximum);
       });
     }
     @Override public void finish(Outcome outcome, Duration retryAfter) {

@@ -63,7 +63,10 @@ Il worker applica la [macchina a stati della ripresa](DISCOVERY_RECOVERY.md) all
 | Checkpoint, titolarità o generazioni incoerenti | `BLOCKED` con `SEM_DISCOVERY_STATE_INVALID` |
 | Sorgente necessaria non più selezionata, compreso il passo nazionale dopo un'astensione | `BLOCKED` con `SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE` |
 | Nessuna sorgente abilitata | `BLOCKED` con `SEM_DISCOVERY_NO_ENABLED_PROVIDER` |
-| Attesa di slot o fermo prima del primo invio | Conserva il conteggio e verifica il tempo residuo |
+| Mirror abilitato dopo la prima pianificazione | Resta valido il piano persistito. Il mirror si applica ai nuovi piani |
+| Risultato definitivo del mirror previsto dal piano | Evita solo il ripiego nazionale e conserva gli altri passi obbligatori |
+| Attesa di slot o fermo prima del commit di dispatch | Conserva il conteggio e verifica il tempo residuo |
+| Arresto dopo il commit di dispatch, anche prima dell'invio HTTP | Tentativo consumato, esito da riconciliare |
 | Lease scaduta dopo una lettura senza checkpoint | `LEASE_EXPIRED` e rilettura entro il budget originale |
 | Altra dipendenza esaurita o prossima attesa oltre la scadenza del job | `PAUSED_EXHAUSTED` con riconciliazione dei tentativi verificati nello stesso commit |
 

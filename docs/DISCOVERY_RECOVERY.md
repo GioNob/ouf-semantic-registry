@@ -39,8 +39,10 @@ L'idempotenza della richiesta e la selezione storica per il rollback restano ind
 | Eseguibile | Limite raggiunto o prossima attesa fuori budget | PENDING/PAUSED_EXHAUSTED |
 | In corso | Cancellazione | CANCELLED, nessuna pubblicazione tardiva |
 
-La manutenzione prima del claim riconcilia un job scaduto o cancellato per ciclo senza
-attendere next_attempt_at. I limiti temporali comprendono il fermo. Il worker non
+La manutenzione prima del claim riconcilia un job scaduto o terminale per ciclo senza
+attendere next_attempt_at. Cerca anche tramite active_request e tentativo aperto, perché
+il worker storico poteva eliminare discovery_provider_owner dopo un timeout di slot
+finito in PAUSED_EXHAUSTED. I limiti temporali comprendono il fermo. Il worker non
 riattiva un job terminale. Le decisioni HUMAN sulla dipendenza restano di competenza V28.
 
 ## Tentativo
@@ -48,13 +50,14 @@ riattiva un job terminale. Le decisioni HUMAN sulla dipendenza restano di compet
 | Stato | Transizione e transazione | Effetto |
 |---|---|---|
 | Assente | Ammissione sotto i lock del job e del soggetto | ACTIVE con busy_until e tentativo aperto RESERVED, senza addebito |
-| RESERVED | Inizio lettura locale, primo dispatch nazionale accettato o esito dell'adapter senza dispatch | Tentativo iniziato, code nullo. Si addebita una volta la dipendenza e una volta il giro del job |
+| RESERVED | Prima della lettura locale o del primo invio nazionale, oppure esito dell'adapter senza dispatch | STARTED, code nullo. Si addebita una volta la dipendenza e una volta il giro del job salvo astensione locale |
 | RESERVED o iniziato | Timeout di uno slot | busy_until nullo. Resta RESERVED prima del primo invio, altrimenti PARKED. Nessun nuovo addebito |
 | In attesa di slot | Riammissione verificata | Stesso token, nuova generazione worker e nuova lease. RESERVED resta tale, PARKED passa a RESUMING |
-| RESUMING | Primo invio accettato o esito dell'adapter | Di nuovo iniziato con code nullo, senza un secondo addebito |
-| RESUMING | Fermo prima di un nuovo invio | Riammissione dello stesso tentativo entro i limiti originari |
+| RESUMING | Prima del nuovo invio o esito dell'adapter | Di nuovo iniziato con code nullo, senza un secondo addebito |
+| RESUMING | Fermo prima del commit di dispatch | Riammissione dello stesso tentativo entro i limiti originari |
 | RESERVED o parcheggiato | Rinuncia, scadenza, cancellazione o ammissione negata | DEFERRED con causa e rilascio. Nessun successo sintetico |
 | Iniziato con lease scaduta | Riconciliazione al claim o in manutenzione | LEASE_EXPIRED, risultato non provato. Un'altra lettura richiede budget residuo |
+| Qualunque tentativo aperto senza proprietario vivo | Riconciliazione sotto i lock del job e del soggetto, anche senza riga owner | Chiusura terminale con completed_at e motivo. DEFERRED per prenotazione o parcheggio abbandonato, LEASE_EXPIRED con PROVIDER_RESULT_UNPROVEN per STARTED. Rilascio del provider nello stesso commit |
 | Iniziato | Esito del provider sotto fence | SUCCESS, TRANSIENT, BLOCKED o CANCELLED tramite finish_owner_dependency |
 
 RESERVED e RESUMING sono valori di discovery_attempt.code con outcome nullo.
@@ -62,6 +65,33 @@ PARKED e STARTED hanno code nullo e si distinguono per busy_until rispettivament
 o valorizzato. Una cancellazione prima della lettura chiude la prenotazione con DEFERRED. La decisione usa questi campi anche se il vecchio last_error_code
 indica ancora uno slot occupato. Un token incoerente blocca il job senza modificare il tentativo.
 Solo le dipendenze senza esecutore possono passare alla manutenzione per esaurimento.
+
+Un job in RETRY_WAIT con titolarità verificata conserva il diritto di riprendere un
+parcheggio. Un job CANCELLED, FAILED, SUCCEEDED o PAUSED_EXHAUSTED non lo conserva.
+Il worker controlla soggetto, provider, request_id, generazione del tentativo e generazioni
+del worker (anche quella immediatamente precedente in caso di cancellazione). Una titolarità
+concorrente o una discordanza impedisce il rilascio. La chiusura azzera active_request,
+request_generation e busy_until e rimuove le sole prenotazioni proprie. Conserva lo stato
+terminale del job, inclusa la pausa per esaurimento, e i vincoli di ripresa della dipendenza.
+Se al claim manca il proprietario di un job ancora eseguibile, il worker blocca il job
+con SEM_DISCOVERY_STATE_INVALID. Prima di avanzare la generazione chiude nello stesso
+commit i tentativi abbandonati che superano le verifiche di identità e generazione.
+
+### Regola write-ahead
+
+L'invio esterno e il commit PostgreSQL sono operazioni distinte. Prima di chiamare il
+trasporto il worker verifica lease e generazioni, registra IN_FLIGHT sullo slot, inizia
+il tentativo e addebita il budget in **un unico commit**. Solo dopo il commit confermato
+può accodare la richiesta, verificando di nuovo titolarità e scadenza dello slot. Le
+letture successive dello stesso tentativo hanno ciascuna uno slot e condividono l'addebito.
+L'attesa della risposta resta fuori dalla transazione.
+
+Prima del commit una semplice prenotazione prova il mancato invio. Dopo il commit,
+anche un arresto immediatamente prima di sendAsync lascia il tentativo consumato.
+Il conteggio è prudente. Le metriche degli invii osservati non determinano il budget.
+Alla perdita della lease si chiude il tentativo senza esito provato prima di autorizzare
+una nuova lettura idempotente. Lo slot incerto resta soggetto alla riconciliazione V27.
+
 La contesa pura non apre un incidente. Si conserva evidenza della scadenza in deferredSlots.
 Il contatore cumulativo non diminuisce. Se resta un incidente o una scadenza reale si
 conservano anche tentativi di sessione, limiti e cooldown. Dopo sola contesa senza
@@ -71,10 +101,23 @@ e non consuma il giro nazionale. Il giro prosegue attraverso i checkpoint e le s
 
 ## Cambio di configurazione
 
-Il claim legge la configurazione attiva. Un passo già salvato resta acquisito anche se la
-sorgente viene disabilitata. Per ogni sorgente ancora necessaria e non più selezionata il worker
-chiude il tentativo verificato, rilascia il proprietario e blocca il job senza pubblicare un insieme
-incompleto. La cronologia precedente senza checkpoint richiede la rilettura. L'astensione del
+Il primo claim fissa l'ordine e l'insieme delle sorgenti in remainingProviders, con
+completedSteps inizialmente vuoto e stepDigest, nella transazione di pianificazione
+prima della prima lettura. Vale anche se l'ammissione viene rinviata. La sola creazione
+del job non fissa il piano. I job storici senza piano lo costruiscono alla prima ripresa
+tenendo conto della cronologia e dei checkpoint esistenti.
+
+Ogni passo confermato riduce il piano residuo. Una nuova sorgente abilitata vale solo
+per i piani futuri. Un passo già salvato resta acquisito anche se la sorgente viene
+disabilitata. Se una sorgente residua non è più selezionata, il worker ne registra la
+chiusura in closedProviders con il motivo del blocco, la rimuove dal piano residuo
+persistito, chiude i tentativi verificati,
+rilascia il proprietario e blocca il job senza pubblicare un insieme incompleto.
+
+Quando il piano prevede il mirror con ripiego nazionale, un risultato locale definitivo
+esclude solo Schema.gov. Tutte le altre sorgenti pianificate restano obbligatorie e il
+risultato del mirror entra nel checkpoint se restano altri passi. La pubblicazione richiede
+un piano residuo vuoto. La cronologia precedente senza checkpoint richiede la rilettura. L'astensione del
 mirror conserva diagnostica e identità in mirrorResidual e richiede Schema.gov. Se il mirror
 rimane abilitato la sua identità deve coincidere. Una ripresa nazionale non riparte dal mirror.
 
@@ -83,6 +126,7 @@ sorgenti residue e addebito del giro. Il worker calcola stepDigest con SHA-256 s
 rappresentazione JSONB di risultati e sorgenti residue e lo verifica al claim. Una discordanza
 blocca il job. Questi dati restano privati fino alla pubblicazione, che rimuove il payload
 temporaneo. Solo un checkpoint confermato evita di ripetere una lettura. Dopo un
-crash prima del commit è possibile ripetere la lettura idempotente. Il fence e l'evento univoco
+crash prima del commit del risultato è possibile ripetere la lettura idempotente entro
+il budget residuo. Il fence e l'evento univoco
 impediscono la doppia pubblicazione. Il protocollo richiede worker aggiornati per la ripresa,
 perché le funzioni di claim e scadenza globali dei client storici non distinguono RESERVED.

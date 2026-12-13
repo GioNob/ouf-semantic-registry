@@ -207,6 +207,64 @@ class DiscoveryWorkerFetchRecoveryTest {
     gateway.verifySearches(0);
   }
 
+  @ParameterizedTest @ValueSource(strings={"newMirror","initialMirror","removed","firstFailure"})
+  void fixedPlanKeepsEveryRequiredSourceAcrossMirrorChanges(String mode) throws Exception {
+    var directory=mirrorFixture.resolve("snapshot");
+    OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
+    var mirror=OntopiaMirrorProviderTest.provider(directory,OntopiaMirrorProviderTest.manifestPin(directory),NAMESPACE);
+    var gateway=new SchemaGovFetchFixture(1,VALID);
+    var readsA=new AtomicInteger();
+    var readsB=new AtomicInteger();
+    boolean failA=mode.equals("firstFailure");
+    boolean local=mode.equals("initialMirror");
+    var a=new SemanticDiscoveryProvider(){
+      public String providerId(){return "SOURCE_A";}
+      public List<Candidate> search(Query query){
+        if(readsA.incrementAndGet()==1 && failA)
+          throw new BoundedGatewayClient.ProviderFailure(ProviderFailurePolicy.http(503,"60",Clock.systemUTC()));
+        return List.of();
+      }
+    };
+    var b=new SemanticDiscoveryProvider(){
+      public String providerId(){return "SOURCE_B";}
+      public List<Candidate> search(Query query){
+        if(readsB.incrementAndGet()==1 && !failA)
+          throw new BoundedGatewayClient.ProviderFailure(ProviderFailurePolicy.http(503,"60",Clock.systemUTC()));
+        return List.of();
+      }
+    };
+    List<SemanticDiscoveryProvider> initial=local?List.of(mirror,a,b,gateway.provider):List.of(a,b);
+    var worker=new DiscoveryService(db,initial,parser,json,publicationTx);
+    var jobs=new DiscoveryJobService(db,worker,initial,json);
+    UUID id=queueAddress(worker);
+    assertThat(worker.executeOne()).isOne();
+    assertThat(jobs.status(id,actor)).containsEntry("recoveryState","RETRY_WAIT").containsEntry("candidateCount",0L);
+    assertThat(db.sql("""
+        select provider_policy->'remainingProviders'=cast(? as jsonb) from ouf_sem.discovery_request where request_id=?
+        """).param(failA?"[\"SOURCE_A\",\"SOURCE_B\"]":"[\"SOURCE_B\"]").param(id).query(Boolean.class).single()).isTrue();
+    db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
+    db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now(),retry_not_before=now() where scope_subject=?")
+        .param(actor).update();
+    boolean removed=mode.equals("removed");
+    List<SemanticDiscoveryProvider> after=removed?List.of(mirror,a,gateway.provider):List.of(mirror,a,b,gateway.provider);
+    assertThat(new DiscoveryService(db,after,parser,json,publicationTx).executeOne()).isOne();
+    gateway.verifySearches(0);
+    assertThat(readsA).hasValue(failA?2:1);
+    assertThat(readsB).hasValue(removed || failA?1:2);
+    if(removed){
+      assertThat(jobs.status(id,actor)).containsEntry("recoveryState","BLOCKED")
+          .containsEntry("errorCode","SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE");
+      assertThat(db.sql("select provider_policy->'closedProviders'->>'SOURCE_B' from ouf_sem.discovery_request where request_id=?")
+          .param(id).query(String.class).single()).isEqualTo("SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE");
+      assertThat(db.sql("select jsonb_array_length(provider_policy->'remainingProviders') from ouf_sem.discovery_request where request_id=?")
+          .param(id).query(Integer.class).single()).isZero();
+    }else{
+      assertThat(jobs.status(id,actor)).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",2)
+          .containsEntry("completedCandidateCount",local?1:0).containsEntry("sourceProviderIds",local
+              ?List.of(OntopiaMirrorProvider.ID,a.providerId(),b.providerId()):List.of(a.providerId(),b.providerId()));
+    }
+  }
+
   @Test void nationalRetryDoesNotStartANewMirrorSearchWhenMirrorIsEnabled() throws Exception {
     var gateway=new SchemaGovFetchFixture(1,VALID);
     gateway.failFirstSearch(ProviderFailurePolicy.http(503,"60",Clock.systemUTC()));
@@ -335,15 +393,12 @@ class DiscoveryWorkerFetchRecoveryTest {
     var gateway=new SchemaGovFetchFixture(1,VALID);
     gateway.failFirstSearch(ProviderFailurePolicy.http(503,"600",Clock.systemUTC()));
     gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
-    var original=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
-    UUID first=queueProperty(original);
-    assertThat(original.executeOne()).isOne();
     var entered=new CountDownLatch(1);
     var releaseRead=new CountDownLatch(1);
     var ownerDue=new CountDownLatch(1);
     var reads=new AtomicInteger();
     var other=new SemanticDiscoveryProvider(){
-      public String providerId(){return "JOBS_TEST";}
+      public String providerId(){return "Z_AFTER_NATIONAL";}
       public List<Candidate> search(Query query){
         reads.incrementAndGet();
         if(ownerDue.getCount()!=0)return List.of();
@@ -357,6 +412,10 @@ class DiscoveryWorkerFetchRecoveryTest {
         return List.of();
       }
     };
+    // Both jobs require the sibling from their first plan. The 503 leaves it unvisited.
+    var original=new DiscoveryService(db,List.of(gateway.provider,other),parser,json,publicationTx);
+    UUID first=queueProperty(original);
+    assertThat(original.executeOne()).isOne();
     var mirror=OntopiaMirrorProviderTest.provider(mirrorFixture.resolve("missing"),"0".repeat(64),NAMESPACE);
     List<SemanticDiscoveryProvider> configured=List.of(mirror,other,gateway.provider);
     var initial=new DiscoveryService(db,configured,parser,json,publicationTx);
@@ -508,7 +567,12 @@ class DiscoveryWorkerFetchRecoveryTest {
       "exhausted","exhaustedIncident","pastDeadline","pastDeadlineIncident"})
   void terminalAdmissionReconcilesOnlyTheOwnedParkedAttempt(String mode) throws Exception {
     var gateway=new SchemaGovFetchFixture(1,VALID);
-    var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
+    var waiting=new SemanticDiscoveryProvider(){
+      public String providerId(){return mode.endsWith("Incident")?"Z_AFTER_NATIONAL":"JOBS_TEST";}
+      public List<Candidate> search(Query query){throw new AssertionError("Unexpected search");}
+    };
+    List<SemanticDiscoveryProvider> initial=mode.endsWith("Incident")?List.of(gateway.provider,waiting):List.of(gateway.provider);
+    var worker=new DiscoveryService(db,initial,parser,json,publicationTx);
     var jobs=new DiscoveryJobService(db,worker,List.of(gateway.provider),json);
     UUID request=queueProperty(worker);
     boolean incident=mode.equals("incident") || mode.endsWith("Incident");
@@ -530,10 +594,6 @@ class DiscoveryWorkerFetchRecoveryTest {
     if(mode.equals("repark") || exhausted){
       // A refused phase must release the parked token even if the next
       // configuration removes the national provider altogether.
-      var waiting=new SemanticDiscoveryProvider(){
-        public String providerId(){return mode.endsWith("Incident")?"Z_AFTER_NATIONAL":"JOBS_TEST";}
-        public List<Candidate> search(Query query){throw new AssertionError("Unexpected search");}
-      };
       if(mode.startsWith("exhausted")){
         db.sql("""
             insert into ouf_sem.discovery_dependency(scope_subject,provider_id,state,attempts,recovery_attempt_limit)
@@ -572,13 +632,16 @@ class DiscoveryWorkerFetchRecoveryTest {
         join ouf_sem.discovery_dependency d using(scope_subject,provider_id,generation)
         where a.request_id=? and a.generation=?
         """).param(request).param(token).query().singleRow();
-    if(mode.equals("stale") || mode.equals("missingOwner")){
+    if(mode.equals("stale")){
       assertThat(status).containsEntry("errorCode","SEM_DISCOVERY_STATE_INVALID");
       assertThat(attempt).containsEntry("outcome",null).containsEntry("active_request",request);
       return;
     }
-    if(!exhausted)assertThat(status).containsEntry("errorCode",mode.equals("none")?"SEM_DISCOVERY_NO_ENABLED_PROVIDER":
-        "SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE");
+    if(!exhausted)assertThat(status).containsEntry("errorCode",switch(mode){
+      case "missingOwner" -> "SEM_DISCOVERY_STATE_INVALID";
+      case "none" -> "SEM_DISCOVERY_NO_ENABLED_PROVIDER";
+      default -> "SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE";
+    });
     assertThat(attempt.get("completed_at")).isNotNull();
     assertThat(attempt).containsEntry("outcome","DEFERRED").containsEntry("state","RETRY_WAIT")
         .containsEntry("active_request",null).containsEntry("request_generation",null)
@@ -604,6 +667,52 @@ class DiscoveryWorkerFetchRecoveryTest {
       assertThat(worker.executeOne()).isOne();
       assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED");
     }
+  }
+
+  @ParameterizedTest @ValueSource(strings={"abandoned","competing","stale"})
+  void historicalSlotExhaustionWithoutOwnerReleasesTheProvider(String mode){
+    var gateway=new SchemaGovFetchFixture(1,VALID);
+    var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
+    var jobs=new DiscoveryJobService(db,worker,List.of(gateway.provider),json);
+    UUID id=queueProperty(worker);
+    long token=parkNational(id);
+    db.sql("""
+        update ouf_sem.discovery_request set recovery_state='PAUSED_EXHAUSTED',
+          budget_deadline=now()+interval '1 second',next_attempt_at=now()+interval '5 seconds'
+        where request_id=?
+        """).param(id).update();
+    db.sql("delete from ouf_sem.discovery_provider_owner where request_id=?").param(id).update();
+    if(mode.equals("competing")){
+      UUID other=queueProperty(worker);
+      db.sql("update ouf_sem.discovery_request set next_attempt_at=now()+interval '1 hour' where request_id=?")
+          .param(other).update();
+      db.sql("insert into ouf_sem.discovery_provider_owner values(?,?,?)").param(actor).param(SchemaGovProvider.ID).param(other).update();
+      assertThat(worker.executeOne()).isZero();
+      assertThat(db.sql("select active_request from ouf_sem.discovery_dependency where scope_subject=?")
+          .param(actor).query(UUID.class).single()).isEqualTo(id);
+      assertThat(db.sql("delete from ouf_sem.discovery_provider_owner where request_id=?").param(other).update()).isOne();
+    }else if(mode.equals("stale")){
+      db.sql("update ouf_sem.discovery_attempt set request_generation=request_generation+1 where request_id=?").param(id).update();
+      assertThat(worker.executeOne()).isZero();
+      assertThat(db.sql("select count(*) from ouf_sem.discovery_attempt where request_id=? and completed_at is null")
+          .param(id).query(Long.class).single()).isOne();
+      db.sql("update ouf_sem.discovery_attempt set request_generation=request_generation-1 where request_id=?").param(id).update();
+    }
+    assertThat(worker.executeOne()).isZero();
+    assertThat(db.sql("""
+        select a.outcome,a.code,a.completed_at is not null as closed,d.active_request,d.request_generation,d.busy_until,d.cumulative_attempts
+        from ouf_sem.discovery_attempt a join ouf_sem.discovery_dependency d using(scope_subject,provider_id,generation)
+        where a.request_id=? and a.generation=?
+        """).param(id).param(token).query().singleRow()).containsEntry("outcome","DEFERRED")
+        .containsEntry("code","SEM_DISCOVERY_BUDGET_EXHAUSTED").containsEntry("active_request",null)
+        .containsEntry("request_generation",null).containsEntry("busy_until",null).containsEntry("cumulative_attempts",1L)
+        .containsEntry("closed",true);
+    assertThat(jobs.status(id,actor)).containsEntry("recoveryState","PAUSED_EXHAUSTED");
+    gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+    UUID next=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED");
+    gateway.verifySearches(1);
   }
 
   @Test void cancellationOfAParkedJobFencesTheWorkerAndLeavesTheProviderAvailable(){

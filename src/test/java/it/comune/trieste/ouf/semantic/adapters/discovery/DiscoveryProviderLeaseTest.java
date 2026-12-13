@@ -236,6 +236,50 @@ class DiscoveryProviderLeaseTest {
     assertThat(count("select count(*) from ouf_sem.audit_event where event_type='DISCOVERY_COMPLETED'")).isZero();
   }
 
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void crashInsideDispatchConsumesTheOnlyAttemptEvenBeforeHttpAcceptance(boolean accepted){
+    server.createContext("/search",x->{respond(x,true,false,200);entered.countDown();});
+    var crash=new AssertionError("lost before dispatch returned");
+    var first=worker(new BoundedGatewayClient(config.connectTimeout()){
+      @Override Response postForm(URI base,URI uri,String form,Duration timeout,int limit,
+          Set<String> media,DiscoveryTraffic traffic){
+        return super.postForm(base,uri,form,timeout,limit,media,new DiscoveryTraffic(){
+          @Override public Reservation acquire(){
+            var slot=traffic.acquire();
+            return new Reservation(){
+              @Override public <T> T dispatch(Duration budget,java.util.function.Function<Duration,T> start){
+                return slot.dispatch(budget,allowed->{
+                  if(accepted){
+                    start.apply(allowed);
+                    await(entered);
+                  }
+                  throw crash;
+                });
+              }
+              // Simulate process loss, including the absence of a finish callback.
+            };
+          }
+        });
+      }
+    });
+    UUID id=queue(first,"scope-after-send");
+    db.sql("update ouf_sem.discovery_request set recovery_attempt_limit=1 where request_id=?").param(id).update();
+    assertThatThrownBy(first::executeOne).isSameAs(crash);
+    assertThat(searches).hasValue(accepted?1:0);
+    assertThat(count("select attempt_count from ouf_sem.discovery_request")).isOne();
+    assertThat(count("select cumulative_attempts from ouf_sem.discovery_dependency")).isOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_provider_slot where outcome='IN_FLIGHT'")).isOne();
+    advance(301); // Both lease and slot have expired, the one-hour job budget has not.
+    assertThat(worker().executeOne()).isOne();
+    assertThat(db.sql("select recovery_state from ouf_sem.discovery_request").query(String.class).single())
+        .isEqualTo("PAUSED_EXHAUSTED");
+    assertThat(db.sql("select outcome,code from ouf_sem.discovery_attempt").query().singleRow())
+        .containsEntry("outcome","LEASE_EXPIRED").containsEntry("code","PROVIDER_RESULT_UNPROVEN");
+    assertThat(worker().executeOne()).isZero();
+    assertThat(searches).hasValue(accepted?1:0);
+    assertThat(count("select count(*) from ouf_sem.discovery_provider_owner")).isZero();
+  }
+
   @Test void stoppedBeforeFirstSendDoesNotSpendTheOnlyAttempt(){
     var stopped=new AssertionError("process lost before slot acquisition");
     var client=new BoundedGatewayClient(config.connectTimeout(),()->{throw stopped;});

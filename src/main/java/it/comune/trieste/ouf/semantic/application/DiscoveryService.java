@@ -295,7 +295,6 @@ public class DiscoveryService {
 
   private Plan plan(Job job,List<SemanticDiscoveryProvider> enabled,Set<String> history){
     if(!Boolean.TRUE.equals(job.row().get("checkpoint_valid")))throw new IllegalStateException(INVALID);
-    if(enabled.isEmpty())throw new IllegalStateException("SEM_DISCOVERY_NO_ENABLED_PROVIDER");
     var selected=new LinkedHashMap<String,SemanticDiscoveryProvider>();
     for(var p:enabled)if(selected.put(p.providerId(),p)!=null)
       throw new IllegalStateException("SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID");
@@ -310,12 +309,13 @@ public class DiscoveryService {
       completed.add(new Step(OntopiaMirrorProvider.ID,List.of(),0,0,0,saved.excluded(),Map.of(),saved.diagnostics()));
       history.add(SchemaGovProvider.ID);
     }
+    List<String> residual=null;
     try{
       var root=json.readTree(policy.toString());
-      if(root.has("remainingProviders"))
-        history.addAll(List.of(json.treeToValue(root.get("remainingProviders"),String[].class)));
       var steps=root.get("completedSteps");
+      if(root.has("remainingProviders")!=(steps!=null))throw new IllegalStateException(INVALID);
       if(steps!=null){
+        residual=List.of(json.treeToValue(root.get("remainingProviders"),String[].class));
         var restored=json.treeToValue(steps,Step[].class);
         if(restored==null || !steps.equals(json.valueToTree(restored)))throw new IllegalStateException(INVALID);
         completed.addAll(List.of(restored));
@@ -329,12 +329,34 @@ public class DiscoveryService {
     }
     boolean national=history.contains(SchemaGovProvider.ID);
     history.removeAll(done);
-    if(!selected.keySet().containsAll(history))throw new IllegalStateException("SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE");
-    selected.keySet().removeAll(done);
-    if(national)selected.remove(OntopiaMirrorProvider.ID);
-    if(selected.isEmpty())throw new IllegalStateException("SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE");
-    var remaining=new ArrayList<>(selected.values());
-    return new Plan(remaining,completed,sourcePolicy.hasResidualRoute(remaining),saved!=null);
+    boolean firstPlan=residual==null;
+    if(firstPlan){
+      // Older jobs may have attempts or a mirror checkpoint but no persisted plan.
+      selected.keySet().removeAll(done);
+      if(national)selected.remove(OntopiaMirrorProvider.ID);
+      residual=List.copyOf(selected.keySet());
+    }else if(residual.isEmpty() || new HashSet<>(residual).size()!=residual.size()
+        || !Collections.disjoint(residual,done) || !residual.containsAll(history)){
+      throw new IllegalStateException(INVALID);
+    }
+    var missing=new TreeSet<>(history);
+    missing.addAll(residual);
+    missing.removeAll(selected.keySet());
+    if(!missing.isEmpty() || residual.isEmpty()){
+      String reason=enabled.isEmpty()?"SEM_DISCOVERY_NO_ENABLED_PROVIDER":"SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE";
+      var closed=new TreeMap<String,String>();
+      for(String id:missing)closed.put(id,reason);
+      var closure=new LinkedHashMap<String,Object>();
+      closure.put("closedProviders",closed);
+      if(!firstPlan)closure.put("remainingProviders",residual.stream().filter(selected::containsKey).toList());
+      machine.checkpoint(job,write(closure));
+      throw new IllegalStateException(reason);
+    }
+    var remaining=new ArrayList<SemanticDiscoveryProvider>();
+    for(String id:residual)remaining.add(selected.get(id));
+    var plan=new Plan(remaining,completed,sourcePolicy.hasResidualRoute(remaining),saved!=null);
+    if(firstPlan)machine.checkpoint(job,checkpoint(plan,null));
+    return plan;
   }
 
   private Run claim(List<SemanticDiscoveryProvider> enabled){
@@ -346,7 +368,7 @@ public class DiscoveryService {
     if(previous==null)return null;
     var open=machine.verified(previous);
     if(open==null){
-      machine.stop(previous,INVALID);
+      machine.blockInvalidOwner(previous);
       return new Run(null,null);
     }
     var history=machine.history(previous);
@@ -437,11 +459,12 @@ public class DiscoveryService {
       var step=reading.step();
       plan.completed().add(step);
       boolean fallback=local && step.abstains();
-      boolean last=plan.remaining().isEmpty() || (local && !fallback);
+      if(local && !fallback)plan.remaining().removeIf(DiscoverySourcePolicy::national);
+      boolean last=plan.remaining().isEmpty();
       var job=lease.job();
-      var checkpoint=last?null:checkpoint(plan,provider,fallback);
+      var checkpoint=last?null:checkpoint(plan,fallback && provider instanceof OntopiaMirrorProvider mirror?mirror:null);
       transition(lease,()->{
-        if(local && last)DiscoveryRecovery.started(db,recovery,lease,true);
+        if(local && !fallback)DiscoveryRecovery.started(db,recovery,lease,true);
         finishProvider(lease,reading.optionalFailure());
         machine.release(job);
         if(last)publish(job,plan.completed());
@@ -467,14 +490,19 @@ public class DiscoveryService {
     });
   }
 
-  private String checkpoint(Plan plan,SemanticDiscoveryProvider provider,boolean fallback){
-    var step=plan.completed().getLast();
-    if(fallback && provider instanceof OntopiaMirrorProvider mirror){
-      var saved=new MirrorResidual(mirror.checkpointIdentity(),step.diagnostics(),step.excluded());
-      return write(Map.of("mirrorResidual",saved,"searchDiagnostics",Map.of(step.provider(),step.diagnostics())));
+  private String checkpoint(Plan plan,OntopiaMirrorProvider fallback){
+    var payload=new LinkedHashMap<String,Object>();
+    payload.put("remainingProviders",plan.remaining().stream().map(SemanticDiscoveryProvider::providerId).toList());
+    payload.put("completedSteps",plan.completed().stream()
+        .filter(item->!DiscoverySourcePolicy.mirrorId(item.provider()) ||
+            !(plan.savedMirror() || plan.localFirst() && item.abstains())).toList());
+    if(fallback!=null){
+      var step=plan.completed().getLast();
+      var saved=new MirrorResidual(fallback.checkpointIdentity(),step.diagnostics(),step.excluded());
+      payload.put("mirrorResidual",saved);
+      payload.put("searchDiagnostics",Map.of(step.provider(),step.diagnostics()));
     }
-    return write(Map.of("remainingProviders",phase(plan),"completedSteps",plan.completed().stream()
-        .filter(item->!(plan.savedMirror() || plan.localFirst()) || !DiscoverySourcePolicy.mirrorId(item.provider())).toList()));
+    return write(payload);
   }
 
   private Reading readProvider(Lease lease,SemanticDiscoveryProvider provider,boolean local){

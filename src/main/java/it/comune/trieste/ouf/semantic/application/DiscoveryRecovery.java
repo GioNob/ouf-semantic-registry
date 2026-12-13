@@ -37,6 +37,20 @@ final class DiscoveryRecovery {
         .param(job.actor()).query().singleRow();
   }
 
+  // The predecessor could drop the owner row on slot exhaustion. Only retirement
+  // may accept its absence. A competing owner always vetoes the transition.
+  private static final String OPEN_FOR_JOB="""
+      ouf_sem.discovery_dependency d
+      join ouf_sem.discovery_attempt a using(scope_subject,provider_id,generation)
+      left join ouf_sem.discovery_provider_owner o using(scope_subject,provider_id)
+      where d.scope_subject=r.created_by_subject and d.active_request=r.request_id and d.state='ACTIVE'
+        and (d.request_generation=r.worker_generation
+          or (r.state='CANCELLED' and d.request_generation=r.worker_generation-1))
+        and a.request_id=r.request_id and a.request_generation=d.request_generation
+        and a.completed_at is null and a.outcome is null and (a.code is null or a.code in ('RESERVED','RESUMING'))
+        and (o.request_id is null or o.request_id=r.request_id)
+      """;
+
   // Never run the compatibility sweeper against an attached attempt. First
   // reconcile the owning job, even when its retry date is still in the future.
   void retireOne(){
@@ -45,18 +59,36 @@ final class DiscoveryRecovery {
         where (r.state in ('PENDING','RUNNING') and r.recovery_state in ('ACTIVE','RETRY_WAIT')
           and (r.state='PENDING' or r.lease_until<=clock_timestamp())
           and r.budget_deadline<=clock_timestamp())
-        or ((r.state='CANCELLED' or r.recovery_state='PAUSED_EXHAUSTED')
-          and exists(select from ouf_sem.discovery_provider_owner o where o.request_id=r.request_id))
+        or ((r.state in ('CANCELLED','FAILED','SUCCEEDED') or r.recovery_state='PAUSED_EXHAUSTED')
+          and (exists(select from %s) or exists(select from ouf_sem.discovery_provider_owner o
+            where o.request_id=r.request_id and o.scope_subject=r.created_by_subject)))
         order by r.budget_deadline,r.request_id for update of r skip locked limit 1
-        """).query().listOfRows();
+        """.formatted(OPEN_FOR_JOB)).query().listOfRows();
     if(rows.isEmpty())return;
     Job job=new Job(rows.getFirst());
     lockScope(job);
+    boolean exhausted="PAUSED_EXHAUSTED".equals(job.row().get("recovery_state"));
+    String state=(String)job.row().get("state");
+    if(exhausted || !("RUNNING".equals(state) || "PENDING".equals(state))){
+      String reason=exhausted?"SEM_DISCOVERY_BUDGET_EXHAUSTED":
+          "CANCELLED".equals(state)?"PROVIDER_INTERRUPTED":"SEM_DISCOVERY_WORKER_STOPPED";
+      closeOpen(job,matching(job,true),reason);
+      release(job);
+      return;
+    }
     var open=verified(job);
-    boolean cancelled="CANCELLED".equals(job.row().get("state"));
-    if(open!=null)closeOpen(job,open,cancelled?"PROVIDER_INTERRUPTED":"SEM_DISCOVERY_BUDGET_EXHAUSTED");
-    if(!cancelled)stop(job,open==null?INVALID:null);
-    else release(job);
+    if(open==null){
+      blockInvalidOwner(job);
+      return;
+    }
+    closeOpen(job,open,"SEM_DISCOVERY_BUDGET_EXHAUSTED");
+    stop(job,null);
+  }
+
+  void blockInvalidOwner(Job job){
+    // Close only independently proven attempts before stop advances the fence.
+    closeOpen(job,matching(job,true),INVALID);
+    stop(job,INVALID);
   }
 
   void expireOne(){
@@ -98,6 +130,8 @@ final class DiscoveryRecovery {
           and not exists (
             select from ouf_sem.discovery_provider_owner o join ouf_sem.discovery_request live using(request_id)
             where o.scope_subject=r.created_by_subject and o.provider_id=any(:providers)
+              and (not jsonb_exists(r.provider_policy,'remainingProviders')
+                or jsonb_exists(r.provider_policy->'remainingProviders',o.provider_id))
               and o.request_id<>r.request_id and live.state='RUNNING' and live.lease_until>clock_timestamp())
         order by r.created_at,r.request_id for update of r skip locked limit 1
         """.formatted(STEP_DIGEST)).param("providers",required).query().listOfRows();
@@ -107,23 +141,24 @@ final class DiscoveryRecovery {
     return job;
   }
 
-  // A partial join is not proof of ownership. Never repair mismatched generations.
-  List<Open> verified(Job job){
-    var open=db.sql("""
+  private List<Open> matching(Job job,boolean retiring){
+    db.sql("select provider_id from ouf_sem.discovery_provider_owner where request_id=? and scope_subject=? for update")
+        .param(job.id()).param(job.actor()).query(String.class).list();
+    return db.sql("""
         select d.provider_id,d.generation,coalesce(a.code,
             case when d.busy_until is null then 'PARKED' else 'STARTED' end) as attempt_state,
           d.busy_until is null as waiting_for_slot
-        from ouf_sem.discovery_provider_owner o
-        join ouf_sem.discovery_dependency d using(scope_subject,provider_id)
-        join ouf_sem.discovery_attempt a using(scope_subject,provider_id,generation)
-        where o.request_id=:id and o.scope_subject=:actor and d.active_request=:id
-          and d.state='ACTIVE' and (d.request_generation=:worker or (:cancelled and d.request_generation=:worker - 1))
-          and a.request_id=:id and a.request_generation=d.request_generation and a.completed_at is null and a.outcome is null
-          and (a.code is null or a.code in ('RESERVED','RESUMING'))
-        order by d.provider_id for update of o,d,a
-        """).param("id",job.id()).param("actor",job.actor()).param("worker",job.generation())
-        .param("cancelled","CANCELLED".equals(job.row().get("state")))
+        from ouf_sem.discovery_request r, %s
+          and r.request_id=:id and (:retiring or o.request_id is not null)
+        order by d.provider_id for update of d,a
+        """.formatted(OPEN_FOR_JOB))
+        .param("id",job.id()).param("retiring",retiring)
         .query((rs,n)->new Open(rs.getString(1),rs.getLong(2),Attempt.valueOf(rs.getString(3)),rs.getBoolean(4))).list();
+  }
+
+  // A partial join is not proof of ownership. Never repair mismatched generations.
+  List<Open> verified(Job job){
+    var open=matching(job,false);
     boolean matches=db.sql("""
         select (select count(*) from ouf_sem.discovery_attempt where request_id=:id and completed_at is null)=:size
            and (select count(*) from ouf_sem.discovery_dependency where active_request=:id)=:size
@@ -317,8 +352,8 @@ final class DiscoveryRecovery {
     return new Lease(job,provider,token);
   }
 
-  // Called under discovery_owner_deadline. Only the first accepted send or
-  // local invocation changes RESERVED. Later GETs share that attempt.
+  // Called under discovery_owner_deadline. Commit the first charge before
+  // dispatch. Later GETs share the same logical attempt.
   static void started(JdbcClient db,DiscoveryRecoveryPolicy policy,Lease lease,boolean chargeJob){
     var job=lease.job();
     db.sql("""
