@@ -114,7 +114,8 @@ class DiscoveryWorkerFetchRecoveryTest {
         });
   }
 
-  @Test void credibleMirrorRunsWithZeroGatewayCallsDuringNationalCooldownAndResidualResumes() throws Exception {
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void credibleMirrorRunsWithZeroGatewayCallsDuringNationalCooldownAndResidualResumes(boolean removeMirror) throws Exception {
     var directory=mirrorFixture.resolve("snapshot");
     OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
     var mirror=OntopiaMirrorProviderTest.provider(directory,OntopiaMirrorProviderTest.manifestPin(directory),NAMESPACE);
@@ -168,8 +169,12 @@ class DiscoveryWorkerFetchRecoveryTest {
         .param(actor).param(SchemaGovProvider.ID).update();
     db.sql("update ouf_sem.discovery_request set next_attempt_at=clock_timestamp()-interval '1 second' where request_id=?")
         .param(residual).update();
-    assertThat(restarted.executeOne()).isOne();
+    var before=jobs.status(residual,actor);
+    var resumed=removeMirror?new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx,release,capacity,
+        DiscoverySourcePolicy.MIRROR_THEN_NATIONAL,outagePolicy):restarted;
+    assertThat(resumed.executeOne()).isOne();
     assertThat(jobs.status(residual,actor)).containsEntry("sourceProviderIds",List.of(OntopiaMirrorProvider.ID,SchemaGovProvider.ID))
+        .containsEntry("budgetDeadline",before.get("budgetDeadline")).containsEntry("attemptCount",2)
         .containsEntry("completedCandidateCount",1).containsEntry("state","SUCCEEDED");
     assertThat(jobs.candidatePage(residual,actor,5,true,null).candidates()).singleElement()
         .satisfies(candidate->assertThat(candidate).containsEntry("providerId",SchemaGovProvider.ID));
@@ -178,6 +183,99 @@ class DiscoveryWorkerFetchRecoveryTest {
     gateway.verifySearches(2);
     gateway.verifyFetches(VALID,1);
     assertThat(jobs.providerStatus(SchemaGovProvider.ID,true,actor)).containsEntry("recoveryState","HEALTHY");
+  }
+
+  @Test void newlyEnabledMirrorCanCompleteAnUnstartedJobAndReplayKeepsTheActualSource() throws Exception {
+    var directory=mirrorFixture.resolve("snapshot");
+    OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
+    var mirror=OntopiaMirrorProviderTest.provider(directory,OntopiaMirrorProviderTest.manifestPin(directory),NAMESPACE);
+    var gateway=new SchemaGovFetchFixture(1,VALID);
+    var original=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
+    var jobs=new DiscoveryJobService(db,original,List.of(gateway.provider),json);
+    String key=UUID.randomUUID().toString();
+    UUID request=(UUID)jobs.request("PROPERTY","indirizzo",List.of("it"),actor,key).get("requestId");
+    db.sql("update ouf_sem.discovery_request set created_at=timestamp '1800-01-01' where request_id=?").param(request).update();
+    List<SemanticDiscoveryProvider> enabled=List.of(mirror,gateway.provider);
+    var restarted=new DiscoveryService(db,enabled,parser,json,publicationTx);
+    assertThat(restarted.executeOne()).isOne();
+    var replay=new DiscoveryJobService(db,restarted,enabled,json).request("PROPERTY","indirizzo",List.of("IT"),actor,key);
+    assertThat(replay).containsEntry("requestId",request).containsEntry("state","SUCCEEDED")
+        .containsEntry("sourceProviderIds",List.of(OntopiaMirrorProvider.ID)).containsEntry("completedCandidateCount",1);
+    assertThat(db.sql("select provider_policy->'admittedProviderIds'->>0 from ouf_sem.discovery_request where request_id=?")
+        .param(request).query(String.class).single()).isEqualTo(SchemaGovProvider.ID);
+    assertThat(jobs.candidates(request,actor)).hasSize(1);
+    gateway.verifySearches(0);
+  }
+
+  @Test void nationalRetryDoesNotStartANewMirrorSearchWhenMirrorIsEnabled() throws Exception {
+    var gateway=new SchemaGovFetchFixture(1,VALID);
+    gateway.failFirstSearch(ProviderFailurePolicy.http(503,"60",Clock.systemUTC()));
+    gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+    var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
+    var jobs=new DiscoveryJobService(db,worker,List.of(gateway.provider),json);
+    UUID request=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    var before=jobs.status(request,actor);
+    assertThat(before).containsEntry("recoveryState","RETRY_WAIT");
+    retryDue(request);
+    var mirror=OntopiaMirrorProviderTest.provider(mirrorFixture.resolve("missing"),"0".repeat(64),NAMESPACE);
+    var restarted=new DiscoveryService(db,List.of(mirror,gateway.provider),parser,json,publicationTx);
+    assertThat(restarted.executeOne()).isOne();
+    assertThat(jobs.status(request,actor)).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",2)
+        .containsEntry("budgetDeadline",before.get("budgetDeadline")).containsEntry("sourceProviderIds",List.of(SchemaGovProvider.ID));
+    assertThat(db.sql("select count(*) from ouf_sem.discovery_attempt where request_id=? and provider_id=?")
+        .param(request).param(OntopiaMirrorProvider.ID).query(Long.class).single()).isZero();
+    gateway.verifySearches(2);
+    gateway.verifyFetches(VALID,1);
+  }
+
+  private void retryDue(UUID request){
+    db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(request).update();
+    db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now(),retry_not_before=now() where scope_subject=? and provider_id=?")
+        .param(actor).param(SchemaGovProvider.ID).update();
+  }
+
+  @ParameterizedTest @ValueSource(strings={"changed","removed","corrupt","nationalOnly"})
+  void absentSnapshotCheckpointAcrossPolicyChanges(String change) throws Exception {
+    var mirror=OntopiaMirrorProviderTest.provider(mirrorFixture.resolve("missing"),"0".repeat(64),NAMESPACE);
+    var gateway=new SchemaGovFetchFixture(1,VALID);
+    gateway.failFirstSearch(ProviderFailurePolicy.http(503,"60",Clock.systemUTC()));
+    gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+    var worker=new DiscoveryService(db,List.of(mirror,gateway.provider),parser,json,publicationTx);
+    UUID request=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    var jobs=new DiscoveryJobService(db,worker,List.of(mirror,gateway.provider),json);
+    assertThat(jobs.status(request,actor)).containsEntry("recoveryState","RETRY_WAIT");
+    retryDue(request);
+    if(change.equals("nationalOnly")){
+      var national=new DiscoveryService(db,List.of(mirror,gateway.provider),parser,json,publicationTx,release,
+          DiscoverySourcePolicy.NATIONAL_ONLY);
+      assertThat(national.executeOne()).isOne();
+      assertThat(jobs.status(request,actor)).containsEntry("state","SUCCEEDED")
+          .containsEntry("sourceProviderIds",List.of(SchemaGovProvider.ID)).containsEntry("completedCandidateCount",1);
+      gateway.verifySearches(2);
+      gateway.verifyFetches(VALID,1);
+      return;
+    }
+    var changed=OntopiaMirrorProviderTest.provider(mirrorFixture.resolve("missing"),"1".repeat(64),NAMESPACE);
+    if(change.equals("corrupt"))
+      db.sql("update ouf_sem.discovery_request set provider_policy=provider_policy || '{\"mirrorResidual\":null}'::jsonb where request_id=?")
+          .param(request).update();
+    List<SemanticDiscoveryProvider> configured=switch(change){
+      case "changed" -> List.of(changed,gateway.provider);
+      case "removed" -> List.of(mirror);
+      default -> List.of(gateway.provider);
+    };
+    assertThat(new DiscoveryService(db,configured,parser,json,publicationTx).executeOne()).isOne();
+    String expected=switch(change){
+      case "changed" -> "ONTOPIA_INDEX_CHANGED";
+      case "removed" -> "SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE";
+      default -> "SEM_DISCOVERY_STATE_INVALID";
+    };
+    assertThat(jobs.status(request,actor)).containsEntry("recoveryState","BLOCKED").containsEntry("errorCode",expected)
+        .containsEntry("allowedActions",List.of(it.comune.trieste.ouf.semantic.application.WorkflowAction.NONE));
+    assertThat(jobs.candidates(request,actor)).isEmpty();
+    gateway.verifySearches(1);
   }
 
   @Test void onlyAnAbsentReleaseRoutesToTheNationalProvider() throws Exception {

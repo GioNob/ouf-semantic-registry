@@ -67,8 +67,9 @@ public class DiscoveryService {
     this.db=db;this.providers=List.copyOf(providers);this.parser=parser;this.json=json;this.workerVersion=workerVersion;
     this.transactions=transactions;this.sourcePolicy=sourcePolicy;
   }
-  List<SemanticDiscoveryProvider> sourceProviders(List<SemanticDiscoveryProvider> configured){
-    return sourcePolicy.select(configured);
+  private List<SemanticDiscoveryProvider> enabledProviders(List<SemanticDiscoveryProvider> configured){
+    return sourcePolicy.select(configured.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId)).toList())
+        .stream().filter(SemanticDiscoveryProvider::enabled).toList();
   }
   public static final class ProviderUnavailable extends RuntimeException {
     public ProviderUnavailable(){super("SEM_DISCOVERY_NO_ENABLED_PROVIDER");}
@@ -78,18 +79,23 @@ public class DiscoveryService {
   }
   @Transactional public UUID request(String type,String intent,List<String> languages,String actor,
       SemanticDiscoveryProvider.Context context){
-    if(sourceProviders(providers).stream().noneMatch(SemanticDiscoveryProvider::enabled))throw new ProviderUnavailable();
+    var policy=requestPolicy(providers,context);
     UUID id=UUID.randomUUID();
     db.sql("""
         insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,preferred_languages,state,
           created_by_subject,provider_policy)
         values(:i,:t,:n,:l,'PENDING',:a,cast(:policy as jsonb))
         """).param("i",id).param("t",type).param("n",intent).param("l",languages.toArray(String[]::new))
-        .param("a",actor).param("policy",contextPolicy(context)).update();
+        .param("a",actor).param("policy",write(policy)).update();
     return id;
   }
-  String contextPolicy(SemanticDiscoveryProvider.Context context){
-    return context.present()?write(Map.of("discoveryContext",context)):"{}";
+  Map<String,Object> requestPolicy(List<SemanticDiscoveryProvider> configured,SemanticDiscoveryProvider.Context context){
+    var enabled=enabledProviders(configured);
+    if(enabled.isEmpty())throw new ProviderUnavailable();
+    var policy=new LinkedHashMap<String,Object>();
+    if(context.present())policy.put("discoveryContext",context);
+    policy.put("admittedProviderIds",enabled.stream().map(SemanticDiscoveryProvider::providerId).toList());
+    return policy;
   }
   private SemanticDiscoveryProvider.Context discoveryContext(Object policy){
     if(policy==null)return SemanticDiscoveryProvider.Context.EMPTY;
@@ -273,13 +279,20 @@ public class DiscoveryService {
           .param("description",write(metadata.descriptions())).query(UUID.class).single();
     } finally {model.close();}
   }
-  private record Claim(Map<String,Object> job,Map<String,Long> tokens,boolean ready,boolean attemptDeferred){}
+  private record Claim(Map<String,Object> job,Map<String,Long> tokens,boolean ready,boolean attemptDeferred,
+                       boolean resumeNational){}
 
   private Claim claim(List<SemanticDiscoveryProvider> required,List<SemanticDiscoveryProvider> enabled,
       boolean residualRoute,org.springframework.transaction.TransactionStatus tx){
     String[] ids=required.stream().map(SemanticDiscoveryProvider::providerId).toArray(String[]::new);
-    var jobs=db.sql("select * from ouf_sem.claim_discovery_owner_job(:providers,:lease,:budget,:limit)")
-        .param("providers",ids).param("lease",recovery.workerLease().getSeconds())
+    var jobs=db.sql("""
+        select r.*, (jsonb_exists(r.provider_policy,'mirrorResidual') or exists (
+          select 1 from ouf_sem.discovery_provider_owner o
+          where o.scope_subject=r.created_by_subject and o.provider_id=:national and o.request_id=r.request_id
+        )) as resume_national
+        from ouf_sem.claim_discovery_owner_job(:providers,:lease,:budget,:limit) r
+        """)
+        .param("national",SchemaGovProvider.ID).param("providers",ids).param("lease",recovery.workerLease().getSeconds())
         .param("budget",recovery.budget().getSeconds()).param("limit",recovery.maxAttempts()).query().listOfRows();
     if(jobs.isEmpty())return null;
     var job=jobs.getFirst();
@@ -288,9 +301,12 @@ public class DiscoveryService {
     if(enabled.isEmpty() || enabled.stream().map(SemanticDiscoveryProvider::providerId).distinct().count()!=enabled.size()){
       finish(id,generation,"BLOCKED",enabled.isEmpty()?"SEM_DISCOVERY_NO_ENABLED_PROVIDER":
           "SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",null);
-      return new Claim(job,Map.of(),false,false);
+      return new Claim(job,Map.of(),false,false,false);
     }
-    // Providers in the local-to-national route are admitted at the point of use.
+    // Read the prior owner before reserving anything. A national retry (including
+    // a parked slot) must not restart at a newly enabled mirror.
+    boolean resuming=Boolean.TRUE.equals(job.get("resume_national"));
+    if(resuming)required=List.of();
     var tokens=new LinkedHashMap<String,Long>();
     Object savepoint=tx.createSavepoint();
     for(var p:required){
@@ -308,17 +324,17 @@ public class DiscoveryService {
             .param(provider).param(recovery.maxAttempts()).query().singleRow();
       }
       finishAdmission(id,generation,admission);
-      return new Claim(job,Map.of(),false,false);
+      return new Claim(job,Map.of(),false,false,false);
     }
     tx.releaseSavepoint(savepoint);
     // The compatibility claim provisionally charges a new attempt. Defer that
     // charge before the claim commits. A physical-slot wait keeps its existing attempt.
-    boolean deferred=residualRoute && !SLOT_BUSY.equals(job.get("last_error_code"));
+    boolean deferred=(residualRoute || resuming) && !SLOT_BUSY.equals(job.get("last_error_code"));
     if(deferred && !changeAttemptCount(id,generation,-1)){
       tx.setRollbackOnly();
       return null;
     }
-    return new Claim(job,tokens,true,deferred);
+    return new Claim(job,tokens,true,deferred,resuming);
   }
 
   private boolean changeAttemptCount(UUID id,long generation,int delta){
@@ -364,8 +380,7 @@ public class DiscoveryService {
   public int executeOne(){
     db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
     db.sql("select ouf_sem.expire_discovery_dependency()").query().singleRow();
-    var enabled=sourceProviders(providers.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId)).toList())
-        .stream().filter(SemanticDiscoveryProvider::enabled).toList();
+    var enabled=enabledProviders(providers);
     boolean residualRoute=sourcePolicy.hasResidualRoute(enabled);
     var required=enabled.stream().filter(provider->!residualRoute
         || !(DiscoverySourcePolicy.mirror(provider) || DiscoverySourcePolicy.national(provider))).toList();
@@ -386,26 +401,29 @@ public class DiscoveryService {
           Map.of("state","BLOCKED","code","SEM_DISCOVERY_STATE_INVALID"),List.of(),0,0,0,Map.of());
       return 1;
     }
-    if(saved!=null && !residualRoute){
-      complete(claim,results,sources,OntopiaMirrorProvider.ID,false,
-          Map.of("state","BLOCKED","code","ONTOPIA_INDEX_CHANGED"),List.of(),0,0,0,Map.of());
+    int invalid=0, bound=0, fetchDenied=0, namespaceExcluded=0;
+    // A completed mirror step remains evidence even when no longer selected.
+    if(saved!=null){
+      var activeMirror=enabled.stream().filter(DiscoverySourcePolicy::mirror).findFirst().orElse(null);
+      if(activeMirror!=null && (!(activeMirror instanceof OntopiaMirrorProvider mirror)
+          || !saved.identity().equals(mirror.checkpointIdentity()))){
+        complete(claim,results,sources,OntopiaMirrorProvider.ID,false,
+            Map.of("state","BLOCKED","code","ONTOPIA_INDEX_CHANGED"),List.of(),0,0,0,Map.of());
+        return 1;
+      }
+      searchDiagnostics.put(OntopiaMirrorProvider.ID,saved.diagnostics());
+      if(!OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(saved.diagnostics().code()))sources.add(OntopiaMirrorProvider.ID);
+      namespaceExcluded=saved.excluded();
+    }
+    var remainingProviders=claim.resumeNational()?enabled.stream().filter(DiscoverySourcePolicy::national).toList():enabled;
+    if(remainingProviders.isEmpty()){
+      complete(claim,results,sources,SchemaGovProvider.ID,false,
+          Map.of("state","BLOCKED","code","SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE"),List.of(),0,0,0,Map.of());
       return 1;
     }
-    int invalid=0, bound=0, fetchDenied=0, namespaceExcluded=0;
-    for(var p:enabled){
+    for(var p:remainingProviders){
       boolean local=residualRoute && DiscoverySourcePolicy.mirror(p);
       var mirror=p instanceof OntopiaMirrorProvider source?source:null;
-      if(local && saved!=null){
-        if(mirror==null || !saved.identity().equals(mirror.checkpointIdentity())){
-          complete(claim,results,sources,p.providerId(),false,
-              Map.of("state","BLOCKED","code","ONTOPIA_INDEX_CHANGED"),List.of(),0,0,0,Map.of());
-          return 1;
-        }
-        searchDiagnostics.put(p.providerId(),saved.diagnostics());
-        if(!OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(saved.diagnostics().code()))sources.add(p.providerId());
-        namespaceExcluded=saved.excluded();
-        continue;
-      }
       Long token=claim.tokens().get(p.providerId());
       if(token==null){
         var admission=transactions.execute(tx->{
@@ -519,15 +537,29 @@ public class DiscoveryService {
 
   private record MirrorResidual(String identity,SemanticDiscoveryProvider.SearchDiagnostics diagnostics,int excluded) {
     MirrorResidual {
-      if(identity==null || diagnostics==null || excluded<0)throw new IllegalArgumentException("Invalid mirror checkpoint");
+      boolean missing=diagnostics!=null && OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(diagnostics.code());
+      if(identity==null || diagnostics==null || excluded<0 || (!missing && !NO_CANDIDATE.equals(diagnostics.code()))
+          || !identity.matches((missing?"missing:":"")+"[0-9a-f]{64}"))
+        throw new IllegalArgumentException("Invalid mirror checkpoint");
     }
   }
 
   private MirrorResidual mirrorResidual(Object policy){
     if(policy==null)return null;
     try{
-      var saved=json.readTree(policy.toString()).get("mirrorResidual");
-      return saved==null?null:json.treeToValue(saved,MirrorResidual.class);
+      var root=json.readTree(policy.toString());
+      if(!root.isObject())throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID");
+      var saved=root.get("mirrorResidual");
+      if(saved==null){
+        if(root.path("searchDiagnostics").has(OntopiaMirrorProvider.ID))
+          throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID");
+        return null;
+      }
+      var checkpoint=json.treeToValue(saved,MirrorResidual.class);
+      if(checkpoint==null || !saved.equals(json.valueToTree(checkpoint))
+          || !saved.path("diagnostics").equals(root.path("searchDiagnostics").path(OntopiaMirrorProvider.ID)))
+        throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID");
+      return checkpoint;
     }catch(JsonProcessingException invalid){
       throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID",invalid);
     }

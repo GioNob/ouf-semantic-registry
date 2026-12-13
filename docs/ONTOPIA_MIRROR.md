@@ -46,6 +46,26 @@ Una classe di riga risolta limita le proprietà ai domini della classe, alle sup
 
 I risultati espongono il provider per candidato. Lo stato di una ricerca conclusa registra `sourceProviderIds` anche in caso di risultato vuoto. La posizione del file nel commit e il suo SHA-256, il commit e gli hash dello snapshot sono conservati nel candidato, insieme all'RDF e al relativo hash. La provenienza usa le proprietà `providerId`, `commit`, `fileSha256`, `snapshotSha256`, `manifestSha256` e `indexSha256` sotto `https://w3id.org/ouf/semantic/provenance#` nel companion RDF.
 
+## Retry e cambio di sorgenti (D-140)
+
+Per lo stesso soggetto e la stessa chiave, il replay restituisce lo stato del job originale anche con tutte le sorgenti spente. La richiesta comprende tipo, intento senza spazi esterni, lingue in minuscolo senza duplicati in ordine di preferenza e contesto normalizzato, se presente. Una differenza produce HTTP 409 `SEM_DISCOVERY_IDEMPOTENCY_CONFLICT`.
+
+* `provider_policy.requestFingerprint` contiene la versione 2 e lo SHA-256 del JSON degli argomenti. La colonna `request_fingerprint` mantiene l'ordine storico, con `["SCHEMA_GOV_IT"]` tra lingue e contesto, per il ritorno a #85 con la configurazione della 45.
+* Il lettore verifica anche i dati originari. Per le righe senza versione richiede un'impronta storica coerente con Schema.gov, OntoPiA o entrambi in ordine di ID. Rifiuta una versione sconosciuta, metadati incompleti o dati discordanti.
+* `provider_policy.admittedProviderIds` registra le sorgenti abilitate alla creazione. `discovery_attempt` conserva i tentativi. Il campo `sourceProviderIds` dell'evento `DISCOVERY_COMPLETED` registra le sorgenti consultate per il risultato. Include il mirror se si è astenuto e lo esclude se lo snapshot era assente.
+
+Il worker usa la configurazione attiva alla presa in carico finché non esiste un punto di ripresa. Dopo un checkpoint locale o una presa in carico nazionale persistente, rimane solo il passo nazionale. Spegnere il mirror conserva diagnostica ed esclusioni. Accenderlo durante un retry nazionale lascia il tentativo su Schema.gov. Restano validi scadenza, contatori, attese e controlli di generazione del job. Le letture interrotte possono essere ripetute entro il budget. La pubblicazione dei candidati e dell'evento resta atomica.
+
+| Condizione alla ripresa | Esito |
+|---|---|
+| Checkpoint valido e Schema.gov selezionato | Prosegue su Schema.gov senza ripetere la ricerca locale |
+| Mirror ancora selezionato con identità diversa dal checkpoint | `BLOCKED` con `ONTOPIA_INDEX_CHANGED` |
+| Checkpoint incoerente | `BLOCKED` con `SEM_DISCOVERY_STATE_INVALID` |
+| Resta solo il mirror dopo l'avvio del passo nazionale | `BLOCKED` con `SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE` |
+| Nessuna sorgente abilitata | `BLOCKED` con `SEM_DISCOVERY_NO_ENABLED_PROVIDER` |
+
+Un job bloccato resta visibile come `FAILED` con `recoveryState=BLOCKED`. Un nuovo invio della stessa richiesta non lo riattiva. Il worker storico #85 non conosce questa regola di ripresa. Il ritorno 47 parte dalla 46 a mirror spento. Per il ritorno 49 dopo la 48 con mirror acceso occorre il worker corretto.
+
 ## Riproduzione delle query SUAP
 
 ```powershell
