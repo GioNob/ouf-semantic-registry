@@ -71,6 +71,9 @@ public class DiscoveryService {
     return sourcePolicy.select(configured.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId)).toList())
         .stream().filter(SemanticDiscoveryProvider::enabled).toList();
   }
+  List<String> rollbackProviderIds(List<SemanticDiscoveryProvider> configured){
+    return sourcePolicy.legacyIds(configured,false);
+  }
   public static final class ProviderUnavailable extends RuntimeException {
     public ProviderUnavailable(){super("SEM_DISCOVERY_NO_ENABLED_PROVIDER");}
   }
@@ -279,34 +282,150 @@ public class DiscoveryService {
           .param("description",write(metadata.descriptions())).query(UUID.class).single();
     } finally {model.close();}
   }
-  private record Claim(Map<String,Object> job,Map<String,Long> tokens,boolean ready,boolean attemptDeferred,
-                       boolean resumeNational){}
+  private record Claim(Map<String,Object> job,Map<String,Long> tokens,boolean attemptDeferred,
+                       List<SemanticDiscoveryProvider> remaining,MirrorResidual saved){
+    static Claim stopped(Map<String,Object> job){return new Claim(job,Map.of(),false,List.of(),null);}
+  }
+
+  private Claim blockClaim(Map<String,Object> job,org.springframework.transaction.TransactionStatus tx,
+      List<Map<String,Object>> parked,String code){
+    UUID id=(UUID)job.get("request_id");
+    long generation=((Number)job.get("worker_generation")).longValue();
+    if(!parked.isEmpty())reconcileParked(id,generation,parked,code);
+    if(!finish(id,generation,"BLOCKED",code,null)){
+      tx.setRollbackOnly();
+    }else{
+      db.sql("delete from ouf_sem.discovery_provider_owner where request_id=? and scope_subject=?")
+          .param(id).param(job.get("created_by_subject")).update();
+    }
+    return Claim.stopped(job);
+  }
+
+  // The claim already locks the job. A parked attempt still belongs to the
+  // previous worker. Never reserve a replacement just to close it.
+  private List<Map<String,Object>> lockParked(UUID id,long generation){
+    return db.sql("""
+        select d.provider_id,d.generation,d.budget_deadline::text as budget_deadline
+        from ouf_sem.discovery_request r
+        join ouf_sem.discovery_provider_owner o on o.request_id=r.request_id and o.scope_subject=r.created_by_subject
+        join ouf_sem.discovery_dependency d using(scope_subject,provider_id)
+        join ouf_sem.discovery_attempt a using(scope_subject,provider_id,generation)
+        where r.request_id=:job and r.worker_generation=:worker and r.state='RUNNING' and r.recovery_state='ACTIVE'
+          and r.last_error_code=:busy and d.active_request=r.request_id and d.request_generation=r.worker_generation-1
+          and d.state='ACTIVE' and d.busy_until is null and d.budget_deadline is not null and a.request_id=r.request_id
+          and a.request_generation=d.request_generation and a.completed_at is null and a.outcome is null
+        order by d.provider_id for update of o,d,a
+        """).param("job",id).param("worker",generation).param("busy",SLOT_BUSY).query().listOfRows();
+  }
+
+  private void reconcileParked(UUID id,long generation,List<Map<String,Object>> parked,String code){
+    for(var row:parked){
+      // V28 expires any scheduled dependency with a deadline. Retire only
+      // pure slot contention with the terminal job, retaining its exact
+      // deadline there. An incident, prior failure or cooldown keeps its clock.
+      int updated=db.sql("""
+          with released as (
+            update ouf_sem.discovery_dependency d set state='RETRY_WAIT',
+              active_request=null,request_generation=null,
+              next_attempt_at=coalesce(next_attempt_at,clock_timestamp()),
+              budget_deadline=case when incident_id is null and retry_not_before is null and next_attempt_at is null
+                and d.attempts-1=(
+                  select count(*) from ouf_sem.discovery_attempt prev
+                  where prev.scope_subject=d.scope_subject and prev.provider_id=d.provider_id
+                    and prev.generation>d.generation-d.attempts and prev.generation<d.generation
+                    and prev.outcome='DEFERRED'
+                ) then null else budget_deadline end
+            where scope_subject=(select created_by_subject from ouf_sem.discovery_request where request_id=:job)
+              and active_request=:job and request_generation=:worker - 1 and provider_id=:provider
+              and generation=:token and state='ACTIVE' and busy_until is null
+            returning scope_subject,provider_id,generation
+          )
+          update ouf_sem.discovery_attempt a set completed_at=clock_timestamp(),outcome='DEFERRED',code=:code
+          from released d where (a.scope_subject,a.provider_id,a.generation)=(d.scope_subject,d.provider_id,d.generation)
+            and a.request_id=:job and a.request_generation=:worker - 1 and a.completed_at is null
+          """).param("job",id).param("worker",generation).param("provider",row.get("provider_id"))
+          .param("token",row.get("generation")).param("code",code).update();
+      if(updated!=1)throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID");
+    }
+    db.sql("""
+        update ouf_sem.discovery_request set provider_policy=provider_policy || cast(? as jsonb)
+        where request_id=? and worker_generation=?
+        """).param(write(Map.of("deferredSlots",parked))).param(id).param(generation).update();
+  }
+
+  private boolean carryParked(UUID id,long generation,List<Map<String,Object>> parked){
+    // Admission of a sibling was rolled back. V28 can resume only a token
+    // from the immediately preceding generation, even across a second wait.
+    int carried=db.sql("""
+        with moved as (
+          update ouf_sem.discovery_dependency d set request_generation=:worker
+          from ouf_sem.discovery_provider_owner o
+          join ouf_sem.discovery_request r on r.request_id=o.request_id and r.created_by_subject=o.scope_subject
+          where r.request_id=:job and r.worker_generation=:worker and (o.scope_subject,o.provider_id)=(d.scope_subject,d.provider_id)
+            and d.active_request=:job and d.request_generation=:worker - 1 and d.state='ACTIVE' and d.busy_until is null
+            and exists (select 1 from ouf_sem.discovery_attempt a
+              where (a.scope_subject,a.provider_id,a.generation)=(d.scope_subject,d.provider_id,d.generation)
+                and a.request_id=:job and a.request_generation=d.request_generation and a.completed_at is null)
+          returning d.scope_subject,d.provider_id,d.generation
+        )
+        update ouf_sem.discovery_attempt a set request_generation=:worker from moved m
+        where (a.scope_subject,a.provider_id,a.generation)=(m.scope_subject,m.provider_id,m.generation)
+          and a.request_id=:job and a.request_generation=:worker - 1 and a.completed_at is null
+        """).param("job",id).param("worker",generation).update();
+    return carried==parked.size();
+  }
 
   private Claim claim(List<SemanticDiscoveryProvider> required,List<SemanticDiscoveryProvider> enabled,
       boolean residualRoute,org.springframework.transaction.TransactionStatus tx){
     String[] ids=required.stream().map(SemanticDiscoveryProvider::providerId).toArray(String[]::new);
     var jobs=db.sql("""
-        select r.*, (jsonb_exists(r.provider_policy,'mirrorResidual') or exists (
-          select 1 from ouf_sem.discovery_provider_owner o
-          where o.scope_subject=r.created_by_subject and o.provider_id=:national and o.request_id=r.request_id
-        )) as resume_national
-        from ouf_sem.claim_discovery_owner_job(:providers,:lease,:budget,:limit) r
+        select * from ouf_sem.claim_discovery_owner_job(:providers,:lease,:budget,:limit)
         """)
-        .param("national",SchemaGovProvider.ID).param("providers",ids).param("lease",recovery.workerLease().getSeconds())
+        .param("providers",ids).param("lease",recovery.workerLease().getSeconds())
         .param("budget",recovery.budget().getSeconds()).param("limit",recovery.maxAttempts()).query().listOfRows();
     if(jobs.isEmpty())return null;
     var job=jobs.getFirst();
     UUID id=(UUID)job.get("request_id");
     long generation=((Number)job.get("worker_generation")).longValue();
-    if(enabled.isEmpty() || enabled.stream().map(SemanticDiscoveryProvider::providerId).distinct().count()!=enabled.size()){
-      finish(id,generation,"BLOCKED",enabled.isEmpty()?"SEM_DISCOVERY_NO_ENABLED_PROVIDER":
-          "SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",null);
-      return new Claim(job,Map.of(),false,false,false);
+    boolean slotWait=SLOT_BUSY.equals(job.get("last_error_code"));
+    List<Map<String,Object>> parked=slotWait?lockParked(id,generation):List.of();
+    if(slotWait && (parked.isEmpty() || parked.size()!=db.sql("""
+        select count(*) from ouf_sem.discovery_attempt
+        where scope_subject=? and request_id=? and completed_at is null
+        """).param(job.get("created_by_subject")).param(id).query(Integer.class).single())){
+      if(!finish(id,generation,"BLOCKED","SEM_DISCOVERY_STATE_INVALID",null))tx.setRollbackOnly();
+      return Claim.stopped(job);
     }
-    // Read the prior owner before reserving anything. A national retry (including
-    // a parked slot) must not restart at a newly enabled mirror.
-    boolean resuming=Boolean.TRUE.equals(job.get("resume_national"));
-    if(resuming)required=List.of();
+    var enabledIds=enabled.stream().map(SemanticDiscoveryProvider::providerId).toList();
+    if(enabled.isEmpty() || new HashSet<>(enabledIds).size()!=enabled.size()){
+      return blockClaim(job,tx,parked,enabled.isEmpty()?"SEM_DISCOVERY_NO_ENABLED_PROVIDER":
+          "SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID");
+    }
+    MirrorResidual saved;
+    try{
+      saved=mirrorResidual(job.get("provider_policy"));
+    }catch(IllegalStateException invalidState){
+      return blockClaim(job,tx,parked,"SEM_DISCOVERY_STATE_INVALID");
+    }
+    if(saved!=null){
+      var activeMirror=enabled.stream().filter(DiscoverySourcePolicy::mirror).findFirst().orElse(null);
+      if(activeMirror!=null && (!(activeMirror instanceof OntopiaMirrorProvider mirror)
+          || !saved.identity().equals(mirror.checkpointIdentity())))
+        return blockClaim(job,tx,parked,"ONTOPIA_INDEX_CHANGED");
+    }
+    // An owner pins unfinished work, never its results. Only the local
+    // abstention is durable. Rebuild every unpublished non-mirror result.
+    var owned=db.sql("""
+        select provider_id from ouf_sem.discovery_provider_owner
+        where scope_subject=? and request_id=? order by provider_id for update
+        """).param(job.get("created_by_subject")).param(id).query(String.class).list();
+    if(!enabledIds.containsAll(owned) || (saved!=null && !enabledIds.contains(SchemaGovProvider.ID)))
+      return blockClaim(job,tx,parked,"SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE");
+    boolean resuming=saved!=null || owned.contains(SchemaGovProvider.ID);
+    var remaining=resuming?enabled.stream().filter(p->!DiscoverySourcePolicy.mirror(p)).toList():enabled;
+    // Reserve the entire retry before rereading any adapter. In particular a
+    // competing national owner cannot cause repeated, uncharged reads.
+    if(resuming)required=remaining;
     var tokens=new LinkedHashMap<String,Long>();
     Object savepoint=tx.createSavepoint();
     for(var p:required){
@@ -323,18 +442,23 @@ public class DiscoveryService {
         db.sql("select ouf_sem.expire_discovery_dependency(?,?,?)").param(job.get("created_by_subject"))
             .param(provider).param(recovery.maxAttempts()).query().singleRow();
       }
-      finishAdmission(id,generation,admission);
-      return new Claim(job,Map.of(),false,false,false);
+      if((resuming || slotWait) && "RETRY_WAIT".equals(state)){
+        boolean held=slotWait?carryParked(id,generation,parked):changeAttemptCount(id,generation,-1);
+        if(!held || !parkJob(id,generation,slotWait?SLOT_BUSY:DEPENDENCY_PAUSED,admission.get("next")))tx.setRollbackOnly();
+      }else if(slotWait && "BLOCKED".equals(state)){
+        return blockClaim(job,tx,parked,admission.get("code") instanceof String code?code:DEPENDENCY_PAUSED);
+      }else if(!finishAdmission(id,generation,admission))tx.setRollbackOnly();
+      return Claim.stopped(job);
     }
     tx.releaseSavepoint(savepoint);
     // The compatibility claim provisionally charges a new attempt. Defer that
     // charge before the claim commits. A physical-slot wait keeps its existing attempt.
-    boolean deferred=(residualRoute || resuming) && !SLOT_BUSY.equals(job.get("last_error_code"));
+    boolean deferred=residualRoute && !resuming && !slotWait;
     if(deferred && !changeAttemptCount(id,generation,-1)){
       tx.setRollbackOnly();
       return null;
     }
-    return new Claim(job,tokens,true,deferred,resuming);
+    return new Claim(job,tokens,deferred,remaining,saved);
   }
 
   private boolean changeAttemptCount(UUID id,long generation,int delta){
@@ -386,42 +510,22 @@ public class DiscoveryService {
         || !(DiscoverySourcePolicy.mirror(provider) || DiscoverySourcePolicy.national(provider))).toList();
     var claim=transactions.execute(tx->claim(required,enabled,residualRoute,tx));
     if(claim==null)return 0;
-    if(!claim.ready())return 1;
+    if(claim.remaining().isEmpty())return 1;
     var job=claim.job();UUID id=(UUID)job.get("request_id");long generation=((Number)job.get("worker_generation")).longValue();
     var candidates=new ArrayList<Map<String,Object>>();
     var results=new LinkedHashMap<String,ProviderFailurePolicy.Decision>();
     var sources=new ArrayList<String>();
     var excludedNamespaces=new LinkedHashMap<String,Integer>();
     var searchDiagnostics=new LinkedHashMap<String,SemanticDiscoveryProvider.SearchDiagnostics>();
-    MirrorResidual saved;
-    try{
-      saved=mirrorResidual(job.get("provider_policy"));
-    }catch(IllegalStateException invalidState){
-      complete(claim,results,sources,OntopiaMirrorProvider.ID,false,
-          Map.of("state","BLOCKED","code","SEM_DISCOVERY_STATE_INVALID"),List.of(),0,0,0,Map.of());
-      return 1;
-    }
+    var saved=claim.saved();
     int invalid=0, bound=0, fetchDenied=0, namespaceExcluded=0;
     // A completed mirror step remains evidence even when no longer selected.
     if(saved!=null){
-      var activeMirror=enabled.stream().filter(DiscoverySourcePolicy::mirror).findFirst().orElse(null);
-      if(activeMirror!=null && (!(activeMirror instanceof OntopiaMirrorProvider mirror)
-          || !saved.identity().equals(mirror.checkpointIdentity()))){
-        complete(claim,results,sources,OntopiaMirrorProvider.ID,false,
-            Map.of("state","BLOCKED","code","ONTOPIA_INDEX_CHANGED"),List.of(),0,0,0,Map.of());
-        return 1;
-      }
       searchDiagnostics.put(OntopiaMirrorProvider.ID,saved.diagnostics());
       if(!OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(saved.diagnostics().code()))sources.add(OntopiaMirrorProvider.ID);
       namespaceExcluded=saved.excluded();
     }
-    var remainingProviders=claim.resumeNational()?enabled.stream().filter(DiscoverySourcePolicy::national).toList():enabled;
-    if(remainingProviders.isEmpty()){
-      complete(claim,results,sources,SchemaGovProvider.ID,false,
-          Map.of("state","BLOCKED","code","SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE"),List.of(),0,0,0,Map.of());
-      return 1;
-    }
-    for(var p:remainingProviders){
+    for(var p:claim.remaining()){
       boolean local=residualRoute && DiscoverySourcePolicy.mirror(p);
       var mirror=p instanceof OntopiaMirrorProvider source?source:null;
       Long token=claim.tokens().get(p.providerId());

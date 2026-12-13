@@ -1,8 +1,7 @@
 package it.comune.trieste.ouf.semantic.application;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
-import it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -17,10 +16,6 @@ import static it.comune.trieste.ouf.semantic.application.WorkflowAction.*;
 @Service
 public class DiscoveryJobService {
   private static final long MIN_POLL_SECONDS=5;
-  // D-140: #85 reads only the column, with the provider list of deployment 45.
-  private static final List<String> ROLLBACK_PROVIDERS=List.of(SchemaGovProvider.ID);
-  private static final List<List<String>> HISTORICAL_PROVIDERS=List.of(ROLLBACK_PROVIDERS,
-      List.of(OntopiaMirrorProvider.ID),List.of(OntopiaMirrorProvider.ID,SchemaGovProvider.ID));
   public enum State { PENDING, RUNNING, SUCCEEDED, FAILED, CANCELLED }
   public enum RecoveryState { ACTIVE, RETRY_WAIT, PAUSED_EXHAUSTED, BLOCKED, CANCELLED }
   private final JdbcClient db;
@@ -51,6 +46,8 @@ public class DiscoveryJobService {
     var previous=existing(actor,keyHash);
     if(!previous.isEmpty())return replay(previous.getFirst(),request,actor);
     var policy=discovery.requestPolicy(providers,context);
+    var legacyIds=discovery.rollbackProviderIds(providers);
+    policy.put("legacyProviderIds",legacyIds);
     policy.put("requestFingerprint",fingerprintV2(request));
     UUID id=UUID.randomUUID();
     var inserted=db.sql("""
@@ -62,7 +59,7 @@ public class DiscoveryJobService {
         """)
       .param("id",id).param("type",type).param("intent",intent).param("languages",languages.toArray(String[]::new))
       .param("policy",write(policy))
-      .param("actor",actor).param("key",keyHash).param("fingerprint",legacyFingerprint(request,ROLLBACK_PROVIDERS))
+      .param("actor",actor).param("key",keyHash).param("fingerprint",legacyFingerprint(request,legacyIds))
       .query(UUID.class).list();
     return inserted.isEmpty()?replay(existing(actor,keyHash).getFirst(),request,actor):status(id,actor);
   }
@@ -80,6 +77,28 @@ public class DiscoveryJobService {
     var args=request.arguments();
     args.add(3,ids);
     return hash(write(args));
+  }
+  private boolean matchesStoredIds(JsonNode stored,RequestIdentity request,Object column){
+    if(!stored.isArray())return false;
+    var ids=new ArrayList<String>();
+    for(var node:stored){
+      String id=node.textValue();
+      if(id==null || id.isBlank() || DiscoverySourcePolicy.mirrorId(id)
+          || (!ids.isEmpty() && ids.getLast().compareTo(id)>0))return false;
+      ids.add(id);
+    }
+    return legacyFingerprint(request,ids).equals(column);
+  }
+  private boolean matchesHistoricalSelection(RequestIdentity request,Object column){
+    // Unversioned rows have no ID list. Only complete selections from a known
+    // policy and inventory are provable. #85 could never admit an empty one.
+    for(var selection:DiscoverySourcePolicy.values()){
+      for(boolean mirrorEnabled:List.of(false,true)){
+        var ids=selection.legacyIds(providers,mirrorEnabled);
+        if(!ids.isEmpty() && legacyFingerprint(request,ids).equals(column))return true;
+      }
+    }
+    return false;
   }
   private List<Map<String,Object>> existing(String actor,String key){
     return db.sql("""
@@ -102,12 +121,10 @@ public class DiscoveryJobService {
       var column=row.get("request_fingerprint");
       if(policy.has("requestFingerprint")){
         return policy.get("requestFingerprint").equals(json.valueToTree(fingerprintV2(request)))
-            && legacyFingerprint(request,ROLLBACK_PROVIDERS).equals(column);
+            && matchesStoredIds(policy.path("legacyProviderIds"),request,column);
       }
-      // No downgrade for partial v2 metadata. Only the deployed sorted v1
-      // provider combinations can corroborate an unversioned row.
-      return !policy.has("admittedProviderIds") && HISTORICAL_PROVIDERS.stream()
-          .anyMatch(ids->legacyFingerprint(request,ids).equals(column));
+      return !policy.has("admittedProviderIds") && !policy.has("legacyProviderIds")
+          && matchesHistoricalSelection(request,column);
     }catch(com.fasterxml.jackson.core.JsonProcessingException invalid){
       return false;
     }

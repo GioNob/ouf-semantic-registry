@@ -50,19 +50,22 @@ I risultati espongono il provider per candidato. Lo stato di una ricerca conclus
 
 Per lo stesso soggetto e la stessa chiave, il replay restituisce lo stato del job originale anche con tutte le sorgenti spente. La richiesta comprende tipo, intento senza spazi esterni, lingue in minuscolo senza duplicati in ordine di preferenza e contesto normalizzato, se presente. Una differenza produce HTTP 409 `SEM_DISCOVERY_IDEMPOTENCY_CONFLICT`.
 
-* `provider_policy.requestFingerprint` contiene la versione 2 e lo SHA-256 del JSON degli argomenti. La colonna `request_fingerprint` mantiene l'ordine storico, con `["SCHEMA_GOV_IT"]` tra lingue e contesto, per il ritorno a #85 con la configurazione della 45.
-* Il lettore verifica anche i dati originari. Per le righe senza versione richiede un'impronta storica coerente con Schema.gov, OntoPiA o entrambi in ordine di ID. Rifiuta una versione sconosciuta, metadati incompleti o dati discordanti.
+* `provider_policy.requestFingerprint` contiene la versione 2 e lo SHA-256 del JSON degli argomenti. Per il ritorno a #85 la colonna `request_fingerprint` inserisce tra lingue e contesto gli ID selezionati dalla policy corrente con il mirror spento, ordinati e inclusivi degli altri adapter disabilitati. Con `MIRROR_ONLY` la lista è vuota. La compatibilità della colonna vale a parità di selezione al ritorno.
+* Il lettore verifica i dati originari e ricalcola la colonna con gli ID salvati in `provider_policy.legacyProviderIds`, anche se cambia l'inventario. Per le righe senza versione prova le selezioni complete e non vuote delle policy note sull'inventario disponibile, con mirror spento e acceso. Rifiuta versioni sconosciute, metadati parziali e combinazioni non ricostruibili.
 * `provider_policy.admittedProviderIds` registra le sorgenti abilitate alla creazione. `discovery_attempt` conserva i tentativi. Il campo `sourceProviderIds` dell'evento `DISCOVERY_COMPLETED` registra le sorgenti consultate per il risultato. Include il mirror se si è astenuto e lo esclude se lo snapshot era assente.
 
-Il worker usa la configurazione attiva alla presa in carico finché non esiste un punto di ripresa. Dopo un checkpoint locale o una presa in carico nazionale persistente, rimane solo il passo nazionale. Spegnere il mirror conserva diagnostica ed esclusioni. Accenderlo durante un retry nazionale lascia il tentativo su Schema.gov. Restano validi scadenza, contatori, attese e controlli di generazione del job. Le letture interrotte possono essere ripetute entro il budget. La pubblicazione dei candidati e dell'evento resta atomica.
+Il worker usa la configurazione attiva alla presa in carico. Il checkpoint del mirror conserva l'astensione, la diagnostica e le esclusioni anche a mirror spento. Un retry nazionale salta il mirror anche se è stato appena acceso. La prenotazione di un provider conserva la titolarità del lavoro, ma i candidati rimangono in memoria fino alla pubblicazione. Il worker prenota quindi le sorgenti residue prima di ripetere entro budget tutte le letture non pubblicate. Candidati ed evento vengono pubblicati insieme una sola volta.
 
 | Condizione alla ripresa | Esito |
 |---|---|
 | Checkpoint valido e Schema.gov selezionato | Prosegue su Schema.gov senza ripetere la ricerca locale |
 | Mirror ancora selezionato con identità diversa dal checkpoint | `BLOCKED` con `ONTOPIA_INDEX_CHANGED` |
 | Checkpoint incoerente | `BLOCKED` con `SEM_DISCOVERY_STATE_INVALID` |
-| Resta solo il mirror dopo l'avvio del passo nazionale | `BLOCKED` con `SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE` |
+| Manca una sorgente già prenotata o il passo nazionale richiesto dal checkpoint | `BLOCKED` con `SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE` |
 | Nessuna sorgente abilitata | `BLOCKED` con `SEM_DISCOVERY_NO_ENABLED_PROVIDER` |
+| Tentativo parcheggiato con titolarità o generazioni incoerenti | `BLOCKED` con `SEM_DISCOVERY_STATE_INVALID`, senza modificare il tentativo non verificato |
+
+Se il cambio di configurazione blocca un job in attesa di slot, il worker verifica soggetto, proprietario, generazioni e tentativo aperto nella transazione di presa in carico. Registra `DEFERRED` con la causa del blocco, conserva la scadenza originale in `provider_policy.deferredSlots` e libera la prenotazione logica. La dipendenza resta in `RETRY_WAIT` con contatori e limiti invariati. Solo per la contesa senza incidenti, errori precedenti o attese del provider, la scadenza del job concluso viene rimossa dalla pianificazione della dipendenza per evitare un esaurimento spurio in V28. Gli incidenti aperti conservano la propria scadenza. Nessun successo viene attribuito al provider.
 
 Un job bloccato resta visibile come `FAILED` con `recoveryState=BLOCKED`. Un nuovo invio della stessa richiesta non lo riattiva. Il worker storico #85 non conosce questa regola di ripresa. Il ritorno 47 parte dalla 46 a mirror spento. Per il ritorno 49 dopo la 48 con mirror acceso occorre il worker corretto.
 
