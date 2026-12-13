@@ -74,7 +74,8 @@ public final class RowModelOutbox {
           requireCurrent(release);
           return;
         }
-        if (!destination.equals(prior.destination) || pending() >= CAPACITY) throw new Unavailable();
+        if (!destination.equals(prior.destination)) throw new Unavailable();
+        if (pending() >= CAPACITY) throw new AdmissionFull();
       }
       var catalog = release.view().catalog();
       Instant now = clock.instant();

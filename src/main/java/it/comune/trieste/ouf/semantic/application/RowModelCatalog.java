@@ -14,7 +14,9 @@ public final class RowModelCatalog {
   public record View(Catalog catalog, String generation) {}
   record Pins(long epoch, String catalogHash, String mirrorManifestSha256) {}
   record Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator) {}
-  public static final class Unavailable extends RuntimeException {}
+  public static class Unavailable extends RuntimeException {}
+  // Only after load, pin recheck and destination verification. Reads still return 503.
+  static final class AdmissionFull extends Unavailable {}
 
   private final Path releaseFile, catalogFile;
   private final OntopiaMirrorProperties mirror;
@@ -70,6 +72,8 @@ public final class RowModelCatalog {
         return cached;
       }
       return refresh(pins, manifest, parsed);
+    } catch (AdmissionFull full) {
+      throw full;
     } catch (IOException | RuntimeException invalid) {
       throw new Unavailable();
     }

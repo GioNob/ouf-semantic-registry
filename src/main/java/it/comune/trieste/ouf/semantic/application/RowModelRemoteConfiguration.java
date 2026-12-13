@@ -81,15 +81,19 @@ public class RowModelRemoteConfiguration {
     var csvStopped = metrics.gauge("ouf.semantic.row.model.csv.stopped", new AtomicInteger());
     var failures = metrics.counter("ouf.semantic.row.model.notifications.errors");
     worker.scheduleWithFixedDelay(() -> {
+      boolean validated;
       try {
         catalog.snapshot();
+        validated = true;
         ready.set(1);
       } catch (RuntimeException unavailable) {
+        // A validated release waiting for space can drain the backlog. Never reuse a previous
+        // cycle's validation after a missing, inconsistent or stale release.
+        validated = unavailable instanceof RowModelCatalog.AdmissionFull;
         ready.set(0);
       }
       try {
-        // Already committed release events remain deliverable even at the admission limit.
-        outbox.deliver(gateway);
+        if (validated) outbox.deliver(gateway);
         pending.set(outbox.pending());
         stopped.set(outbox.stopped());
         if (negotiation.v2Enabled()) {
