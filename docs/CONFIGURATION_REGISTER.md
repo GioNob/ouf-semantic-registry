@@ -7,6 +7,12 @@ Il generatore proietta `SPRING_PROFILES_ACTIVE=install`. Il gruppo attiva anche
 `dev` conserva la connessione locale di sviluppo. Per installare servono
 `OUF_SEM_DB_URL` (JDBC PostgreSQL con host, porta e nome DB), `OUF_SEM_DB_USER`
 (ruolo applicativo), `SERVER_PORT` e `SPRING_CONFIG_ADDITIONAL_LOCATION`.
+Le quattro variabili devono provenire dalla proiezione C3 nell'ambiente del
+processo. Un profilo preesistente o `PORT` non possono colmare omissioni.
+Le proprietà `spring.datasource.url` e `spring.datasource.username` devono
+rimandare direttamente alle rispettive variabili tramite i segnaposto di
+`application.yml`. Un valore letterale sovrapposto viene respinto anche se
+coincide con quello proiettato. Per la porta deve prevalere `SERVER_PORT`.
 La variabile di ambiente `SPRING_CONFIG_ADDITIONAL_LOCATION` deve essere la sorgente
 effettiva di `spring.config.additional-location` e indicare un singolo file
 `file:/<percorso-assoluto>.properties` obbligatorio. Il file contiene
@@ -37,9 +43,14 @@ collocazione di Gateway e MCP restano nel profilo di sito.
    `ouf_sem` e registra versioni, checksum ed esito. Nessun predecessore richiesto.
 2. Il ruolo applicativo legge storia e schema senza diritto di creazione in
    `ouf_sem`. Per la prova interna legge i dati e inserisce artefatto, revisione e
-   audit. Prima della readiness, l'avvio verifica i privilegi di lettura sulla
-   storia e sulle tabelle di rilettura e ricerca DRAFT, compresi i riferimenti
-   alle pubblicazioni, e i privilegi di inserimento sulle tre tabelle di scrittura.
+   audit. Il trigger V23 opera anche a batch disabilitato. Il suo `FOR SHARE`
+   richiede `UPDATE` su almeno una colonna di ciascuna delle tabelle
+   `semantic_artifact` e `artifact_revision`. La fixture lo limita rispettivamente
+   ad `artifact_id` e `revision_id`. Servono anche `SELECT`, `DELETE` e `INSERT`
+   su `revision_batch_term` e `SELECT` su `norm_v1_fold` per la normalizzazione.
+   Prima della readiness, l'avvio verifica questi privilegi, la lettura della
+   storia e delle tabelle di rilettura e ricerca DRAFT, compresi i riferimenti
+   alle pubblicazioni, e l'inserimento su artefatti, revisioni e audit.
    Verifica anche la storia Flyway senza eseguire migrazioni. Una tabella o un
    privilegio richiesto mancante blocca l'avvio anche con storia valida.
 3. Verificare `/actuator/health/liveness` e `/actuator/health/readiness`.

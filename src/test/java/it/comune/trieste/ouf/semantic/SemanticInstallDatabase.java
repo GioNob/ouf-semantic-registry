@@ -76,6 +76,10 @@ final class SemanticInstallDatabase implements AutoCloseable {
       ddl.execute("grant select on all tables in schema ouf_sem to " + application);
       ddl.execute("grant insert on ouf_sem.semantic_artifact, ouf_sem.artifact_revision, ouf_sem.audit_event to "
           + application);
+      // V23 runs as the application role. FOR SHARE needs UPDATE on at least one column per table.
+      ddl.execute("grant update (artifact_id) on ouf_sem.semantic_artifact to " + application);
+      ddl.execute("grant update (revision_id) on ouf_sem.artifact_revision to " + application);
+      ddl.execute("grant insert, delete on ouf_sem.revision_batch_term to " + application);
     }
   }
 

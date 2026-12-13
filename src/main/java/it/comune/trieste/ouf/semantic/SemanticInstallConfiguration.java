@@ -48,12 +48,11 @@ class SemanticInstallConfiguration {
       require("false".equalsIgnoreCase(env.getProperty("spring.main.lazy-initialization", "false")),
           "spring.main.lazy-initialization");
 
-      String port = env.getProperty("server.port", "");
+      String port = projected(env, "SERVER_PORT", "server.port");
       require(port.matches("[1-9][0-9]{0,4}") && Integer.parseInt(port) <= 65535, "server.port");
-      String url = env.getProperty("OUF_SEM_DB_URL", "");
-      require(validUrl(url) && url.equals(env.getProperty("spring.datasource.url")), "OUF_SEM_DB_URL");
-      String user = env.getProperty("OUF_SEM_DB_USER", "");
-      require(!user.isBlank() && user.equals(env.getProperty("spring.datasource.username")), "OUF_SEM_DB_USER");
+      String url = projected(env, "OUF_SEM_DB_URL", "spring.datasource.url");
+      require(validUrl(url), "OUF_SEM_DB_URL");
+      projected(env, "OUF_SEM_DB_USER", "spring.datasource.username");
       require(!env.containsProperty("spring.datasource.jndi-name") && !env.containsProperty("spring.datasource.type"),
           "spring.datasource");
       require(!env.containsProperty("OUF_SEM_DB_PASSWORD"), PASSWORD);
@@ -81,25 +80,43 @@ class SemanticInstallConfiguration {
     }
   }
 
-  private static String projectedLocation(ConfigurableEnvironment env) {
+  private static String projected(ConfigurableEnvironment env, String variable, String propertyName) {
+    boolean dbPlaceholder = variable.startsWith("OUF_SEM_DB_");
+    String field = dbPlaceholder ? variable : propertyName;
     var system = env.getPropertySources().get(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
     if (!(system instanceof SystemEnvironmentPropertySource variables)
-        || !(variables.getSource().get("SPRING_CONFIG_ADDITIONAL_LOCATION") instanceof String location)
-        || !location.startsWith("file:/")) throw invalidConfig(LOCATION);
+        || !(variables.getSource().get(variable) instanceof String value)
+        || value.isBlank() || value.contains("${")) throw invalidConfig(field);
 
-    // ConfigData may already contain the same path. Only the C3 projection may win.
-    var key = ConfigurationPropertyName.of(LOCATION);
+    // Datasource placeholders resolve the literal uppercase key before Spring binds the result.
+    if (dbPlaceholder) {
+      for (var source : env.getPropertySources()) {
+        if (source == system) break;
+        if (!ConfigurationPropertySources.isAttachedConfigurationPropertySource(source)) {
+          require(source.getProperty(variable) == null, field);
+        }
+      }
+    }
+
+    // Check the winning binding too, including overrides that repeat the projected value.
+    var key = ConfigurationPropertyName.of(propertyName);
     for (var source : ConfigurationPropertySources.get(env)) {
       var property = source.getConfigurationProperty(key);
       if (property == null) continue;
-      require(source.getUnderlyingSource() == system && location.equals(property.getValue()), LOCATION);
-      return location;
+      if (dbPlaceholder) {
+        require(("${" + variable + "}").equals(property.getValue()), field);
+      } else {
+        require(source.getUnderlyingSource() == system && value.equals(property.getValue()), field);
+      }
+      require(value.equals(env.getProperty(propertyName)), field);
+      return value;
     }
-    throw invalidConfig(LOCATION);
+    throw invalidConfig(field);
   }
 
   private static void checkBinding(ConfigurableEnvironment env) {
-    String location = projectedLocation(env);
+    String location = projected(env, "SPRING_CONFIG_ADDITIONAL_LOCATION", LOCATION);
+    require(location.startsWith("file:/"), LOCATION);
     Path file;
     try {
       file = Path.of(URI.create(location));
@@ -146,6 +163,9 @@ class SemanticInstallConfiguration {
           select current_user::text = :role
              and has_schema_privilege(current_user, 'ouf_sem', 'USAGE')
              and not has_schema_privilege(current_user, 'ouf_sem', 'CREATE')
+             -- V23 takes FOR SHARE on both rows even when the batch API is disabled.
+             and has_any_column_privilege(current_user, to_regclass('ouf_sem.semantic_artifact'), 'UPDATE')
+             and has_any_column_privilege(current_user, to_regclass('ouf_sem.artifact_revision'), 'UPDATE')
              and not exists (
                select 1 from (values
                  ('ouf_sem.flyway_schema_history', 'SELECT'),
@@ -153,6 +173,10 @@ class SemanticInstallConfiguration {
                  ('ouf_sem.semantic_artifact', 'INSERT'),
                  ('ouf_sem.artifact_revision', 'SELECT'),
                  ('ouf_sem.artifact_revision', 'INSERT'),
+                 ('ouf_sem.revision_batch_term', 'SELECT'),
+                 ('ouf_sem.revision_batch_term', 'DELETE'),
+                 ('ouf_sem.revision_batch_term', 'INSERT'),
+                 ('ouf_sem.norm_v1_fold', 'SELECT'),
                  ('ouf_sem.audit_event', 'INSERT'),
                  ('ouf_sem.artifact_active_revision', 'SELECT'),
                  ('ouf_sem.semantic_publication_member', 'SELECT'),

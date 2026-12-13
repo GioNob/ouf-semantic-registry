@@ -1,7 +1,7 @@
 # Task 23 owns migration. The application role only validates the existing history.
 spring:
   flyway.enabled: false
-server.port: ${PORT:}
+server.port: ${SERVER_PORT:}
 management.endpoint.health.group.readiness.include: readinessState,db
 ouf:
   semantic:

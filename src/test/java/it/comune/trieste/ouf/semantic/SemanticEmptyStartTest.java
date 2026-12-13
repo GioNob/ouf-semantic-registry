@@ -40,6 +40,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringApplication;
@@ -200,6 +201,50 @@ class SemanticEmptyStartTest {
     rejected(values, "OUF_SEM_DB_URL");
   }
 
+  @ParameterizedTest
+  @CsvSource({"OUF_SEM_DB_URL,OUF_SEM_DB_URL", "OUF_SEM_DB_USER,OUF_SEM_DB_USER", "SERVER_PORT,server.port"})
+  void existingProfileCannotCompleteProjection(String variable, String field) throws Exception {
+    var values = synthetic();
+    values.put("SPRING_CONFIG_LOCATION", "classpath:/," + directory.toUri());
+    Files.writeString(directory.resolve("application-install.properties"), """
+        OUF_SEM_DB_URL=jdbc:postgresql://existing.invalid:15432/existing
+        OUF_SEM_DB_USER=existing
+        server.port=18080
+        """);
+    preflight(values);
+    values.remove(variable);
+    var env = environment(values);
+    var failure = checkedFailure(() -> preflight(env));
+    assertThat(env.getProperty(field)).isNotBlank();
+    assertThat(markers.contains(env.getProperty("spring.datasource.password"))).isTrue();
+    assertThat(failure).hasMessage("code=SEM_INSTALL_INVALID field=" + field);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"OUF_SEM_DB_URL,OUF_SEM_DB_URL", "OUF_SEM_DB_USER,OUF_SEM_DB_USER", "SERVER_PORT,server.port"})
+  void higherPrioritySourceCannotRepeatProjectedValue(String variable, String field) throws Exception {
+    var values = synthetic();
+    var env = environment(values);
+    env.getPropertySources().addBefore(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+        new MapPropertySource("override", Map.of(field, values.get(variable))));
+    var failure = checkedFailure(() -> preflight(env));
+    assertThat(failure).hasMessage("code=SEM_INSTALL_INVALID field=" + field);
+  }
+
+  @Test void genericPortCannotReplaceProjectedPort() throws Exception {
+    var values = synthetic();
+    values.put("PORT", values.remove("SERVER_PORT"));
+    rejected(values, "server.port");
+  }
+
+  @ParameterizedTest
+  @CsvSource({"OUF_SEM_DB_URL,SPRING_DATASOURCE_URL", "OUF_SEM_DB_USER,SPRING_DATASOURCE_USERNAME"})
+  void directDatasourceBindingCannotReplaceProjection(String variable, String override) throws Exception {
+    var values = synthetic();
+    values.put(override, values.get(variable));
+    rejected(values, variable);
+  }
+
   @Test void refusesWorkerDuringRealBootstrapBeforeOpeningTheDatabase() throws Exception {
     try (var listener = new ServerSocket(0, 1, LOOPBACK)) {
       var url = "jdbc:postgresql://" + URI.create(origin(listener.getLocalPort())).getRawAuthority() + "/fixture";
@@ -254,7 +299,7 @@ class SemanticEmptyStartTest {
     @Autowired DataSource control;
 
     @ParameterizedTest
-    @ValueSource(strings = {"audit_event", "semantic_publication_member", "audit_insert"})
+    @ValueSource(strings = {"audit_event", "semantic_publication_member"})
     void incompleteDraftSchemaBlocksStartupWithValidHistory(String missing) throws Exception {
       try (var fixture = new SemanticInstallDatabase(control, markers)) {
         fixture.prepare(null);
@@ -263,17 +308,39 @@ class SemanticEmptyStartTest {
         fixture.grantApplicationAccess();
         try (var connection = flyway.getConfiguration().getDataSource().getConnection();
              var ddl = connection.createStatement()) {
-          if (missing.equals("audit_insert")) {
-            ddl.execute("revoke insert on ouf_sem.audit_event from " + fixture.application);
-          } else {
-            ddl.execute("alter table ouf_sem." + missing + " rename to omitted_table");
-          }
+          ddl.execute("alter table ouf_sem." + missing + " rename to omitted_table");
         }
         flyway.validate();
         var values = projection(fixture.url, fixture.application, fixture.password);
         var failure = startupFailure(values);
         assertThat(failure).hasRootCauseMessage("code=SEM_INSTALL_INVALID field=storage.databases.schema");
         flyway.validate();
+      }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "audit_event, INSERT",
+        "semantic_artifact, UPDATE (artifact_id)",
+        "artifact_revision, UPDATE (revision_id)",
+        "revision_batch_term, SELECT",
+        "revision_batch_term, DELETE",
+        "revision_batch_term, INSERT",
+        "norm_v1_fold, SELECT"
+    })
+    void missingDraftPrivilegeBlocksStartupWithValidHistory(String table, String privilege) throws Exception {
+      try (var fixture = new SemanticInstallDatabase(control, markers)) {
+        fixture.prepare(null);
+        var flyway = fixture.flyway();
+        flyway.migrate();
+        fixture.grantApplicationAccess();
+        var values = projection(fixture.url, fixture.application, fixture.password);
+        try (var connection = flyway.getConfiguration().getDataSource().getConnection();
+             var ddl = connection.createStatement()) {
+          ddl.execute("revoke " + privilege + " on ouf_sem." + table + " from " + fixture.application);
+        }
+        flyway.validate();
+        assertThat(startupFailure(values)).hasRootCauseMessage("code=SEM_INSTALL_INVALID field=storage.databases.schema");
       }
     }
 
@@ -334,6 +401,10 @@ class SemanticEmptyStartTest {
               "owner", "authority", "1.0.0", Map.of("it", term), Map.of());
           draft = artifacts.create(command, "fixture", "SERVICE", UUID.randomUUID().toString());
           assertThat(draft.get("status")).isEqualTo("DRAFT");
+          assertThat(first.getBean(JdbcClient.class).sql("""
+              select kind from ouf_sem.revision_batch_term where revision_id = :revision and language = 'it'
+              """).param("revision", draft.get("revisionId")).query(String.class).list())
+              .containsExactlyInAnyOrder("LABEL", "LOCAL");
           verifyDraft(artifacts, term, draft);
         }
         // Simulate rematerialisation of the same credential, without reusing a pool or Spring context.
