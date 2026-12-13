@@ -1,0 +1,331 @@
+package it.comune.trieste.ouf.semantic;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
+
+import com.sun.net.httpserver.HttpServer;
+import it.comune.trieste.ouf.semantic.api.ArtifactApi.CreateArtifact;
+import it.comune.trieste.ouf.semantic.application.ArtifactService;
+import it.comune.trieste.ouf.semantic.application.DiscoveryWorker;
+import it.comune.trieste.ouf.semantic.application.ReviewBatchProperties;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import javax.sql.DataSource;
+import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.FlywayException;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.context.TypeExcludeFilter;
+import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
+import org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration;
+import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.support.GenericApplicationContext;
+import org.springframework.core.env.StandardEnvironment;
+import org.springframework.core.env.SystemEnvironmentPropertySource;
+import org.springframework.core.type.classreading.MetadataReader;
+import org.springframework.core.type.classreading.MetadataReaderFactory;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.web.context.support.StandardServletEnvironment;
+import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
+
+@ExtendWith(OutputCaptureExtension.class)
+class SemanticEmptyStartTest {
+  private static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
+  @TempDir Path directory;
+  private Path binding;
+  private String marker;
+
+  private Map<String, Object> projection(String url, String user, String password) throws IOException {
+    marker = password;
+    binding = directory.resolve("private.properties");
+    Files.writeString(binding, "spring.datasource.password=" + password + "\n");
+    assertThat(binding.toFile().setReadOnly()).isTrue();
+    var values = new HashMap<String, Object>();
+    values.put("SPRING_PROFILES_ACTIVE", "install");
+    values.put("SPRING_CONFIG_ADDITIONAL_LOCATION", binding.toUri().toString());
+    values.put("OUF_SEM_DB_URL", url);
+    values.put("OUF_SEM_DB_USER", user);
+    values.put("SERVER_ADDRESS", LOOPBACK.getHostAddress());
+    try (var socket = new ServerSocket(0, 1, LOOPBACK)) {
+      values.put("SERVER_PORT", String.valueOf(socket.getLocalPort()));
+    }
+    return values;
+  }
+
+  @AfterEach void checkOutput(CapturedOutput output) {
+    if (binding != null && Files.exists(binding)) assertThat(binding.toFile().setWritable(true)).isTrue();
+    if (marker != null) assertThat(output.getAll().contains(marker)).as("private value logged").isFalse();
+  }
+
+  private static StandardServletEnvironment environment(Map<String, Object> values) {
+    var env = new StandardServletEnvironment();
+    // The test runner's control database and the installed application's environment are independent.
+    String name = StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME;
+    env.getPropertySources().replace(name, new SystemEnvironmentPropertySource(name, values));
+    ConfigurationPropertySources.attach(env);
+    return env;
+  }
+
+  private static void preflight(Map<String, Object> values) {
+    try (var context = new GenericApplicationContext()) {
+      context.setEnvironment(environment(values));
+      new ConfigDataApplicationContextInitializer().initialize(context);
+      SemanticInstallConfiguration.installPreflight(context.getEnvironment())
+          .postProcessBeanFactory(context.getBeanFactory());
+    }
+  }
+
+  private Map<String, Object> synthetic() throws IOException {
+    return projection("jdbc:postgresql://db.invalid:15432/synthetic", "fixture", UUID.randomUUID().toString());
+  }
+
+  private void rejected(Map<String, Object> values, String field) {
+    var error = catchThrowable(() -> preflight(values));
+    assertThat(error).isNotNull();
+    assertThat(error.getMessage().contains(marker)).isFalse();
+    assertThat(error.getMessage()).isEqualTo("code=SEM_INSTALL_INVALID field=" + field);
+  }
+
+  @Test void requiresPrivateReadOnlyFileAndHonoursWinningSource() throws Exception {
+    var values = synthetic();
+    preflight(values);
+    values.put("SPRING_DATASOURCE_PASSWORD", "invalid-override");
+    rejected(values, "spring.datasource.password");
+    values.remove("SPRING_DATASOURCE_PASSWORD");
+    assertThat(binding.toFile().setWritable(true)).isTrue();
+    rejected(values, "spring.config.additional-location");
+    Files.writeString(binding, "unrelated.property=empty\n");
+    assertThat(binding.toFile().setReadOnly()).isTrue();
+    rejected(values, "spring.datasource.password");
+    assertThat(binding.toFile().setWritable(true)).isTrue();
+    Files.delete(binding);
+    assertThat(catchThrowable(() -> preflight(values))).isInstanceOf(
+        org.springframework.boot.context.config.ConfigDataNotFoundException.class);
+    values.remove("SPRING_CONFIG_ADDITIONAL_LOCATION");
+    rejected(values, "spring.config.additional-location");
+  }
+
+  @Test void requiresExplicitDatabaseIdentityAndPort() throws Exception {
+    var values = synthetic();
+    for (String key : List.of("OUF_SEM_DB_URL", "OUF_SEM_DB_USER", "SERVER_PORT")) {
+      var missing = new HashMap<>(values);
+      missing.remove(key);
+      rejected(missing, key.equals("SERVER_PORT") ? "server.port" : key);
+    }
+    values.put("OUF_SEM_DB_URL", values.get("OUF_SEM_DB_URL") + "?user=other");
+    rejected(values, "OUF_SEM_DB_URL");
+  }
+
+  @Test void refusesWorkerDuringRealBootstrapBeforeOpeningTheDatabase() throws Exception {
+    try (var listener = new ServerSocket(0, 1, LOOPBACK)) {
+      var url = "jdbc:postgresql://" + URI.create(origin(listener.getLocalPort())).getRawAuthority() + "/fixture";
+      var values = projection(url, "fixture", UUID.randomUUID().toString());
+      values.put("OUF_DISCOVERY_WORKER_ENABLED", "true");
+      var failure = catchThrowable(() -> {
+        try (var ignored = start(values)) {
+          throw new AssertionError("Unexpected startup");
+        }
+      });
+      assertThat(failure).hasMessageContaining("code=SEM_INSTALL_INVALID field=ouf.semantic.discovery-worker.enabled");
+      listener.setSoTimeout(200);
+      assertThat(catchThrowable(() -> listener.accept().close())).isInstanceOf(java.net.SocketTimeoutException.class);
+    }
+  }
+
+  @Test void rejectsMaskedAndEffectiveOverridesBeforeCreatingClients() throws Exception {
+    var values = synthetic();
+    var options = Map.of(
+        "OUF_SCHEMA_GOV_ENABLED", "providers.schema-gov",
+        "OUF_SCHEMA_GOV_GATEWAY_AUTH_ENABLED", "providers.schema-gov.gateway-auth",
+        "OUF_ONTOPIA_MIRROR_ENABLED", "providers.ontopia-mirror",
+        "OUF_DISCOVERY_WORKER_ENABLED", "discovery-worker",
+        "OUF_SEM_REVIEW_BATCH_ENABLED", "review-batch",
+        "OUF_SEM_PUBLISHED_BATCH_ENABLED", "published-batch");
+    options.forEach((variable, option) -> {
+      var changed = new HashMap<>(values);
+      changed.put(variable, "true");
+      rejected(changed, "ouf.semantic." + option + ".enabled");
+    });
+    values.put("OUF_SEMANTIC_DISCOVERYWORKER_ENABLED", "true");
+    rejected(values, "ouf.semantic.discovery-worker.enabled");
+    values.remove("OUF_SEMANTIC_DISCOVERYWORKER_ENABLED");
+    values.put("SPRING_FLYWAY_ENABLED", "true");
+    rejected(values, "spring.flyway.enabled");
+  }
+
+  private static ConfigurableApplicationContext start(Map<String, Object> values) {
+    var app = new SpringApplication(SemanticRegistryApplication.class);
+    app.setEnvironment(environment(values));
+    app.setRegisterShutdownHook(false);
+    // A standalone SpringApplication must not discover other tests' provider and IAM fixtures.
+    app.addInitializers(context -> context.getBeanFactory().registerSingleton("excludeTestFixtures",
+        new TypeExcludeFilter() {
+          @Override public boolean match(MetadataReader reader, MetadataReaderFactory factory) {
+            return reader.getAnnotationMetadata().hasAnnotation(TestConfiguration.class.getName());
+          }
+        }));
+    return app.run();
+  }
+
+  // Reuse only the isolated harness datasource. Never pass its credentials to the runtime.
+  @Nested
+  @SpringBootTest(classes = DataSourceAutoConfiguration.class, webEnvironment = SpringBootTest.WebEnvironment.NONE)
+  class PostgreSql {
+    @Autowired DataSource control;
+
+    @Test void pendingMigrationBlocksReadinessWithoutAdvancingHistory() throws Exception {
+      try (var fixture = new SemanticInstallDatabase(control)) {
+        fixture.prepare(null);
+        var current = fixture.flyway();
+        Flyway.configure().configuration(current.getConfiguration()).target("28").load().migrate();
+        fixture.grantApplicationAccess();
+        var values = projection(fixture.url, fixture.application, fixture.password);
+        var failure = catchThrowable(() -> {
+          try (var ignored = start(values)) {
+            throw new AssertionError("Unexpected startup");
+          }
+        });
+        assertThat(failure).hasRootCauseMessage("code=SEM_INSTALL_INVALID field=storage.databases.migrations");
+        assertThat(current.info().current().getVersion().toString()).isEqualTo("28");
+      }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"pg_trgm", "pgcrypto"})
+    void migrationCannotInstallMissingExtension(String missing) throws Exception {
+      try (var fixture = new SemanticInstallDatabase(control)) {
+        fixture.prepare(missing);
+        var failure = catchThrowable(() -> fixture.flyway().migrate());
+        assertThat(failure).isInstanceOf(FlywayException.class).hasRootCauseInstanceOf(SQLException.class);
+        Throwable cause = failure;
+        while (cause.getCause() != null) cause = cause.getCause();
+        assertThat(((SQLException) cause).getSQLState()).isEqualTo("42501");
+        assertThat(failure.getMessage()).contains(missing);
+      }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Prisma", "Quarzo"})
+    void emptyDatabaseThenApplicationRestart(String term) throws Exception {
+      var calls = new AtomicInteger();
+      var gateway = HttpServer.create(new InetSocketAddress(LOOPBACK, 0), 0);
+      gateway.createContext("/", exchange -> {
+        calls.incrementAndGet();
+        exchange.sendResponseHeaders(503, -1);
+        exchange.close();
+      });
+      gateway.start();
+      try (var fixture = new SemanticInstallDatabase(control)) {
+        fixture.prepare(null);
+        var flyway = fixture.flyway();
+        assertThat(flyway.info().applied()).isEmpty();
+        assertThat(flyway.migrate().migrationsExecuted).isGreaterThanOrEqualTo(29);
+        flyway.validate();
+        fixture.grantApplicationAccess();
+        var values = projection(fixture.url, fixture.application, fixture.password);
+        values.put("OUF_SCHEMA_GOV_GATEWAY_BASE_URL", origin(gateway.getAddress().getPort()));
+        Map<String, Object> draft;
+        List<Map<String, Object>> history;
+        try (var first = start(values)) {
+          history = verifyRuntime(first, fixture);
+          var artifacts = first.getBean(ArtifactService.class);
+          assertThat(artifacts.search(term, "DRAFT", 10)).isEmpty();
+          var command = new CreateArtifact("urn:fixture:" + term, "CLASS", "fixture", term,
+              "owner", "authority", "1.0.0", Map.of("it", term), Map.of());
+          draft = artifacts.create(command, "fixture", "SERVICE", UUID.randomUUID().toString());
+          assertThat(draft.get("status")).isEqualTo("DRAFT");
+          verifyDraft(artifacts, term, draft);
+        }
+        // Simulate rematerialisation of the same credential, without reusing a pool or Spring context.
+        assertThat(binding.toFile().setWritable(true)).isTrue();
+        Files.delete(binding);
+        Files.writeString(binding, "spring.datasource.password=" + fixture.password + "\n");
+        assertThat(binding.toFile().setReadOnly()).isTrue();
+        try (var second = start(values)) {
+          assertThat(verifyRuntime(second, fixture)).isEqualTo(history);
+          verifyDraft(second.getBean(ArtifactService.class), term, draft);
+        }
+        assertThat(calls.get()).isZero();
+      } finally {
+        gateway.stop(0);
+      }
+    }
+  }
+
+  private static String origin(int port) throws Exception {
+    return new URI("http", null, LOOPBACK.getHostAddress(), port, null, null, null).toString();
+  }
+
+  private static List<Map<String, Object>> verifyRuntime(ConfigurableApplicationContext context,
+                                                       SemanticInstallDatabase fixture) throws Exception {
+    assertThat(context.getEnvironment().getActiveProfiles()).contains("install", "file-first");
+    assertThat(context.getBeansOfType(DiscoveryWorker.class)).isEmpty();
+    assertThat(context.getBeansOfType(SemanticDiscoveryProvider.class).values())
+        .isNotEmpty().noneMatch(SemanticDiscoveryProvider::enabled);
+    assertThat(context.getBean(ReviewBatchProperties.class).enabled()).isFalse();
+    var mappings = context.getBean("requestMappingHandlerMapping", RequestMappingHandlerMapping.class);
+    assertThat(mappings.getHandlerMethods().keySet().stream().flatMap(info -> info.getPatternValues().stream()))
+        .contains("/api/semantic/v1/search")
+        .noneMatch(path -> path.contains("discovery") || path.endsWith("-batch") || path.endsWith("/adopt"));
+    int port = context.getEnvironment().getRequiredProperty("local.server.port", Integer.class);
+    try (var client = HttpClient.newHttpClient()) {
+      for (String probe : List.of("liveness", "readiness")) {
+        var request = HttpRequest.newBuilder(URI.create(origin(port) + "/actuator/health/" + probe))
+            .timeout(Duration.ofSeconds(5)).build();
+        var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).contains("\"status\":\"UP\"");
+      }
+    }
+    var db = context.getBean(JdbcClient.class);
+    assertThat(db.sql("select current_database()").query(String.class).single()).isEqualTo(fixture.database);
+    assertThat(db.sql("select current_user").query(String.class).single()).isEqualTo(fixture.application);
+    assertThat(db.sql("select count(*) from ouf_sem.discovery_request").query(Long.class).single()).isZero();
+    var history = db.sql("""
+        select version, checksum, success from ouf_sem.flyway_schema_history
+        where version is not null order by installed_rank
+        """).query().listOfRows();
+    assertThat(history).hasSizeGreaterThanOrEqualTo(29).allSatisfy(row -> {
+      assertThat(row.get("success")).isEqualTo(true);
+      assertThat(row.get("checksum")).isNotNull();
+    });
+    return history;
+  }
+
+  private static void verifyDraft(ArtifactService artifacts, String term, Map<String, Object> draft) {
+    var id = (UUID) draft.get("artifactId");
+    assertThat(artifacts.get(id)).containsEntry("revision_id", draft.get("revisionId"))
+        .containsEntry("status", "DRAFT").containsEntry("semantic_id", draft.get("semanticId"));
+    assertThat(artifacts.search(term, "DRAFT", 10)).singleElement().satisfies(row ->
+        assertThat(row).containsEntry("artifact_id", id).containsEntry("revision_id", draft.get("revisionId")));
+    assertThat(artifacts.search(term, "ACTIVE", 10)).isEmpty();
+  }
+}

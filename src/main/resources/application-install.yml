@@ -1,0 +1,12 @@
+# Task 23 owns migration. The application role only validates the existing history.
+spring:
+  flyway.enabled: false
+server.port: ${PORT:}
+management.endpoint.health.group.readiness.include: readinessState,db
+ouf:
+  semantic:
+    providers:
+      ontopia-mirror.enabled: false
+      schema-gov.gateway-auth.enabled: false
+    review-batch.enabled: false
+    published-batch.enabled: false
