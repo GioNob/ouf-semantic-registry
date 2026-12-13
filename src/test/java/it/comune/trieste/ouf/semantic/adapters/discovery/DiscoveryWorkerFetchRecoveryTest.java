@@ -274,32 +274,155 @@ class DiscoveryWorkerFetchRecoveryTest {
         .param(request).param(OntopiaMirrorProvider.ID).query(Long.class).single()).isEqualTo(mode.equals("checkpoint")?1L:0L);
   }
 
-  @ParameterizedTest @ValueSource(strings={"mirrorOnly","none","incident","stale","missingOwner","repark"})
-  void disablingNationalReconcilesOnlyTheOwnedParkedAttempt(String mode) throws Exception {
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void lostWorkerAfterSlotResumeRecoversWithANewLeaseAndOnePublication(boolean lateReturn) throws Exception {
+    var stopped=new AssertionError("process lost before publication");
+    var fetched=new CountDownLatch(1);
+    var releaseParser=new CountDownLatch(1);
+    var interrupted=mock(SafeRdfParser.class);
+    when(interrupted.parse(any(byte[].class),eq("text/turtle"))).thenAnswer(call->{
+      if(!lateReturn)throw stopped;
+      fetched.countDown();
+      assertThat(releaseParser.await(20,TimeUnit.SECONDS)).isTrue();
+      return parser.parse(call.getArgument(0),call.getArgument(1));
+    });
+    var gateway=new SchemaGovFetchFixture(1,VALID);
+    gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+    var first=new DiscoveryService(db,List.of(gateway.provider),interrupted,json,publicationTx);
+    var jobs=new DiscoveryJobService(db,first,List.of(gateway.provider),json);
+    UUID request=queueProperty(first);
+    long token=parkNational(request);
+    var before=jobs.status(request,actor);
+    try(var pool=Executors.newFixedThreadPool(2)){
+      var lost=pool.submit(first::executeOne);
+      try{
+        if(lateReturn)assertThat(fetched.await(10,TimeUnit.SECONDS)).isTrue();
+        else assertThatThrownBy(()->lost.get(10,TimeUnit.SECONDS))
+            .satisfies(error->assertThat(error.getCause()).isSameAs(stopped));
+        assertThat(jobs.status(request,actor)).containsEntry("state","RUNNING").containsEntry("attemptCount",1)
+            .containsEntry("candidateCount",0L);
+        assertThat(db.sql("""
+            update ouf_sem.discovery_dependency set busy_until=now()-interval '1 second'
+            where active_request=? and request_generation=2 and generation=? and busy_until is not null
+            """).param(request).param(token).update()).isOne();
+        db.sql("update ouf_sem.discovery_request set lease_until=now()-interval '1 second' where request_id=?")
+            .param(request).update();
+        var successor=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
+        assertThat(pool.submit(successor::executeOne).get(10,TimeUnit.SECONDS)).isOne();
+      }finally{releaseParser.countDown();}
+      if(lateReturn)assertThat(lost.get(10,TimeUnit.SECONDS)).isOne();
+    }
+    assertThat(jobs.status(request,actor)).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",2)
+        .containsEntry("budgetDeadline",before.get("budgetDeadline")).containsEntry("candidateCount",1L);
+    assertThat(db.sql("select generation,request_generation,outcome from ouf_sem.discovery_attempt where request_id=? order by generation")
+        .param(request).query().listOfRows()).containsExactly(
+            Map.<String,Object>of("generation",token,"request_generation",2L,"outcome","LEASE_EXPIRED"),
+            Map.<String,Object>of("generation",token+1,"request_generation",3L,"outcome","SUCCESS"));
+    assertThat(db.sql("select count(*) from ouf_sem.audit_event where event_id=? and event_type='DISCOVERY_COMPLETED'")
+        .param(request).query(Long.class).single()).isOne();
+    gateway.verifySearches(2);
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void competingCheckpointCannotHoldASiblingNeededByTheNationalOwner(boolean legacyOwner) throws Exception {
+    var gateway=new SchemaGovFetchFixture(1,VALID);
+    gateway.failFirstSearch(ProviderFailurePolicy.http(503,"600",Clock.systemUTC()));
+    gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+    var original=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
+    UUID first=queueProperty(original);
+    assertThat(original.executeOne()).isOne();
+    var entered=new CountDownLatch(1);
+    var releaseRead=new CountDownLatch(1);
+    var ownerDue=new CountDownLatch(1);
+    var reads=new AtomicInteger();
+    var other=new SemanticDiscoveryProvider(){
+      public String providerId(){return "JOBS_TEST";}
+      public List<Candidate> search(Query query){
+        reads.incrementAndGet();
+        if(ownerDue.getCount()!=0)return List.of();
+        entered.countDown();
+        try{
+          assertThat(releaseRead.await(20,TimeUnit.SECONDS)).isTrue();
+        }catch(InterruptedException stopped){
+          Thread.currentThread().interrupt();
+          throw new AssertionError(stopped);
+        }
+        return List.of();
+      }
+    };
+    var mirror=OntopiaMirrorProviderTest.provider(mirrorFixture.resolve("missing"),"0".repeat(64),NAMESPACE);
+    List<SemanticDiscoveryProvider> configured=List.of(mirror,other,gateway.provider);
+    var worker=new DiscoveryService(db,configured,parser,json,publicationTx);
+    var peer=new DiscoveryService(db,configured,parser,json,publicationTx);
+    var jobs=new DiscoveryJobService(db,worker,configured,json);
+    var owner=jobs.status(first,actor);
+    assertThat(owner).containsEntry("recoveryState","RETRY_WAIT");
+    UUID second=queueProperty(peer);
+    try(var pool=Executors.newFixedThreadPool(2)){
+      var waiting=pool.submit(peer::executeOne);
+      try{
+        assertThat(waiting.get(10,TimeUnit.SECONDS)).isOne();
+        var parked=jobs.status(second,actor);
+        assertThat(parked).containsEntry("recoveryState","RETRY_WAIT").containsEntry("attemptCount",0);
+        if(legacyOwner){
+          // A predecessor already read the sibling but never published it.
+          db.sql("insert into ouf_sem.discovery_provider_owner values(?,?,?)")
+              .param(actor).param(other.providerId()).param(second).update();
+          db.sql("""
+              insert into ouf_sem.discovery_attempt(scope_subject,provider_id,generation,request_id,request_generation,completed_at,outcome)
+              values(?,?,1,?,1,now(),'SUCCESS')
+              """).param(actor).param(other.providerId()).param(second).update();
+          db.sql("""
+              insert into ouf_sem.discovery_dependency(scope_subject,provider_id,generation,cumulative_attempts)
+              values(?,?,1,1)
+              """).param(actor).param(other.providerId()).update();
+          db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(second).update();
+          assertThat(peer.executeOne()).isOne();
+        }
+        assertThat(db.sql("select count(*) from ouf_sem.discovery_provider_owner where request_id=?")
+            .param(second).query(Long.class).single()).isZero();
+        assertThat(reads).hasValue(0);
+        ownerDue.countDown();
+        retryDue(first);
+        var running=pool.submit(worker::executeOne);
+        assertThat(entered.await(10,TimeUnit.SECONDS)).isTrue();
+        db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(second).update();
+        assertThat(pool.submit(peer::executeOne).get(5,TimeUnit.SECONDS)).isZero();
+        assertThat(jobs.status(second,actor)).containsEntry("recoveryState","RETRY_WAIT").containsEntry("attemptCount",0);
+        assertThat(reads).hasValue(1);
+        releaseRead.countDown();
+        assertThat(running.get(10,TimeUnit.SECONDS)).isOne();
+        assertThat(jobs.status(first,actor)).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",2)
+            .containsEntry("budgetDeadline",owner.get("budgetDeadline")).containsEntry("candidateCount",1L);
+        db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(second).update();
+        assertThat(peer.executeOne()).isOne();
+        assertThat(jobs.status(second,actor)).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",1)
+            .containsEntry("budgetDeadline",parked.get("budgetDeadline")).containsEntry("candidateCount",1L);
+      }finally{releaseRead.countDown();}
+    }
+    assertThat(reads).hasValue(2);
+    gateway.verifySearches(3);
+    assertThat(db.sql("select count(*) from ouf_sem.discovery_attempt where request_id=? and provider_id=?")
+        .param(second).param(OntopiaMirrorProvider.ID).query(Long.class).single()).isOne();
+    assertThat(db.sql("select count(*) from ouf_sem.discovery_provider_owner where scope_subject=?")
+        .param(actor).query(Long.class).single()).isZero();
+  }
+
+  @ParameterizedTest @ValueSource(strings={"mirrorOnly","none","incident","stale","missingOwner","repark",
+      "exhausted","exhaustedIncident","pastDeadline","pastDeadlineIncident"})
+  void terminalAdmissionReconcilesOnlyTheOwnedParkedAttempt(String mode) throws Exception {
     var gateway=new SchemaGovFetchFixture(1,VALID);
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
     var jobs=new DiscoveryJobService(db,worker,List.of(gateway.provider),json);
     UUID request=queueProperty(worker);
-    boolean incident=mode.equals("incident");
+    boolean incident=mode.equals("incident") || mode.endsWith("Incident");
     if(incident){
       gateway.failFirstSearch(ProviderFailurePolicy.http(503,"60",Clock.systemUTC()));
       assertThat(worker.executeOne()).isOne();
       retryDue(request);
     }
-    // Reproduce the durable V28 slot timeout without occupying a physical slot.
     String provider=SchemaGovProvider.ID;
-    var claim=db.sql("select request_id,worker_generation from ouf_sem.claim_discovery_owner_job(array[?]::text[])")
-        .param(provider).query().singleRow();
-    assertThat(claim).containsEntry("request_id",request);
-    assertThat(db.sql("select ouf_sem.bind_discovery_owner(?,?,?)").param(request).param(actor).param(provider)
-        .query(Boolean.class).single()).isTrue();
-    long token=db.sql("select (ouf_sem.reserve_owner_dependency(?,?,?,null)->>'generation')::bigint")
-        .param(request).param(claim.get("worker_generation")).param(provider).query(Long.class).single();
-    db.sql("update ouf_sem.discovery_dependency set busy_until=null where active_request=?").param(request).update();
-    db.sql("""
-        update ouf_sem.discovery_request set state='PENDING',recovery_state='RETRY_WAIT',lease_until=null,
-          last_error_code='SEM_DISCOVERY_PROVIDER_SLOT_BUSY',next_attempt_at=now() where request_id=?
-        """).param(request).update();
+    long token=parkNational(request);
     var before=jobs.status(request,actor);
     var dependency=jobs.providerStatus(provider,true,actor);
     if(mode.equals("stale"))
@@ -307,29 +430,44 @@ class DiscoveryWorkerFetchRecoveryTest {
           .param(request).update();
     if(mode.equals("missingOwner"))
       db.sql("delete from ouf_sem.discovery_provider_owner where request_id=?").param(request).update();
-    if(mode.equals("repark")){
+    boolean exhausted=mode.startsWith("exhausted") || mode.startsWith("pastDeadline");
+    if(mode.equals("repark") || exhausted){
       // Another adapter delays the whole retry. The parked token must follow
       // the worker generation even when admission rolls back to its savepoint.
       var waiting=new SemanticDiscoveryProvider(){
-        public String providerId(){return "JOBS_TEST";}
+        public String providerId(){return mode.endsWith("Incident")?"Z_AFTER_NATIONAL":"JOBS_TEST";}
         public List<Candidate> search(Query query){throw new AssertionError("Unexpected search");}
       };
-      db.sql("""
-          insert into ouf_sem.discovery_dependency(scope_subject,provider_id,next_attempt_at)
-          values(?,?,now()+interval '1 minute')
-          """).param(actor).param(waiting.providerId()).update();
-      assertThat(new DiscoveryService(db,List.of(waiting,gateway.provider),parser,json,publicationTx).executeOne()).isOne();
-      assertThat(jobs.status(request,actor)).containsEntry("recoveryState","RETRY_WAIT")
-          .containsEntry("attemptCount",before.get("attemptCount"));
-      db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(request).update();
+      if(mode.startsWith("exhausted")){
+        db.sql("""
+            insert into ouf_sem.discovery_dependency(scope_subject,provider_id,state,attempts,recovery_attempt_limit)
+            values(?,?,'RETRY_WAIT',1,1)
+            """).param(actor).param(waiting.providerId()).update();
+        db.sql("select ouf_sem.expire_discovery_dependency(?,?,1)").param(actor).param(waiting.providerId()).query().singleRow();
+        assertThat(jobs.providerStatus(waiting.providerId(),true,actor)).containsEntry("state","PAUSED_EXHAUSTED");
+      }else{
+        db.sql("""
+            insert into ouf_sem.discovery_dependency(scope_subject,provider_id,next_attempt_at)
+            values(?,?,now()+make_interval(mins=>?))
+            """).param(actor).param(waiting.providerId()).param(exhausted?120:1).update();
+      }
+      assertThat(new DiscoveryService(db,List.of(gateway.provider,waiting),parser,json,publicationTx).executeOne()).isOne();
+      if(!exhausted){
+        assertThat(jobs.status(request,actor)).containsEntry("recoveryState","RETRY_WAIT")
+            .containsEntry("attemptCount",before.get("attemptCount"));
+        db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(request).update();
+      }
     }
-    var mirror=OntopiaMirrorProviderTest.provider(mirrorFixture.resolve("missing"),"0".repeat(64),NAMESPACE);
-    List<SemanticDiscoveryProvider> configured=mode.equals("none")?List.of():List.of(mirror,gateway.provider);
-    var restarted=new DiscoveryService(db,configured,parser,json,publicationTx,release,DiscoverySourcePolicy.MIRROR_ONLY);
-    assertThat(restarted.executeOne()).isOne();
+    if(!exhausted){
+      var mirror=OntopiaMirrorProviderTest.provider(mirrorFixture.resolve("missing"),"0".repeat(64),NAMESPACE);
+      List<SemanticDiscoveryProvider> configured=mode.equals("none")?List.of():List.of(mirror,gateway.provider);
+      var restarted=new DiscoveryService(db,configured,parser,json,publicationTx,release,DiscoverySourcePolicy.MIRROR_ONLY);
+      assertThat(restarted.executeOne()).isOne();
+    }
     gateway.verifySearches(incident?1:0);
     var status=jobs.status(request,actor);
-    assertThat(status).containsEntry("state","FAILED").containsEntry("recoveryState","BLOCKED")
+    assertThat(status).containsEntry("state",exhausted?"PENDING":"FAILED")
+        .containsEntry("recoveryState",exhausted?"PAUSED_EXHAUSTED":"BLOCKED")
         .containsEntry("candidateCount",0L).containsEntry("attemptCount",before.get("attemptCount"))
         .containsEntry("budgetDeadline",before.get("budgetDeadline"));
     var attempt=db.sql("""
@@ -343,7 +481,7 @@ class DiscoveryWorkerFetchRecoveryTest {
       assertThat(attempt).containsEntry("outcome",null).containsEntry("active_request",request);
       return;
     }
-    assertThat(status).containsEntry("errorCode",mode.equals("none")?"SEM_DISCOVERY_NO_ENABLED_PROVIDER":
+    if(!exhausted)assertThat(status).containsEntry("errorCode",mode.equals("none")?"SEM_DISCOVERY_NO_ENABLED_PROVIDER":
         "SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE");
     assertThat(attempt.get("completed_at")).isNotNull();
     assertThat(attempt).containsEntry("outcome","DEFERRED").containsEntry("state","RETRY_WAIT")
@@ -370,6 +508,24 @@ class DiscoveryWorkerFetchRecoveryTest {
       assertThat(worker.executeOne()).isOne();
       assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED");
     }
+  }
+
+  // Reproduce the durable V28 slot timeout without occupying a physical slot.
+  private long parkNational(UUID request){
+    String provider=SchemaGovProvider.ID;
+    var claim=db.sql("select request_id,worker_generation from ouf_sem.claim_discovery_owner_job(array[?]::text[])")
+        .param(provider).query().singleRow();
+    assertThat(claim).containsEntry("request_id",request);
+    assertThat(db.sql("select ouf_sem.bind_discovery_owner(?,?,?)").param(request).param(actor).param(provider)
+        .query(Boolean.class).single()).isTrue();
+    long token=db.sql("select (ouf_sem.reserve_owner_dependency(?,?,?,null)->>'generation')::bigint")
+        .param(request).param(claim.get("worker_generation")).param(provider).query(Long.class).single();
+    db.sql("update ouf_sem.discovery_dependency set busy_until=null where active_request=?").param(request).update();
+    db.sql("""
+        update ouf_sem.discovery_request set state='PENDING',recovery_state='RETRY_WAIT',lease_until=null,
+          last_error_code='SEM_DISCOVERY_PROVIDER_SLOT_BUSY',next_attempt_at=now() where request_id=?
+        """).param(request).update();
+    return token;
   }
 
   private void retryDue(UUID request){

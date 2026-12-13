@@ -7,7 +7,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
+import it.comune.trieste.ouf.semantic.application.DiscoveryRecoveryPolicy;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService;
+import it.comune.trieste.ouf.semantic.application.DiscoverySourcePolicy;
 import it.comune.trieste.ouf.semantic.application.ProviderCapacityProfile;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic;
@@ -345,15 +347,21 @@ class DiscoveryProviderLeaseTest {
     assertThat(searches).hasValue(1);
   }
 
-  @Test @DisplayName("SEM-55F-01 denied GET consumes no fetch quota")
-  void deniedFetch() throws Exception {
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  @DisplayName("SEM-55F-01 denied GET consumes no fetch quota")
+  void deniedFetch(boolean waitExceedsBudget) throws Exception {
     var fetchReady=new CountDownLatch(1);
     var allowFetch=new CountDownLatch(1);
     var credentials=new AtomicInteger();
-    var a=worker(new BoundedGatewayClient(config.connectTimeout(),()->{
+    var client=new BoundedGatewayClient(config.connectTimeout(),()->{
       if(credentials.incrementAndGet()==2){fetchReady.countDown();await(allowFetch);}
       return "fixture";
-    }));
+    });
+    var a=waitExceedsBudget?new DiscoveryService(db,List.of(new SchemaGovProvider(config,client,json,Clock.systemUTC())),
+        new SafeRdfParser(),json,tx,null,new ProviderCapacityProfile("default",SchemaGovProvider.ID,"1",1,1,60,300,30),
+        DiscoverySourcePolicy.NATIONAL_ONLY,
+        new DiscoveryRecoveryPolicy(Duration.ofSeconds(100),128,List.of(Duration.ofSeconds(5)),
+            Duration.ofSeconds(900),0,Duration.ofSeconds(120),Duration.ofSeconds(120))):worker(client);
     server.createContext("/search",x->respond(x,true,searches.get()>0,200));
     server.createContext("/fetch",x->respond(x,false,false,200));
     UUID original=queue(a,"tenant-a/subject-a");
@@ -382,16 +390,32 @@ class DiscoveryProviderLeaseTest {
           .containsEntry("errorCode","SEM_DISCOVERY_PROVIDER_SLOT_BUSY");
       assertThat(metric("slotWaits")).isOne();
       assertThat(count("select count(*) from ouf_sem.discovery_fetch_traffic")).isZero();
-      assertThat(db.sql("""
-          select r.attempt_count=128 and r.recovery_state='RETRY_WAIT' and r.last_error_code='SEM_DISCOVERY_PROVIDER_SLOT_BUSY'
-            and r.next_attempt_at<=clock_timestamp()+interval '1.2 seconds' and a.outcome is null
-            and d.busy_until is null and r.lease_until is null and d.attempts=1
-          from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
-          join ouf_sem.discovery_dependency d using(scope_subject,provider_id) where r.request_id=?
-          """).param(original).query(Boolean.class).single()).isTrue();
+      if(waitExceedsBudget){
+        assertThat(db.sql("""
+            select r.recovery_state='PAUSED_EXHAUSTED' and r.attempt_count=128 and a.outcome='DEFERRED'
+              and a.completed_at is not null and d.active_request is null and d.request_generation is null
+              and d.state='RETRY_WAIT' and d.attempts=1 and d.budget_deadline is null
+              and r.provider_policy->'deferredSlots'->0->>'budget_deadline' is not null
+              and not exists(select from ouf_sem.discovery_provider_owner where request_id=r.request_id)
+            from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+            join ouf_sem.discovery_dependency d using(scope_subject,provider_id,generation) where r.request_id=?
+            """).param(original).query(Boolean.class).single()).isTrue();
+      }else{
+        assertThat(db.sql("""
+            select r.attempt_count=128 and r.recovery_state='RETRY_WAIT' and r.last_error_code='SEM_DISCOVERY_PROVIDER_SLOT_BUSY'
+              and r.next_attempt_at<=clock_timestamp()+interval '1.2 seconds' and a.outcome is null
+              and d.busy_until is null and r.lease_until is null and d.attempts=1
+            from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+            join ouf_sem.discovery_dependency d using(scope_subject,provider_id) where r.request_id=?
+            """).param(original).query(Boolean.class).single()).isTrue();
+      }
     }finally{allowFetch.countDown();release.countDown();}
     assertThat(second.get(10,TimeUnit.SECONDS)).isOne();
     advance(2);
+    if(waitExceedsBudget){
+      assertThat(a.executeOne()).isZero();
+      return;
+    }
     assertThat(a.executeOne()).isOne();
     assertThat(state(original)).isEqualTo("SUCCEEDED");
     assertThat(db.sql("select attempt_count from ouf_sem.discovery_request where request_id=?")
