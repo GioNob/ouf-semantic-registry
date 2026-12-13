@@ -134,13 +134,15 @@ class SemanticInstallConfiguration {
       require(source.containsDescendantOf(pool) != ConfigurationPropertyState.PRESENT, pool.toString());
       var property = source.getConfigurationProperty(password);
       if (found || property == null) continue;
+      if (!(property.getOrigin() instanceof TextResourceOrigin origin)) throw invalidConfig(PASSWORD);
+      require(property.getValue() instanceof String value && !value.isBlank() && !value.contains("${"), PASSWORD);
       try {
-        require(property.getOrigin() instanceof TextResourceOrigin origin
-            && origin.getResource().isFile() && Files.isSameFile(file, origin.getResource().getFile().toPath())
-            && property.getValue() instanceof String value && !value.isBlank() && !value.contains("${"),
-            PASSWORD);
+        // A ConfigData resource wrapper need not advertise isFile(). Verify the actual local file identity.
+        URI uri = origin.getResource().getURI();
+        require("file".equalsIgnoreCase(uri.getScheme()) && uri.getRawAuthority() == null
+            && Files.isSameFile(file, Path.of(uri)), PASSWORD);
         found = true;
-      } catch (IOException invalid) {
+      } catch (IOException | IllegalArgumentException | SecurityException invalid) {
         throw invalidConfig(PASSWORD);
       }
     }

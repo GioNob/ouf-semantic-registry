@@ -45,7 +45,10 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.context.TypeExcludeFilter;
+import org.springframework.boot.context.properties.source.ConfigurationPropertyName;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
+import org.springframework.boot.env.PropertiesPropertySourceLoader;
+import org.springframework.boot.origin.TextResourceOrigin;
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -54,6 +57,7 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.StandardEnvironment;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.type.classreading.MetadataReader;
 import org.springframework.core.type.classreading.MetadataReaderFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -128,11 +132,13 @@ class SemanticEmptyStartTest {
   @Test void bootstrapUsesOnlyTheProjectedEnvironment() throws Exception {
     var values = synthetic();
     var env = environment(values);
-    preflight(env);
+    var failure = catchThrowable(() -> preflight(env));
     assertThat(env.getSystemEnvironment().equals(values)).as("isolated Spring environment").isTrue();
     assertThat(env.containsProperty("OUF_SEM_DB_PASSWORD")).isFalse();
     assertThat(env.getProperty("spring.datasource.url")).isEqualTo(values.get("OUF_SEM_DB_URL"));
     assertThat(env.getProperty("spring.datasource.username")).isEqualTo(values.get("OUF_SEM_DB_USER"));
+    checkWinningFile(env, binding);
+    assertThat(failure).isNull();
   }
 
   private static void preflight(Map<String, Object> values) {
@@ -155,6 +161,45 @@ class SemanticEmptyStartTest {
   private void rejected(Map<String, Object> values, String field) {
     var error = checkedFailure(() -> preflight(values));
     assertThat(error.getMessage()).isEqualTo("code=SEM_INSTALL_INVALID field=" + field);
+  }
+
+  @Test void acceptsProjectedFileWhenResourceReportsIsFileFalse() throws Exception {
+    var env = environment(synthetic());
+    // Keep the real file and Boot's properties loader. Only the optional Resource hint changes.
+    var resource = new FileSystemResource(binding) {
+      @Override public boolean isFile() { return false; }
+    };
+    var loaded = new PropertiesPropertySourceLoader().load("wrapped binding", resource);
+    env.getPropertySources().addBefore(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
+        loaded.getFirst());
+    preflight(env);
+    assertThat(checkWinningFile(env, binding).getResource().isFile()).isFalse();
+  }
+
+  private TextResourceOrigin checkWinningFile(StandardServletEnvironment env, Path expected) throws IOException {
+    var key = ConfigurationPropertyName.of("spring.datasource.password");
+    for (var source : ConfigurationPropertySources.get(env)) {
+      var property = source.getConfigurationProperty(key);
+      if (property == null) continue;
+      assertThat(markers.contains(property.getValue())).as("literal from the fixture").isTrue();
+      if (!(property.getOrigin() instanceof TextResourceOrigin origin)) throw new AssertionError("Missing text origin");
+      assertThat(Files.isSameFile(expected, Path.of(origin.getResource().getURI()))).as("winning file").isTrue();
+      return origin;
+    }
+    throw new AssertionError("Missing datasource password binding");
+  }
+
+  @Test void importedFileCannotRepeatThePrivateValue() throws Exception {
+    var values = synthetic();
+    var imported = Files.writeString(directory.resolve("other.properties"), Files.readString(binding));
+    assertThat(binding.toFile().setWritable(true)).isTrue();
+    Files.writeString(binding, "spring.config.import=" + imported.toUri() + "\n",
+        java.nio.file.StandardOpenOption.APPEND);
+    assertThat(binding.toFile().setReadOnly()).isTrue();
+    var env = environment(values);
+    var failure = checkedFailure(() -> preflight(env));
+    checkWinningFile(env, imported);
+    assertThat(failure).hasMessage("code=SEM_INSTALL_INVALID field=spring.datasource.password");
   }
 
   @Test void requiresPrivateReadOnlyFileAndHonoursWinningSource() throws Exception {
