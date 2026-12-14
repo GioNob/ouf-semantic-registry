@@ -16,7 +16,7 @@ import org.springframework.context.annotation.*;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
-abstract class SignedProposalFixture {
+abstract class SignedProposalFixture extends it.comune.trieste.ouf.semantic.IsolatedDiscoveryContext {
   static final byte[] KEY="ab".repeat(32).getBytes(StandardCharsets.US_ASCII);
   static final String ADOPT="ouf.semantic.discovery.adopt";
   static final String DISCOVERY_SCOPE="ouf.semantic.discovery";

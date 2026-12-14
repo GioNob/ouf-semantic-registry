@@ -2,13 +2,12 @@
 CREATE TABLE ouf_sem.discovery_frame (
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
  generation bigint NOT NULL DEFAULT 0,
- configuration_digest text CHECK(configuration_digest ~ '^[0-9a-f]{64}$' OR configuration_digest='LEGACY'),
+ configuration_digest text NOT NULL CHECK(configuration_digest ~ '^[0-9a-f]{64}$' OR configuration_digest='LEGACY'),
  state text NOT NULL DEFAULT 'ACTIVE' CHECK(state IN ('ACTIVE','DRAINING','DRAINED','DRAIN_FAILED')),
  deadline timestamptz,
  urgent boolean NOT NULL DEFAULT false,
  CHECK((state='ACTIVE')=(deadline IS NULL))
 );
-INSERT INTO ouf_sem.discovery_frame DEFAULT VALUES;
 
 CREATE TABLE ouf_sem.discovery_frame_event (
  generation bigint NOT NULL, action text NOT NULL, decision_ref text NOT NULL CHECK(length(btrim(decision_ref)) BETWEEN 1 AND 512),
@@ -38,17 +37,54 @@ CREATE TRIGGER discovery_terminal_history BEFORE UPDATE OR DELETE ON ouf_sem.dis
 CREATE FUNCTION ouf_sem.guard_discovery_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE f ouf_sem.discovery_frame;
 BEGIN
- SELECT * INTO STRICT f FROM ouf_sem.discovery_frame FOR SHARE;
- IF f.state<>'ACTIVE' OR (f.configuration_digest IS NOT NULL AND
-    coalesce(NEW.provider_policy->>'frameDigest','LEGACY')<>f.configuration_digest)
-    OR (NEW.provider_policy->>'frameDigest' IS NOT NULL AND
-        (NEW.provider_policy->>'frameGeneration') IS DISTINCT FROM f.generation::text) THEN
+ SELECT * INTO f FROM ouf_sem.discovery_frame FOR SHARE;
+ IF NOT FOUND OR f.state<>'ACTIVE' OR
+    (CASE WHEN f.configuration_digest='LEGACY' THEN
+      NEW.provider_policy ?| ARRAY['frameDigest','frameGeneration']
+    ELSE
+      (NEW.provider_policy->>'frameDigest',NEW.provider_policy->>'frameGeneration')
+        IS DISTINCT FROM (f.configuration_digest,f.generation::text)
+    END) THEN
    RAISE EXCEPTION 'SEM_DISCOVERY_FRAME_NOT_DRAINED';
  END IF;
  RETURN NEW;
 END $$;
 CREATE TRIGGER discovery_producer_gate BEFORE INSERT ON ouf_sem.discovery_request
  FOR EACH ROW EXECUTE FUNCTION ouf_sem.guard_discovery_insert();
+
+CREATE OR REPLACE FUNCTION ouf_sem.claim_discovery_owner_job(p_providers text[],p_lease_seconds bigint,p_budget_seconds bigint,p_attempt_limit integer)
+RETURNS SETOF ouf_sem.discovery_request LANGUAGE plpgsql AS $$
+DECLARE job uuid;
+BEGIN
+ -- Both historical wrappers delegate here. Keep this lock through the sweep and claim.
+ PERFORM FROM ouf_sem.discovery_frame WHERE state='ACTIVE' AND configuration_digest='LEGACY' FOR SHARE;
+ IF NOT FOUND THEN RETURN; END IF;
+ UPDATE ouf_sem.discovery_request SET state='PENDING',recovery_state='PAUSED_EXHAUSTED',
+   lease_until=NULL,worker_generation=worker_generation+1
+ WHERE state IN ('PENDING','RUNNING') AND recovery_state IN ('ACTIVE','RETRY_WAIT')
+ AND ((attempt_count>=coalesce(recovery_attempt_limit,p_attempt_limit) AND NOT (state='PENDING' AND recovery_state='RETRY_WAIT'
+   AND last_error_code IS NOT DISTINCT FROM 'SEM_DISCOVERY_PROVIDER_SLOT_BUSY')) OR budget_deadline<=clock_timestamp())
+ AND (state='PENDING' OR lease_until<=clock_timestamp());
+ SELECT r.request_id INTO job FROM ouf_sem.discovery_request r
+ WHERE r.recovery_state IN ('ACTIVE','RETRY_WAIT') AND r.next_attempt_at<=clock_timestamp()
+ AND (r.state='PENDING' OR (r.state='RUNNING' AND r.lease_until<=clock_timestamp()))
+ AND NOT EXISTS (SELECT FROM ouf_sem.discovery_provider_owner o
+   JOIN ouf_sem.discovery_request owner ON owner.request_id=o.request_id
+   WHERE o.scope_subject=r.created_by_subject AND o.provider_id=ANY(p_providers)
+   AND o.request_id<>r.request_id AND owner.state IN ('RUNNING','PENDING')
+   AND owner.recovery_state IN ('ACTIVE','RETRY_WAIT'))
+ ORDER BY r.created_at,r.request_id FOR UPDATE OF r SKIP LOCKED LIMIT 1;
+ IF job IS NULL THEN RETURN; END IF;
+ RETURN QUERY UPDATE ouf_sem.discovery_request SET state='RUNNING',recovery_state='ACTIVE',
+   attempt_count=attempt_count+CASE WHEN state='PENDING' AND recovery_state='RETRY_WAIT'
+     AND last_error_code='SEM_DISCOVERY_PROVIDER_SLOT_BUSY' THEN 0 ELSE 1 END,
+   worker_generation=worker_generation+1,
+   budget_started_at=coalesce(budget_started_at,clock_timestamp()),
+   recovery_attempt_limit=coalesce(recovery_attempt_limit,p_attempt_limit),
+   budget_deadline=coalesce(budget_deadline,clock_timestamp()+make_interval(secs=>p_budget_seconds)),
+   lease_until=least(coalesce(budget_deadline,clock_timestamp()+make_interval(secs=>p_budget_seconds)),clock_timestamp()+make_interval(secs=>p_lease_seconds))
+ WHERE request_id=job RETURNING *;
+END $$;
 
 CREATE INDEX discovery_attempt_unfinished ON ouf_sem.discovery_attempt(request_id)
  WHERE completed_at IS NULL OR outcome IS NULL;
@@ -65,11 +101,15 @@ RETURNS boolean LANGUAGE sql STABLE AS $$
  SELECT d.incident_id IS NULL AND d.next_attempt_at IS NULL AND d.retry_not_before IS NULL
  AND NOT EXISTS(SELECT FROM ouf_sem.discovery_incident i
    WHERE i.scope_subject=d.scope_subject AND i.provider_id=d.provider_id AND i.state='OPEN')
- AND d.attempts>=charged AND d.attempts-charged=(
+ -- A new uncharged reservation extends the immediately preceding proof.
+ -- Never reinterpret an older parked token's terminal code as a real read.
+ AND ((skip_count=1 AND charged=0 AND d.budget_deadline IS NULL
+       AND d.deferred_generation=d.generation-1)
+   OR (d.attempts>=charged AND d.attempts-charged=(
    SELECT count(*) FROM ouf_sem.discovery_attempt a
    WHERE a.scope_subject=d.scope_subject AND a.provider_id=d.provider_id
      AND a.generation>d.generation-skip_count-d.attempts+charged AND a.generation<=d.generation-skip_count
-     AND a.completed_at IS NOT NULL AND a.outcome='DEFERRED' AND a.code IS NULL AND a.incident_id IS NULL)
+     AND a.completed_at IS NOT NULL AND a.outcome='DEFERRED' AND a.code IS NULL AND a.incident_id IS NULL)))
 $$;
 
 -- #85 tests the count even with no deadline. Keep the old amounts intact at
@@ -104,7 +144,10 @@ CREATE FUNCTION ouf_sem.discovery_quiescent() RETURNS boolean LANGUAGE sql STABL
 $$;
 
 -- Never attach an upgraded worker to unresolved predecessor work.
-UPDATE ouf_sem.discovery_frame SET configuration_digest='LEGACY' WHERE NOT ouf_sem.discovery_quiescent();
+-- A clean installation gets its non-null digest from the service before scheduling.
+-- Until then both the trigger and the historical ABI fail closed.
+INSERT INTO ouf_sem.discovery_frame(configuration_digest)
+ SELECT 'LEGACY' WHERE NOT ouf_sem.discovery_quiescent();
 
 -- Evaluate the wall clock on every observation, even if polling has stopped.
 CREATE FUNCTION ouf_sem.discovery_frame_state(f ouf_sem.discovery_frame) RETURNS text LANGUAGE plpgsql VOLATILE AS $$

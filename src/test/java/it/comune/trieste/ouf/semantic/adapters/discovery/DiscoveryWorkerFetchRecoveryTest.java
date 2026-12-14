@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.semantic.application.DiscoveryFixtures;
 import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
 import it.comune.trieste.ouf.semantic.application.DiscoveryRecoveryPolicy;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService;
@@ -31,7 +32,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -46,7 +46,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
-class DiscoveryWorkerFetchRecoveryTest {
+class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.DiscoveryInstallation {
   private static final String NAMESPACE = "https://w3id.org/italia/onto/CLV/";
   private static final URI BASE = URI.create("https://gateway.invalid");
   private final String actor = "fetch-recovery-" + UUID.randomUUID();
@@ -58,17 +58,6 @@ class DiscoveryWorkerFetchRecoveryTest {
   @Autowired ProviderCapacityProfile capacity;
   @Autowired DiscoveryRecoveryPolicy recovery;
   @TempDir Path mirrorFixture;
-
-  // Real handoffs need a whole database, isolated from other suites' historical fixtures.
-  private it.comune.trieste.ouf.semantic.IsolatedSemanticDatabase installation;
-  private void isolatedFrame() throws java.sql.SQLException {
-    installation=new it.comune.trieste.ouf.semantic.IsolatedSemanticDatabase();
-    var source=new org.springframework.jdbc.datasource.DriverManagerDataSource(installation.create(),
-        System.getenv("OUF_SEM_DB_USER"),System.getenv("OUF_SEM_DB_PASSWORD"));
-    org.flywaydb.core.Flyway.configure().dataSource(source).schemas("ouf_sem").load().migrate();
-    db=JdbcClient.create(source);
-    publicationTx=new TransactionTemplate(new org.springframework.jdbc.support.JdbcTransactionManager(source));
-  }
 
   private void handoff(DiscoveryService current,DiscoveryService successor){
     assertThat(db.sql("select ouf_sem.begin_discovery_drain(0,30,'fixture')").query(Boolean.class).single()).isTrue();
@@ -374,7 +363,7 @@ class DiscoveryWorkerFetchRecoveryTest {
     var first=new DiscoveryService(db,List.of(gateway.provider),interrupted,json,publicationTx);
     var jobs=new DiscoveryJobService(db,first,List.of(gateway.provider),json);
     UUID request=queueProperty(first);
-    long token=parkNational(request);
+    long token=parkNational(first,request);
     var before=jobs.status(request,actor);
     try(var pool=Executors.newFixedThreadPool(2)){
       var lost=pool.submit(first::executeOne);
@@ -420,7 +409,7 @@ class DiscoveryWorkerFetchRecoveryTest {
     gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
     UUID owner=queueProperty(worker);
-    parkNational(owner);
+    parkNational(worker,owner);
     for(int i=0;i<8;i++){
       UUID other=queueProperty(worker);
       db.sql("update ouf_sem.discovery_request set created_at=timestamp '1700-01-01' where request_id=?").param(other).update();
@@ -436,9 +425,9 @@ class DiscoveryWorkerFetchRecoveryTest {
     var gateway=new SchemaGovFetchFixture(1,VALID);
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
     UUID id=queueProperty(worker);
-    parkNational(id);
+    parkNational(worker,id);
     denied(new DiscoveryService(db,List.of(),parser,json,publicationTx),id);
-    long generation=claimHistorical(id);
+    long generation=DiscoveryFixtures.claim(db,publicationTx,worker,id,recovery);
     assertThat(generation).isEqualTo(2);
     assertThat(db.sql("select ouf_sem.pause_discovery_job(?,?,'BLOCKED','SEM_DISCOVERY_NO_ENABLED_PROVIDER',null)")
         .param(id).param(generation).query(Boolean.class).single()).isTrue();
@@ -453,11 +442,10 @@ class DiscoveryWorkerFetchRecoveryTest {
   }
 
   @Test void emptyQueueRetiresEvenAFutureDeferredDeadlineBeforeHandoff() throws Exception {
-    isolatedFrame();
     var gateway=new SchemaGovFetchFixture(1,VALID);
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
     UUID id=queueProperty(worker);
-    long generation=claimHistorical(id);
+    long generation=DiscoveryFixtures.claim(db,publicationTx,worker,id,recovery);
     String provider=SchemaGovProvider.ID;
     deferHistorical(id,provider,reserveHistorical(id,generation,provider,1));
     db.sql("select ouf_sem.pause_discovery_job(?,?,'BLOCKED','PROVIDER_UNKNOWN',null)")
@@ -473,19 +461,21 @@ class DiscoveryWorkerFetchRecoveryTest {
   }
 
   @Test void historicalDeferredThenParkedWithoutSendsCannotExhaustTheDependency() throws Exception {
-    isolatedFrame();
     var gateway=new SchemaGovFetchFixture(1,VALID);
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
-    UUID first=queueProperty(worker);
+    install("32");
+    UUID first=legacyRequest();
     long generation=claimHistorical(first);
     String provider=SchemaGovProvider.ID;
     deferHistorical(first,provider,reserveHistorical(first,generation,provider,2));
     db.sql("select ouf_sem.pause_discovery_job(?,?,'BLOCKED','PROVIDER_UNKNOWN',null)")
         .param(first).param(generation).query().singleRow();
-    UUID second=queueProperty(worker);
-    parkNational(second);
-    denied(new DiscoveryService(db,List.of(),parser,json,publicationTx),second);
+    UUID second=legacyRequest();
+    parkClaimed(second,claimHistorical(second));
     db.sql("update ouf_sem.discovery_request set recovery_state='PAUSED_EXHAUSTED' where request_id=?").param(second).update();
+    upgrade();
+    worker.initializeFrame();
+    denied(new DiscoveryService(db,List.of(),parser,json,publicationTx),second);
     assertThat(db.sql("select ouf_sem.begin_discovery_drain(0,30,'fixture')").query(Boolean.class).single()).isTrue();
     assertThat(worker.executeOne()).isZero();
     assertThat(db.sql("select state from ouf_sem.discovery_drain_status").query(String.class).single()).isEqualTo("DRAINED");
@@ -493,13 +483,20 @@ class DiscoveryWorkerFetchRecoveryTest {
         .param(actor).query().singleRow()).containsEntry("attempts",2).containsEntry("cumulative_attempts",2L)
         .containsEntry("budget_deadline",null).containsEntry("incident_id",null);
     gateway.verifySearches(0);
-    assertThat(db.sql("select ouf_sem.activate_discovery_frame(0,'LEGACY','fixture-return')").query(Boolean.class).single()).isTrue();
-    UUID legacy=UUID.randomUUID();
-    db.sql("""
-        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject)
-        values(?,'PROPERTY','fixture','PENDING',?)
-        """).param(legacy).param(actor).update();
-    assertThat(reserveHistorical(legacy,claimHistorical(legacy),provider,2)).isEqualTo(3L);
+    var next=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
+    assertThat(db.sql("select ouf_sem.activate_discovery_frame(0,?,'fixture-next')").param(next.configurationDigest())
+        .query(Boolean.class).single()).isTrue();
+    UUID abandoned=queueProperty(next);
+    DiscoveryFixtures.reserveWithoutSending(db,publicationTx,next,abandoned,recovery,provider);
+    db.sql("update ouf_sem.discovery_request set lease_until=now(),budget_deadline=now() where request_id=?")
+        .param(abandoned).update();
+    db.sql("update ouf_sem.discovery_dependency set busy_until=now() where active_request=?").param(abandoned).update();
+    assertThat(db.sql("select ouf_sem.begin_discovery_drain(1,30,'fixture')").query(Boolean.class).single()).isTrue();
+    assertThat(next.executeOne()).isZero();
+    assertThat(db.sql("select deferred_generation from ouf_sem.discovery_dependency").query(Long.class).single()).isEqualTo(3L);
+    assertThat(db.sql("select ouf_sem.activate_discovery_frame(1,'LEGACY','fixture-return')").query(Boolean.class).single()).isTrue();
+    UUID legacy=legacyRequest();
+    assertThat(reserveHistorical(legacy,claimHistorical(legacy),provider,2)).isEqualTo(4L);
     assertThat(db.sql("select attempts,cumulative_attempts,incident_id from ouf_sem.discovery_dependency where scope_subject=?")
         .param(actor).query().singleRow()).containsEntry("attempts",1).containsEntry("cumulative_attempts",3L)
         .containsEntry("incident_id",null);
@@ -510,7 +507,7 @@ class DiscoveryWorkerFetchRecoveryTest {
     var gateway=new SchemaGovFetchFixture(1,VALID);
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
     UUID id=queueProperty(worker);
-    parkNational(id);
+    parkNational(worker,id);
     db.sql(mode.equals("stale")?"update ouf_sem.discovery_attempt set request_generation=request_generation+1 where request_id=?"
         :"delete from ouf_sem.discovery_provider_owner where request_id=?").param(id).update();
     assertThat(worker.executeOne()).isOne();
@@ -607,11 +604,12 @@ class DiscoveryWorkerFetchRecoveryTest {
         """).param("actor",actor).query(Long.class).single()).isZero();
   }
   @ParameterizedTest @ValueSource(strings={"crash","laterToken","laterWorker"})
-  void historicalClaimExhaustsTheJobButRetiresItsLastCrashedAttempt(String mode){
+  void historicalClaimExhaustsTheJobButRetiresItsLastCrashedAttempt(String mode) throws Exception {
+    install("32");
     var gateway=new SchemaGovFetchFixture(1,VALID);
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
     var jobs=new DiscoveryJobService(db,worker,List.of(gateway.provider),json);
-    UUID id=queueProperty(worker);
+    UUID id=legacyRequest();
     String provider=SchemaGovProvider.ID;
     db.sql("update ouf_sem.discovery_request set recovery_attempt_limit=1 where request_id=?").param(id).update();
     long generation=claimHistorical(id);
@@ -627,6 +625,12 @@ class DiscoveryWorkerFetchRecoveryTest {
         from ouf_sem.discovery_request where request_id=?
         """).param(id).query().singleRow()).containsEntry("worker_generation",generation+1)
         .containsEntry("recovery_state","PAUSED_EXHAUSTED").containsEntry("within_budget",true);
+    upgrade();
+    worker.initializeFrame();
+    assertThat(db.sql("select configuration_digest from ouf_sem.discovery_frame where state='ACTIVE'").query(String.class).single())
+        .isEqualTo("LEGACY");
+    assertThatThrownBy(worker::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+    assertThat(db.sql("select ouf_sem.begin_discovery_drain(0,30,'fixture')").query(Boolean.class).single()).isTrue();
     if(!mode.equals("crash")){
       // Exercise the provider token and job generation fences independently.
       boolean laterToken=mode.equals("laterToken");
@@ -658,6 +662,8 @@ class DiscoveryWorkerFetchRecoveryTest {
         .containsEntry("request_generation",null).containsEntry("busy_until",null);
     assertThat(db.sql("select count(*) from ouf_sem.discovery_provider_owner where request_id=?")
         .param(id).query(Long.class).single()).isZero();
+    assertThat(db.sql("select ouf_sem.activate_discovery_frame(0,?,'fixture')").param(worker.configurationDigest())
+        .query(Boolean.class).single()).isTrue();
     gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
     UUID next=queueProperty(worker);
     assertThat(worker.executeOne()).isOne();
@@ -673,7 +679,7 @@ class DiscoveryWorkerFetchRecoveryTest {
     var jobs=new DiscoveryJobService(db,worker,List.of(gateway.provider),json);
     UUID id=queueProperty(worker);
     String provider=SchemaGovProvider.ID;
-    long generation=claimHistorical(id);
+    long generation=DiscoveryFixtures.claim(db,publicationTx,worker,id,recovery);
     long first=reserveHistorical(id,generation,"JOBS_TEST",128);
     boolean previous=mode.equals("previousRead");
     boolean repeated=mode.equals("repeated");
@@ -734,6 +740,45 @@ class DiscoveryWorkerFetchRecoveryTest {
         """).param(id).param(provider).param(token).update();
   }
 
+  private UUID legacyRequest(){
+    return db.sql("""
+        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject)
+        values(gen_random_uuid(),'PROPERTY','fixture','PENDING',?) returning request_id
+        """).param(actor).query(UUID.class).single();
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void legacyDrainExpiresARealReadFollowedByDeferredEvenOnUrgentReturn(boolean urgent) throws Exception {
+    install("32");
+    UUID id=legacyRequest();
+    long generation=claimHistorical(id);
+    String provider=SchemaGovProvider.ID;
+    reserveHistorical(id,generation,provider,2);
+    db.sql("update ouf_sem.discovery_dependency set busy_until=now() where active_request=?").param(id).update();
+    deferHistorical(id,provider,reserveHistorical(id,generation,provider,2));
+    db.sql("select ouf_sem.pause_discovery_job(?,?,'BLOCKED','PROVIDER_UNKNOWN',null)")
+        .param(id).param(generation).query().singleRow();
+    db.sql("delete from ouf_sem.discovery_provider_owner where request_id=?").param(id).update();
+    upgrade();
+    var worker=new DiscoveryService(db,List.of(),parser,json,publicationTx);
+    worker.initializeFrame();
+    assertThat(db.sql("select ouf_sem.begin_discovery_drain(0,30,'fixture')").query(Boolean.class).single()).isTrue();
+    assertThat(worker.executeOne()).isZero();
+    assertThat(db.sql("select state from ouf_sem.discovery_drain_status").query(String.class).single()).isEqualTo("DRAINING");
+    if(urgent){
+      db.sql("update ouf_sem.discovery_frame set deadline=now()-interval '1 second'").update();
+      assertThat(db.sql("select ouf_sem.authorize_discovery_return(0,'proof')").query(Boolean.class).single()).isTrue();
+    }
+    db.sql("update ouf_sem.discovery_dependency set budget_deadline=now()-interval '1 second'").update();
+    assertThat(worker.executeOne()).isZero();
+    assertThat(db.sql("select state from ouf_sem.discovery_drain_status").query(String.class).single()).isEqualTo("DRAINED");
+    assertThat(db.sql("""
+        select d.state,d.attempts,d.cumulative_attempts,i.state incident from ouf_sem.discovery_dependency d
+        join ouf_sem.discovery_incident i using(incident_id)
+        """).query().singleRow()).containsEntry("state","PAUSED_EXHAUSTED").containsEntry("incident","OPEN")
+        .containsEntry("attempts",2).containsEntry("cumulative_attempts",2L);
+  }
+
   private long claimHistorical(UUID id){
     var claim=db.sql("select request_id,worker_generation from ouf_sem.claim_discovery_owner_job(array[?]::text[])")
         .param(SchemaGovProvider.ID).query().singleRow();
@@ -754,7 +799,7 @@ class DiscoveryWorkerFetchRecoveryTest {
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
     var jobs=new DiscoveryJobService(db,worker,List.of(gateway.provider),json);
     UUID id=queueProperty(worker);
-    long token=parkNational(id);
+    long token=parkNational(worker,id);
     db.sql("""
         update ouf_sem.discovery_request set recovery_state='PAUSED_EXHAUSTED',
           budget_deadline=now()+interval '1 second',next_attempt_at=now()+interval '5 seconds'
@@ -798,7 +843,7 @@ class DiscoveryWorkerFetchRecoveryTest {
     var gateway=new SchemaGovFetchFixture(1,VALID);
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
     UUID id=queueProperty(worker);
-    parkNational(id);
+    parkNational(worker,id);
     db.sql("""
         update ouf_sem.discovery_request set state='CANCELLED',recovery_state='CANCELLED',
           worker_generation=worker_generation+1,next_attempt_at=now()+interval '2 hours',budget_deadline=timestamp '1700-01-01'
@@ -806,10 +851,11 @@ class DiscoveryWorkerFetchRecoveryTest {
         """).param(id).update();
     assertThat(worker.executeOne()).isZero();
     assertThat(db.sql("""
-        select r.state,a.outcome,d.active_request,d.incident_id,d.budget_deadline
+        select r.state,a.outcome,a.code,d.active_request,d.incident_id,d.budget_deadline
         from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
         join ouf_sem.discovery_dependency d using(scope_subject,provider_id,generation) where r.request_id=?
         """).param(id).query().singleRow()).containsEntry("state","CANCELLED").containsEntry("outcome","DEFERRED")
+        .containsEntry("code","SEM_DISCOVERY_JOB_CANCELLED")
         .containsEntry("active_request",null).containsEntry("incident_id",null).containsEntry("budget_deadline",null);
     gateway.verifySearches(0);
     gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
@@ -820,9 +866,12 @@ class DiscoveryWorkerFetchRecoveryTest {
   }
 
   // Reproduce the durable V28 slot timeout without occupying a physical slot.
-  private long parkNational(UUID request){
+  private long parkNational(DiscoveryService worker,UUID request){
+    return parkClaimed(request,DiscoveryFixtures.claim(db,publicationTx,worker,request,recovery));
+  }
+
+  private long parkClaimed(UUID request,long generation){
     String provider=SchemaGovProvider.ID;
-    long generation=claimHistorical(request);
     assertThat(db.sql("select ouf_sem.bind_discovery_owner(?,?,?)").param(request).param(actor).param(provider)
         .query(Boolean.class).single()).isTrue();
     long token=db.sql("select (ouf_sem.reserve_owner_dependency(?,?,?,null)->>'generation')::bigint")
@@ -884,7 +933,6 @@ class DiscoveryWorkerFetchRecoveryTest {
   }
 
   @Test void onlyAnAbsentReleaseRoutesToTheNationalProvider() throws Exception {
-    isolatedFrame();
     var gateway=new SchemaGovFetchFixture(1,VALID);
     gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
     var absent=OntopiaMirrorProviderTest.provider(mirrorFixture.resolve("missing"),"0".repeat(64),NAMESPACE);
@@ -1022,7 +1070,6 @@ class DiscoveryWorkerFetchRecoveryTest {
   @ParameterizedTest
   @CsvSource({"400", "403", "506", "511"})
   void blockedNationalDoesNotFallBackAndExplicitMirrorOnlyDoesNotCallNational(int status) throws Exception {
-    isolatedFrame();
     var directory=mirrorFixture.resolve("snapshot");
     OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
     var mirror=OntopiaMirrorProviderTest.provider(directory,OntopiaMirrorProviderTest.manifestPin(directory),NAMESPACE);
@@ -1151,7 +1198,6 @@ class DiscoveryWorkerFetchRecoveryTest {
   }
 
   @Test void governedRecoveryResolvesConfigurationIncidentAndPropertyDiscoverySucceeds() throws Exception {
-    isolatedFrame();
     // Reproduce the 1.0.2 adapter outcome at the provider boundary.
     var legacyProvider=new SemanticDiscoveryProvider(){
       public String providerId(){return "SCHEMA_GOV_IT";}
@@ -1224,13 +1270,6 @@ class DiscoveryWorkerFetchRecoveryTest {
     when(transport.get(eq(BASE), eq(fetch), eq(timeout), eq(8192), anySet(),any(),anyString()))
         .thenReturn(new BoundedGatewayClient.Response(rdf.getBytes(UTF_8), "text/turtle"));
     return new SchemaGovProvider(cfg, transport, json, Clock.systemUTC());
-  }
-
-  @AfterEach void retireUnfinishedFixture() throws java.sql.SQLException {
-    if(installation!=null){installation.close();return;}
-    db.sql("update ouf_sem.discovery_frame set configuration_digest=null").update();
-    db.sql("update ouf_sem.discovery_request set state='CANCELLED', lease_until=null "
-        + "where created_by_subject=:actor and state in ('PENDING','RUNNING')").param("actor", actor).update();
   }
 
   @Test void documentedInventoryShowsOnlyOperationalColumns() throws Exception {

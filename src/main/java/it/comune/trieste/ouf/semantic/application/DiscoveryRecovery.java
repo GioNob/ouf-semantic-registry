@@ -90,7 +90,7 @@ final class DiscoveryRecovery {
     String state=(String)job.row().get("state");
     if(exhausted || !("RUNNING".equals(state) || "PENDING".equals(state))){
       String reason=exhausted?"SEM_DISCOVERY_BUDGET_EXHAUSTED":
-          "CANCELLED".equals(state)?"PROVIDER_INTERRUPTED":"SEM_DISCOVERY_WORKER_STOPPED";
+          "CANCELLED".equals(state)?"SEM_DISCOVERY_JOB_CANCELLED":"SEM_DISCOVERY_WORKER_STOPPED";
       closeOpen(job,matching(job,true),reason);
       release(job);
       return;
@@ -184,7 +184,7 @@ final class DiscoveryRecovery {
     db.sql("""
         select scope_subject,provider_id,state from ouf_sem.discovery_dependency
         where state in ('ACTIVE','RETRY_WAIT') and active_request is null
-          and budget_deadline<=clock_timestamp()
+          and budget_deadline<=clock_timestamp() and (busy_until is null or busy_until<=clock_timestamp())
         order by budget_deadline,dependency_id for update skip locked limit 1
         """).query().listOfRows().forEach(this::expireLocked);
   }
@@ -509,15 +509,6 @@ final class DiscoveryRecovery {
     return db.sql("select ouf_sem.discovery_owner_deadline(?,?,?,?)")
         .param(lease.job().id()).param(lease.job().generation()).param(lease.provider()).param(lease.token())
         .query(OffsetDateTime.class).optional().orElse(null);
-  }
-
-  boolean cancelBeforeStart(Job job,String code){
-    var open=verified(job);
-    if(open==null || open.size()!=1)throw new JobDiscoveryTraffic.Stale();
-    if(open.getFirst().state()==Attempt.STARTED)return false;
-    closeOpen(job,open,code);
-    pause(job,"CANCELLED",code,null);
-    return true;
   }
 
   void slotTimeout(Lease lease){

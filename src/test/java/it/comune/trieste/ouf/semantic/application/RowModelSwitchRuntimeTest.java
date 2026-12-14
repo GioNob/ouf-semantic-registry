@@ -197,7 +197,10 @@ class RowModelSwitchRuntimeTest {
           var db = context.getBean(JdbcTemplate.class);
           assertThat(db.queryForObject("""
               select version from ouf_sem.flyway_schema_history where success order by installed_rank desc limit 1
-              """, String.class)).isEqualTo("32");
+              """, String.class)).isEqualTo("33");
+          assertThat(db.queryForObject("""
+              select configuration_digest from ouf_sem.discovery_frame where state='ACTIVE' and generation=0
+              """, String.class)).isEqualTo(context.getBean(DiscoveryService.class).configurationDigest());
           var http = MockMvcBuilders.webAppContextSetup(context).build();
           v1(http);
           check.run(context, db, http);

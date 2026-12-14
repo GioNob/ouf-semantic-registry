@@ -19,7 +19,7 @@ import org.springframework.test.web.servlet.MockMvc;
 
 @SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
 @AutoConfigureMockMvc
-class DiscoveryAvailabilityRuntimeTest {
+class DiscoveryAvailabilityRuntimeTest extends DiscoveryInstallation {
   @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryJobService jobs;
   @Autowired TransactionTemplate publicationTx;
   @Autowired JdbcClient db;
@@ -35,17 +35,11 @@ class DiscoveryAvailabilityRuntimeTest {
     };
   }
   private UUID oldPendingRequest(){
-    UUID id=UUID.randomUUID();
-    db.sql("insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject,created_at) values(:id,'CLASS','availability-test','PENDING','availability-test',timestamp '1900-01-01')")
-      .param("id",id).update();return id;
+    return queued(service(provider(true,new AtomicInteger(),false)));
   }
   private Map<String,Object> row(UUID id){return db.sql("select state,last_error_code from ouf_sem.discovery_request where request_id=:id").param("id",id).query().singleRow();}
   private UUID queued(DiscoveryService worker){
     return worker.request("CLASS","availability-test",List.of(),"availability-test");
-  }
-  @org.junit.jupiter.api.AfterEach void finishFixture(){
-    db.sql("update ouf_sem.discovery_request set state='CANCELLED',lease_until=null where created_by_subject='availability-test' and state in ('PENDING','RUNNING')").update();
-    db.sql("update ouf_sem.discovery_frame set configuration_digest=null").update();
   }
   @Test void noProviderRejectsBeforePersistingAJob(){
     long before=db.sql("select count(*) from ouf_sem.discovery_request").query(Long.class).single();

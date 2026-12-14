@@ -80,6 +80,7 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
     @Override public <T> T dispatch(Duration timeout, Function<Duration,T> start) {
       // Write ahead. Even a crash in sendAsync must leave a charged attempt.
       transactions.execute(tx->{
+        DiscoveryFrame.requireExecution(db);
         if(!ownerValid() || !transition("RESERVED","IN_FLIGHT"))throw new Stale();
         DiscoveryRecovery.started(db,recovery,lease,true);
         return null;
@@ -87,6 +88,7 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
       // Reacquire the fence after commit. Only enqueue under it, never await
       // the HTTP response here. A rollback cannot undo the previous charge.
       return transactions.execute(tx->{
+        DiscoveryFrame.requireExecution(db);
         if(!ownerValid())throw new Stale();
         long checkedAt=System.nanoTime();
         var remaining=db.sql("""
@@ -105,14 +107,18 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
     }
     @Override public void finish(Outcome outcome, Duration retryAfter) {
       boolean accepted=Boolean.TRUE.equals(transactions.execute(tx->{
+        // Lock the frame first, but expiry only revokes execution. Evidence
+        // belongs to the original live owner and reservation even after timeout.
+        boolean executable=DiscoveryFrame.executionAllowed(db);
         if(!ownerValid() || !transition("IN_FLIGHT",outcome.name())){
           // A late, known response is evidence only for this exact reservation.
           // Preserve it for the reconciler without granting publication authority.
           if(outcome!=Outcome.UNCERTAIN)
             db.sql("""
                 update ouf_sem.discovery_provider_slot set ended_at=clock_timestamp(),outcome='UNCERTAIN'
-                where reservation=? and outcome in ('IN_FLIGHT','UNCERTAIN')
-                """).param(id).update();
+                where reservation=? and request_id=? and worker_generation=? and dependency_generation=?
+                  and outcome in ('IN_FLIGHT','UNCERTAIN')
+                """).param(id).param(job).param(generation).param(token).update();
           return false;
         }
         if(retryAfter!=null){
@@ -127,30 +133,32 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
                   next_attempt_at=greatest(d.next_attempt_at,ouf_sem.discovery_retry_at(observed_at,:seconds),
                     observed_at+make_interval(secs=>ouf_sem.discovery_backoff(d.attempts,:steps,:cap,:jitter)))
                 from observed
-                where active_request=:job and request_generation=:worker and provider_id=:provider
+                where active_request=:job and request_generation=:worker and provider_id=:provider and generation=:token
                 returning d.next_attempt_at
               )
               update ouf_sem.discovery_request r set next_attempt_at=
                 case when isfinite(cooldown.next_attempt_at) then cooldown.next_attempt_at else r.budget_deadline end
-              from cooldown where request_id=:job
+              from cooldown where request_id=:job and worker_generation=:worker
               """).param("seconds",ProviderFailurePolicy.retrySeconds(retryAfter))
               .param("steps",recovery.backoffSeconds()).param("cap",recovery.backoffCap().getSeconds())
-              .param("jitter",recovery.jitter()).param("job",job).param("worker",generation).param("provider",provider).update();
+              .param("jitter",recovery.jitter()).param("job",job).param("worker",generation).param("provider",provider)
+              .param("token",token).update();
         }
-        return true;
+        return executable;
       }));
       if(!accepted)throw new Stale();
     }
     private boolean ownerValid() {
-      DiscoveryFrame.requireExecution(db);
       return db.sql("select ouf_sem.discovery_owner_deadline(?,?,?,?) is not null")
           .param(job).param(generation).param(provider).param(token).query(Boolean.class).single();
     }
     private boolean transition(String expected,String next) {
       return db.sql("""
           update ouf_sem.discovery_provider_slot set outcome=:next
-          where reservation=:id and outcome=:expected and expires_at>clock_timestamp()
-          """).param("next",next).param("id",id).param("expected",expected).update()==1;
+          where reservation=:id and request_id=:job and worker_generation=:worker and dependency_generation=:token
+            and outcome=:expected and expires_at>clock_timestamp()
+          """).param("next",next).param("id",id).param("expected",expected)
+          .param("job",job).param("worker",generation).param("token",token).update()==1;
     }
   }
 

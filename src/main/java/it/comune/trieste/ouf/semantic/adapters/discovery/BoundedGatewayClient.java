@@ -76,7 +76,7 @@ public class BoundedGatewayClient {
       if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)retryAfter=decision.retryAfter();
       if(rejected.get()!=null || decision.code().equals("PROVIDER_UNAVAILABLE"))
         outcome=DiscoveryTraffic.Outcome.KNOWN_ERROR;
-      if(decision.kind()==ProviderFailurePolicy.Kind.CANCELLED)Thread.currentThread().interrupt();
+      if(decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED)Thread.currentThread().interrupt();
       if(e instanceof RuntimeException runtime)throw runtime;
       throw new ProviderFailure(decision,e);
     }finally{

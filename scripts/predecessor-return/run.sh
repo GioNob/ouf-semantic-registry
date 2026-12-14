@@ -2,6 +2,12 @@
 set -euo pipefail
 umask 022
 
+drain_seconds="${CI_DISCOVERY_DRAIN_SECONDS-240}"
+if [[ ! "$drain_seconds" =~ ^[1-9][0-9]{0,9}$ ]] || (( drain_seconds > 2147483647 )); then
+  echo "::error::CI_DISCOVERY_DRAIN_SECONDS must be a positive PostgreSQL integer"
+  exit 1
+fi
+
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(git rev-parse --show-toplevel)"
 tmp="$(mktemp -d)"
@@ -212,10 +218,10 @@ docker run --rm "${shared[@]}" -v "$candidate_classes:/migration:ro" "${test_db[
 [[ "$(sql "select state from ouf_sem.discovery_request where request_id='$retry_after_request'")" == PENDING ]]
 note "D-141 candidate has RESERVED, RESUMING and PAUSED_EXHAUSTED work before drain."
 # Allow two-minute execution leases to expire naturally. No SQL changes to clocks or tokens.
-[[ "$(sql "select ouf_sem.begin_discovery_drain(0,240,'ci-predecessor-return')")" == t ]]
+[[ "$(sql "select ouf_sem.begin_discovery_drain(0,$drain_seconds,'ci-predecessor-return')")" == t ]]
 [[ "$(sql "select ouf_sem.activate_discovery_frame(0,'LEGACY','ci-premature')")" == f ]]
 exercise "$candidate" "$new_id" drain
-for i in {1..240}; do
+for ((i=0; i<=drain_seconds; i++)); do
   state="$(sql 'select state from ouf_sem.discovery_drain_status where generation=0')"
   [[ "$state" == DRAINED ]] && break
   [[ "$state" == DRAINING ]] || { echo "::error::Unexpected drain state $state"; exit 1; }

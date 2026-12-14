@@ -32,7 +32,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
 @AutoConfigureMockMvc
-class DiscoveryTrafficRuntimeTest {
+class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.DiscoveryInstallation {
   static final String NS="https://terms.example.test/";
   static final String EXCLUDED="https://excluded.example.test/a";
   static final String A=NS+"a", B=NS+"b", ONTOLOGY=NS+"ontology";
@@ -58,9 +58,6 @@ class DiscoveryTrafficRuntimeTest {
 
   @AfterEach void stop(){
     gateway.stop(0);
-    db.sql("update ouf_sem.discovery_frame set configuration_digest=null").update();
-    db.sql("update ouf_sem.discovery_request set state='CANCELLED', lease_until=null where created_by_subject=? and state in ('PENDING','RUNNING')")
-        .param(actor).update();
   }
 
   DiscoveryService worker(BoundedGatewayClient client){

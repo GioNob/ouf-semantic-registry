@@ -9,13 +9,11 @@ import org.springframework.stereotype.Service;
 @Service
 public class DiscoveryOperations {
   private final JdbcClient db;
-  private final DiscoveryRecoveryPolicy policy;
   private final DiscoveryService service;
 
-  public DiscoveryOperations(JdbcClient db, DiscoveryRecoveryPolicy policy, DiscoveryService service) {
+  public DiscoveryOperations(JdbcClient db, DiscoveryService service) {
     this.service=service;
     this.db = db;
-    this.policy = policy;
   }
 
   public record Drain(String state,long generation,OffsetDateTime deadline,boolean urgent,String configurationDigest) {}
@@ -65,8 +63,7 @@ public class DiscoveryOperations {
   @org.springframework.transaction.annotation.Transactional
   public Receipt resume(UUID incident, long expectedGeneration, String actor, String tenant, String issuer,
                         String decisionRef, String reason) {
-    if(!db.sql("select state='ACTIVE' from ouf_sem.discovery_frame for share").query(Boolean.class).single())
-      throw new ArtifactService.Conflict(DiscoveryFrame.DENIED);
+    var policy=service.activeRecoveryPolicy();
     UUID session=db.sql("""
         select ouf_sem.resume_discovery_dependency(:incident,:generation,:actor,:tenant,:issuer,:decision,:reason,:budget,:limit)
         """).param("incident",incident).param("generation",expectedGeneration).param("actor",actor)

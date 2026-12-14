@@ -29,13 +29,29 @@ final class DiscoveryFrame {
     return gate.generation();
   }
 
+  // Flyway reserves LEGACY for outstanding predecessor work. Concurrent first
+  // starts can create only one generation zero, never rewrite an existing frame.
+  private void bootstrap(){
+    db.sql("""
+        insert into ouf_sem.discovery_frame(configuration_digest)
+        select ? where not exists(select from ouf_sem.discovery_frame)
+          and ouf_sem.discovery_quiescent()
+        on conflict(singleton) do nothing
+        """).param(digest).update();
+  }
+
+  void initialize(){
+    bootstrap();
+    // A control-only successor may inspect the outgoing frame before activation.
+    db.sql("""
+        select generation from ouf_sem.discovery_frame
+        where configuration_digest=? and state in ('ACTIVE','DRAINING') for share
+        """).param(digest).query(Long.class).optional().ifPresent(g->boundGeneration.compareAndSet(null,g));
+  }
+
   // The caller holds this shared fence through INSERT or through claim + registration.
   Gate start(){
-    db.sql("""
-        update ouf_sem.discovery_frame set configuration_digest=?
-        where configuration_digest is null and state='ACTIVE' and not exists(
-          select from ouf_sem.discovery_request where state in ('PENDING','RUNNING'))
-        """).param(digest).update();
+    if(boundGeneration.get()==null)bootstrap();
     return enter();
   }
 
@@ -48,21 +64,24 @@ final class DiscoveryFrame {
           if(gate.state()==State.DRAINED || gate.state()==State.DRAIN_FAILED && !gate.urgent())return gate;
           String current=rs.getString(4);
           if(!gate.local()){
-            if(gate.state()!=State.ACTIVE && (current==null || "LEGACY".equals(current)))return gate;
+            if(gate.state()!=State.ACTIVE && "LEGACY".equals(current))return gate;
             throw new ArtifactService.Conflict(DENIED);
           }
           boundGeneration.compareAndSet(null,gate.generation());
           if(boundGeneration.get()!=gate.generation())throw new ArtifactService.Conflict(DENIED);
           return gate;
-        }).single();
+        }).optional().orElseThrow(()->new ArtifactService.Conflict(DENIED));
+  }
+
+  static boolean executionAllowed(JdbcClient db){
+    return db.sql("""
+        select configuration_digest<>'LEGACY' and ouf_sem.discovery_frame_state(f) in ('ACTIVE','DRAINING')
+        from ouf_sem.discovery_frame f for share
+        """).query(Boolean.class).single();
   }
 
   static void requireExecution(JdbcClient db){
-    boolean allowed=db.sql("""
-        select state='ACTIVE' or (state='DRAINING' and deadline>clock_timestamp())
-        from ouf_sem.discovery_frame for share
-        """).query(Boolean.class).single();
-    if(!allowed)throw new JobDiscoveryTraffic.Stale();
+    if(!executionAllowed(db))throw new JobDiscoveryTraffic.Stale();
   }
 
   void register(UUID execution,DiscoveryRecovery.Job job,long generation){
@@ -94,6 +113,7 @@ final class DiscoveryFrame {
     long generation=((Number)row.get("generation")).longValue();
     db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
     recovery.retireOne();
+    recovery.expireOne();
     recovery.reconcileDeferred();
     recovery.terminalOne(generation,Boolean.TRUE.equals(row.get("urgent")));
     db.sql("""

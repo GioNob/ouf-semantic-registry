@@ -16,14 +16,12 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
-class DiscoveryDurableRecoveryRuntimeTest {
+class DiscoveryDurableRecoveryRuntimeTest extends DiscoveryInstallation {
   @Autowired TransactionTemplate publicationTx;
   @Autowired JdbcClient db; @Autowired ObjectMapper json; @Autowired SafeRdfParser parser;
   final String actor="recovery-test-"+UUID.randomUUID();
-  @AfterEach void leaveNoRunnableFixture(){
-    db.sql("update ouf_sem.discovery_frame set configuration_digest=null").update();
-    db.sql("update ouf_sem.discovery_request set state='CANCELLED',lease_until=null where created_by_subject=:a and state in ('PENDING','RUNNING')").param("a",actor).update();}
   UUID request(boolean running){
+    activateLegacy();
     UUID id=UUID.randomUUID();
     db.sql("insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject,created_at,worker_generation,attempt_count,lease_until,budget_deadline) values(:r,'CLASS','theatre',:s,:a,timestamp '1800-01-01',1,1,clock_timestamp()+interval '120 seconds',clock_timestamp()+interval '24 hours')")
       .param("r",id).param("s",running?"RUNNING":"PENDING").param("a",actor).update();return id;

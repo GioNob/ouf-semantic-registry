@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic;
 
+import it.comune.trieste.ouf.semantic.application.DiscoveryFixtures;
+
 import static org.assertj.core.api.Assertions.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -35,6 +37,7 @@ class ReviewBatchRuntimeTest {
   @org.junit.jupiter.api.AfterAll static void releaseDatabase(@Autowired javax.sql.DataSource source) throws Exception {
     DATABASE.release(source);
   }
+  @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryService frameService;
   @Autowired ProposalCommandService commands;
   @Autowired ProposalObservation single;
   @Autowired ArtifactService artifacts;
@@ -269,10 +272,7 @@ class ReviewBatchRuntimeTest {
         Set.of("ouf.semantic.discovery"));
   }
   private UUID discovery(UUID request,String intent) {
-    db.sql("""
-        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject)
-        values(:r,'CLASS',:intent,'SUCCEEDED',:a)
-        """).param("r",request).param("intent",intent).param("a",SemanticDiscoveryDelegation.jobSubject(principal(),json)).update();
+    DiscoveryFixtures.completed(db,frameService,request,"CLASS",intent,SemanticDiscoveryDelegation.jobSubject(principal(),json));
     return request;
   }
   private UUID candidate(UUID request,String uri) {

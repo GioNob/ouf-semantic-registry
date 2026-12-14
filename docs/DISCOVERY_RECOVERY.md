@@ -18,6 +18,23 @@ Lo stato effettivo diventa `DRAIN_FAILED` anche se il poller si ferma prima di r
 il timeout. Anche una prova di quiete venuta meno dopo `DRAINED` rende negativo il controllo.
 Il servizio di lettura resta disponibile. Il polling di controllo può continuare a worker fermi.
 
+### Primo avvio e migrazione da #85
+
+Su una base nuova o con quiete già provata, il servizio crea il frame `ACTIVE` di
+generazione zero dopo Flyway e prima dello scheduling, anche a poller disabilitato.
+La chiave unica serializza gli avvii concorrenti. Il primo digest registrato resta
+vincolante. Prima della registrazione mancano le condizioni sia per gli inserimenti
+sia per i claim. Ogni replica attiva si lega alla propria generazione all'avvio.
+Una replica di controllo può leggere lo stato prima dell'attivazione del successore.
+
+Se #85 lascia attività irrisolte, V33 crea direttamente `ACTIVE` con identità
+`LEGACY`. Solo in questo stato le firme storiche di claim possono modificare la
+coda, compreso l'aggiornamento degli esaurimenti. Il lock condiviso dura fino al
+commit. Prima del drain ordinario occorre far terminare al predecessore i job
+ancora eseguibili. Il poller aggiornato in drain storico esegue sola manutenzione,
+compresa la scadenza V28 delle dipendenze senza esecutore. Lo stesso controllo
+vale durante il ritorno urgente autorizzato.
+
 **Controllo R3.** `GET /api/semantic/v1/operations/discovery/drain` richiede
 `ouf.semantic.discovery.operations.read` e il tenant configurato per le operazioni.
 La risposta senza cache contiene `state`, `generation`, `deadline`, `urgent` e
@@ -58,12 +75,9 @@ prima di decidere, senza reiterare il cambio o modificare la scadenza.
    La funzione ripete autonomamente il controllo sotto lock. Solo dopo il commit
    avviare i worker del successore. Per un predecessore privo di endpoint usare
    il controllo aggiornato fino alla seconda prova e il target riservato `LEGACY`.
-4. Al primo avvio su V33 il binding iniziale è ammesso a coda vuota.
-   Prima dell'upgrade fermare ingressi e worker storici dopo lo smaltimento.
-   Se restano job storici senza configurazione provabile, il worker aggiornato
-   nega la ripresa. Per il rientro da LEGACY congelare i produttori, far finire
-   il lavoro al predecessore e fermarlo. Usare il controllo aggiornato per
-   il drain e la riattivazione. Non affiancare mai due versioni di worker.
+4. Prima dell'upgrade fermare ingressi e worker storici dopo lo smaltimento.
+   Per il rientro da LEGACY usare il controllo aggiornato per il drain e la
+   riattivazione. Non affiancare mai due versioni di worker.
 
 ## Ritorno urgente 47 → #85
 
@@ -104,11 +118,18 @@ All'ammissione il job conserva `frameGeneration`, `frameDigest` e la lista ordin
 `admittedProviderIds`. Il digest è separato dall'impronta v2 della richiesta.
 Include versione del worker, identificativo di frame, policy delle sorgenti, profili
 di capacità e recupero, inventario, configurazione di ricerca e identità del mirror
-caricato, compresa l'assenza dello snapshot. Configurare
+caricato, compresa l'assenza dello snapshot. Per il Gateway include abilitazione,
+endpoint del token, client, riferimento al file della credenziale, scope, timeout,
+anticipo del rinnovo e limite di risposta. L'identità di attestazione distingue
+l'assenza di verifica dalla chiave pubblica Ed25519 con installazione e tolleranza
+temporale. Il calcolo non legge né registra la credenziale. Configurare
 `ouf.semantic.discovery-worker.frame-id` (`OUF_DISCOVERY_WORKER_FRAME_ID`) con un riferimento stabile del rilascio
 per distinguere anche materiali esterni non letti dal servizio, per esempio cambi di
 identità IAM o build diverse con la stessa versione. Non inserirvi credenziali.
 I nuovi adapter configurabili devono fornire `configurationIdentity()`.
+Lo stesso vale per un verificatore di attestazione personalizzato. Il comando
+HUMAN di rinnovo usa il profilo della replica che verifica digest, generazione
+e stato `ACTIVE` sotto lo stesso lock condiviso fino al commit della sessione.
 
 Al riavvio si riutilizza la stessa configurazione verificata dal digest. Un cambio
 senza svuotamento produce `SEM_DISCOVERY_FRAME_NOT_DRAINED` prima del claim,
@@ -225,6 +246,9 @@ incidente o cooldown restano in vigore il budget e la normale scadenza V28.
 La stessa prova si applica a coda vuota e alla chiusura del parcheggio che segue
 un suffisso storico DEFERRED. Il token riconciliato è registrato in deferred_generation.
 Per LEGACY la dipendenza così provata passa a HEALTHY mantenendo i contatori.
+Ogni successiva prenotazione RESERVED chiusa senza addebito può propagare
+la prova dalla sola generazione immediatamente precedente, a scadenza nulla
+e in assenza di incidenti e attese. Resta intatto il codice del parcheggio chiuso.
 La prima nuova prenotazione addebitata inizia il nuovo episodio da uno e incrementa
 il cumulativo. Questo evita il controllo storico del limite anche senza scadenza.
 
@@ -236,6 +260,16 @@ il tentativo e addebita il budget in **un unico commit**. Solo dopo il commit co
 può accodare la richiesta, verificando di nuovo titolarità e scadenza dello slot. Le
 letture successive dello stesso tentativo hanno ciascuna uno slot e condividono l'addebito.
 L'attesa della risposta resta fuori dalla transazione.
+
+Alla scadenza del drain cessano invii e pubblicazioni. Una risposta già in viaggio
+conserva il proprio Retry-After anche in DRAIN_FAILED. La chiusura dello slot e
+la registrazione dell'attesa condividono il commit e richiedono prenotazione,
+lease e generazioni originali valide. L'interruzione tecnica del worker conserva
+job, lease e addebiti per il recupero a scadenza o per il ritorno urgente.
+Solo la cancellazione esplicita del job porta a CANCELLED.
+
+La prova CI di ritorno usa `CI_DISCOVERY_DRAIN_SECONDS` per scadenza e polling
+(intero positivo, default 240 secondi nella sola fixture).
 
 Prima del commit una semplice prenotazione prova il mancato invio. Dopo il commit,
 anche un arresto immediatamente prima di sendAsync lascia il tentativo consumato.

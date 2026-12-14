@@ -38,6 +38,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
   private static final int MAX_ATTEMPT_FACTOR=3;
   private static final Pattern WORD=Pattern.compile("[\\p{L}\\p{Nd}][\\p{L}\\p{M}\\p{Nd}_]*");
   private final SchemaGovProperties cfg;private final BoundedGatewayClient client;private final ObjectMapper json;private final Clock clock;
+  private final String configurationIdentity;
   private final SchemaGovSparql sparql;
   private final SchemaGovHLazy hLazy;
   private volatile boolean portableFullText;
@@ -48,7 +49,21 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
   public SchemaGovProvider(SchemaGovProperties cfg,ObjectMapper json,GatewayOAuthProperties auth,
       Optional<RateLimitOriginVerifier> verifier){
     this(cfg,new BoundedGatewayClient(cfg.connectTimeout(),new ClientCredentialsTokenSource(auth,json),
-        verifier.orElse(RateLimitOriginVerifier.UNATTESTED)),json,Clock.systemUTC());
+        verifier.orElse(RateLimitOriginVerifier.UNATTESTED)),json,Clock.systemUTC(),
+        gatewayIdentity(auth,verifier.orElse(RateLimitOriginVerifier.UNATTESTED)));
+  }
+
+  private static String gatewayIdentity(GatewayOAuthProperties auth,RateLimitOriginVerifier verifier){
+    // Hash only configuration references. Never open the credential or acquire a token here.
+    var fields=com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode()
+        .add(auth.enabled()).add(Objects.toString(auth.tokenEndpoint(),null)).add(auth.clientId())
+        .add(Objects.toString(auth.clientSecretFile(),null)).add(auth.scope())
+        .add(Objects.toString(auth.requestTimeout(),null)).add(Objects.toString(auth.refreshSkew(),null))
+        .add(auth.maxResponseBytes()).add(verifier.configurationIdentity());
+    try{
+      return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+          .digest(fields.toString().getBytes(StandardCharsets.UTF_8)));
+    }catch(java.security.NoSuchAlgorithmException impossible){throw new AssertionError(impossible);}
   }
   // Existing package-local HTTP fixtures cannot become a production anonymous provider.
   SchemaGovProvider(SchemaGovProperties cfg,ObjectMapper json){this(cfg,fixtureClient(cfg),json,Clock.systemUTC());}
@@ -58,12 +73,16 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
     return new BoundedGatewayClient(cfg.connectTimeout());
   }
   SchemaGovProvider(SchemaGovProperties cfg,BoundedGatewayClient client,ObjectMapper json,Clock clock){
+    this(cfg,client,json,clock,"fixture");
+  }
+  private SchemaGovProvider(SchemaGovProperties cfg,BoundedGatewayClient client,ObjectMapper json,Clock clock,String gateway){
+    this.configurationIdentity=cfg+"|"+gateway;
     this.cfg=cfg;this.client=client;this.json=json;this.clock=clock;
     this.sparql=new SchemaGovSparql(cfg);
     this.hLazy=new SchemaGovHLazy(cfg,sparql,clock);
   }
   public String providerId(){return ID;}
-  @Override public String configurationIdentity(){return cfg.toString();}
+  @Override public String configurationIdentity(){return configurationIdentity;}
   @Override public boolean enabled(){return cfg.enabled();}
   @Override public FilteredResult searchWithNamespaceFilter(Query q){
     return searchWithNamespaceFilter(q,DiscoveryTraffic.NONE);

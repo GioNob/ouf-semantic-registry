@@ -12,7 +12,6 @@ import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
 import java.util.*;
 import java.util.concurrent.*;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -24,14 +23,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
 @AutoConfigureMockMvc
-class DiscoveryJobRuntimeTest {
-  private final Set<String> fixtureIdentities=new HashSet<>();
-  @AfterEach void leaveNoRunnableJobsForOtherRuntimeTests(){
-    db.sql("update ouf_sem.discovery_frame set configuration_digest=null").update();
-    for(String subject:fixtureIdentities)
-      db.sql("update ouf_sem.discovery_request set state='CANCELLED',lease_until=null where created_by_subject=:a and state in ('PENDING','RUNNING')")
-        .param("a",subject).update();
-  }
+class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
   @Autowired JdbcClient db;
   @Autowired ObjectMapper json;
   @Autowired SafeRdfParser parser;
@@ -54,7 +46,7 @@ class DiscoveryJobRuntimeTest {
     assertThat(configured(false,true).request("CLASS"," teatro ",List.of("IT","en"),actor,key))
         .containsEntry("requestId",request);
   }
-  private String unique(){String value=UUID.randomUUID().toString();fixtureIdentities.add(value);return value;}
+  private String unique(){return UUID.randomUUID().toString();}
   private UUID id(Map<String,Object> result){return (UUID)result.get("requestId");}
   private SemanticDiscoveryProvider adapter(String id,boolean enabled){
     return new SemanticDiscoveryProvider(){

@@ -27,7 +27,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 @org.springframework.boot.context.properties.EnableConfigurationProperties(ProviderCapacityProfile.class)
-public class DiscoveryService {
+public class DiscoveryService implements org.springframework.beans.factory.SmartInitializingSingleton {
   private static final Logger log=LoggerFactory.getLogger(DiscoveryService.class);
   private static final int COMPACT_TEXT_BYTES=160;
   private static final String NO_CANDIDATE="NO_CREDIBLE_CANDIDATE";
@@ -81,6 +81,19 @@ public class DiscoveryService {
         frameId,Objects.toString(workerVersion,""),sourcePolicy.name(),capacity.toString(),recovery.toString(),inventory))));
   }
 
+  @Override public void afterSingletonsInstantiated(){initializeFrame();}
+
+  public void initializeFrame(){
+    transactions.executeWithoutResult(tx->frame.initialize());
+  }
+
+  long requireActiveFrame(){return frame.producer();}
+
+  DiscoveryRecoveryPolicy activeRecoveryPolicy(){
+    requireActiveFrame();
+    return recovery;
+  }
+
   public String configurationDigest(){return frame.digest();}
   private List<SemanticDiscoveryProvider> enabledProviders(List<SemanticDiscoveryProvider> configured){
     return sourcePolicy.select(configured.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId)).toList())
@@ -112,7 +125,7 @@ public class DiscoveryService {
     if(enabled.isEmpty())throw new ProviderUnavailable();
     var policy=new LinkedHashMap<String,Object>();
     policy.put("frameDigest",frame.digest());
-    policy.put("frameGeneration",frame.producer());
+    policy.put("frameGeneration",requireActiveFrame());
     if(context.present())policy.put("discoveryContext",context);
     policy.put("admittedProviderIds",enabled.stream().map(SemanticDiscoveryProvider::providerId).toList());
     return policy;
@@ -443,7 +456,12 @@ public class DiscoveryService {
       }
       if(run.lease()!=null){
         try{execute(run);}
-        finally{frame.stopped(execution);}
+        finally{
+          // An interrupted thread may otherwise be refused a pooled JDBC connection.
+          boolean interrupted=Thread.interrupted();
+          try{frame.stopped(execution);}
+          finally{if(interrupted)Thread.currentThread().interrupt();}
+        }
       }
     }catch(JobDiscoveryTraffic.Stale ignored){
       // A newer generation owns every further transition.
@@ -473,14 +491,16 @@ public class DiscoveryService {
             ?new ProviderFailurePolicy.Decision(ProviderFailurePolicy.Kind.BLOCKED,"DISCOVERY_CAPACITY_CONFIG_DRIFT",java.time.Duration.ZERO)
             :ProviderFailurePolicy.exception(error);
         if("PROVIDER_UNKNOWN".equals(decision.code()))logUnknown(error);
-        boolean cancelled=decision.kind()==ProviderFailurePolicy.Kind.CANCELLED;
-        if(cancelled)Thread.currentThread().interrupt();
+        if(decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED){
+          // Transport interruption is process loss. Preserve the lease and the
+          // write-ahead state for normal recovery or authorized urgent retirement.
+          Thread.currentThread().interrupt();
+          return;
+        }
         transition(lease,()->{
-          if(cancelled && machine.cancelBeforeStart(lease.job(),decision.code()))return;
           DiscoveryRecovery.started(db,recovery,lease,true);
           var outcome=finishProvider(lease,decision);
-          String state=cancelled?"CANCELLED":outcome.get("state").toString();
-          machine.pause(lease.job(),state,(String)outcome.get("code"),retryAt(outcome.get("next")));
+          machine.pause(lease.job(),outcome.get("state").toString(),(String)outcome.get("code"),retryAt(outcome.get("next")));
         });
         return;
       }
@@ -512,6 +532,7 @@ public class DiscoveryService {
       var deadline=machine.deadline(lease);
       if(deadline==null)throw new JobDiscoveryTraffic.Stale();
       action.run();
+      DiscoveryFrame.requireExecution(db);
       if(!db.sql("select clock_timestamp()<cast(? as timestamptz)").param(deadline).query(Boolean.class).single())
         throw new JobDiscoveryTraffic.Stale();
       return null;

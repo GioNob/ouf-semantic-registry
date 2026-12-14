@@ -100,7 +100,7 @@ final class OntologyProvenance {
       } finally {model.close();}
     } catch(SafeRdfParser.UnsafeRdf rejected){return Optional.empty();}
     catch(BoundedGatewayClient.ProviderFailure failure){
-      if(failure.decision().kind()==ProviderFailurePolicy.Kind.CANCELLED || Thread.currentThread().isInterrupted())throw failure;
+      if(failure.decision().kind()==ProviderFailurePolicy.Kind.INTERRUPTED || Thread.currentThread().isInterrupted())throw failure;
       String code=failure.decision().code();
       if(failure.decision().kind()==ProviderFailurePolicy.Kind.TRANSIENT)
         traffic.optionalBackoff(code,failure.decision().retryAfter());

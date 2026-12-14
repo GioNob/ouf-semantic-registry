@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic.api;
 
+import it.comune.trieste.ouf.semantic.application.DiscoveryFixtures;
+
 import static org.assertj.core.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -25,6 +27,7 @@ import org.springframework.http.MediaType;
 @AutoConfigureMockMvc
 @Import(SignedProposalFixture.Fixture.class)
 class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
+  @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryService frameService;
   @Autowired ProposalCommandService commands;
   @Autowired GovernanceService governance;
 
@@ -170,8 +173,7 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     String uri="https://example.org/"+candidate;
     String actor="mcp-discovery-v1:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(
         json.writeValueAsBytes(List.of("https://auth.test/realms/ouf","tenant-a","agent"))));
-    db.sql("insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject) values(:j,'CLASS','place','SUCCEEDED',:actor)")
-        .param("j",job).param("actor",actor).update();
+    DiscoveryFixtures.completed(db,frameService,job,"CLASS","place",actor);
     byte[] bytes=("<"+uri+"> a <http://www.w3.org/2002/07/owl#Class> ; <http://purl.org/dc/terms/publisher> <urn:publisher> .").getBytes(StandardCharsets.UTF_8);
     db.sql("""
         insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,artifact_type,

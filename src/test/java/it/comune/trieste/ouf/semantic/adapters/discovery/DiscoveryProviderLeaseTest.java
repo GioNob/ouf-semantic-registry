@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
+import it.comune.trieste.ouf.semantic.application.DiscoveryOperations;
 import it.comune.trieste.ouf.semantic.application.DiscoveryRecoveryPolicy;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService;
 import it.comune.trieste.ouf.semantic.application.DiscoverySourcePolicy;
@@ -79,6 +80,62 @@ class DiscoveryProviderLeaseTest {
     assertThat(count("select count(*) from ouf_sem.discovery_frame_event where action='ACTIVATE'")).isOne();
     assertThatThrownBy(old::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
     assertThat(worker().executeOne()).isZero();
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void bootstrapBindsAnEmptyOrMigratedInstallationBeforeAnyRequest(boolean upgrade){
+    if(upgrade){
+      var source=new DriverManagerDataSource(postgres.getJdbcUrl(),postgres.getUsername(),postgres.getPassword());
+      var migrations=Flyway.configure().dataSource(source).schemas("ouf_sem").cleanDisabled(false);
+      migrations.load().clean();
+      migrations.target("32").load().migrate();
+      db.sql("""
+          insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject)
+          values(gen_random_uuid(),'CLASS','old','SUCCEEDED','old')
+          """).update();
+      migrations.target("33").load().migrate();
+    }
+    var service=worker();
+    service.initializeFrame();
+    worker().initializeFrame();
+    assertThat(db.sql("select configuration_digest from ouf_sem.discovery_frame where state='ACTIVE' and generation=0")
+        .query(String.class).single()).isEqualTo(service.configurationDigest());
+    assertThatThrownBy(()->legacyRequest("unauthorized")).hasMessageContaining("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+    assertThat(state(queue(service,"admitted"))).isEqualTo("PENDING");
+  }
+
+  private UUID legacyRequest(String actor){
+    return db.sql("""
+        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject)
+        values(gen_random_uuid(),'CLASS','term','PENDING',?) returning request_id
+        """).param(actor).query(UUID.class).single();
+  }
+
+  @Test void gatewayAuthorityChangesDenyClaimEvenWithAnUnchangedFrameId(){
+    var cfg=OriginAttestationFixture.routes("/search","/fetch");
+    var verifier=new Ed25519RateLimitOriginVerifier(cfg,OriginAttestationFixture.PUBLIC_KEY,"fixture",1,Clock.systemUTC());
+    var auth=new GatewayOAuthProperties(true,URI.create("https://issuer.invalid/token"),"client",
+        java.nio.file.Path.of("unused"),"read",Duration.ofSeconds(2),Duration.ofSeconds(1),8192);
+    var original=authorized(cfg,auth,verifier);
+    UUID id=queue(original,"scope");
+    db.sql("update ouf_sem.discovery_request set recovery_state='RETRY_WAIT' where request_id=?").param(id).update();
+    assertThat(authorized(cfg,auth,verifier).configurationDigest()).isEqualTo(original.configurationDigest());
+    for(String change:List.of("client","scope","endpoint","skew","installation","key","disabled")){
+      var changed=new GatewayOAuthProperties(true,change.equals("endpoint")?URI.create("https://other.invalid/token"):auth.tokenEndpoint(),
+          change.equals("client")?"other":auth.clientId(),auth.clientSecretFile(),change.equals("scope")?"other":auth.scope(),
+          auth.requestTimeout(),auth.refreshSkew(),auth.maxResponseBytes());
+      RateLimitOriginVerifier evidence=change.equals("disabled")?RateLimitOriginVerifier.UNATTESTED:
+          new Ed25519RateLimitOriginVerifier(cfg,change.equals("key")?"58"+"66".repeat(31):OriginAttestationFixture.PUBLIC_KEY,
+              change.equals("installation")?"other":"fixture",change.equals("skew")?2:1,Clock.systemUTC());
+      var replacement=authorized(cfg,changed,evidence);
+      assertThatThrownBy(replacement::executeOne).as(change).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+    }
+    assertThat(count("select worker_generation from ouf_sem.discovery_request")).isZero();
+  }
+
+  private DiscoveryService authorized(SchemaGovProperties cfg,GatewayOAuthProperties auth,RateLimitOriginVerifier verifier){
+    var provider=new SchemaGovProvider(cfg,json,auth,java.util.Optional.of(verifier));
+    return new DiscoveryService(db,List.of(provider),new SafeRdfParser(),json,tx);
   }
 
   @Test void cooldownCannotConsumeTheBatchAheadOfAnIndependentScope(){
@@ -156,6 +213,7 @@ class DiscoveryProviderLeaseTest {
     assertThat(worker().executeOne()).isZero();
     assertThat(db.sql("select ouf_sem.begin_discovery_drain(0,600,'replay')").query(Boolean.class).single()).isFalse();
     assertThat(activate("LEGACY")).isFalse();
+    assertLegacyClaimsDenied();
     assertThat(count("select count(*) from ouf_sem.discovery_request where state in ('PENDING','RUNNING')")).isEqualTo(2);
     assertThat(db.sql("select ouf_sem.authorize_discovery_return(0,'fixture-stop-proof')").query(Boolean.class).single()).isTrue();
     active.executeOne();
@@ -174,6 +232,113 @@ class DiscoveryProviderLeaseTest {
     assertThat(count("select count(*) from ouf_sem.discovery_provider_slot where outcome='RECONCILED'")).isOne();
     assertThat(db.sql("select ouf_sem.publish_discovery_candidates(?,1,'[]',0,0,0)").param(id).query(Boolean.class).single()).isFalse();
     assertThat(searches).hasValue(0);
+  }
+
+  private void assertLegacyClaimsDenied(){
+    var before=db.sql("select to_jsonb(r)::text from ouf_sem.discovery_request r order by request_id").query().listOfRows();
+    assertThat(count("select count(*) from ouf_sem.claim_discovery_job('old',30)")).isZero();
+    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT'])")).isZero();
+    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT'],30,60,1)")).isZero();
+    assertThat(db.sql("select to_jsonb(r)::text from ouf_sem.discovery_request r order by request_id").query().listOfRows()).isEqualTo(before);
+  }
+
+  @Test void legacyClaimsCannotEvenSweepExhaustionOutsideAnActiveLegacyFrame(){
+    var service=worker();
+    var id=queue(service,"exhausted");
+    db.sql("update ouf_sem.discovery_request set attempt_count=128 where request_id=?").param(id).update();
+    queue(service,"pending");
+    assertLegacyClaimsDenied();
+    drain();
+    assertLegacyClaimsDenied();
+    advance(31);
+    assertLegacyClaimsDenied();
+  }
+
+  @Test void observed429SurvivesDrainTimeoutAndUrgentReturn() throws Exception {
+    server.createContext("/search",x->{x.getResponseHeaders().set("Retry-After","3600");respond(x,true,true,429);});
+    var service=worker();
+    var id=queue(service,"scope");
+    drain();
+    var sent=pool.submit(service::executeOne);
+    await(entered);
+    advance(31);
+    assertThat(frameState()).isEqualTo("DRAIN_FAILED");
+    release.countDown();
+    assertThat(sent.get(10,TimeUnit.SECONDS)).isOne();
+    assertThat(state(id)).isEqualTo("RUNNING");
+    assertThat(count("select count(*) from ouf_sem.discovery_candidate")).isZero();
+    assertThat(count("select count(*) from ouf_sem.discovery_dependency where retry_not_before>clock_timestamp()+interval '59 minutes'")).isOne();
+    assertThat(db.sql("select ouf_sem.authorize_discovery_return(0,'stop-proof')").query(Boolean.class).single()).isTrue();
+    advance(400);
+    for(int i=0;i<3;i++)service.executeOne();
+    assertThat(activate("LEGACY")).isTrue();
+    var next=legacyRequest("scope");
+    assertThat(db.sql("select request_id from ouf_sem.claim_discovery_job('old',30)").query(UUID.class).single()).isEqualTo(next);
+    assertThat(db.sql("select (ouf_sem.reserve_discovery_dependency(?,1,'SCHEMA_GOV_IT')->>'admitted')::boolean")
+        .param(next).query(Boolean.class).single()).isFalse();
+    assertThat(searches).hasValue(1);
+  }
+
+  @Test void interruptedSlotWaitKeepsTheJobRecoverableDuringDrain() throws Exception {
+    server.createContext("/search",x->respond(x,true,true,200));
+    server.createContext("/fetch",x->respond(x,false,false,200));
+    var service=worker();
+    queue(service,"owner");
+    var owner=pool.submit(service::executeOne);
+    await(entered);
+    var id=queue(service,"waiter");
+    drain();
+    var thread=new java.util.concurrent.atomic.AtomicReference<Thread>();
+    var waiter=pool.submit(()->{
+      thread.set(Thread.currentThread());
+      service.executeOne();
+      return Thread.interrupted();
+    });
+    awaitWaiters(1);
+    thread.get().interrupt();
+    assertThat(waiter.get(10,TimeUnit.SECONDS)).isTrue();
+    assertThat(state(id)).isEqualTo("RUNNING");
+    assertThat(count("select count(*) from ouf_sem.discovery_slot_waiter")).isZero();
+    release.countDown();
+    assertThat(owner.get(10,TimeUnit.SECONDS)).isOne();
+    assertThat(service.executeOne()).isZero();
+    assertThat(frameState()).isEqualTo("DRAINING");
+    advance(121);
+    assertThat(db.sql("select ouf_sem.authorize_discovery_return(0,'stop-proof')").query(Boolean.class).single()).isTrue();
+    service.executeOne();
+    assertThat(frameState()).isEqualTo("DRAINED");
+    assertThat(state(id)).isEqualTo("FAILED");
+    assertThat(count("select count(*) from ouf_sem.discovery_terminal_evidence where attempt_count=0")).isOne();
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void oldReplicaCannotGrantRecoveryEvenWhenTheSuccessorHasTheSameDigest(boolean same){
+    server.createContext("/search",x->respond(x,true,false,503));
+    var previous=workerWithLimit(1);
+    queue(previous,"scope");
+    assertThat(previous.executeOne()).isOne();
+    var incident=db.sql("select incident_id from ouf_sem.discovery_dependency where state='PAUSED_EXHAUSTED'").query(UUID.class).single();
+    long generation=count("select generation from ouf_sem.discovery_dependency");
+    var stale=new DiscoveryOperations(db,previous);
+    advance(10);
+    drain();
+    previous.executeOne();
+    var successor=workerWithLimit(same?1:4);
+    assertThat(activate(successor.configurationDigest())).isTrue();
+    assertThatThrownBy(()->tx.execute(status->stale.resume(incident,generation,"operator","tenant","issuer","decision","repair")))
+        .hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+    assertThat(count("select count(*) from ouf_sem.discovery_recovery_session")).isZero();
+    var current=new DiscoveryOperations(db,successor);
+    tx.executeWithoutResult(status->current.resume(incident,generation,"operator","tenant","issuer","decision","repair"));
+    assertThat(count("select attempt_limit from ouf_sem.discovery_recovery_session")).isEqualTo(same?1L:4L);
+  }
+
+  private DiscoveryService workerWithLimit(int limit){
+    var policy=new DiscoveryRecoveryPolicy(Duration.ofMinutes(10),limit,List.of(Duration.ofSeconds(5)),
+        Duration.ofSeconds(30),0.2,Duration.ofMinutes(2),Duration.ofSeconds(1));
+    return new DiscoveryService(db,List.of(new SchemaGovProvider(config,json)),new SafeRdfParser(),
+        json,tx,null,new ProviderCapacityProfile("default",SchemaGovProvider.ID,"1",1,1,60,300,30),
+        DiscoverySourcePolicy.MIRROR_THEN_NATIONAL,policy);
   }
 
   @Test void drainRetiresExhaustionButPreservesIncidentHoldAndCounters(){
@@ -660,8 +825,8 @@ class DiscoveryProviderLeaseTest {
         .param("tenant-a/subject-a").query(Long.class).single()).isOne();
   }
 
-  @Test @DisplayName("D-080 Semantic 35 claim, attempt, V24 counters and publication with a V27 reservation")
-  void predecessorCanFinishWhileSlotOccupied() throws Exception {
+  @Test @DisplayName("D-141 legacy publication is possible only after the occupied frame is drained")
+  void predecessorCanFinishAfterHandoff() throws Exception {
     server.createContext("/search",x->respond(x,true,true,200));
     server.createContext("/fetch",x->respond(x,false,false,200));
     var candidate=worker();
@@ -669,21 +834,25 @@ class DiscoveryProviderLeaseTest {
     var first=pool.submit(candidate::executeOne);
     await(entered);
     try{
-      UUID prior=queue(candidate,"tenant-b/subject-b");
-      assertThat(db.sql("select request_id from ouf_sem.claim_discovery_job('predecessor',120)")
-          .query(UUID.class).single()).isEqualTo(prior);
-      long token=db.sql("select (ouf_sem.reserve_discovery_dependency(?,1,'SCHEMA_GOV_IT','1.0.3')->>'generation')::bigint")
-          .param(prior).query(Long.class).single();
-      db.sql("insert into ouf_sem.discovery_traffic_count values(?,'searchSent','','',1)").param(prior).update();
-      assertThat(db.sql("select ouf_sem.finish_discovery_dependency(?,1,'SCHEMA_GOV_IT',?,'SUCCESS',null,0)")
-          .param(prior).param(token).query(Boolean.class).single()).isTrue();
-      assertThat(db.sql("select ouf_sem.publish_discovery_candidates(?,1,'[]',0,0,0)")
-          .param(prior).query(Boolean.class).single()).isTrue();
-      assertThat(db.sql("select amount from ouf_sem.discovery_job_traffic where request_id=? and metric='searchSent'")
-          .param(prior).query(Long.class).single()).isOne();
       assertThat(metric("slotOccupancy")).isOne();
+      assertLegacyClaimsDenied();
+      drain();
+      assertThat(activate("LEGACY")).isFalse();
     }finally{release.countDown();}
     assertThat(first.get(10,TimeUnit.SECONDS)).isOne();
+    candidate.executeOne();
+    assertThat(activate("LEGACY")).isTrue();
+    UUID prior=legacyRequest("tenant-b/subject-b");
+    assertThat(db.sql("select request_id from ouf_sem.claim_discovery_job('predecessor',120)")
+        .query(UUID.class).single()).isEqualTo(prior);
+    long token=db.sql("select (ouf_sem.reserve_discovery_dependency(?,1,'SCHEMA_GOV_IT','1.0.3')->>'generation')::bigint")
+        .param(prior).query(Long.class).single();
+    db.sql("insert into ouf_sem.discovery_traffic_count values(?,'searchSent','','',1)").param(prior).update();
+    assertThat(db.sql("select ouf_sem.finish_discovery_dependency(?,1,'SCHEMA_GOV_IT',?,'SUCCESS',null,0)")
+        .param(prior).param(token).query(Boolean.class).single()).isTrue();
+    assertThat(db.sql("select ouf_sem.publish_discovery_candidates(?,1,'[]',0,0,0)").param(prior).query(Boolean.class).single()).isTrue();
+    assertThat(db.sql("select amount from ouf_sem.discovery_job_traffic where request_id=? and metric='searchSent'")
+        .param(prior).query(Long.class).single()).isOne();
   }
 
   @Test @DisplayName("SEM-55F-05 four jobs each finish one search and five GETs in FIFO order on two replicas")

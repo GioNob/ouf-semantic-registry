@@ -15,7 +15,7 @@ import javax.net.ssl.SSLException;
 /** Classification only: never sleeps, retries, grants authority or resets an incident budget. */
 public final class ProviderFailurePolicy {
   private ProviderFailurePolicy() {}
-  public enum Kind { TRANSIENT, BLOCKED, CANCELLED }
+  public enum Kind { TRANSIENT, BLOCKED, INTERRUPTED }
   public record Decision(Kind kind, String code, Duration retryAfter) {
     public long retrySeconds() {
       return ProviderFailurePolicy.retrySeconds(retryAfter);
@@ -60,11 +60,11 @@ public final class ProviderFailurePolicy {
   }
 
   public static Decision exception(Throwable error) {
-    // Security/cancellation cannot become retryable merely because a transport wrapper hides it.
+    // Security failures and interruption cannot become retryable merely because a transport wrapper hides it.
     Throwable nested=error;
     for(int depth=0;depth<8 && nested!=null;depth++,nested=nested.getCause()) {
       if(nested instanceof SSLException)return blocked("PROVIDER_TLS_UNPROVEN");
-      if(nested instanceof InterruptedException)return new Decision(Kind.CANCELLED,"PROVIDER_INTERRUPTED",Duration.ZERO);
+      if(nested instanceof InterruptedException)return new Decision(Kind.INTERRUPTED,"PROVIDER_INTERRUPTED",Duration.ZERO);
     }
     Throwable cause=error;
     for(int depth=0;depth<8 && cause.getCause()!=null && (cause instanceof ExecutionException
@@ -72,7 +72,7 @@ public final class ProviderFailurePolicy {
         || cause instanceof java.io.IOException && cause.getCause() instanceof BoundedGatewayClient.ProviderFailure);depth++)
       cause=cause.getCause();
     if(cause instanceof BoundedGatewayClient.ProviderFailure failure)return failure.decision();
-    if(cause instanceof InterruptedException)return new Decision(Kind.CANCELLED,"PROVIDER_INTERRUPTED",Duration.ZERO);
+    if(cause instanceof InterruptedException)return new Decision(Kind.INTERRUPTED,"PROVIDER_INTERRUPTED",Duration.ZERO);
     if(cause instanceof SSLException)return blocked("PROVIDER_TLS_UNPROVEN");
     if(cause instanceof HttpTimeoutException || cause instanceof TimeoutException)
       return new Decision(Kind.TRANSIENT,"PROVIDER_TIMEOUT",Duration.ZERO);
@@ -84,7 +84,7 @@ public final class ProviderFailurePolicy {
   public static Decision code(String code) {
     if("PROVIDER_UNAVAILABLE".equals(code) || "PROVIDER_TIMEOUT".equals(code))
       return new Decision(Kind.TRANSIENT,code,Duration.ZERO);
-    if("PROVIDER_INTERRUPTED".equals(code))return new Decision(Kind.CANCELLED,code,Duration.ZERO);
+    if("PROVIDER_INTERRUPTED".equals(code))return new Decision(Kind.INTERRUPTED,code,Duration.ZERO);
     if(code!=null && code.matches("PROVIDER_HTTP_[1-5][0-9]{2}"))
       return http(Integer.parseInt(code.substring(14)),null,Clock.systemUTC());
     return blocked(BLOCKED_CODES.contains(code==null?"":code)?code:"PROVIDER_UNKNOWN");
