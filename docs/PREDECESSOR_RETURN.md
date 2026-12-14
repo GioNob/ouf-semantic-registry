@@ -1,53 +1,49 @@
-# Ritorno al predecessore Semantic (D-080)
+# Ritorno al predecessore Semantic (D-080, D-141)
 
-Il job `predecessor-return` di `module-ci.yml` verifica il ritorno del predecessore Semantic sui dati del candidato. Su pull request, l'artefatto governato diventa disponibile solo dopo il superamento del job. Il risultato vale per la coppia di image ID registrata nel riepilogo della run.
+Il job `predecessor-return` di `.github/workflows/module-ci.yml` prova il ritorno **47 → Semantic #85 in esercizio** sullo stesso PostgreSQL 17 popolato. Su pull request l'archivio governato del candidato viene pubblicato solo se il job riesce. La prova vale per le due immagini riportate nel riepilogo della run.
 
-## Identità delle immagini
+## Identità di #85 (V32)
 
-| Riferimento | Origine |
+I pin predefiniti corrispondono al campo `candidate` di `config/semantic-d080/81.json` in Deploy.
+
+| Riferimento | Valore |
 |---|---|
-| Commit del predecessore | Default `ffa81696d91c917e8d81a4762888cc4da3ae8196` (Semantic #75, V26). Input manuale `predecessor`. |
-| Run del predecessore | Default `46394630601`, che ha prodotto l'archivio di rilascio `semantic-registry-governed-image-46394630601`. Input manuale `predecessor_run`. |
-| Image ID del predecessore | Default `sha256:6fdacf8def465ee7188b636c4c74967cfe5de7d19f143d18395c6b7648dba025`. Input manuale `predecessor_image_id`. |
-| Candidato | Archivio trasferito da `container-smoke` nella stessa run. La revisione OCI deve corrispondere al checkout testato, incluso il merge di prova per le PR. |
+| Commit sorgente revisionato | `6fe26f97a59b585d77bab32e5798b0bd2365dd6b` |
+| Albero Git | `a0b94ce4ff540ede90502fefa99d3267ae889eb9` |
+| Commit testato e revisione OCI | `e6d72cdcc59b2846c360d45fc62bc72865a5f338` |
+| Run e tentativo | `49035049021`, tentativo `1` |
+| Artefatto Actions | `16642018991` (`semantic-registry-governed-image-49035049021`) |
+| SHA-256 dello ZIP | `d0fd4b2cf118efe8607f9e68ddccac41ec8afb50ea7994f1b7eb5b324f74e194` |
+| Image ID testato (configurazione Docker) | `sha256:d77278efa0844a640aa017b897a827edfe3817e7dc53f23e3c5611b62c556820` |
+| Image ID in esercizio (manifest OCI) | `sha256:dd208755780e4038da2fb234288ee0bce0508901a153220b428bb5b818a9ae89` |
 
-Per ciascun pin il workflow usa l'input manuale, se presente, o il default. Quando cambia il predecessore, aggiornare insieme commit, run e image ID con i riferimenti del rilascio. Il job verifica repository, commit revisionato, albero Git, SHA-256 dell'archivio e revisione OCI. Avvia le immagini per ID. Un pin malformato, un archivio scaduto o una discordanza d'identità fa fallire il gate prima delle prove applicative. La disponibilità dell'archivio va verificata per tutta la permanenza del predecessore in esercizio. La retention corrente dell'artefatto governato è di 14 giorni.
+Il job scarica lo ZIP per ID e controlla lo SHA-256 prima dell'estrazione. Se l'artefatto è scaduto, assente, inaccessibile o diverso, la prova si ferma. **Nessun ripiego automatico su #75.** La retention configurata per gli artefatti governati è di 14 giorni. Un'eventuale fonte di conservazione per #85 richiede una modifica esplicita e verificata.
+
+`images.py` verifica il produttore, il sorgente, l'albero Git, la revisione testata, la run e il tentativo. Verifica separatamente lo SHA-256 di `image.tar.gz`, la presenza del manifest OCI in `index.json`, il digest dei suoi byte e il collegamento `config.digest` all'image ID testato. Dopo `docker load` controlla ID e label di revisione. Il candidato proviene da `container-smoke` della stessa run e deve corrispondere al checkout testato, incluso il merge di prova per le PR. Entrambe le immagini vengono avviate per ID.
+
+Per provare una coppia diversa con `workflow_dispatch` specificare insieme `predecessor` (sorgente), `predecessor_run` e `predecessor_image_id` (ID testato). Solo la selezione esplicita della run `46394630601` usa la release D-130 di #75 con i propri pin. Per altre run il job richiede un solo artefatto governato del nome previsto, disponibile e con digest SHA-256 nei metadati Actions. Una prova con un predecessore alternativo non qualifica il ritorno a #85.
 
 ## Sequenza della prova
 
-| Fase | Operazioni ed evidenza richiesta |
-|---|---|
-| Predecessore su V26 | Flyway applica le migrazioni del JAR a PostgreSQL 17 vuoto. Il worker scopre `MultiplePointOfInterest`. Seguono adozione, validazione, review, approvazione HUMAN tramite THS e pubblicazione. |
-| Candidato su V33 | Il driver verifica che a flag spenti la coda sia vuota e inserisce una notifica sospesa. Il driver RowModelCandidate usa le classi e i due schemi estratti dal JAR candidato per validare i vettori, salvare due volte la stessa prova sintetica V31 con una sola ricevuta, cifrare una pagina V32, riprenderla, drenarla e lasciare separatamente uno scope BLOCKED. Il driver esercita i batch di review e pubblica il DATATYPE `Recapito`, un vocabolario, un concetto e la VALUE_MAP `CodiciServizio` con una colonna sorgente. Verifica le schede HUMAN e gli SHA-256 delle definizioni. La pubblicazione della classe OntoPiA `PointOfInterest` crea un set cumulativo. Un job discovery dedicato esaurisce il proprio budget al primo HTTP 429 con `Retry-After` superiore all’orizzonte rappresentabile. |
-| Ritorno su V33 | Il driver avvia lo svuotamento V33, verifica DRAINED e la prova terminale del job esaurito, ferma il candidato e attiva LEGACY con un secondo controllo atomico. Si confrontano la notifica, la prova, la sessione e il budget dello scope bloccato. Si esige l’assenza di pagine residue e checkpoint attivi. Riparte lo stesso container del predecessore sullo stesso database. Il driver verifica stato, replay idempotente e pagina vuota del job discovery esaurito, i vincoli sui batch di review e le letture di DATATYPE, VALUE_MAP, vocabolario, concetto e delle due classi. |
-| Scritture e retry dopo il ritorno | Il predecessore ripete l’adozione del candidato, ritrova la pubblicazione attiva, scopre `POIState` e ripete adozione e review. I retry devono ritrovare la revisione e la challenge originarie. Il controllo finale richiede tre ricevute di adozione, dieci challenge e una mappa attiva con la colonna sorgente conservata. Verifica anche che la revisione di `POIState` creata dal predecessore abbia il termine locale nell’indice V23. |
+1. **Storico V32.** Flyway applica al DB vuoto le migrazioni del JAR di #85. Il worker scopre `MultiplePointOfInterest`. Seguono adozione, validazione, review, approvazione HUMAN tramite THS e pubblicazione. Il driver ferma #85 e conserva l'identità del DB e la storia Flyway.
+2. **Candidato V33.** Il candidato aggiunge V33, esercita i batch di review e pubblica il DATATYPE `Recapito`, un vocabolario, un concetto, la VALUE_MAP `CodiciServizio` con colonna sorgente e la classe OntoPiA `PointOfInterest`. Verifica schede e hash delle definizioni. Il driver conserva gli argomenti e la chiave della discovery riuscita. Una seconda discovery riceve HTTP 429 con `Retry-After` oltre l'orizzonte rappresentabile. Dopo un tentativo deve risultare `PENDING/PAUSED_EXHAUSTED`, con incidente aperto e vincolo persistente.
+3. **Interruzioni riproducibili.** A poller fermo, `FrameCandidate` usa le classi del JAR candidato e i dati di ammissione della richiesta riuscita in due ambiti sintetici indipendenti. Simula l'interruzione prima dell'invio (`RESERVED`, zero addebiti) e alla ripresa dopo un timeout di slot (`RESUMING`, un addebito). Il driver verifica codici, generazioni, lease e contatori prima dello svuotamento.
+4. **[Svuotamento D-141](DISCOVERY_RECOVERY.md).** Il driver avvia `begin_discovery_drain` per la generazione 0 e verifica il rifiuto di un'attivazione prematura. Il candidato riavviato accetta il replay e respinge un nuovo ingresso. Il limite della fixture è 240 secondi per consentire la scadenza naturale delle lease di 120 secondi e il completamento del lavoro. Il worker chiude la prenotazione abbandonata con `DEFERRED` e completa entrambi i job con un solo addebito ciascuno. Per il 429 si richiedono `FAILED/PAUSED_EXHAUSTED` e prova terminale associata allo stesso incidente, con budget, contatore ed errore conservati.
+5. **Ritorno a #85 su V33.** Il driver verifica `DRAINED` e quiete sulla stessa generazione prima e dopo l'arresto del candidato. L'attivazione atomica di `LEGACY` ripete il controllo e porta la generazione a 1. Prima del riavvio di #85 e dopo le prove HTTP, `claim_discovery_owner_job` e `claim_discovery_job` devono restituire zero righe. Le sonde SQL eseguono rollback. Il confronto integrale delle quattro richieste del frame 0 deve escludere modifiche da parte di #85.
+6. **Letture, scritture e retry v1.** Lo stesso container di #85 rilegge le pubblicazioni e i batch. Con le chiavi del candidato ritrova sia la discovery riuscita sia quella esaurita. A intento diverso con la stessa chiave deve rispondere HTTP 409. Per il 429 verifica pagina vuota, nessuna azione o polling, `nextAttemptAt: null`, stesso budget e incidente aperto con `retry_not_before` infinito. Il valore SQL di compatibilità resta finito e pari alla scadenza. Il predecessore ripete l'adozione del candidato, scopre `POIState` con una nuova richiesta e ne ripete adozione e review. Restano la stessa revisione e challenge, tre ricevute di adozione, dieci challenge, la mappa attiva con colonna sorgente e il termine locale di `POIState` nell'indice V23.
 
-Il candidato espone `nextAttemptAt: null` per il job esaurito. Il predecessore V26 legge il valore finito di compatibilità, pari alla scadenza del budget. In entrambe le fasi SQL verifica un solo tentativo, l’incidente aperto e il vincolo persistito in `retry_not_before`, senza un nuovo tentativo pianificato.
+Il driver verifica anche l'outbox vuota a flag spenti e conserva una notifica sospesa. `RowModelCandidate` valida i vettori, salva due volte la prova sintetica V31 con una sola ricevuta, cifra e riprende una pagina V32, la drena e lascia un ambito separato `BLOCKED`. Dopo il ritorno confronta notifica, prova e checkpoint bloccato ed esclude pagine residue e checkpoint attivi. La prova non certifica traffico mTLS o pubblicazione v2.
 
-L'esecutore usa Flyway e il driver JDBC estratti da ciascuna immagine. Ogni migrazione e la rispettiva riga di storia sono scritte in una transazione. La prova confronta le righe versionate di `ouf_sem.flyway_schema_history` prima e dopo le fasi applicative, richiede le versioni da V1 a V33 e verifica nome dello script, presenza del checksum ed esito positivo per V19–V33. Un solo container PostgreSQL conserva i dati per tutte le fasi.
+## Readiness, isolamento ed evidenza
 
-## Readiness e isolamento
+L'esecutore usa Flyway e JDBC di ciascuna immagine. Verifica inventario delle migrazioni, continuità V1–V33 e, per V19–V33, nome, checksum ed esito. Durante gli avvii applicativi `SPRING_FLYWAY_ENABLED=false`. Ogni fase richiede HTTP 200 e `status=UP` da `/actuator/health/readiness` e `/actuator/health/cutover` (gruppo `livenessState,readinessState,db`). Un errore al ritorno blocca le operazioni successive. Registrare fase, versioni e stato osservato per la review.
 
-Ogni avvio dell'applicazione usa `SPRING_FLYWAY_ENABLED=false`. Il driver richiede HTTP 200 e `status=UP` sia da `/actuator/health/readiness` sia da `/actuator/health/cutover`. Il gruppo di cutover comprende `livenessState,readinessState,db`. Se la readiness del predecessore fallisce al ritorno, il job si ferma prima delle letture e delle nuove scritture. Registrare in **Domande aperte** la fase, le versioni, lo stato osservato e l'eventuale rifiuto di migrazioni future.
+Dopo il recupero degli archivi e delle immagini di supporto, i processi condividono solo il loopback di un namespace Docker con rete `none`. La fixture usa dati OntoPiA versionati, ricevute HMAC, issuer TLS, grant temporanei e un reviewer HUMAN distinto. Sono esclusi VPS, IAM e provider operativi. Nessuna migrazione inversa, ripristino di snapshot o rinnovo del budget. In caso di discordanza mantenere chiuso l'ambito interessato.
 
-Dopo l'acquisizione degli artefatti e delle immagini di supporto sul runner GitHub, i processi della prova condividono soltanto il loopback di un namespace Docker con rete `none`. Il provider serve i file OntoPiA versionati usati da `OntopiaPublicationRuntimeTest`. Le immagini Semantic eseguono il worker e le API di produzione. Il driver usa ricevute HMAC, un issuer TLS e un'identità HUMAN distinta per il reviewer, con chiavi e grant temporanei della fixture. L'accesso a VPS, IAM e provider operativi è escluso.
-
-## Evidenza per la review
-
-Il riepilogo del job registra image ID, identità PostgreSQL, ultime migrazioni e fasi superate. Il log dello scenario riporta gli ID delle revisioni pubblicate. Per qualificare il ritorno occorre una run verde con entrambi i pin del rilascio e l'ultima fase completata. Questo documento descrive la prova da eseguire in CI.
-
-## Sprint 05 ? procedura isolata su storico popolato
-
-Il manifest OCI di esercizio fissato nella CI per la run 46394630601 ? `sha256:c204472a477d8f09893ffb88c45176938929b52a9d8e894720e23f69c0ebfa65`. Si distingue dall'image ID nella tabella. Verificarne la corrispondenza con 37 prima di applicare la prova al rilascio. Il candidato non ha ancora un digest di rilascio in questa sessione.
-
-Sul runner isolato predisporre gli archivi governati di quella coppia in `target/predecessor` e `target/governed-image`, JDK 21, immagini di supporto gi? locali e i parametri del job predecessor-return. Valorizzare PREDECESSOR_COMMIT, PREDECESSOR_RUN, PREDECESSOR_IMAGE_ID, PREDECESSOR_DEPLOYED_IMAGE_ID secondo i pin sopra, JAVA_HOME_21_X64, GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT e GITHUB_STEP_SUMMARY per il checkout e l'archivio verificati. Usare un identificatore di esecuzione isolato. Senza acquisizioni dalla rete
+Per ripetere la fase isolata servono lo ZIP già verificato ed estratto in `target/predecessor`, il candidato in `target/governed-image`, JDK 21 e le immagini di supporto locali. Impostare `PREDECESSOR_COMMIT`, `PREDECESSOR_RUN`, `PREDECESSOR_IMAGE_ID` e `PREDECESSOR_DEPLOYED_IMAGE_ID` secondo la tabella, oltre a `JAVA_HOME_21_X64`, `GITHUB_REPOSITORY`, `GITHUB_SHA`, `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT` e `GITHUB_STEP_SUMMARY` per il checkout e l'archivio verificati.
 
 ```bash
 RETURN_OFFLINE=true bash scripts/predecessor-return/run.sh
 ```
 
-Stessa configurazione sintetica per i due avvii del predecessore. DB, ruoli e percorsi privati sono quelli della fixture effimera interna al namespace isolato. Il driver non abilita endpoint del sito. Verificare anche sul profilo equivalente di 37 la separazione fra issuer, Gateway e DB. I dati v1 sono lo storico nativo compatibile con V26. Il predecessore non produce pratiche row-model, custodite da Onboarding.
-
-Conservare integralmente V1?V26 e in particolare discovery_request, discovery_dependency, discovery_incident, review_batch, approval_challenge, proposal_command_receipt, artifact_active_revision, semantic_artifact, artifact_revision, revision_batch_term e value_map_proposal_source. V27?V29 mantengono le dipendenze discovery. V30 introduce l'outbox, V31 le prove e sessioni di recupero, V32 le pagine e il cursore. V33 introduce lo [svuotamento governato della discovery](DISCOVERY_RECOVERY.md). Task 31 non introduce DDL. Attivare V30 solo col canale remoto ammesso e V31?V32 solo dopo abilitazione selettiva e verifica dei pin. Il driver prova la persistenza con le classi candidate in un processo della medesima immagine, senza certificare il traffico mTLS o la pubblicazione v2.
-
-Prima del ritorno fermare nuovi avvii e opt-in, mantenere ACK e revoche, drenare o isolare gli scope non leggibili dal predecessore. Escludere scrittori tardivi, conservare eventi, incidenti, decisioni e scadenze. Il driver chiude il candidato, conserva una notifica isolata e verifica il diniego persistente dopo il ritorno. In caso di discordanza tenere chiuso lo scope e qualificare un ponte. Vietati SQL inverso, restore e ripartenza di un budget scaduto. Ritorno non attestato fino alla prova sulla coppia esatta.
+La qualificazione richiede la run CI verde sulla coppia esatta. Conservare il riepilogo con ZIP, identità delle immagini, PostgreSQL, migrazioni, svuotamento e risultati dei claim, insieme agli ID delle revisioni pubblicate nel log. Il cablaggio del controllo di rilascio R3 e l'autorità sul sito restano di competenza di Deploy.

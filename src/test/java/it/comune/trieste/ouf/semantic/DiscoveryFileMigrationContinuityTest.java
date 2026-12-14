@@ -8,13 +8,18 @@ import org.junit.jupiter.api.Test;
 
 /** Disposable CI database only: exercise upgrades through V33 using populated schemas. */
 class DiscoveryFileMigrationContinuityTest {
-  @Test void predecessorReturnDefaultsIdentifyThePr75V26Image() throws Exception {
+  @Test void predecessorReturnDefaultsIdentifyThePr85V32Image() throws Exception {
     var workflow=java.nio.file.Files.readAllLines(java.nio.file.Path.of(".github/workflows/module-ci.yml"));
     assertThat(workflow).contains(
-        "      PREDECESSOR_COMMIT: ${{ inputs.predecessor || 'ffa81696d91c917e8d81a4762888cc4da3ae8196' }}",
-        "      PREDECESSOR_RUN: ${{ inputs.predecessor_run || '46394630601' }}",
-        "      PREDECESSOR_IMAGE_ID: ${{ inputs.predecessor_image_id || 'sha256:6fdacf8def465ee7188b636c4c74967cfe5de7d19f143d18395c6b7648dba025' }}",
-        "      PREDECESSOR_DEPLOYED_IMAGE_ID: ${{ (inputs.predecessor_run || '46394630601') == '46394630601' && 'sha256:c204472a477d8f09893ffb88c45176938929b52a9d8e894720e23f69c0ebfa65' || '' }}");
+        "      PREDECESSOR_COMMIT: ${{ inputs.predecessor || '6fe26f97a59b585d77bab32e5798b0bd2365dd6b' }}",
+        "      PREDECESSOR_RUN: ${{ inputs.predecessor_run || '49035049021' }}",
+        "      PREDECESSOR_IMAGE_ID: ${{ inputs.predecessor_image_id || 'sha256:d77278efa0844a640aa017b897a827edfe3817e7dc53f23e3c5611b62c556820' }}");
+    assertThat(workflow).anyMatch(line -> line.startsWith(
+        "      PREDECESSOR_DEPLOYED_IMAGE_ID: ${{ (inputs.predecessor_run || '49035049021') == '49035049021' && 'sha256:dd208755780e4038da2fb234288ee0bce0508901a153220b428bb5b818a9ae89'"));
+    assertThat(workflow).containsSequence(
+        "          if [[ \"$PREDECESSOR_RUN\" == 49035049021 ]]; then",
+        "            artifact=16642018991",
+        "            sha=d0fd4b2cf118efe8607f9e68ddccac41ec8afb50ea7994f1b7eb5b324f74e194");
   }
   @Test void fileReceiptsHistoryAndDiscoveryBudgetsSurviveAdditiveUpgradeAndReconnect() throws Exception {
     String url=Objects.requireNonNull(System.getenv("OUF_SEM_DB_URL"),"isolated PostgreSQL fixture required");

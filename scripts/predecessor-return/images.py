@@ -46,6 +46,12 @@ def prepare(directory, destination, predecessor):
                 manifest["testedTree"] == output("git", "rev-parse", commit + "^{tree}") and
                 manifest["workflowRunId"] == os.environ["PREDECESSOR_RUN"] and
                 image == os.environ["PREDECESSOR_IMAGE_ID"], "Installed predecessor identity mismatch")
+        if manifest["workflowRunId"] == "49035049021":
+            require(manifest["workflowRunAttempt"] == "1" and
+                    manifest["testedTree"] == "a0b94ce4ff540ede90502fefa99d3267ae889eb9" and
+                    revision == "e6d72cdcc59b2846c360d45fc62bc72865a5f338" and
+                    os.environ.get("PREDECESSOR_DEPLOYED_IMAGE_ID"),
+                    "Semantic #85 tested identity or deployment pin missing or mismatched")
     else:
         require(revision == output("git", "rev-parse", "HEAD") == os.environ["GITHUB_SHA"] and
                 manifest["workflowRunId"] == os.environ["GITHUB_RUN_ID"], "Candidate is not this checkout")
@@ -55,9 +61,10 @@ def prepare(directory, destination, predecessor):
     if predecessor and (deployed_image := os.getenv("PREDECESSOR_DEPLOYED_IMAGE_ID")):
         verify_deployed_image(archive, deployed_image, image)
     subprocess.run(["docker", "load", "-i", archive], check=True, stdout=sys.stderr)
-    label = output("docker", "image", "inspect", image, "--format",
-                   '{{index .Config.Labels "org.opencontainers.image.revision"}}')
-    require(label == revision == manifest["imageRevisionLabel"], "Image revision mismatch")
+    identity = output("docker", "image", "inspect", image, "--format",
+                      '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}')
+    require(identity == f"{image} {revision}" and revision == manifest["imageRevisionLabel"],
+            "Loaded image ID or revision mismatch")
     container = output("docker", "create", "--network", "none", image)
     jar = destination / "application.jar"
     try:
