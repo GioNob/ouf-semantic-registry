@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
+import it.comune.trieste.ouf.semantic.application.DiscoveryFixtures;
+
 import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 import static org.assertj.core.api.Assertions.*;
 
@@ -26,7 +28,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 @SpringBootTest(properties = {"ouf.semantic.review-batch.enabled=true", "ouf.semantic.discovery-worker.enabled=false",
     "ouf.semantic.providers.schema-gov.enabled=false", "ouf.authorization.ths.public-origin=https://ths.example.test"})
 @Import(TableDiscoveryRuntimeTest.Fixture.class)
-class TableDiscoveryRuntimeTest {
+class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedDiscoveryContext {
   private static final String CLV = OntopiaSnapshot.ONTO + "CLV/dt6-" + UUID.randomUUID() + "/";
   private static final String SCHOOL = OntopiaSnapshot.ONTO + "School/";
   private static final String ROW_CLASS = SCHOOL + "Sede";
@@ -38,6 +40,7 @@ class TableDiscoveryRuntimeTest {
   private static final Profile PROFILE = new Profile("school-profile", 1, "table:0", "a".repeat(64), "c".repeat(64));
   private static final CurrentContext CURRENT = new CurrentContext(PROFILE.profileDigest(), CATALOG, ROW_CLASS);
 
+  @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryService frameService;
   @Autowired JdbcClient db;
   @Autowired ObjectMapper json;
   @Autowired OntopiaMirrorProvider mirror;
@@ -257,11 +260,7 @@ class TableDiscoveryRuntimeTest {
     UUID request = UUID.randomUUID(), candidate = UUID.randomUUID();
     var term = mirror.search(new Query("PROPERTY", search, List.of("it"))).stream()
         .filter(result -> result.canonicalUri().equals(CLV + localName)).findFirst().orElseThrow();
-    db.sql("""
-        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject)
-        values(:request,'PROPERTY',:intent,'SUCCEEDED',:scope)
-        """).param("request", request).param("intent", "source ordinal 26: " + search)
-        .param("scope", SemanticDiscoveryDelegation.jobSubject(ACTOR,json)).update();
+    DiscoveryFixtures.completed(db,frameService,request,"PROPERTY","source ordinal 26: " + search,SemanticDiscoveryDelegation.jobSubject(ACTOR,json));
     db.sql("""
         insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,
           artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,ontology_rdf,ontology_sha256,expires_at)

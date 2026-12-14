@@ -29,11 +29,15 @@ public final class IsolatedSemanticDatabase implements AutoCloseable {
     return parts.length == 1 ? isolated : isolated + "?" + parts[1];
   }
 
-  void release(DataSource source) throws SQLException {
+  void verify(DataSource source) throws SQLException {
     try (var connection = source.getConnection(); var check = connection.createStatement();
          var current = check.executeQuery("select current_database()")) {
       if (!current.next() || !name.equals(current.getString(1))) throw new AssertionError("Test database mismatch");
     }
+  }
+
+  void release(DataSource source) throws SQLException {
+    verify(source);
     source.unwrap(HikariDataSource.class).close();
     close();
   }

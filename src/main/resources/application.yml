@@ -113,6 +113,7 @@ ouf:
       slot-wait-max-seconds: ${OUF_DISCOVERY_SLOT_WAIT_MAX_SECONDS:30}
       reconciliation-timeout-seconds: ${OUF_DISCOVERY_RECONCILIATION_TIMEOUT_SECONDS:300}
     discovery-worker:
+      frame-id: ${OUF_DISCOVERY_WORKER_FRAME_ID:}
       enabled: ${OUF_DISCOVERY_WORKER_ENABLED:true}
       fixed-delay: ${OUF_DISCOVERY_WORKER_DELAY:2s}
 

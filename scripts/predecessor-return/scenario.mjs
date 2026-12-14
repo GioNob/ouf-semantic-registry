@@ -52,17 +52,20 @@ function proposal(route, args, commandKey = randomUUID()) {
     {actor: adoption ? 'HUMAN' : 'AI_AGENT', commandKey, operation: 'COMMAND'});
 }
 
+function requestDiscovery(args) {
+  return delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), args, {operation: 'COMMAND'});
+}
+
 async function discover(uri) {
-  const request = await delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), {
-    requestedArtifactType: 'CLASS', intent: 'punto di interesse', preferredLanguages: ['it'], idempotencyKey: randomUUID(),
-  }, {operation: 'COMMAND'});
-  const requestId = request.requestId;
+  const args = {requestedArtifactType: 'CLASS', intent: 'punto di interesse', preferredLanguages: ['it'], idempotencyKey: randomUUID()};
+  const {requestId} = await requestDiscovery(args);
   for (let i = 0; i < 60; i++) {
     const status = await delegated('discovery', 'discovery/status', 'discovery.status', cap('discovery'), {requestId});
     if (status.state === 'SUCCEEDED') {
       const rows = await delegated('discovery', 'discovery/candidates', 'discovery.candidates', cap('discovery'), {requestId});
       const match = rows.find(row => row.canonical_uri === uri && row.provider_id === 'SCHEMA_GOV_IT');
       assert.ok(match, 'Expected discovered class ' + uri);
+      if (phase === 'candidate') writeFileSync('/state/discovery.json', JSON.stringify({args, requestId}));
       return {requestId, candidateId: match.candidate_id};
     }
     assert.ok(['PENDING', 'RUNNING'].includes(status.state) && !status.errorCode,
@@ -84,7 +87,7 @@ async function seedRetryAfter() {
     const status = await retryAfterDiscovery('status', 'discovery.status', {requestId});
     if (status.recoveryState === 'PAUSED_EXHAUSTED') {
       assert.equal(status.requestId, requestId);
-      await checkRetryAfter(args, status, 28);
+      await checkRetryAfter(args, status, 33, 'PENDING');
       writeFileSync('/state/retry-after.json', JSON.stringify({args, requestId, budgetDeadline: status.budgetDeadline}));
       return;
     }
@@ -96,9 +99,9 @@ async function seedRetryAfter() {
 
 const millis = value => typeof value === 'number' ? value : Date.parse(value);
 
-async function checkRetryAfter(args, status, schema) {
+async function checkRetryAfter(args, status, schema, expectedState) {
   const {requestId, nextAttemptAt, budgetDeadline} = status;
-  assert.equal(status.state, 'PENDING');
+  assert.equal(status.state, expectedState);
   assert.equal(status.recoveryState, 'PAUSED_EXHAUSTED');
   assert.equal(status.errorCode, schema >= 24 ? 'SEM_DISCOVERY_RATE_LIMITED' : 'SEM_DISCOVERY_PROVIDER_FAILED');
   assert.equal(status.attemptCount, 1);
@@ -341,6 +344,17 @@ try {
   throw error;
 }
 console.log(phase + ': release readiness and cutover UP');
+const load = name => JSON.parse(readFileSync('/state/' + name + '.json'));
+if (phase === 'drain' || phase === 'return') {
+  const {args, requestId} = load('discovery');
+  const status = await delegated('discovery', 'discovery/status', 'discovery.status', cap('discovery'), {requestId});
+  assert.equal(status.requestId, requestId);
+  assert.equal(status.state, 'SUCCEEDED');
+  assert.deepEqual(await requestDiscovery(args), status);
+  if (phase === 'return' && predecessorSchema >= 32) {
+    await assert.rejects(requestDiscovery({...args, intent: 'altro intento'}), /HTTP 409 SEM_DISCOVERY_IDEMPOTENCY_CONFLICT\b/);
+  }
+}
 if (phase === 'baseline' || phase === 'candidate') {
   if (phase === 'candidate') {
     await candidateBatches();
@@ -352,14 +366,17 @@ if (phase === 'baseline' || phase === 'candidate') {
   writeFileSync('/state/' + phase + '.json', JSON.stringify(record));
   console.log(phase + ': published and resolved ' + record.semanticId + ' revision ' + record.revisionId);
   if (phase === 'candidate') await seedRetryAfter();
+} else if (phase === 'drain') {
+  const {args} = load('discovery');
+  await assert.rejects(requestDiscovery({...args, idempotencyKey: randomUUID()}), /HTTP 409 SEM_DISCOVERY_FRAME_NOT_DRAINED\b/);
+  console.log('drain: replay accepted and new admission refused');
 } else if (phase === 'return') {
   assert.ok(Number.isInteger(predecessorSchema) && predecessorSchema > 0);
-  const load = name => JSON.parse(readFileSync('/state/' + name + '.json'));
   const limited = load('retry-after');
   const status = await retryAfterDiscovery('status', 'discovery.status', {requestId: limited.requestId});
   assert.equal(status.requestId, limited.requestId);
   assert.equal(millis(status.budgetDeadline), millis(limited.budgetDeadline));
-  await checkRetryAfter(limited.args, status, predecessorSchema);
+  await checkRetryAfter(limited.args, status, predecessorSchema, 'FAILED');
   console.log('return: exhausted Retry-After job remains readable and replayable');
   const batches = load('batches');
   const batchAware = predecessorSchema >= 26;

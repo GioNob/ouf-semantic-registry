@@ -20,6 +20,13 @@ class ProviderFailurePolicyTest {
     assertThat(decision.retrySeconds()).isEqualTo(seconds);
   }
 
+  @Test void interruptionCarriesNoJobCancellationAuthority(){
+    var interrupted=ProviderFailurePolicy.code("PROVIDER_INTERRUPTED");
+    assertThat(interrupted.kind()).isEqualTo(ProviderFailurePolicy.Kind.INTERRUPTED);
+    assertThat(ProviderFailurePolicy.exception(new IllegalStateException(new InterruptedException())))
+        .isEqualTo(interrupted);
+  }
+
   @Test
   void roundsFractionalSecondsUpWithoutOverflow() {
     var limit=Duration.ofSeconds(Long.MAX_VALUE);

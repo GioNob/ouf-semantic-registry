@@ -12,7 +12,6 @@ import it.comune.trieste.ouf.authorization.TrustedPrincipal;
 import it.comune.trieste.ouf.semantic.adapters.discovery.BoundedGatewayClient.ProviderFailure;
 import it.comune.trieste.ouf.semantic.adapters.discovery.ProviderFailurePolicy;
 import it.comune.trieste.ouf.semantic.application.*;
-import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
 import java.sql.SQLException;
 import java.time.Clock;
@@ -38,6 +37,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties={
     "ouf.semantic.discovery-worker.enabled=false",
+    "ouf.semantic.providers.source-policy=NATIONAL_THEN_MIRROR",
     "ouf.semantic.providers.schema-gov.enabled=false",
     "ouf.semantic.discovery-recovery.operations-tenant=tenant-a",
     "ouf.semantic.discovery-recovery.operator-role=fixture-operator",
@@ -56,11 +56,23 @@ class DiscoveryOperationsRuntimeTest {
   private final String caller="discovery-operations-"+UUID.randomUUID();
   @Autowired MockMvc http;
   @Autowired JdbcClient db;
-  @Autowired SafeRdfParser parser;
+  @org.springframework.boot.test.context.TestConfiguration(proxyBeanMethods=false)
+  static class Providers {
+    @org.springframework.context.annotation.Bean
+    OpsProvider opsProvider(){return new OpsProvider();}
+  }
+  static class OpsProvider implements SemanticDiscoveryProvider {
+    public String providerId(){return "OPS_TEST";}
+    public List<Candidate> search(Query query){throw new AssertionError("Only manual workers should poll");}
+  }
+  @Autowired List<SemanticDiscoveryProvider> inventory;
+  @Autowired it.comune.trieste.ouf.semantic.domain.SafeRdfParser parser;
+  @Autowired org.springframework.boot.info.BuildProperties build;
+  @Autowired ProviderCapacityProfile capacity;
+  @org.springframework.beans.factory.annotation.Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId;
   @Autowired ObjectMapper json;
   @Autowired TransactionTemplate tx;
   @Autowired DiscoveryRecoveryPolicy policy;
-  @Autowired ProviderCapacityProfile capacity;
 
   @DynamicPropertySource
   static void dedicatedDatabase(DynamicPropertyRegistry properties) throws SQLException {
@@ -74,6 +86,14 @@ class DiscoveryOperationsRuntimeTest {
   @AfterEach void cancelUnfinishedJobs() {
     db.sql("update ouf_sem.discovery_request set state='CANCELLED',lease_until=null where created_by_subject=:caller and state in ('PENDING','RUNNING')")
         .param("caller",caller).update();
+  }
+
+  @Test void drainIsReadOnlyAndRequiresOperationsAuthority() throws Exception {
+    http.perform(get(PATH+"/drain").with(auth(Set.of(),ActorType.SERVICE,false))).andExpect(status().isForbidden());
+    http.perform(get(PATH+"/drain").with(auth(Set.of(READ),ActorType.SERVICE,false)))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.state").value("ACTIVE"))
+        .andExpect(jsonPath("$.generation").value(0)).andExpect(jsonPath("$.configurationDigest").isString())
+        .andExpect(header().string("Cache-Control",org.hamcrest.Matchers.containsString("no-store")));
   }
 
   @Test void operatorCanSeeAndResumeARejectedRequestIdempotently() throws Exception {
@@ -223,11 +243,7 @@ class DiscoveryOperationsRuntimeTest {
     http.perform(post(command).contentType("application/json").content(body).with(operator)).andExpect(status().isOk());
 
     UUID job=enqueue(worker);
-    assertThat(db.sql("select request_id from ouf_sem.claim_discovery_owner_job(array['OPS_TEST'],?,?,?)")
-        .param(policy.workerLease().getSeconds()).param(policy.budget().getSeconds()).param(policy.maxAttempts())
-        .query(UUID.class).single()).isEqualTo(job);
-    long workerGeneration=db.sql("select worker_generation from ouf_sem.discovery_request where request_id=?")
-        .param(job).query(Long.class).single();
+    long workerGeneration=DiscoveryFixtures.claim(db,tx,worker,job,policy);
     assertThat(db.sql("select ouf_sem.bind_discovery_owner(?,?,'OPS_TEST')")
         .param(job).param(caller).query(Boolean.class).single()).isTrue();
     assertThat(db.sql("select (ouf_sem.reserve_owner_dependency(?,?,'OPS_TEST','fixture',?,?)->>'admitted')::boolean")
@@ -255,7 +271,11 @@ class DiscoveryOperationsRuntimeTest {
   }
 
   private DiscoveryService worker(SemanticDiscoveryProvider provider) {
-    return new DiscoveryService(db,List.of(provider),parser,json,tx,null,capacity,DiscoverySourcePolicy.NATIONAL_THEN_MIRROR,policy);
+    var configured=inventory.stream().map(p->p instanceof OpsProvider?provider:p).toList();
+    var replica=new DiscoveryService(db,configured,parser,json,tx,build,capacity,
+        DiscoverySourcePolicy.NATIONAL_THEN_MIRROR,policy,frameId);
+    replica.initializeFrame();
+    return replica;
   }
 
   private UUID enqueue(DiscoveryService worker) {

@@ -16,17 +16,21 @@ import org.springframework.jdbc.core.simple.JdbcClient;
     "ouf.semantic.discovery-worker.enabled=false",
     "ouf.semantic.providers.schema-gov.enabled=false"
 })
-class DatabaseConcurrencyRuntimeTest {
+class DatabaseConcurrencyRuntimeTest extends DiscoveryInstallation {
   @Autowired DataSource dataSource;
   @Autowired JdbcClient db;
 
   @Test
   void skipLockedAssignsDifferentJobsWhileFirstTransactionStillOwnsItsLease() throws Exception {
+    activateLegacy();
     UUID first=insertPendingDiscovery(),second=insertPendingDiscovery();
     CountDownLatch firstClaimed=new CountDownLatch(1),releaseFirst=new CountDownLatch(1);
     try(ExecutorService pool=Executors.newVirtualThreadPerTaskExecutor()){
       Future<UUID> a=pool.submit(()->claimAndHold("worker-a",firstClaimed,releaseFirst));
       assertThat(firstClaimed.await(5,TimeUnit.SECONDS)).isTrue();
+      // The old ABI must fence a concurrent transition through the claim commit.
+      assertThat(db.sql("select generation from ouf_sem.discovery_frame for update skip locked")
+          .query(Long.class).list()).isEmpty();
       Future<UUID> b=pool.submit(()->claim("worker-b"));
       UUID secondClaim=b.get(5,TimeUnit.SECONDS);
       releaseFirst.countDown();
@@ -40,6 +44,7 @@ class DatabaseConcurrencyRuntimeTest {
 
   @Test
   void expiredLeaseIsReclaimedAndAttemptCounterAdvances() {
+    activateLegacy();
     UUID request=UUID.randomUUID();
     db.sql("""
         insert into ouf_sem.discovery_request

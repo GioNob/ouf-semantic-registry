@@ -273,15 +273,12 @@ jobs:
     permissions:
       contents: read
       actions: read
-    # D-080 defaults to deployed Semantic #75/V26 (artifact 15365885230), preserved by D-130
-    # in release predecessor/semantic-ffa8169.
-    # To dispatch with Semantic 36/V24, use commit f630cc5c92297aaaf1ebc27d15f28122e963d0ee,
-    # run 45374573617 and config ID sha256:292232234f8740a514b8a5cf3eebb4bd7cf12d2b0dc55d4b0f2cfa4c8fc5fab5.
+    # D-141: deployed Semantic #85/V32, Deploy config/semantic-d080/81.json (candidate).
     env:
-      PREDECESSOR_COMMIT: ${{ inputs.predecessor || 'ffa81696d91c917e8d81a4762888cc4da3ae8196' }}
-      PREDECESSOR_RUN: ${{ inputs.predecessor_run || '46394630601' }}
-      PREDECESSOR_IMAGE_ID: ${{ inputs.predecessor_image_id || 'sha256:6fdacf8def465ee7188b636c4c74967cfe5de7d19f143d18395c6b7648dba025' }}
-      PREDECESSOR_DEPLOYED_IMAGE_ID: ${{ (inputs.predecessor_run || '46394630601') == '46394630601' && 'sha256:c204472a477d8f09893ffb88c45176938929b52a9d8e894720e23f69c0ebfa65' || '' }}
+      PREDECESSOR_COMMIT: ${{ inputs.predecessor || '6fe26f97a59b585d77bab32e5798b0bd2365dd6b' }}
+      PREDECESSOR_RUN: ${{ inputs.predecessor_run || '49035049021' }}
+      PREDECESSOR_IMAGE_ID: ${{ inputs.predecessor_image_id || 'sha256:d77278efa0844a640aa017b897a827edfe3817e7dc53f23e3c5611b62c556820' }}
+      PREDECESSOR_DEPLOYED_IMAGE_ID: ${{ (inputs.predecessor_run || '49035049021') == '49035049021' && 'sha256:dd208755780e4038da2fb234288ee0bce0508901a153220b428bb5b818a9ae89' || inputs.predecessor_run == '46394630601' && 'sha256:c204472a477d8f09893ffb88c45176938929b52a9d8e894720e23f69c0ebfa65' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -293,34 +290,41 @@ jobs:
             echo "::error::D-080 requires the reviewed commit, governed artifact run and installed Docker image ID."
             exit 1
           }
-      - name: Retrieve the D-130 predecessor from the release
-        if: env.PREDECESSOR_RUN == '46394630601'
+      - name: Retrieve and verify the governed predecessor ZIP
         env:
           GH_TOKEN: ${{ github.token }}
-          PREDECESSOR_ZIP_SHA256: 4bfdfa6d6e7e088856b71b7a349a63ab305047d3c66ec6d32c260e6e3dc8fa02
         run: |
           set -euo pipefail
-          asset=semantic-registry-governed-image-46394630601.zip
+          name="semantic-registry-governed-image-$PREDECESSOR_RUN"
+          asset="$name.zip"
           scratch="$(mktemp -d)"
           trap 'rm -f -- "$scratch/$asset"; rmdir -- "$scratch"' EXIT
-
-          gh release download predecessor/semantic-ffa8169 --repo "$GITHUB_REPOSITORY" \
-            --pattern "$asset" --dir "$scratch"
-          if ! printf '%s  %s\n' "$PREDECESSOR_ZIP_SHA256" "$asset" |
-            (cd "$scratch" && sha256sum --check --strict); then
-            echo "::error::D-130 predecessor ZIP failed SHA-256 verification."
-            exit 1
+          api="repos/$GITHUB_REPOSITORY/actions"
+          if [[ "$PREDECESSOR_RUN" == 49035049021 ]]; then
+            artifact=16642018991
+            sha=d0fd4b2cf118efe8607f9e68ddccac41ec8afb50ea7994f1b7eb5b324f74e194
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PREDECESSOR_RUN" == 46394630601 ]]; then
+            # D-130 is available only by explicit selection of the historical run.
+            sha=4bfdfa6d6e7e088856b71b7a349a63ab305047d3c66ec6d32c260e6e3dc8fa02
+            gh release download predecessor/semantic-ffa8169 --repo "$GITHUB_REPOSITORY" \
+              --pattern "$asset" --dir "$scratch"
+          else
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+            metadata="$(gh api "$api/runs/$PREDECESSOR_RUN/artifacts?name=$name" |
+              jq -e --arg name "$name" 'select(.total_count == 1) | .artifacts[0] | select(.name == $name and .expired == false)')"
+            artifact="$(jq -er '.id' <<<"$metadata")"
+            sha="$(jq -er '.digest | ltrimstr("sha256:")' <<<"$metadata")"
           fi
-          mkdir -p target/predecessor
+          if [[ -n "${artifact:-}" ]]; then
+            [[ "$artifact" =~ ^[1-9][0-9]*$ ]]
+            gh api "$api/artifacts/$artifact/zip" > "$scratch/$asset"
+          fi
+          [[ "$sha" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$sha" "$asset" | (cd "$scratch" && sha256sum --check --strict)
+          mkdir -p target
+          mkdir target/predecessor
           unzip -q "$scratch/$asset" -d target/predecessor
-      - name: Retrieve the governed predecessor
-        if: github.event_name == 'workflow_dispatch' && env.PREDECESSOR_RUN != '46394630601'
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ env.PREDECESSOR_RUN }}
-          name: semantic-registry-governed-image-${{ env.PREDECESSOR_RUN }}
-          path: target/predecessor
+          echo "- Predecessor ZIP $asset, artifact ${artifact:-D-130}, SHA-256 $sha" >> "$GITHUB_STEP_SUMMARY"
       - name: Retrieve the candidate built by container-smoke
         uses: actions/download-artifact@v4
         with:

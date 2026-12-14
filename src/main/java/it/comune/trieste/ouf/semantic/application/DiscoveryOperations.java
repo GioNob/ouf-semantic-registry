@@ -9,11 +9,20 @@ import org.springframework.stereotype.Service;
 @Service
 public class DiscoveryOperations {
   private final JdbcClient db;
-  private final DiscoveryRecoveryPolicy policy;
+  private final DiscoveryService service;
 
-  public DiscoveryOperations(JdbcClient db, DiscoveryRecoveryPolicy policy) {
+  public DiscoveryOperations(JdbcClient db, DiscoveryService service) {
+    this.service=service;
     this.db = db;
-    this.policy = policy;
+  }
+
+  public record Drain(String state,long generation,OffsetDateTime deadline,boolean urgent,String configurationDigest) {}
+
+  @org.springframework.transaction.annotation.Transactional(readOnly=true)
+  public Drain drain(){
+    return db.sql("select state,generation,deadline,urgent from ouf_sem.discovery_drain_status")
+        .query((rs,n)->new Drain(rs.getString(1),rs.getLong(2),rs.getObject(3,OffsetDateTime.class),
+            rs.getBoolean(4),service.configurationDigest())).single();
   }
 
   public record Incident(UUID incidentId, String code, OffsetDateTime firstSeenAt, OffsetDateTime lastSeenAt,
@@ -51,13 +60,17 @@ public class DiscoveryOperations {
     return new Snapshot(List.copyOf(rows.subList(0,Math.min(rows.size(),limit))),rows.size()>limit);
   }
 
+  @org.springframework.transaction.annotation.Transactional
   public Receipt resume(UUID incident, long expectedGeneration, String actor, String tenant, String issuer,
                         String decisionRef, String reason) {
+    var frame=service.activeRecovery();
     UUID session=db.sql("""
-        select ouf_sem.resume_discovery_dependency(:incident,:generation,:actor,:tenant,:issuer,:decision,:reason,:budget,:limit)
+        select ouf_sem.resume_discovery_dependency(:incident,:generation,:actor,:tenant,:issuer,:decision,:reason,
+          :budget,:limit,:frameDigest,:frameGeneration)
         """).param("incident",incident).param("generation",expectedGeneration).param("actor",actor)
         .param("tenant",tenant).param("issuer",issuer).param("decision",decisionRef).param("reason",reason)
-        .param("budget",policy.budget().getSeconds()).param("limit",policy.maxAttempts()).query(UUID.class).optional()
+        .param("budget",frame.policy().budget().getSeconds()).param("limit",frame.policy().maxAttempts())
+        .param("frameDigest",frame.digest()).param("frameGeneration",frame.generation()).query(UUID.class).optional()
         .orElseThrow(()->new ArtifactService.Conflict("SEM_DISCOVERY_RECOVERY_CONFLICT"));
     return new Receipt(incident,expectedGeneration,session);
   }

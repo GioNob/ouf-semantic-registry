@@ -2,6 +2,12 @@
 set -euo pipefail
 umask 022
 
+drain_seconds="${CI_DISCOVERY_DRAIN_SECONDS-240}"
+if [[ ! "$drain_seconds" =~ ^[1-9][0-9]{0,9}$ ]] || (( drain_seconds > 2147483647 )); then
+  echo "::error::CI_DISCOVERY_DRAIN_SECONDS must be a positive PostgreSQL integer"
+  exit 1
+fi
+
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(git rev-parse --show-toplevel)"
 tmp="$(mktemp -d)"
@@ -23,6 +29,9 @@ old_id="$(python3 "$here/images.py" "$root/target/predecessor" "$tmp/old-sql" pr
 new_id="$(python3 "$here/images.py" "$root/target/governed-image" "$tmp/new-sql" candidate)"
 [[ "$old_id" != "$new_id" ]]
 note "Installed predecessor $PREDECESSOR_COMMIT, run $PREDECESSOR_RUN, image $old_id"
+if [[ -n "${PREDECESSOR_DEPLOYED_IMAGE_ID:-}" ]]; then
+  note "Verified deployed OCI manifest $PREDECESSOR_DEPLOYED_IMAGE_ID"
+fi
 note "Candidate $GITHUB_SHA, image $new_id"
 
 # All runtime containers share only the database container's loopback interface.
@@ -96,7 +105,7 @@ exhausted_retry_after() {
     from ouf_sem.discovery_request r
     join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id='SCHEMA_GOV_IT'
     join ouf_sem.discovery_incident i using (incident_id)
-    where r.request_id='$retry_after_request' and r.state='PENDING'
+    where r.request_id='$retry_after_request' and r.state in ('PENDING','FAILED')
       and r.recovery_state='PAUSED_EXHAUSTED' and r.attempt_count=1 and r.lease_until is null
       and isfinite(r.next_attempt_at) and r.next_attempt_at=r.budget_deadline
       and d.state='PAUSED_EXHAUSTED' and d.attempts=1 and d.cumulative_attempts=1
@@ -124,6 +133,7 @@ case "$(git rev-parse "$PREDECESSOR_COMMIT^{commit}")" in
   528881d59a018d5fd3ad4ff62b2b3b95a2b62cd3) [[ "$old_last_migration" == 19:V19__* ]] ;;
   f630cc5c92297aaaf1ebc27d15f28122e963d0ee) [[ "$old_last_migration" == 24:V24__discovery_traffic.sql:*:true ]] ;;
   ffa81696d91c917e8d81a4762888cc4da3ae8196) [[ "$old_last_migration" == 26:V26__semantic_review_batch.sql:*:true ]] ;;
+  6fe26f97a59b585d77bab32e5798b0bd2365dd6b) [[ "$old_last_migration" == 32:V32__row_model_csv_checkpoint.sql:*:true ]] ;;
 esac
 exercise "$previous" "$old_id" baseline
 docker stop "$previous" >/dev/null
@@ -150,8 +160,9 @@ grep -Eq '^29:V29__table_discovery_assessment\.sql:-?[0-9]+:true$' <<<"$new_hist
 grep -Eq '^30:V30__row_model_catalog_outbox\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^31:V31__row_model_proofs_and_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^32:V32__row_model_csv_checkpoint\.sql:-?[0-9]+:true$' <<<"$new_history"
+grep -Eq '^33:V33__discovery_frame\.sql:-?[0-9]+:true$' <<<"$new_history"
 actual_versions="$(cut -d: -f1 <<<"$new_history" | paste -sd,)"
-expected_versions="$(seq -s, 1 32)"
+expected_versions="$(seq -s, 1 33)"
 [[ "$actual_versions" == "$expected_versions" ]] || {
   echo "::error::Expected Flyway SQL versions $expected_versions, found $actual_versions"
   exit 1
@@ -168,7 +179,7 @@ catalog_checkpoint="$(sql "insert into ouf_sem.row_model_catalog_outbox
 catalog_state() { sql "select to_jsonb(o) from ouf_sem.row_model_catalog_outbox o where event_id='$catalog_checkpoint'"; }
 candidate_classes="$tmp/new-sql"
 "$JAVA_HOME_21_X64/bin/javac" -proc:none -cp "$candidate_classes/classes:$candidate_classes/lib/*" \
-  -d "$candidate_classes/classes" "$here/RowModelCandidate.java"
+  -d "$candidate_classes/classes" "$here/RowModelCandidate.java" "$here/FrameCandidate.java"
 docker run --rm "${shared[@]}" -v "$candidate_classes:/migration:ro" \
   -v "$root/contracts/ouf.row-model.v2:/vectors:ro" \
   "${test_db[@]}" \
@@ -194,11 +205,69 @@ retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-aft
 retry_after_checkpoint="$(exhausted_retry_after)"
 [[ -n "$retry_after_checkpoint" ]] || { echo "::error::V28 did not persist the exhausted Retry-After hold"; exit 1; }
 [[ "$(sql "select string_agg(state,',' order by state) from ouf_sem.review_batch")" == COLLECTING,DECIDED,UNDER_REVIEW ]]
+# Stop the poller while the candidate driver creates reproducible interruption points.
 docker stop "$candidate" >/dev/null
+docker run --rm "${shared[@]}" -v "$candidate_classes:/migration:ro" "${test_db[@]}" \
+  --entrypoint java "$new_id" -cp '/migration/classes:/migration/lib/*' \
+  it.comune.trieste.ouf.semantic.application.FrameCandidate
+[[ "$(sql "select string_agg(r.created_by_subject||':'||a.code||':'||r.attempt_count,',' order by r.created_by_subject)
+  from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+  where r.state='RUNNING' and r.lease_until>clock_timestamp() and a.request_generation=r.worker_generation
+    and a.outcome is null and a.completed_at is null and r.provider_policy->>'frameGeneration'='0'")" \
+  == ci-reserved:RESERVED:0,ci-resuming:RESUMING:1 ]]
+[[ "$(sql "select state from ouf_sem.discovery_request where request_id='$retry_after_request'")" == PENDING ]]
+note "D-141 candidate has RESERVED, RESUMING and PAUSED_EXHAUSTED work before drain."
+# Allow two-minute execution leases to expire naturally. No SQL changes to clocks or tokens.
+[[ "$(sql "select ouf_sem.begin_discovery_drain(0,$drain_seconds,'ci-predecessor-return')")" == t ]]
+[[ "$(sql "select ouf_sem.activate_discovery_frame(0,'LEGACY','ci-premature')")" == f ]]
+exercise "$candidate" "$new_id" drain
+for ((i=0; i<=drain_seconds; i++)); do
+  state="$(sql 'select state from ouf_sem.discovery_drain_status where generation=0')"
+  [[ "$state" == DRAINED ]] && break
+  [[ "$state" == DRAINING ]] || { echo "::error::Unexpected drain state $state"; exit 1; }
+  sleep 1
+done
+drained() { sql "select state='DRAINED' and ouf_sem.discovery_quiescent() from ouf_sem.discovery_drain_status where generation=0"; }
+[[ "$(drained)" == t ]]
+[[ "$(sql "select count(*) from ouf_sem.discovery_terminal_evidence e
+  join ouf_sem.discovery_request r using(request_id)
+  join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.incident_id=e.incident_id
+  where r.request_id='$retry_after_request' and e.frame_generation=0 and e.state='PENDING'
+    and e.recovery_state='PAUSED_EXHAUSTED' and r.state='FAILED' and r.recovery_state=e.recovery_state
+    and r.worker_generation=e.worker_generation+1 and r.attempt_count=e.attempt_count
+    and r.budget_deadline=e.budget_deadline and r.last_error_code=e.last_error_code")" == 1 ]]
+[[ "$(sql "select string_agg(r.created_by_subject||':'||a.outcome,',' order by r.created_by_subject,a.generation)
+  from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+  join ouf_sem.discovery_dependency d using(scope_subject,provider_id)
+  where r.created_by_subject in ('ci-reserved','ci-resuming') and r.state='SUCCEEDED'
+    and r.attempt_count=1 and d.cumulative_attempts=1 and a.completed_at is not null")" \
+  == ci-reserved:DEFERRED,ci-reserved:SUCCESS,ci-resuming:SUCCESS ]]
+docker stop "$candidate" >/dev/null
+[[ "$(drained)" == t ]]
+[[ "$(sql "select ouf_sem.activate_discovery_frame(0,'LEGACY','ci-return')")" == t ]]
 [[ "$(history)" == "$new_history" ]]
+
+no_legacy_claims() {
+  [[ "$(sql "select ouf_sem.discovery_quiescent() from ouf_sem.discovery_frame
+    where generation=1 and state='ACTIVE' and configuration_digest='LEGACY'")" == t ]]
+  # Probe both historical ABIs without committing a claim even on regression.
+  [[ "$(sql "begin; select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT']::text[]);
+    select count(*) from ouf_sem.claim_discovery_job('ci-predecessor',120); rollback")" == $'0\n0' ]]
+}
+frame_jobs() {
+  sql "select to_jsonb(r) from ouf_sem.discovery_request r
+    where r.provider_policy->>'frameGeneration'='0' order by r.request_id"
+}
+no_legacy_claims
+jobs_before="$(frame_jobs)"
+[[ "$(wc -l <<<"$jobs_before")" == 4 ]]
+note "D-141 DRAINED verified twice for generation 0, LEGACY generation 1 active, both legacy claims empty."
 
 # Restart the same container. No migration, clean, snapshot restore or SQL repair.
 exercise "$previous" "$old_id" return "${old_last_migration%%:*}"
+no_legacy_claims
+[[ "$(frame_jobs)" == "$jobs_before" ]]
+note "D-141 predecessor completed fresh v1 work without changing or claiming any of the four candidate jobs."
 [[ "$(csv_state)" == "$csv_before" ]]
 [[ "$(proof_state)" == "$proof_before" ]]
 [[ "$(catalog_state)" == "$catalog_before" ]]

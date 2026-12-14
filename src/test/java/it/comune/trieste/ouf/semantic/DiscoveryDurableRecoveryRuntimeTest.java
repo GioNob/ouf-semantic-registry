@@ -16,12 +16,12 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
-class DiscoveryDurableRecoveryRuntimeTest {
+class DiscoveryDurableRecoveryRuntimeTest extends DiscoveryInstallation {
   @Autowired TransactionTemplate publicationTx;
   @Autowired JdbcClient db; @Autowired ObjectMapper json; @Autowired SafeRdfParser parser;
   final String actor="recovery-test-"+UUID.randomUUID();
-  @AfterEach void leaveNoRunnableFixture(){db.sql("update ouf_sem.discovery_request set state='CANCELLED',lease_until=null where created_by_subject=:a and state in ('PENDING','RUNNING')").param("a",actor).update();}
   UUID request(boolean running){
+    activateLegacy();
     UUID id=UUID.randomUUID();
     db.sql("insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject,created_at,worker_generation,attempt_count,lease_until,budget_deadline) values(:r,'CLASS','theatre',:s,:a,timestamp '1800-01-01',1,1,clock_timestamp()+interval '120 seconds',clock_timestamp()+interval '24 hours')")
       .param("r",id).param("s",running?"RUNNING":"PENDING").param("a",actor).update();return id;
@@ -108,12 +108,13 @@ class DiscoveryDurableRecoveryRuntimeTest {
     assertThat(dependency("TEST").get("incident_id")).isNotEqualTo(incident);
   }
   @Test void actualServicePausesTransientErrorAndResumesWithoutDuplicateCandidates(){
-    var calls=new AtomicInteger();UUID id=request(false);
+    var calls=new AtomicInteger();
     SemanticDiscoveryProvider provider=new SemanticDiscoveryProvider(){
       public String providerId(){return "SERVICE_TEST";}
       public List<Candidate> search(Query q){if(calls.incrementAndGet()==1)throw new BoundedGatewayClient.ProviderFailure("PROVIDER_UNAVAILABLE");return List.of(new Candidate("urn:theatre","urn:fixture","CLASS","HIGH",1,List.of(),List.of(),"<urn:theatre> a <http://www.w3.org/2002/07/owl#Class> .".getBytes(java.nio.charset.StandardCharsets.UTF_8),"text/turtle"));}
     };
-    var service=new DiscoveryService(db,List.of(provider),parser,json,publicationTx);service.executeOne();
+    var service=new DiscoveryService(db,List.of(provider),parser,json,publicationTx);
+    UUID id=service.request("CLASS","theatre",List.of(),actor);service.executeOne();
     var jobs=new DiscoveryJobService(db,service,List.of(provider),json);
     assertThat(jobs.status(id,actor)).doesNotContainKey("completedCandidateCount");
     assertThat(service.candidates(id)).isEmpty();
@@ -127,7 +128,7 @@ class DiscoveryDurableRecoveryRuntimeTest {
         .containsEntry("completedCandidateCount",1).containsEntry("candidates",List.of());
   }
   @Test void actualLateWorkerCannotPublishAfterAnotherProcessRecovers() throws Exception {
-    var entered=new CountDownLatch(1);var release=new CountDownLatch(1);var calls=new AtomicInteger();UUID id=request(false);
+    var entered=new CountDownLatch(1);var release=new CountDownLatch(1);var calls=new AtomicInteger();
     SemanticDiscoveryProvider provider=new SemanticDiscoveryProvider(){
       public String providerId(){return "LATE_TEST";}
       public List<Candidate> search(Query q){
@@ -136,6 +137,7 @@ class DiscoveryDurableRecoveryRuntimeTest {
       }
     };
     var service=new DiscoveryService(db,List.of(provider),parser,json,publicationTx);
+    UUID id=service.request("CLASS","theatre",List.of(),actor);
     try(var pool=Executors.newFixedThreadPool(1)){
       var late=pool.submit(service::executeOne);assertThat(entered.await(3,TimeUnit.SECONDS)).isTrue();
       // Native database time controls both leases; no Java singleton coordinates recovery.
@@ -204,7 +206,7 @@ class DiscoveryDurableRecoveryRuntimeTest {
   @Test void invalidCandidateIsExcludedAndProviderSucceeds(){checkCandidateExclusions(true);}
   @Test void allExcludedCandidatesLeaveSuccessfulEmptyJobWithTypedCounts(){checkCandidateExclusions(false);}
   @Test void unknownFailureLogsOnlyItsTypeAndInnermostSemanticFrame(){
-    UUID id=request(false);
+
     var cause=new IllegalArgumentException("private-provider-body");
     cause.setStackTrace(new StackTraceElement[]{
         new StackTraceElement("example.Library","parse","private-file",2),
@@ -214,6 +216,7 @@ class DiscoveryDurableRecoveryRuntimeTest {
       public List<Candidate> search(Query q){throw new IllegalStateException("private-wrapper",cause);}
     };
     var service=new DiscoveryService(db,List.of(provider),parser,json,publicationTx);
+    UUID id=service.request("CLASS","theatre",List.of(),actor);
     var logger=(ch.qos.logback.classic.Logger)org.slf4j.LoggerFactory.getLogger(DiscoveryService.class);
     var logs=new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
     logs.start();logger.addAppender(logs);
@@ -228,7 +231,7 @@ class DiscoveryDurableRecoveryRuntimeTest {
     }finally{logger.detachAppender(logs);logs.stop();}
   }
   private void checkCandidateExclusions(boolean includeValid){
-    UUID id=request(false);
+
     SemanticDiscoveryProvider provider=new SemanticDiscoveryProvider(){
       public String providerId(){return "RDF_TEST";}
       public List<Candidate> search(Query q){
@@ -243,6 +246,7 @@ class DiscoveryDurableRecoveryRuntimeTest {
       }
     };
     var service=new DiscoveryService(db,List.of(provider),parser,json,publicationTx);
+    UUID id=service.request("CLASS","theatre",List.of(),actor);
     assertThat(service.executeOne()).isOne();
     var status=new DiscoveryJobService(db,service,List.of(provider),json).status(id,actor);
     assertThat(status).containsEntry("state","SUCCEEDED").containsEntry("candidateCount",includeValid?1L:0L)

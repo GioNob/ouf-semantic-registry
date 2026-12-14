@@ -48,6 +48,10 @@ final class Ed25519RateLimitOriginVerifier implements RateLimitOriginVerifier.Ex
     this.clock = clock;
   }
 
+  @Override public String configurationIdentity(){
+    return "Ed25519:"+HexFormat.of().formatHex(key.getEncoded())+":"+skewSeconds+":"+installation;
+  }
+
   private String routePath(String configuredPath) {
     if (configuredPath == null || configuredPath.isEmpty())
       throw new IllegalArgumentException("Missing 429 attestation provider route");

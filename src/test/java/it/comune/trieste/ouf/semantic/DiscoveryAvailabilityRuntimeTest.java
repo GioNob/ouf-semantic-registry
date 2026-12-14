@@ -19,7 +19,7 @@ import org.springframework.test.web.servlet.MockMvc;
 
 @SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
 @AutoConfigureMockMvc
-class DiscoveryAvailabilityRuntimeTest {
+class DiscoveryAvailabilityRuntimeTest extends DiscoveryInstallation {
   @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryJobService jobs;
   @Autowired TransactionTemplate publicationTx;
   @Autowired JdbcClient db;
@@ -35,11 +35,12 @@ class DiscoveryAvailabilityRuntimeTest {
     };
   }
   private UUID oldPendingRequest(){
-    UUID id=UUID.randomUUID();
-    db.sql("insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject,created_at) values(:id,'CLASS','availability-test','PENDING','availability-test',timestamp '1900-01-01')")
-      .param("id",id).update();return id;
+    return queued(service(provider(true,new AtomicInteger(),false)));
   }
   private Map<String,Object> row(UUID id){return db.sql("select state,last_error_code from ouf_sem.discovery_request where request_id=:id").param("id",id).query().singleRow();}
+  private UUID queued(DiscoveryService worker){
+    return worker.request("CLASS","availability-test",List.of(),"availability-test");
+  }
   @Test void noProviderRejectsBeforePersistingAJob(){
     long before=db.sql("select count(*) from ouf_sem.discovery_request").query(Long.class).single();
     assertThatThrownBy(()->service().request("CLASS","teatro",List.of("it"),"caller"))
@@ -52,19 +53,22 @@ class DiscoveryAvailabilityRuntimeTest {
   }
   @Test void previouslyQueuedRequestFailsExplicitlyWhenAllProvidersAreDisabled(){
     var calls=new AtomicInteger();UUID id=oldPendingRequest();
-    assertThat(service(provider(false,calls,false)).executeOne()).isEqualTo(1);
-    assertThat(row(id)).containsEntry("state","FAILED").containsEntry("last_error_code","SEM_DISCOVERY_NO_ENABLED_PROVIDER");
+    assertThatThrownBy(service(provider(false,calls,false))::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+    assertThat(row(id)).containsEntry("state","PENDING");
     assertThat(jobs.status(id,"availability-test")).doesNotContainKey("completedCandidateCount");
     assertThat(calls).hasValue(0);
   }
   @Test void previouslyQueuedRequestDoesNotReportSuccessWithAnEmptyProviderList(){
-    UUID id=oldPendingRequest();assertThat(service().executeOne()).isEqualTo(1);
-    assertThat(row(id)).containsEntry("state","FAILED").containsEntry("last_error_code","SEM_DISCOVERY_NO_ENABLED_PROVIDER");
+    UUID id=oldPendingRequest();
+    assertThatThrownBy(service()::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+    assertThat(row(id)).containsEntry("state","PENDING");
   }
   @Test void realEmptyProviderResultRemainsDistinctFromDisabledProvider(){
-    var calls=new AtomicInteger();UUID id=oldPendingRequest();
+    var calls=new AtomicInteger();
+    var worker=service(provider(true,calls,false));
+    UUID id=queued(worker);
     assertThat(jobs.candidatesWithState(id,"availability-test")).doesNotContainKey("completedCandidateCount");
-    assertThat(service(provider(true,calls,false)).executeOne()).isEqualTo(1);
+    assertThat(worker.executeOne()).isEqualTo(1);
     assertThat(row(id)).containsEntry("state","SUCCEEDED").containsEntry("last_error_code",null);
     assertThat(jobs.status(id,"availability-test")).containsEntry("completedCandidateCount",0);
     assertThat(jobs.candidatesWithState(id,"availability-test")).containsEntry("completedCandidateCount",0)
@@ -75,19 +79,21 @@ class DiscoveryAvailabilityRuntimeTest {
   }
   @Test void failedProviderDoesNotPublishAnIncompleteCandidateSet(){
     var disabled=new AtomicInteger();var failed=new AtomicInteger();var successful=new AtomicInteger();
-    UUID id=oldPendingRequest();
-    service(provider(false,disabled,false),provider(true,failed,true),provider(true,successful,false)).executeOne();
+    var worker=service(provider(false,disabled,false),provider(true,failed,true),provider(true,successful,false));
+    UUID id=queued(worker);
+    worker.executeOne();
     assertThat(row(id)).containsEntry("state","FAILED").containsEntry("last_error_code","SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID");
     assertThat(disabled).hasValue(0);assertThat(failed).hasValue(0);assertThat(successful).hasValue(0);
   }
   @Test void failureToPersistCompletionEvidenceRollsBackTheSuccessTransition(){
-    UUID id=oldPendingRequest();
+    var worker=service(provider(true,new AtomicInteger(),false));
+    UUID id=queued(worker);
     db.sql("""
         insert into ouf_sem.audit_event(event_id,event_type,subject_ref,resource_type,resource_id)
         values(:id,'FIXTURE','fixture','FIXTURE','fixture')
         """).param("id",id).update();
     try {
-      assertThatThrownBy(()->service(provider(true,new AtomicInteger(),false)).executeOne())
+      assertThatThrownBy(worker::executeOne)
           .isInstanceOf(org.springframework.dao.DataAccessException.class);
       assertThat(jobs.status(id,"availability-test")).containsEntry("state","RUNNING")
           .doesNotContainKey("completedCandidateCount");

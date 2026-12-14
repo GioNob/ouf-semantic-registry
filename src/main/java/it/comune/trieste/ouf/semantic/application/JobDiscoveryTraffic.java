@@ -19,15 +19,17 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
   private final TransactionTemplate transactions;
   private final ProviderCapacityProfile profile;
   private final DiscoveryRecoveryPolicy recovery;
+  private final DiscoveryRecovery.Lease lease;
   private final UUID job;
   private final long generation, token;
   private final String provider;
   private ProviderFailurePolicy.Decision optionalFailure;
 
   JobDiscoveryTraffic(JdbcClient db, TransactionTemplate transactions, ProviderCapacityProfile profile,
-      DiscoveryRecoveryPolicy recovery,UUID job, long generation, String provider, long token) {
-    this.db=db;this.transactions=transactions;this.profile=profile;this.recovery=recovery;this.job=job;
-    this.generation=generation;this.provider=provider;this.token=token;
+      DiscoveryRecoveryPolicy recovery,DiscoveryRecovery.Lease lease) {
+    this.db=db;this.transactions=transactions;this.profile=profile;this.recovery=recovery;this.lease=lease;
+    this.job=lease.job().id();this.generation=lease.job().generation();
+    this.provider=lease.provider();this.token=lease.token();
   }
 
   @Override public void optionalBackoff(String code, Duration delay) {
@@ -39,6 +41,7 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
     UUID id=UUID.randomUUID();
     boolean first=true;
     while (true) {
+      DiscoveryFrame.requireExecution(db);
       long beforePoll=System.nanoTime();
       var poll=db.sql("""
           select status,remaining_ms from ouf_sem.acquire_discovery_slot(:job,:worker,:provider,:token,
@@ -75,17 +78,31 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
     Slot(UUID id){this.id=id;}
 
     @Override public <T> T dispatch(Duration timeout, Function<Duration,T> start) {
-      // Fence enqueue and record its accepted-send count before releasing the lock.
-      // A failed commit leaves the earlier durable reservation open.
+      // Write ahead. Even a crash in sendAsync must leave a charged attempt.
+      transactions.execute(tx->{
+        DiscoveryFrame.requireExecution(db);
+        if(!ownerValid() || !transition("RESERVED","IN_FLIGHT"))throw new Stale();
+        DiscoveryRecovery.started(db,recovery,lease,true);
+        return null;
+      });
+      // Reacquire the fence after commit. Only enqueue under it, never await
+      // the HTTP response here. A rollback cannot undo the previous charge.
       return transactions.execute(tx->{
+        DiscoveryFrame.requireExecution(db);
         if(!ownerValid())throw new Stale();
         long checkedAt=System.nanoTime();
         var remaining=db.sql("""
-            update ouf_sem.discovery_provider_slot set outcome='IN_FLIGHT'
-            where reservation=? and outcome='RESERVED' and expires_at>clock_timestamp()
-            returning floor(extract(epoch from expires_at-clock_timestamp())*1000)::bigint
-            """).param(id).query(Long.class).optional();
+            select floor(extract(epoch from s.expires_at-clock_timestamp())*1000)::bigint
+            from ouf_sem.discovery_provider_slot s join ouf_sem.discovery_attempt a
+              on a.request_id=s.request_id and a.request_generation=s.worker_generation
+                and a.generation=s.dependency_generation and a.provider_id=?
+            where s.reservation=? and s.outcome='IN_FLIGHT' and a.code is null
+              and a.completed_at is null and a.outcome is null for update of s
+            """).param(provider).param(id).query(Long.class).optional();
         if(remaining.isEmpty() || remaining.get()<1)throw new Stale();
+        // The shared fence prevents activation, but its drain deadline can
+        // expire while waiting for the owner or slot. Check after both locks.
+        DiscoveryFrame.requireExecution(db);
         var maximum=Duration.ofMillis(remaining.get()).minusNanos(System.nanoTime()-checkedAt);
         if(maximum.toMillis()<1)throw new Stale();
         return start.apply(timeout.compareTo(maximum)<0?timeout:maximum);
@@ -93,14 +110,18 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
     }
     @Override public void finish(Outcome outcome, Duration retryAfter) {
       boolean accepted=Boolean.TRUE.equals(transactions.execute(tx->{
+        // Lock the frame first, but expiry only revokes execution. Evidence
+        // belongs to the original live owner and reservation even after timeout.
+        boolean executable=DiscoveryFrame.executionAllowed(db);
         if(!ownerValid() || !transition("IN_FLIGHT",outcome.name())){
           // A late, known response is evidence only for this exact reservation.
           // Preserve it for the reconciler without granting publication authority.
           if(outcome!=Outcome.UNCERTAIN)
             db.sql("""
                 update ouf_sem.discovery_provider_slot set ended_at=clock_timestamp(),outcome='UNCERTAIN'
-                where reservation=? and outcome in ('IN_FLIGHT','UNCERTAIN')
-                """).param(id).update();
+                where reservation=? and request_id=? and worker_generation=? and dependency_generation=?
+                  and outcome in ('IN_FLIGHT','UNCERTAIN')
+                """).param(id).param(job).param(generation).param(token).update();
           return false;
         }
         if(retryAfter!=null){
@@ -115,17 +136,18 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
                   next_attempt_at=greatest(d.next_attempt_at,ouf_sem.discovery_retry_at(observed_at,:seconds),
                     observed_at+make_interval(secs=>ouf_sem.discovery_backoff(d.attempts,:steps,:cap,:jitter)))
                 from observed
-                where active_request=:job and request_generation=:worker and provider_id=:provider
+                where active_request=:job and request_generation=:worker and provider_id=:provider and generation=:token
                 returning d.next_attempt_at
               )
               update ouf_sem.discovery_request r set next_attempt_at=
                 case when isfinite(cooldown.next_attempt_at) then cooldown.next_attempt_at else r.budget_deadline end
-              from cooldown where request_id=:job
+              from cooldown where request_id=:job and worker_generation=:worker
               """).param("seconds",ProviderFailurePolicy.retrySeconds(retryAfter))
               .param("steps",recovery.backoffSeconds()).param("cap",recovery.backoffCap().getSeconds())
-              .param("jitter",recovery.jitter()).param("job",job).param("worker",generation).param("provider",provider).update();
+              .param("jitter",recovery.jitter()).param("job",job).param("worker",generation).param("provider",provider)
+              .param("token",token).update();
         }
-        return true;
+        return executable;
       }));
       if(!accepted)throw new Stale();
     }
@@ -136,8 +158,10 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
     private boolean transition(String expected,String next) {
       return db.sql("""
           update ouf_sem.discovery_provider_slot set outcome=:next
-          where reservation=:id and outcome=:expected and expires_at>clock_timestamp()
-          """).param("next",next).param("id",id).param("expected",expected).update()==1;
+          where reservation=:id and request_id=:job and worker_generation=:worker and dependency_generation=:token
+            and outcome=:expected and expires_at>clock_timestamp()
+          """).param("next",next).param("id",id).param("expected",expected)
+          .param("job",job).param("worker",generation).param("token",token).update()==1;
     }
   }
 

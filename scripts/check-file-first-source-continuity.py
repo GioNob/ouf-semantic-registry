@@ -44,6 +44,7 @@ expected.add('src/main/resources/db/migration/V29__table_discovery_assessment.sq
 expected.add('src/main/resources/db/migration/V30__row_model_catalog_outbox.sql')
 expected.add('src/main/resources/db/migration/V31__row_model_proofs_and_recovery.sql')
 expected.add('src/main/resources/db/migration/V32__row_model_csv_checkpoint.sql')
+expected.add('src/main/resources/db/migration/V33__discovery_frame.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
 if actual != expected:
     raise SystemExit('file-first migration set changed; target compatibility review required')
