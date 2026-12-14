@@ -8,6 +8,7 @@ import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.application.DiscoveryFixtures;
 import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
+import it.comune.trieste.ouf.semantic.application.DiscoveryOperations;
 import it.comune.trieste.ouf.semantic.application.DiscoveryRecoveryPolicy;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService;
 import it.comune.trieste.ouf.semantic.application.DiscoverySourcePolicy;
@@ -747,14 +748,16 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
         """).param(actor).query(UUID.class).single();
   }
 
-  @ParameterizedTest @ValueSource(booleans={false,true})
-  void legacyDrainExpiresARealReadFollowedByDeferredEvenOnUrgentReturn(boolean urgent) throws Exception {
+  @ParameterizedTest @CsvSource({"false,false","false,true","true,false","true,true"})
+  void legacyDrainExpiresOnlyARealReadFollowedByDeferred(boolean urgent,boolean realRead) throws Exception {
     install("32");
     UUID id=legacyRequest();
     long generation=claimHistorical(id);
     String provider=SchemaGovProvider.ID;
-    reserveHistorical(id,generation,provider,2);
-    db.sql("update ouf_sem.discovery_dependency set busy_until=now() where active_request=?").param(id).update();
+    if(realRead){
+      reserveHistorical(id,generation,provider,2);
+      db.sql("update ouf_sem.discovery_dependency set busy_until=now() where active_request=?").param(id).update();
+    }
     deferHistorical(id,provider,reserveHistorical(id,generation,provider,2));
     db.sql("select ouf_sem.pause_discovery_job(?,?,'BLOCKED','PROVIDER_UNKNOWN',null)")
         .param(id).param(generation).query().singleRow();
@@ -763,15 +766,36 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     var worker=new DiscoveryService(db,List.of(),parser,json,publicationTx);
     worker.initializeFrame();
     assertThat(db.sql("select ouf_sem.begin_discovery_drain(0,30,'fixture')").query(Boolean.class).single()).isTrue();
-    assertThat(worker.executeOne()).isZero();
-    assertThat(db.sql("select state from ouf_sem.discovery_drain_status").query(String.class).single()).isEqualTo("DRAINING");
+    if(realRead){
+      assertThat(worker.executeOne()).isZero();
+      assertThat(db.sql("select state from ouf_sem.discovery_drain_status").query(String.class).single()).isEqualTo("DRAINING");
+    }
     if(urgent){
       db.sql("update ouf_sem.discovery_frame set deadline=now()-interval '1 second'").update();
       assertThat(db.sql("select ouf_sem.authorize_discovery_return(0,'proof')").query(Boolean.class).single()).isTrue();
     }
     db.sql("update ouf_sem.discovery_dependency set budget_deadline=now()-interval '1 second'").update();
+    // A restarted #85 runs these in separate transactions, even if its claim is denied.
+    var before=db.sql("select * from ouf_sem.discovery_dependency").query().singleRow();
+    db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
+    db.sql("select ouf_sem.expire_discovery_dependency()").query().singleRow();
+    assertThat(db.sql("select request_id from ouf_sem.claim_discovery_owner_job(array[?]::text[],120,3600,128)")
+        .param(provider).query(UUID.class).list()).isEmpty();
+    assertThat(db.sql("select * from ouf_sem.discovery_dependency").query().singleRow()).isEqualTo(before);
+    assertThat(db.sql("select count(*) from ouf_sem.discovery_incident").query(Long.class).single()).isZero();
     assertThat(worker.executeOne()).isZero();
     assertThat(db.sql("select state from ouf_sem.discovery_drain_status").query(String.class).single()).isEqualTo("DRAINED");
+    if(!realRead){
+      assertThat(db.sql("""
+          select d.state,d.attempts,d.cumulative_attempts,d.budget_deadline,d.deferred_generation=d.generation as proven,
+            a.outcome,a.code,a.incident_id from ouf_sem.discovery_dependency d
+          join ouf_sem.discovery_attempt a using(scope_subject,provider_id,generation)
+          """).query().singleRow()).containsEntry("state","RETRY_WAIT").containsEntry("proven",true)
+          .containsEntry("attempts",1).containsEntry("cumulative_attempts",1L).containsEntry("budget_deadline",null)
+          .containsEntry("outcome","DEFERRED").containsEntry("code",null).containsEntry("incident_id",null);
+      assertThat(db.sql("select count(*) from ouf_sem.discovery_incident").query(Long.class).single()).isZero();
+      return;
+    }
     assertThat(db.sql("""
         select d.state,d.attempts,d.cumulative_attempts,i.state incident from ouf_sem.discovery_dependency d
         join ouf_sem.discovery_incident i using(incident_id)
@@ -1225,11 +1249,12 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     UUID stillBlocked=queueProperty(worker);
     assertThat(worker.executeOne()).isOne();
     assertThat(jobs.status(stillBlocked,actor)).containsEntry("errorCode","SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED");
-    assertThat(db.sql("""
-        select ouf_sem.resume_discovery_dependency(d.incident_id,d.generation,
-          'operator','tenant','fixture','decision','Adapter repaired',3600,128)
-        from ouf_sem.discovery_dependency d where d.incident_id=?
-        """).param(incident).query(UUID.class).optional()).isPresent();
+    long generation=db.sql("select generation from ouf_sem.discovery_dependency where incident_id=?")
+        .param(incident).query(Long.class).single();
+    var operations=new DiscoveryOperations(db,worker);
+    var receipt=publicationTx.execute(status->operations.resume(incident,generation,
+        "operator","tenant","fixture","decision","Adapter repaired"));
+    assertThat(receipt.sessionId()).isNotNull();
     for(boolean recovering:List.of(true,false)){
       UUID request=queueProperty(worker);
       assertThat(worker.executeOne()).isOne();

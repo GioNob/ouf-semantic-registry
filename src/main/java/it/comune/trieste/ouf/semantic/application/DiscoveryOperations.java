@@ -63,12 +63,14 @@ public class DiscoveryOperations {
   @org.springframework.transaction.annotation.Transactional
   public Receipt resume(UUID incident, long expectedGeneration, String actor, String tenant, String issuer,
                         String decisionRef, String reason) {
-    var policy=service.activeRecoveryPolicy();
+    var frame=service.activeRecovery();
     UUID session=db.sql("""
-        select ouf_sem.resume_discovery_dependency(:incident,:generation,:actor,:tenant,:issuer,:decision,:reason,:budget,:limit)
+        select ouf_sem.resume_discovery_dependency(:incident,:generation,:actor,:tenant,:issuer,:decision,:reason,
+          :budget,:limit,:frameDigest,:frameGeneration)
         """).param("incident",incident).param("generation",expectedGeneration).param("actor",actor)
         .param("tenant",tenant).param("issuer",issuer).param("decision",decisionRef).param("reason",reason)
-        .param("budget",policy.budget().getSeconds()).param("limit",policy.maxAttempts()).query(UUID.class).optional()
+        .param("budget",frame.policy().budget().getSeconds()).param("limit",frame.policy().maxAttempts())
+        .param("frameDigest",frame.digest()).param("frameGeneration",frame.generation()).query(UUID.class).optional()
         .orElseThrow(()->new ArtifactService.Conflict("SEM_DISCOVERY_RECOVERY_CONFLICT"));
     return new Receipt(incident,expectedGeneration,session);
   }

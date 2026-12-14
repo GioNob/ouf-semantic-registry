@@ -100,6 +100,9 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
               and a.completed_at is null and a.outcome is null for update of s
             """).param(provider).param(id).query(Long.class).optional();
         if(remaining.isEmpty() || remaining.get()<1)throw new Stale();
+        // The shared fence prevents activation, but its drain deadline can
+        // expire while waiting for the owner or slot. Check after both locks.
+        DiscoveryFrame.requireExecution(db);
         var maximum=Duration.ofMillis(remaining.get()).minusNanos(System.nanoTime()-checkedAt);
         if(maximum.toMillis()<1)throw new Stale();
         return start.apply(timeout.compareTo(maximum)<0?timeout:maximum);

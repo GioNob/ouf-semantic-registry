@@ -52,13 +52,94 @@ END $$;
 CREATE TRIGGER discovery_producer_gate BEFORE INSERT ON ouf_sem.discovery_request
  FOR EACH ROW EXECUTE FUNCTION ouf_sem.guard_discovery_insert();
 
+-- #85 has no frame identity. Its sweeper, claim and HUMAN command all
+-- require the same positive proof, held until their own transaction commits.
+CREATE FUNCTION ouf_sem.active_legacy_discovery_generation() RETURNS bigint LANGUAGE sql VOLATILE AS $$
+ SELECT generation FROM ouf_sem.discovery_frame
+ WHERE state='ACTIVE' AND configuration_digest='LEGACY' FOR SHARE
+$$;
+
+-- #85 runs this sweep in a separate transaction before attempting a claim.
+-- V33 checks deferred evidence under the dependency lock and uses the scoped
+-- overload only for proven exhaustion.
+CREATE OR REPLACE FUNCTION ouf_sem.expire_discovery_dependency()
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE d ouf_sem.discovery_dependency; now_at timestamptz;
+BEGIN
+ IF ouf_sem.active_legacy_discovery_generation() IS NULL THEN RETURN; END IF;
+ now_at=clock_timestamp();
+ SELECT * INTO d FROM ouf_sem.discovery_dependency
+ WHERE state IN ('ACTIVE','RETRY_WAIT') AND budget_deadline<=now_at AND (busy_until IS NULL OR busy_until<=now_at)
+ ORDER BY budget_deadline,dependency_id FOR UPDATE SKIP LOCKED LIMIT 1;
+ IF FOUND THEN PERFORM ouf_sem.exhaust_discovery_dependency(d,NULL); END IF;
+END $$;
+
+-- One V28 transition for both callers. Fence even an idempotent replay before
+-- looking up the incident, then keep the frame locked through session creation.
+CREATE FUNCTION ouf_sem.resume_discovery_dependency(p_incident uuid,p_expected_generation bigint,
+ p_actor text,p_tenant text,p_issuer text,p_decision text,p_reason text,p_budget_seconds bigint,p_attempt_limit integer,
+ p_frame_digest text,p_frame_generation bigint)
+RETURNS uuid LANGUAGE plpgsql AS $$
+DECLARE
+ d ouf_sem.discovery_dependency;
+ i ouf_sem.discovery_incident;
+ existing ouf_sem.discovery_recovery_session;
+ new_session uuid:=gen_random_uuid();
+ now_at timestamptz;
+BEGIN
+ PERFORM FROM ouf_sem.discovery_frame
+ WHERE state='ACTIVE' AND configuration_digest=p_frame_digest AND generation=p_frame_generation FOR SHARE;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ IF p_actor IS NULL OR p_tenant IS NULL OR p_issuer IS NULL OR p_decision IS NULL
+ OR p_reason IS NULL OR length(btrim(p_reason)) NOT BETWEEN 1 AND 512
+ OR p_budget_seconds IS NULL OR p_budget_seconds NOT BETWEEN 1 AND 86400
+ OR p_attempt_limit IS NULL OR p_attempt_limit NOT BETWEEN 1 AND 128 THEN
+  RAISE EXCEPTION 'DISCOVERY_RECOVERY_DECISION_INVALID';
+ END IF;
+ SELECT * INTO i FROM ouf_sem.discovery_incident WHERE incident_id=p_incident;
+ IF NOT FOUND THEN RETURN NULL; END IF;
+ SELECT * INTO d FROM ouf_sem.discovery_dependency
+ WHERE scope_subject=i.scope_subject AND provider_id=i.provider_id FOR UPDATE;
+ SELECT * INTO existing FROM ouf_sem.discovery_recovery_session
+ WHERE incident_id=p_incident AND expected_generation=p_expected_generation;
+ IF FOUND THEN
+  IF (existing.actor_subject,existing.actor_tenant,existing.actor_issuer,existing.reason)
+     IS NOT DISTINCT FROM (p_actor,p_tenant,p_issuer,p_reason)
+  THEN RETURN existing.session_id; END IF;
+  RETURN NULL;
+ END IF;
+ SELECT * INTO STRICT i FROM ouf_sem.discovery_incident WHERE incident_id=p_incident;
+ now_at=clock_timestamp();
+ IF i.state<>'OPEN' OR d.generation IS DISTINCT FROM p_expected_generation OR d.incident_id IS DISTINCT FROM p_incident
+ OR d.busy_until>now_at OR greatest(d.retry_not_before,d.next_attempt_at)>now_at
+ OR NOT ouf_sem.discovery_operator_recoverable(d.state,i.code) THEN RETURN NULL; END IF;
+ INSERT INTO ouf_sem.discovery_recovery_session(incident_id,expected_generation,session_id,request_id,
+  actor_subject,actor_tenant,actor_issuer,decision_ref,reason,granted_at,previous_attempts,previous_code,previous_deadline,
+  cumulative_attempts,budget_seconds,attempt_limit)
+ VALUES(p_incident,p_expected_generation,new_session,(
+  SELECT request_id FROM ouf_sem.discovery_attempt WHERE scope_subject=d.scope_subject AND provider_id=d.provider_id
+  AND generation=d.generation),p_actor,p_tenant,p_issuer,p_decision,p_reason,now_at,d.attempts,i.code,
+  coalesce(d.budget_deadline,i.blocked_budget_deadline),d.cumulative_attempts,p_budget_seconds,p_attempt_limit);
+ UPDATE ouf_sem.discovery_dependency SET generation=generation+1,state='HEALTHY',attempts=0,budget_deadline=NULL,
+  recovery_budget_seconds=p_budget_seconds,recovery_attempt_limit=p_attempt_limit,
+  next_attempt_at=NULL,retry_not_before=NULL,active_request=NULL,request_generation=NULL,busy_until=NULL
+ WHERE scope_subject=d.scope_subject AND provider_id=d.provider_id;
+ RETURN new_session;
+END $$;
+
+CREATE OR REPLACE FUNCTION ouf_sem.resume_discovery_dependency(p_incident uuid,p_expected_generation bigint,
+ p_actor text,p_tenant text,p_issuer text,p_decision text,p_reason text,p_budget_seconds bigint,p_attempt_limit integer)
+RETURNS uuid LANGUAGE sql AS $$
+ SELECT ouf_sem.resume_discovery_dependency(p_incident,p_expected_generation,p_actor,p_tenant,p_issuer,
+   p_decision,p_reason,p_budget_seconds,p_attempt_limit,'LEGACY',ouf_sem.active_legacy_discovery_generation())
+$$;
+
 CREATE OR REPLACE FUNCTION ouf_sem.claim_discovery_owner_job(p_providers text[],p_lease_seconds bigint,p_budget_seconds bigint,p_attempt_limit integer)
 RETURNS SETOF ouf_sem.discovery_request LANGUAGE plpgsql AS $$
 DECLARE job uuid;
 BEGIN
  -- Both historical wrappers delegate here. Keep this lock through the sweep and claim.
- PERFORM FROM ouf_sem.discovery_frame WHERE state='ACTIVE' AND configuration_digest='LEGACY' FOR SHARE;
- IF NOT FOUND THEN RETURN; END IF;
+ IF ouf_sem.active_legacy_discovery_generation() IS NULL THEN RETURN; END IF;
  UPDATE ouf_sem.discovery_request SET state='PENDING',recovery_state='PAUSED_EXHAUSTED',
    lease_until=NULL,worker_generation=worker_generation+1
  WHERE state IN ('PENDING','RUNNING') AND recovery_state IN ('ACTIVE','RETRY_WAIT')

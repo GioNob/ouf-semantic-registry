@@ -33,6 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 
@@ -236,9 +237,12 @@ class DiscoveryProviderLeaseTest {
 
   private void assertLegacyClaimsDenied(){
     var before=db.sql("select to_jsonb(r)::text from ouf_sem.discovery_request r order by request_id").query().listOfRows();
+    // #85 commits both maintenance statements before its four-argument claim.
+    db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
+    db.sql("select ouf_sem.expire_discovery_dependency()").query().singleRow();
+    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT'],30,60,1)")).isZero();
     assertThat(count("select count(*) from ouf_sem.claim_discovery_job('old',30)")).isZero();
     assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT'])")).isZero();
-    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT'],30,60,1)")).isZero();
     assertThat(db.sql("select to_jsonb(r)::text from ouf_sem.discovery_request r order by request_id").query().listOfRows()).isEqualTo(before);
   }
 
@@ -252,6 +256,54 @@ class DiscoveryProviderLeaseTest {
     assertLegacyClaimsDenied();
     advance(31);
     assertLegacyClaimsDenied();
+  }
+
+  @Test void drainExpiresWhileDispatchWaitsForTheJobAfterCharging() throws Exception {
+    var charging=new java.util.concurrent.atomic.AtomicBoolean();
+    tx=new TransactionTemplate(tx.getTransactionManager()){
+      @Override public <T> T execute(TransactionCallback<T> action){
+        T result=super.execute(action);
+        // Stop between the write-ahead commit and the enqueue transaction.
+        if(charging.compareAndSet(true,false)){entered.countDown();await(release);}
+        return result;
+      }
+    };
+    var service=worker(new BoundedGatewayClient(config.connectTimeout()){
+      @Override Response postForm(URI base,URI uri,String form,Duration timeout,int limit,Set<String> media,DiscoveryTraffic traffic){
+        var slot=traffic.acquire();
+        charging.set(true);
+        return slot.dispatch(timeout,allowed->{
+          searches.incrementAndGet();
+          throw new AssertionError("dispatch after drain expiry");
+        });
+      }
+    });
+    UUID id=queue(service,"scope");
+    drain();
+    var running=pool.submit(service::executeOne);
+    await(entered);
+    tx.executeWithoutResult(status->{
+      db.sql("select request_id from ouf_sem.discovery_request where request_id=? for update").param(id).query().singleRow();
+      release.countDown();
+      String waiting="""
+          select count(*) from pg_locks where not granted and pg_backend_pid()=any(pg_blocking_pids(pid))
+          """;
+      long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+      while(count(waiting)==0 && System.nanoTime()<until)
+        java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+      assertThat(count(waiting)).isOne();
+      assertThat(frameState()).isEqualTo("DRAINING");
+      advance(31);
+      assertThat(frameState()).isEqualTo("DRAIN_FAILED");
+    });
+    assertThat(running.get(10,TimeUnit.SECONDS)).isOne();
+    assertThat(searches).hasValue(0);
+    assertThat(count("""
+        select count(*) from ouf_sem.discovery_provider_slot s join ouf_sem.discovery_request r using(request_id)
+        join ouf_sem.discovery_dependency d on d.active_request=r.request_id
+        where s.outcome='IN_FLIGHT' and r.attempt_count=1 and d.cumulative_attempts=1
+          and least(s.expires_at,r.lease_until,d.busy_until)>clock_timestamp()
+        """)).isOne();
   }
 
   @Test void observed429SurvivesDrainTimeoutAndUrgentReturn() throws Exception {
@@ -321,16 +373,69 @@ class DiscoveryProviderLeaseTest {
     long generation=count("select generation from ouf_sem.discovery_dependency");
     var stale=new DiscoveryOperations(db,previous);
     advance(10);
+    assertThat(legacyResume(incident,generation)).isEmpty();
     drain();
+    assertThat(legacyResume(incident,generation)).isEmpty();
+    assertThat(candidateResume(incident,generation,previous.configurationDigest(),0)).isEmpty();
     previous.executeOne();
     var successor=workerWithLimit(same?1:4);
     assertThat(activate(successor.configurationDigest())).isTrue();
+    assertThat(legacyResume(incident,generation)).isEmpty();
+    assertThat(candidateResume(incident,generation,successor.configurationDigest(),0)).isEmpty();
+    assertThat(candidateResume(incident,generation,"f".repeat(64),1)).isEmpty();
     assertThatThrownBy(()->tx.execute(status->stale.resume(incident,generation,"operator","tenant","issuer","decision","repair")))
         .hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
     assertThat(count("select count(*) from ouf_sem.discovery_recovery_session")).isZero();
     var current=new DiscoveryOperations(db,successor);
-    tx.executeWithoutResult(status->current.resume(incident,generation,"operator","tenant","issuer","decision","repair"));
+    var receipt=tx.execute(status->current.resume(incident,generation,"operator","tenant","issuer","decision","repair"));
+    assertThat(legacyResume(incident,generation)).isEmpty();
+    assertThat(tx.execute(status->current.resume(incident,generation,"operator","tenant","issuer","decision","repair"))
+        .sessionId()).isEqualTo(receipt.sessionId());
     assertThat(count("select attempt_limit from ouf_sem.discovery_recovery_session")).isEqualTo(same?1L:4L);
+  }
+
+  private java.util.Optional<UUID> legacyResume(UUID incident,long generation){
+    return db.sql("""
+        select ouf_sem.resume_discovery_dependency(?,?,'operator','tenant','issuer','decision','repair',3600,128)
+        """).param(incident).param(generation).query(UUID.class).optional();
+  }
+
+  private java.util.Optional<UUID> candidateResume(UUID incident,long generation,String digest,long frame){
+    return db.sql("""
+        select ouf_sem.resume_discovery_dependency(?,?,'operator','tenant','issuer','decision','repair',600,1,?,?)
+        """).param(incident).param(generation).param(digest).param(frame).query(UUID.class).optional();
+  }
+
+  @Test void legacyAndCandidateRenewalsFollowActivationWithAnUnchangedIncident(){
+    server.createContext("/search",x->respond(x,true,false,503));
+    var service=workerWithLimit(1);
+    queue(service,"scope");
+    assertThat(service.executeOne()).isOne();
+    UUID incident=db.sql("select incident_id from ouf_sem.discovery_dependency").query(UUID.class).single();
+    long generation=count("select generation from ouf_sem.discovery_dependency");
+    advance(10);
+    drain();
+    service.executeOne();
+    assertThat(legacyResume(incident,generation)).isEmpty();
+    assertThat(activate("LEGACY")).isTrue();
+    assertThat(candidateResume(incident,generation,service.configurationDigest(),1)).isEmpty();
+    // Prove the legacy grant, then keep the same exhausted dependency for the handoff.
+    tx.executeWithoutResult(status->{
+      var session=legacyResume(incident,generation);
+      assertThat(session).isPresent();
+      assertThat(legacyResume(incident,generation)).isEqualTo(session);
+      assertThat(count("select attempt_limit from ouf_sem.discovery_recovery_session")).isEqualTo(128);
+      status.setRollbackOnly();
+    });
+    assertThat(db.sql("select ouf_sem.begin_discovery_drain(1,30,'freeze')").query(Boolean.class).single()).isTrue();
+    assertThat(legacyResume(incident,generation)).isEmpty();
+    var successor=workerWithLimit(1);
+    assertThat(successor.executeOne()).isZero();
+    assertThat(db.sql("select ouf_sem.activate_discovery_frame(1,?,'upgrade')")
+        .param(successor.configurationDigest()).query(Boolean.class).single()).isTrue();
+    assertThat(legacyResume(incident,generation)).isEmpty();
+    assertThat(candidateResume(incident,generation,successor.configurationDigest(),2)).isPresent();
+    assertThat(count("select attempt_limit from ouf_sem.discovery_recovery_session")).isOne();
   }
 
   private DiscoveryService workerWithLimit(int limit){

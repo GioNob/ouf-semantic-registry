@@ -28,12 +28,15 @@ sia per i claim. Ogni replica attiva si lega alla propria generazione all'avvio.
 Una replica di controllo può leggere lo stato prima dell'attivazione del successore.
 
 Se #85 lascia attività irrisolte, V33 crea direttamente `ACTIVE` con identità
-`LEGACY`. Solo in questo stato le firme storiche di claim possono modificare la
-coda, compreso l'aggiornamento degli esaurimenti. Il lock condiviso dura fino al
-commit. Prima del drain ordinario occorre far terminare al predecessore i job
-ancora eseguibili. Il poller aggiornato in drain storico esegue sola manutenzione,
-compresa la scadenza V28 delle dipendenze senza esecutore. Lo stesso controllo
-vale durante il ritorno urgente autorizzato.
+`LEGACY`. Le firme storiche di claim, la scadenza senza argomenti e il rinnovo
+HUMAN di #85 richiedono tutte `ACTIVE/LEGACY`. Ciascuna acquisisce il lock
+condiviso sul frame fino al commit, anche nella manutenzione che #85 esegue
+prima della transazione di claim. Prima del drain ordinario occorre far terminare
+al predecessore i job ancora eseguibili. In drain storico e durante il ritorno
+urgente autorizzato, il poller aggiornato blocca la dipendenza senza esecutore
+e verifica la sequenza di tentativi. Se prova che sono tutti `DEFERRED`, conserva
+i contatori e chiude la scadenza senza aprire un incidente. Per un esaurimento
+effettivo usa la firma V28 limitata alla singola dipendenza.
 
 **Controllo R3.** `GET /api/semantic/v1/operations/discovery/drain` richiede
 `ouf.semantic.discovery.operations.read` e il tenant configurato per le operazioni.
@@ -128,8 +131,10 @@ per distinguere anche materiali esterni non letti dal servizio, per esempio camb
 identità IAM o build diverse con la stessa versione. Non inserirvi credenziali.
 I nuovi adapter configurabili devono fornire `configurationIdentity()`.
 Lo stesso vale per un verificatore di attestazione personalizzato. Il comando
-HUMAN di rinnovo usa il profilo della replica che verifica digest, generazione
-e stato `ACTIVE` sotto lo stesso lock condiviso fino al commit della sessione.
+HUMAN di rinnovo usa il profilo della replica. La replica passa a PostgreSQL
+il proprio digest e la generazione del frame, distinta dalla generazione attesa
+della dipendenza. La funzione SQL verifica entrambi sul frame `ACTIVE` prima
+anche di restituire una sessione già concessa e mantiene il lock fino al commit.
 
 Al riavvio si riutilizza la stessa configurazione verificata dal digest. Un cambio
 senza svuotamento produce `SEM_DISCOVERY_FRAME_NOT_DRAINED` prima del claim,
@@ -157,7 +162,10 @@ Il commit di pubblicazione comprende candidati, conteggi ed evento univoco.
    comprese quelle storiche. Quindi un job che aspetta un'altra sorgente non ne trattiene alcuna.
    Un proprietario in backoff o in attesa di slot aspetta solo il tempo o la capacità fisica.
 4. V27 verifica job e dipendenza prima della capacità e dello slot. Dispatch e chiusura
-   usano la stessa coppia di generazioni. La manutenzione degli slot parte dalla capacità e
+   usano la stessa coppia di generazioni. Dopo i lock su job, dipendenza e slot,
+   il worker rilegge lo stato effettivo del frame prima dell'invio. Se il drain
+   è scaduto, l'addebito resta registrato per la riconciliazione e l'invio è negato.
+   La manutenzione degli slot parte dalla capacità e
    non richiede lock sui job. La manutenzione di dipendenze chiuse e il comando HUMAN
    prendono la sola dipendenza prima dell'incidente. Nessun lock attraversa una lettura
    remota, l'attesa della risposta, una pausa o il polling successivo.
