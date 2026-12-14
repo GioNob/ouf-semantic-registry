@@ -58,6 +58,7 @@ class DiscoveryTrafficRuntimeTest {
 
   @AfterEach void stop(){
     gateway.stop(0);
+    db.sql("update ouf_sem.discovery_frame set configuration_digest=null").update();
     db.sql("update ouf_sem.discovery_request set state='CANCELLED', lease_until=null where created_by_subject=? and state in ('PENDING','RUNNING')")
         .param(actor).update();
   }

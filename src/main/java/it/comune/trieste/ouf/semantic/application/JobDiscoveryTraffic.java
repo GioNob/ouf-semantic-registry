@@ -41,6 +41,7 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
     UUID id=UUID.randomUUID();
     boolean first=true;
     while (true) {
+      DiscoveryFrame.requireExecution(db);
       long beforePoll=System.nanoTime();
       var poll=db.sql("""
           select status,remaining_ms from ouf_sem.acquire_discovery_slot(:job,:worker,:provider,:token,
@@ -141,6 +142,7 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
       if(!accepted)throw new Stale();
     }
     private boolean ownerValid() {
+      DiscoveryFrame.requireExecution(db);
       return db.sql("select ouf_sem.discovery_owner_deadline(?,?,?,?) is not null")
           .param(job).param(generation).param(provider).param(token).query(Boolean.class).single();
     }

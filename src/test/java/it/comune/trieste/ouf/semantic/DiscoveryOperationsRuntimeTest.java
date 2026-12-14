@@ -76,6 +76,14 @@ class DiscoveryOperationsRuntimeTest {
         .param("caller",caller).update();
   }
 
+  @Test void drainIsReadOnlyAndRequiresOperationsAuthority() throws Exception {
+    http.perform(get(PATH+"/drain").with(auth(Set.of(),ActorType.SERVICE,false))).andExpect(status().isForbidden());
+    http.perform(get(PATH+"/drain").with(auth(Set.of(READ),ActorType.SERVICE,false)))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.state").value("ACTIVE"))
+        .andExpect(jsonPath("$.generation").value(0)).andExpect(jsonPath("$.configurationDigest").isString())
+        .andExpect(header().string("Cache-Control",org.hamcrest.Matchers.containsString("no-store")));
+  }
+
   @Test void operatorCanSeeAndResumeARejectedRequestIdempotently() throws Exception {
     var calls=new AtomicInteger();
     var provider=new SemanticDiscoveryProvider(){

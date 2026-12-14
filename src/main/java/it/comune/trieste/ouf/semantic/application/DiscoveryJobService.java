@@ -43,10 +43,13 @@ public class DiscoveryJobService {
     if(!key.matches("[A-Za-z0-9._:-]{16,128}"))throw new IllegalArgumentException("SEM_DISCOVERY_IDEMPOTENCY_KEY_INVALID");
     String keyHash=hash(key);
     var request=new RequestIdentity(type,intent,languages,context);
+    // Serialize first admission with a concurrent replay before checking the
+    // producer fence. An already committed identity stays readable during drain.
+    db.sql("select pg_advisory_xact_lock(hashtextextended(?,0))").param(actor+":"+keyHash).query().singleRow();
     var previous=existing(actor,keyHash);
     if(!previous.isEmpty())return replay(previous.getFirst(),request,actor);
-    var policy=discovery.requestPolicy(providers,context);
-    var legacyIds=discovery.rollbackProviderIds(providers);
+    var policy=discovery.requestPolicy(context);
+    var legacyIds=discovery.rollbackProviderIds();
     policy.put("legacyProviderIds",legacyIds);
     policy.put("requestFingerprint",fingerprintV2(request));
     UUID id=UUID.randomUUID();
@@ -173,7 +176,7 @@ public class DiscoveryJobService {
       String publicCode=switch(code){
         case "SEM_DISCOVERY_NO_ENABLED_PROVIDER","SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",
              "SEM_DISCOVERY_DEPENDENCY_PAUSED","SEM_DISCOVERY_PROVIDER_SLOT_BUSY",
-             "DISCOVERY_CAPACITY_CONFIG_DRIFT","SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE",
+             "DISCOVERY_CAPACITY_CONFIG_DRIFT","SEM_DISCOVERY_FRAME_NOT_DRAINED",
              "ONTOPIA_INDEX_CHANGED","SEM_DISCOVERY_STATE_INVALID" -> code;
         case "PROVIDER_HTTP_400","PROVIDER_REQUEST_REJECTED","SCHEMA_GOV_SPARQL_RESULT_INVALID",
              "GATEWAY_AUTH_CONFIGURATION_INVALID","PROVIDER_HTTP_506","PROVIDER_HTTP_511" -> "SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED";

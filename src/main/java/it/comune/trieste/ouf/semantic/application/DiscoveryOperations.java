@@ -10,10 +10,21 @@ import org.springframework.stereotype.Service;
 public class DiscoveryOperations {
   private final JdbcClient db;
   private final DiscoveryRecoveryPolicy policy;
+  private final DiscoveryService service;
 
-  public DiscoveryOperations(JdbcClient db, DiscoveryRecoveryPolicy policy) {
+  public DiscoveryOperations(JdbcClient db, DiscoveryRecoveryPolicy policy, DiscoveryService service) {
+    this.service=service;
     this.db = db;
     this.policy = policy;
+  }
+
+  public record Drain(String state,long generation,OffsetDateTime deadline,boolean urgent,String configurationDigest) {}
+
+  @org.springframework.transaction.annotation.Transactional(readOnly=true)
+  public Drain drain(){
+    return db.sql("select state,generation,deadline,urgent from ouf_sem.discovery_drain_status")
+        .query((rs,n)->new Drain(rs.getString(1),rs.getLong(2),rs.getObject(3,OffsetDateTime.class),
+            rs.getBoolean(4),service.configurationDigest())).single();
   }
 
   public record Incident(UUID incidentId, String code, OffsetDateTime firstSeenAt, OffsetDateTime lastSeenAt,
@@ -51,8 +62,11 @@ public class DiscoveryOperations {
     return new Snapshot(List.copyOf(rows.subList(0,Math.min(rows.size(),limit))),rows.size()>limit);
   }
 
+  @org.springframework.transaction.annotation.Transactional
   public Receipt resume(UUID incident, long expectedGeneration, String actor, String tenant, String issuer,
                         String decisionRef, String reason) {
+    if(!db.sql("select state='ACTIVE' from ouf_sem.discovery_frame for share").query(Boolean.class).single())
+      throw new ArtifactService.Conflict(DiscoveryFrame.DENIED);
     UUID session=db.sql("""
         select ouf_sem.resume_discovery_dependency(:incident,:generation,:actor,:tenant,:issuer,:decision,:reason,:budget,:limit)
         """).param("incident",incident).param("generation",expectedGeneration).param("actor",actor)

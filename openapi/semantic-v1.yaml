@@ -515,6 +515,26 @@ paths:
     post: {operationId: adoptSemanticCandidate, responses: {'200': {description: Candidate adopted as draft}}}
   /api/semantic/v1/discovery/providers:
     get: {operationId: listSemanticProviders, responses: {'200': {description: Provider status}}}
+  /api/semantic/v1/operations/discovery/drain:
+    get:
+      operationId: readSemanticDiscoveryDrain
+      x-ouf-required-capability: ouf.semantic.discovery.operations.read
+      description: Requires the configured operations tenant. The digest identifies the responding instance.
+      responses:
+        '200':
+          description: Current database fence and fresh drain evidence. Do not cache.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state, generation, urgent, configurationDigest]
+                properties:
+                  state: {type: string, enum: [ACTIVE, DRAINING, DRAINED, DRAIN_FAILED]}
+                  generation: {type: integer, format: int64, minimum: 0}
+                  deadline: {type: string, format: date-time, nullable: true}
+                  urgent: {type: boolean}
+                  configurationDigest: {type: string, pattern: '^[0-9a-f]{64}$'}
+        '403': {$ref: '#/components/responses/Problem'}
   /api/semantic/v1/operations/discovery:
     get:
       operationId: readSemanticDiscoveryOperations

@@ -9,6 +9,8 @@ import java.util.Objects;
 
 public interface SemanticDiscoveryProvider {
   String providerId();
+  /** Stable, non-secret effective parameters used only as frame digest input. */
+  default String configurationIdentity(){return providerId();}
   /** Configured adapters can be disabled without pretending an external search ran. */
   default boolean enabled(){return true;}
   List<Candidate> search(Query query);

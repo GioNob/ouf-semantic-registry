@@ -1,18 +1,134 @@
-# Ripresa della discovery dopo un cambio di sorgenti
+# Discovery e cambio di frame (D-141)
 
-Il worker usa le tabelle V12–V28. Il job è identificato da request_id e worker_generation,
-la dipendenza da soggetto e provider, il tentativo anche da generation. Il tempo è quello di PostgreSQL.
-L'idempotenza della richiesta e la selezione storica per il rollback restano indipendenti dalla ripresa.
+## Stato del servizio
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE
+    ACTIVE --> DRAINING : begin_discovery_drain
+    DRAINING --> DRAINED : prova completa entro il termine
+    DRAINING --> DRAIN_FAILED : termine scaduto
+    DRAIN_FAILED --> DRAINED : ritorno autorizzato e riconciliazione completa
+    DRAINED --> ACTIVE : activate_discovery_frame e seconda prova
+```
+
+La riga unica di `ouf_sem.discovery_frame` coordina tutte le repliche della stessa base.
+La generazione avanza solo all'attivazione. La scadenza è assoluta e usa il tempo di PostgreSQL.
+Lo stato effettivo diventa `DRAIN_FAILED` anche se il poller si ferma prima di registrare
+il timeout. Anche una prova di quiete venuta meno dopo `DRAINED` rende negativo il controllo.
+Il servizio di lettura resta disponibile. Il polling di controllo può continuare a worker fermi.
+
+**Controllo R3.** `GET /api/semantic/v1/operations/discovery/drain` richiede
+`ouf.semantic.discovery.operations.read` e il tenant configurato per le operazioni.
+La risposta senza cache contiene `state`, `generation`, `deadline`, `urgent` e
+`configurationDigest` dell'istanza interrogata. Il GET non avanza lo stato.
+Un errore, una generazione inattesa, una risposta assente o uno stato diverso da
+`DRAINED` impediscono il passaggio. R3 deve verificare la stessa generazione due volte,
+sul frame uscente e subito prima di avviare i worker entranti. Il cablaggio di R3 è in Deploy.
+
+## Procedura ordinaria
+
+I comandi seguenti sono funzioni PostgreSQL con diritti dell'invocante ed esecuzione
+revocata a PUBLIC. Eseguirli nella procedura di rilascio autorizzata, con un'identità
+DB nominativa abilitata dal proprietario, in transazioni brevi READ COMMITTED.
+Riservare i comandi e la modifica della configurazione al controllo di rilascio.
+Usare riferimenti opachi alla decisione HUMAN, privi di segreti. La tabella immutabile
+`discovery_frame_event` conserva utente di sessione, generazione, decisione e tempi.
+Il DB registra il riferimento. La verifica dell'autorità e delle evidenze esterne spetta al controllo.
+Ogni comando deve restituire `true`. In caso di risposta incerta rileggere stato ed eventi
+prima di decidere, senza reiterare il cambio o modificare la scadenza.
+
+1. Acquisire la generazione `g` tramite il GET. Fornire `max_seconds` dalla configurazione
+   del rilascio, intero positivo obbligatorio senza default. Eseguire
+   `select ouf_sem.begin_discovery_drain(:g, :max_seconds, :decision_ref)`.
+   Il lock esclusivo attende le ammissioni già autorizzate. Il trigger di inserimento
+   congela anche i produttori storici. Restano leggibili stato e replay idempotenti.
+2. Lasciare il poller del frame uscente in funzione. Durante `DRAINING` smaltisce i job
+   con i budget originali. Le esecuzioni si registrano nel commit del claim e si
+   deregistrano all'uscita. Una registrazione orfana impedisce la certificazione.
+   Prima di certificare, il controllo acquisisce il lock esclusivo del frame e verifica
+   l'assenza di job PENDING o RUNNING, lease, esecuzioni, owner, dipendenze attive,
+   tentativi non chiusi, attese di slot e slot RESERVED, IN_FLIGHT o UNCERTAIN.
+   Il controllo chiude le ammissioni dei worker nello stesso commit di `DRAINED`.
+3. Dopo la prima prova positiva arrestare le repliche uscenti. Avviare il solo
+   controllo del successore con `ouf.semantic.discovery-worker.enabled=false`.
+   Rileggere lo stato, verificare la generazione e confrontare il digest della nuova
+   configurazione con il rilascio autorizzato. Chiamare
+   `select ouf_sem.activate_discovery_frame(:g, :target_digest, :decision_ref)`.
+   La funzione ripete autonomamente il controllo sotto lock. Solo dopo il commit
+   avviare i worker del successore. Per un predecessore privo di endpoint usare
+   il controllo aggiornato fino alla seconda prova e il target riservato `LEGACY`.
+4. Al primo avvio su V33 il binding iniziale è ammesso a coda vuota.
+   Prima dell'upgrade fermare ingressi e worker storici dopo lo smaltimento.
+   Se restano job storici senza configurazione provabile, il worker aggiornato
+   nega la ripresa. Per il rientro da LEGACY congelare i produttori, far finire
+   il lavoro al predecessore e fermarlo. Usare il controllo aggiornato per
+   il drain e la riattivazione. Non affiancare mai due versioni di worker.
+
+## Ritorno urgente 47 → #85
+
+1. A termine scaduto confermare `DRAIN_FAILED` e la generazione originale.
+   Mantenere chiusi i produttori. Fermare tutte le repliche di lavoro e verificarne
+   l'arresto anche in caso di crash o partizione. Una lease scaduta da sola non basta.
+   Conservare la prova e ottenere una decisione HUMAN per il ritorno.
+2. Registrare `select ouf_sem.authorize_discovery_return(:g, :stop_proof)`,
+   dove il riferimento identifica la decisione e la prova di arresto. Le registrazioni
+   orfane restano archiviate con quel riferimento. Il comando non rinnova i budget.
+   Riavviare il poller aggiornato dello stesso frame, isolato dagli ingressi.
+   In `DRAIN_FAILED` autorizzato esegue soltanto la manutenzione, senza claim o invii.
+3. Attendere la riconciliazione V27. Non abbreviare lease, Retry-After o orizzonti
+   di incertezza. Il timeout di drain limita la fase ordinaria, non autorizza il
+   rilascio anticipato di uno slot. Il controllo riconcilia un job per volta.
+   Un token verificato mai avviato termina DEFERRED, un invio senza esito provato
+   termina LEASE_EXPIRED. I job non completabili diventano FAILED/BLOCKED,
+   quelli già esauriti FAILED/PAUSED_EXHAUSTED. La generazione del job avanza.
+   Input, chiave, entrambe le impronte, checkpoint, tentativi e contatori rimangono.
+   `discovery_terminal_evidence` collega lo stato precedente all'incidente.
+   Se un provider esaurito nega l'ammissione prima del primo invio, il job conserva
+   il riferimento al medesimo incidente del provider. Un guasto della sola coda
+   usa l'ambito logico DISCOVERY_QUEUE per soggetto. Per questi incidenti consultare
+   `discovery_terminal_evidence` e `discovery_incident` per identificativo.
+   La vista operativa delle dipendenze mostra solo gli incidenti dei provider.
+   Le dipendenze esaurite restano protette dall'incidente OPEN e dal comando HUMAN V28.
+4. Se manca una prova, conservare `DRAIN_FAILED` e richiedere intervento.
+   Vietati cancellazioni, azzeramenti, ripristini di snapshot e modifiche manuali dei token
+   per ottenere via libera. Solo dopo `DRAINED`, arresto del poller e seconda prova,
+   attivare `LEGACY` e avviare #85 nella configurazione di ritorno approvata.
+   #85 ignora RESERVED e RESUMING. Nessun job nuovo deve essere selezionabile
+   da `claim_discovery_owner_job` o `claim_discovery_job`. Verificare anche la
+   compatibilità dell'impronta storica secondo [ONTOPIA_MIRROR.md](ONTOPIA_MIRROR.md).
+
+## Ripresa nel frame attivo
+
+All'ammissione il job conserva `frameGeneration`, `frameDigest` e la lista ordinata
+`admittedProviderIds`. Il digest è separato dall'impronta v2 della richiesta.
+Include versione del worker, identificativo di frame, policy delle sorgenti, profili
+di capacità e recupero, inventario, configurazione di ricerca e identità del mirror
+caricato, compresa l'assenza dello snapshot. Configurare
+`ouf.semantic.discovery-worker.frame-id` (`OUF_DISCOVERY_WORKER_FRAME_ID`) con un riferimento stabile del rilascio
+per distinguere anche materiali esterni non letti dal servizio, per esempio cambi di
+identità IAM o build diverse con la stessa versione. Non inserirvi credenziali.
+I nuovi adapter configurabili devono fornire `configurationIdentity()`.
+
+Al riavvio si riutilizza la stessa configurazione verificata dal digest. Un cambio
+senza svuotamento produce `SEM_DISCOVERY_FRAME_NOT_DRAINED` prima del claim,
+anche per un job mai iniziato. Nessun riordino o ricostruzione dalla cronologia.
+Il primo claim salva il piano ammesso. Ogni checkpoint acquisito riduce
+`remainingProviders` e aggiorna `completedSteps` e `stepDigest`.
+L'astensione locale salva `mirrorResidual` e prosegue verso il nazionale.
+Un risultato locale definitivo esclude solo il ripiego nazionale.
+La ripresa controlla il digest JSONB dei passi e l'identità del mirror.
+Il commit di pubblicazione comprende candidati, conteggi ed evento univoco.
 
 ## Ordine e proprietà
 
 1. Il worker blocca una sola discovery_request (FOR UPDATE SKIP LOCKED nella scelta del job).
-   Il filtro di contesa considera solo esecuzioni vive. I proprietari in pausa e le lease scadute
-   possono sempre entrare nella riconciliazione, anche a mirror spento.
+   Il filtro considera proprietari verificati, anche parcheggiati, e cooldown della fase.
+   Un job con prenotazione da riconciliare o lease scaduta rimane selezionabile.
 2. Per modificare prenotazioni prende pg_advisory_xact_lock sul soggetto, poi verifica proprietario,
    dipendenza e tentativo aperto. Le transizioni su più provider dello stesso soggetto sono così
    serializzate. Una collisione dell'hash può solo serializzare due transazioni brevi.
-   Nessuna transazione prende un secondo job o un secondo lock di soggetto.
+   Il claim ordinario blocca un solo job e un solo soggetto.
 3. Per un nuovo passo si controlla l'intero insieme residuo, in ordine di provider_id.
    Si apre un solo tentativo. Il mirror con ripiego costituisce una fase indipendente.
    Alla fine del passo si chiude la dipendenza e si libera il proprietario prima del passo seguente.
@@ -89,10 +205,15 @@ esecuzione successiva per il job impediscono questa riconciliazione.
 Il worker chiude STARTED come LEASE_EXPIRED con PROVIDER_RESULT_UNPROVEN e libera
 la dipendenza senza restituire il tentativo consumato. Il job resta in pausa.
 
+Anche un FAILED/BLOCKED storico per SEM_DISCOVERY_NO_ENABLED_PROVIDER può aver
+avanzato di una generazione lasciando un parcheggio. Si richiedono le stesse
+prove di titolarità e assenza di generazioni successive, job completato, lease
+assente e tentativo parcheggiato senza codice. Il job resta terminale.
+
 ### Prenotazioni storiche già chiuse
 
 Prima di applicare la scadenza V28, sia in manutenzione sia in ammissione, il worker
-verifica sotto lock la dipendenza ACTIVE senza esecutore. Il predecessore addebitava
+verifica sotto lock la dipendenza ACTIVE o RETRY_WAIT senza esecutore. Il predecessore addebitava
 anche i provider mai raggiunti e chiudeva i loro tentativi con DEFERRED senza codice.
 Solo se tutte le generazioni addebitate nella sessione sono consecutive e provano
 questa chiusura, senza incidente né cooldown, la dipendenza passa a RETRY_WAIT
@@ -100,6 +221,12 @@ senza scadenza. La cronologia, il profilo e cumulative_attempts restano invariat
 La prima lettura effettiva parte da un tentativo, anche se la vecchia prenotazione
 aveva raggiunto il limite. Con prove incomplete, letture precedenti nella sessione,
 incidente o cooldown restano in vigore il budget e la normale scadenza V28.
+
+La stessa prova si applica a coda vuota e alla chiusura del parcheggio che segue
+un suffisso storico DEFERRED. Il token riconciliato è registrato in deferred_generation.
+Per LEGACY la dipendenza così provata passa a HEALTHY mantenendo i contatori.
+La prima nuova prenotazione addebitata inizia il nuovo episodio da uno e incrementa
+il cumulativo. Questo evita il controllo storico del limite anche senza scadenza.
 
 ### Regola write-ahead
 
@@ -122,40 +249,3 @@ conservano anche tentativi di sessione, limiti e cooldown. Dopo sola contesa sen
 scadenza di dipendenza la prima lettura del nuovo episodio parte da uno. Un tentativo reale
 scaduto senza esito resta a carico del budget. L'astensione locale è un passo di instradamento
 e non consuma il giro nazionale. Il giro prosegue attraverso i checkpoint e le sole attese.
-
-## Cambio di configurazione
-
-Il primo claim fissa l'ordine e l'insieme delle sorgenti in remainingProviders, con
-completedSteps inizialmente vuoto e stepDigest, nella transazione di pianificazione
-prima della prima lettura. Vale anche se l'ammissione viene rinviata. La sola creazione
-del job non fissa il piano. I job storici senza piano lo costruiscono alla prima ripresa
-tenendo conto della cronologia e dei checkpoint esistenti.
-
-Ogni passo confermato riduce il piano residuo. Una nuova sorgente abilitata vale solo
-per i piani futuri. Un passo già salvato resta acquisito anche se la sorgente viene
-disabilitata. Se una sorgente residua non è più selezionata, il worker ne registra la
-chiusura in closedProviders con il motivo del blocco, la rimuove dal piano residuo
-persistito, chiude i tentativi verificati,
-rilascia il proprietario e blocca il job senza pubblicare un insieme incompleto.
-
-Quando il piano prevede il mirror con ripiego nazionale, un risultato locale definitivo
-esclude solo Schema.gov. Tutte le altre sorgenti pianificate restano obbligatorie e il
-risultato del mirror entra nel checkpoint se restano altri passi. Ogni risultato locale
-definitivo intermedio salva checkpointIdentity nel proprio elemento di completedSteps,
-coperto da stepDigest anche dopo i passi successivi. Prima di riprendere, se il mirror
-è abilitato, un'identità diversa o assente nel passo storico porta a FAILED/BLOCKED
-con ONTOPIA_INDEX_CHANGED senza altre letture né pubblicazione. A mirror disabilitato
-il passo confermato resta valido. La pubblicazione richiede
-un piano residuo vuoto. La cronologia precedente senza checkpoint richiede la rilettura. L'astensione del
-mirror conserva diagnostica e identità in mirrorResidual e richiede Schema.gov. Se il mirror
-rimane abilitato la sua identità deve coincidere. Una ripresa nazionale non riparte dal mirror.
-
-I campi completedSteps, remainingProviders e roundStarted di provider_policy conservano risultati,
-sorgenti residue e addebito del giro. Il worker calcola stepDigest con SHA-256 sulla
-rappresentazione JSONB di risultati e sorgenti residue e lo verifica al claim. Una discordanza
-blocca il job. Questi dati restano privati fino alla pubblicazione, che rimuove il payload
-temporaneo. Solo un checkpoint confermato evita di ripetere una lettura. Dopo un
-crash prima del commit del risultato è possibile ripetere la lettura idempotente entro
-il budget residuo. Il fence e l'evento univoco
-impediscono la doppia pubblicazione. Il protocollo richiede worker aggiornati per la ripresa,
-perché le funzioni di claim e scadenza globali dei client storici non distinguono RESERVED.

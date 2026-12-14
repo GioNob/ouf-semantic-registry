@@ -6,7 +6,7 @@ import java.util.*;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 
-/** Disposable CI database only: exercise upgrades through V32 using populated schemas. */
+/** Disposable CI database only: exercise upgrades through V33 using populated schemas. */
 class DiscoveryFileMigrationContinuityTest {
   @Test void predecessorReturnDefaultsIdentifyThePr75V26Image() throws Exception {
     var workflow=java.nio.file.Files.readAllLines(java.nio.file.Path.of(".github/workflows/module-ci.yml"));
@@ -191,15 +191,16 @@ class DiscoveryFileMigrationContinuityTest {
           legacyHold=seedV27RetryAfter(connection,"D429",true);
           crashHold=seedV27RetryAfter(connection,"D429CRASH",false);
         }
-        // Location reopening applies V28 through V32 on the populated V27 schema.
+        // Location reopening applies V28 through V33 on the populated V27 schema.
         var reopened=Flyway.configure().dataSource(dbUrl,user,password).schemas("ouf_sem")
             .defaultSchema("ouf_sem").locations("classpath:db/migration").load();
-        assertThat(reopened.migrate().migrationsExecuted).isEqualTo(5);
+        assertThat(reopened.migrate().migrationsExecuted).isEqualTo(6);
         assertThat(reopened.migrate().migrationsExecuted).isZero();
         reopened.validate();
         try(var connection=DriverManager.getConnection(dbUrl,user,password)) {
           var upgradedHistory=history(connection);
-          assertThat(upgradedHistory).hasSize(32);
+          assertThat(upgradedHistory).hasSize(33);
+          assertThat(upgradedHistory.get(32)).startsWith("33:V33__discovery_frame.sql:");
           assertThat(upgradedHistory.subList(0,27)).isEqualTo(t2History);
           assertThat(upgradedHistory.get(27)).startsWith("28:V28__governed_discovery_recovery.sql:");
           assertThat(upgradedHistory.get(28)).startsWith("29:V29__table_discovery_assessment.sql:");

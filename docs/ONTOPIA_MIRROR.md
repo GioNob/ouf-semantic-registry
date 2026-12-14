@@ -46,7 +46,7 @@ Una classe di riga risolta limita le proprietà ai domini della classe, alle sup
 
 I risultati espongono il provider per candidato. Lo stato di una ricerca conclusa registra `sourceProviderIds` anche in caso di risultato vuoto. La posizione del file nel commit e il suo SHA-256, il commit e gli hash dello snapshot sono conservati nel candidato, insieme all'RDF e al relativo hash. La provenienza usa le proprietà `providerId`, `commit`, `fileSha256`, `snapshotSha256`, `manifestSha256` e `indexSha256` sotto `https://w3id.org/ouf/semantic/provenance#` nel companion RDF.
 
-## Retry e cambio di sorgenti (D-140)
+## Retry e cambio di sorgenti (D-141)
 
 Per lo stesso soggetto e la stessa chiave, il replay restituisce lo stato del job originale anche con tutte le sorgenti spente. La richiesta comprende tipo, intento senza spazi esterni, lingue in minuscolo senza duplicati in ordine di preferenza e contesto normalizzato, se presente. Una differenza produce HTTP 409 `SEM_DISCOVERY_IDEMPOTENCY_CONFLICT`.
 
@@ -54,23 +54,22 @@ Per lo stesso soggetto e la stessa chiave, il replay restituisce lo stato del jo
 * Il lettore verifica i dati originari e ricalcola la colonna con gli ID salvati in `provider_policy.legacyProviderIds`, anche se cambia l'inventario. Per le righe senza versione prova le selezioni complete e non vuote delle policy note sull'inventario disponibile, con mirror spento e acceso. Rifiuta versioni sconosciute, metadati parziali e combinazioni non ricostruibili.
 * `provider_policy.admittedProviderIds` registra le sorgenti abilitate alla creazione. `discovery_attempt` conserva i tentativi. Il campo `sourceProviderIds` dell'evento `DISCOVERY_COMPLETED` registra le sorgenti consultate per il risultato. Include il mirror se si è astenuto e lo esclude se lo snapshot era assente.
 
-Il worker applica la [macchina a stati della ripresa](DISCOVERY_RECOVERY.md) alla configurazione attiva al claim. Una sorgente per volta produce un risultato duraturo. Il passo successivo può partire solo dopo il rilascio del precedente. Un retry nazionale salta il mirror anche se è stato appena acceso.
+La [macchina a stati della discovery](DISCOVERY_RECOVERY.md) vincola il job al frame
+di ammissione. Ogni cambio di sorgenti o di snapshot richiede lo svuotamento governato.
 
 | Condizione alla ripresa | Esito |
 |---|---|
-| Passo salvato, anche a sorgente spenta | Conserva risultato ed esclusioni senza rilettura |
-| Mirror ancora selezionato con identità diversa dal checkpoint | `BLOCKED` con `ONTOPIA_INDEX_CHANGED` |
+| Frame diverso senza svuotamento | Diniego `SEM_DISCOVERY_FRAME_NOT_DRAINED` prima del claim |
+| Passo salvato nel frame originale | Conserva risultato ed esclusioni senza rilettura |
+| Identità del mirror incoerente con il checkpoint | `BLOCKED` con `ONTOPIA_INDEX_CHANGED` |
 | Checkpoint, titolarità o generazioni incoerenti | `BLOCKED` con `SEM_DISCOVERY_STATE_INVALID` |
-| Sorgente necessaria non più selezionata, compreso il passo nazionale dopo un'astensione | `BLOCKED` con `SEM_DISCOVERY_RESIDUAL_PROVIDER_UNAVAILABLE` |
-| Nessuna sorgente abilitata | `BLOCKED` con `SEM_DISCOVERY_NO_ENABLED_PROVIDER` |
-| Mirror abilitato dopo la prima pianificazione | Resta valido il piano persistito. Il mirror si applica ai nuovi piani |
 | Risultato definitivo del mirror previsto dal piano | Evita solo il ripiego nazionale e conserva gli altri passi obbligatori |
 | Attesa di slot o fermo prima del commit di dispatch | Conserva il conteggio e verifica il tempo residuo |
 | Arresto dopo il commit di dispatch, anche prima dell'invio HTTP | Tentativo consumato, esito da riconciliare |
 | Lease scaduta dopo una lettura senza checkpoint | `LEASE_EXPIRED` e rilettura entro il budget originale |
 | Altra dipendenza esaurita o prossima attesa oltre la scadenza del job | `PAUSED_EXHAUSTED` con riconciliazione dei tentativi verificati nello stesso commit |
 
-Un job bloccato resta visibile come `FAILED` con `recoveryState=BLOCKED`. Un nuovo invio della stessa richiesta non lo riattiva. Il worker storico #85 non conosce questa regola di ripresa. Il ritorno 47 parte dalla 46 a mirror spento. Per il ritorno 49 dopo la 48 con mirror acceso occorre il worker corretto.
+Un job bloccato resta visibile come `FAILED` con `recoveryState=BLOCKED`. Un nuovo invio della stessa richiesta non lo riattiva. Il ritorno a #85 richiede due prove di svuotamento e la configurazione storica compatibile.
 
 ## Riproduzione delle query SUAP
 

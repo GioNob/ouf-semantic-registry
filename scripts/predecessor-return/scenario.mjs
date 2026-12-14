@@ -98,7 +98,7 @@ const millis = value => typeof value === 'number' ? value : Date.parse(value);
 
 async function checkRetryAfter(args, status, schema) {
   const {requestId, nextAttemptAt, budgetDeadline} = status;
-  assert.equal(status.state, 'PENDING');
+  assert.equal(status.state, schema >= 28 ? 'PENDING' : 'FAILED');
   assert.equal(status.recoveryState, 'PAUSED_EXHAUSTED');
   assert.equal(status.errorCode, schema >= 24 ? 'SEM_DISCOVERY_RATE_LIMITED' : 'SEM_DISCOVERY_PROVIDER_FAILED');
   assert.equal(status.attemptCount, 1);

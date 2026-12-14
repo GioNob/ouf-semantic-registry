@@ -48,6 +48,9 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   }
 
   @Override public String providerId() { return ID; }
+  @Override public String configurationIdentity(){
+    return config.toString()+"|"+checkpointIdentity()+"|"+rejection;
+  }
   @Override public boolean enabled() { return config.enabled(); }
 
   OntopiaIndex tableIndex() { return index; }

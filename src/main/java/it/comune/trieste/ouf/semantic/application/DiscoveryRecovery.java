@@ -47,9 +47,12 @@ final class DiscoveryRecovery {
       where d.scope_subject=r.created_by_subject and d.active_request=r.request_id and d.state='ACTIVE'
         and (d.request_generation=r.worker_generation
           or (r.state='CANCELLED' and d.request_generation=r.worker_generation-1)
-          or (r.state='PENDING' and r.recovery_state='PAUSED_EXHAUSTED' and r.lease_until is null
-            and d.request_generation=r.worker_generation-1
-            and (r.attempt_count>=r.recovery_attempt_limit or r.budget_deadline<=clock_timestamp())
+          or (r.lease_until is null and d.request_generation=r.worker_generation-1
+            and ((r.state='PENDING' and r.recovery_state='PAUSED_EXHAUSTED'
+              and (r.attempt_count>=r.recovery_attempt_limit or r.budget_deadline<=clock_timestamp()))
+              or (r.state='FAILED' and r.recovery_state='BLOCKED' and r.completed_at is not null
+                and r.last_error_code='SEM_DISCOVERY_NO_ENABLED_PROVIDER' and d.busy_until is null
+                and a.code is null))
             and (d.busy_until is null or d.busy_until<=clock_timestamp())
             and not exists(select from ouf_sem.discovery_attempt newer
               where newer.scope_subject=d.scope_subject and newer.provider_id=d.provider_id
@@ -107,6 +110,76 @@ final class DiscoveryRecovery {
     stop(job,INVALID);
   }
 
+  // No automatic retry or publication from this path. An urgent return first
+  // needs an owner decision, expired leases and reconciliation of physical I/O.
+  void terminalOne(long frame,boolean urgent){
+    var rows=db.sql("""
+        select r.* from ouf_sem.discovery_request r
+        where (r.state='PENDING' or (r.state='RUNNING' and r.lease_until<=clock_timestamp()))
+          and (r.recovery_state='PAUSED_EXHAUSTED' or :urgent)
+          and not exists(select from ouf_sem.discovery_execution x
+            where x.request_id=r.request_id and stopped_by_decision is null)
+          and not exists(select from ouf_sem.discovery_provider_slot s
+            where s.request_id=r.request_id and outcome in ('RESERVED','IN_FLIGHT','UNCERTAIN'))
+          and not exists(select from ouf_sem.discovery_slot_waiter w where w.request_id=r.request_id)
+        order by r.created_at,r.request_id for update of r skip locked limit 1
+        """).param("urgent",urgent).query().listOfRows();
+    if(rows.isEmpty())return;
+    Job job=new Job(rows.getFirst());
+    lockScope(job);
+    var open=verified(job);
+    if(open==null)return;
+    boolean exhausted="PAUSED_EXHAUSTED".equals(job.row().get("recovery_state"));
+    String code=exhausted?"SEM_DISCOVERY_BUDGET_EXHAUSTED":"SEM_DISCOVERY_RETURN_REQUIRED";
+    closeOpen(job,open,code);
+    release(job);
+    // Associate the provider incident only when its link to this request is
+    // proven. A queue-only failure must not overwrite a provider's real cause.
+    UUID incident=db.sql("""
+        select i.incident_id from ouf_sem.discovery_request r
+        cross join lateral (
+          select cast(r.provider_policy->>'deniedIncident' as uuid) incident_id,
+            r.provider_policy->>'deniedProvider' provider_id, 'infinity'::timestamptz observed
+          union all
+          select a.incident_id,a.provider_id,a.started_at from ouf_sem.discovery_attempt a
+          where a.request_id=r.request_id and a.scope_subject=r.created_by_subject
+        ) link
+        join ouf_sem.discovery_incident i on i.incident_id=link.incident_id and i.provider_id=link.provider_id
+        where r.request_id=? and i.scope_subject=r.created_by_subject and i.state='OPEN'
+        order by link.observed desc,i.provider_id limit 1 for share of i
+        """).param(job.id()).query(UUID.class).optional().orElseGet(()->db.sql("""
+            insert into ouf_sem.discovery_incident(incident_id,scope_subject,provider_id,state,code,attempts)
+            values(gen_random_uuid(),?,'DISCOVERY_QUEUE','OPEN',?,?)
+            on conflict(scope_subject,provider_id) where state='OPEN' do update set last_seen_at=clock_timestamp()
+            returning incident_id
+            """).param(job.actor()).param(code).param(job.row().get("attempt_count")).query(UUID.class).single());
+    db.sql("""
+        insert into ouf_sem.discovery_terminal_evidence(request_id,frame_generation,incident_id,state,recovery_state,
+          worker_generation,attempt_count,budget_deadline,last_error_code)
+        select request_id,?,?,state,recovery_state,worker_generation,attempt_count,budget_deadline,last_error_code
+        from ouf_sem.discovery_request where request_id=?
+        """).param(frame).param(incident).param(job.id()).update();
+    db.sql("""
+        update ouf_sem.discovery_request set state='FAILED',completed_at=clock_timestamp(),lease_until=null,
+          worker_generation=worker_generation+1,recovery_state=case when ? then 'PAUSED_EXHAUSTED' else 'BLOCKED' end,
+          last_error_code=coalesce(last_error_code,?) where request_id=?
+        """).param(exhausted).param(code).param(job.id()).update();
+  }
+
+  void reconcileDeferred(){
+    db.sql("""
+        with candidate as (
+          select d.dependency_id from ouf_sem.discovery_dependency d
+          where d.state in ('ACTIVE','RETRY_WAIT') and d.active_request is null
+            and d.busy_until is null and d.request_generation is null
+            and d.attempts>0 and d.budget_deadline is not null and ouf_sem.discovery_only_deferred(d,0,0)
+          order by d.dependency_id for update skip locked limit 1
+        )
+        update ouf_sem.discovery_dependency set state='RETRY_WAIT',budget_deadline=null,deferred_generation=generation
+        from candidate where discovery_dependency.dependency_id=candidate.dependency_id
+        """).update();
+  }
+
   void expireOne(){
     db.sql("""
         select scope_subject,provider_id,state from ouf_sem.discovery_dependency
@@ -121,19 +194,13 @@ final class DiscoveryRecovery {
   private void expireLocked(Map<String,Object> dependency){
     String actor=(String)dependency.get("scope_subject");
     String provider=(String)dependency.get("provider_id");
-    if("ACTIVE".equals(dependency.get("state")) && db.sql("""
-        update ouf_sem.discovery_dependency d set state='RETRY_WAIT',budget_deadline=null
-        where d.scope_subject=? and d.provider_id=? and d.state='ACTIVE'
+    if(db.sql("""
+        update ouf_sem.discovery_dependency d set state='RETRY_WAIT',budget_deadline=null,deferred_generation=generation
+        where d.scope_subject=:actor and d.provider_id=:provider and d.state in ('ACTIVE','RETRY_WAIT')
           and d.active_request is null and d.request_generation is null and d.busy_until is null
-          and d.incident_id is null and d.next_attempt_at is null and d.retry_not_before is null
-          and not exists(select from ouf_sem.discovery_incident i
-            where i.scope_subject=d.scope_subject and i.provider_id=d.provider_id and i.state='OPEN')
-          and d.attempts>0 and d.attempts=(
-            select count(*) from ouf_sem.discovery_attempt a
-            where a.scope_subject=d.scope_subject and a.provider_id=d.provider_id
-              and a.generation>d.generation-d.attempts and a.generation<=d.generation
-              and a.completed_at is not null and a.outcome='DEFERRED' and a.code is null and a.incident_id is null)
-        """).param(actor).param(provider).update()==1)return;
+          and d.attempts>0 and ouf_sem.discovery_only_deferred(d,0,0)
+        """)
+        .param("actor",actor).param("provider",provider).update()==1)return;
     db.sql("select ouf_sem.expire_discovery_dependency(?,?,?)")
         .param(actor).param(provider).param(policy.maxAttempts()).query().singleRow();
   }
@@ -153,7 +220,7 @@ final class DiscoveryRecovery {
         """.formatted(STEP_DIGEST)).param(job.id()).update();
   }
 
-  Job next(String[] required){
+  Job next(String[] required,boolean fallback){
     var rows=db.sql("""
         select r.*,r.provider_policy @> '{"roundStarted":true}'::jsonb as started_round,
           case when jsonb_exists(r.provider_policy,'completedSteps') or jsonb_exists(r.provider_policy,'remainingProviders')
@@ -162,14 +229,30 @@ final class DiscoveryRecovery {
         from ouf_sem.discovery_request r
         where r.recovery_state in ('ACTIVE','RETRY_WAIT') and r.next_attempt_at<=clock_timestamp()
           and (r.state='PENDING' or (r.state='RUNNING' and r.lease_until<=clock_timestamp()))
-          and not exists (
-            select from ouf_sem.discovery_provider_owner o join ouf_sem.discovery_request live using(request_id)
-            where o.scope_subject=r.created_by_subject and o.provider_id=any(:providers)
-              and (not jsonb_exists(r.provider_policy,'remainingProviders')
-                or jsonb_exists(r.provider_policy->'remainingProviders',o.provider_id))
-              and o.request_id<>r.request_id and live.state='RUNNING' and live.lease_until>clock_timestamp())
+          and (r.state='RUNNING' or exists(select from ouf_sem.discovery_dependency own where own.active_request=r.request_id)
+            or not exists (
+              select from ouf_sem.discovery_dependency d
+              left join ouf_sem.discovery_request live on live.request_id=d.active_request
+              where d.scope_subject=r.created_by_subject and d.provider_id=any(:providers)
+                and (not :fallback or d.provider_id=:mirror
+                  or jsonb_exists(r.provider_policy,'remainingProviders')
+                    and not jsonb_exists(r.provider_policy->'remainingProviders',:mirror))
+                and (not jsonb_exists(r.provider_policy,'remainingProviders')
+                  or jsonb_exists(r.provider_policy->'remainingProviders',d.provider_id))
+                and ((d.state='RETRY_WAIT' and d.active_request is null
+                    and greatest(d.retry_not_before,d.next_attempt_at)>clock_timestamp()
+                    and d.budget_deadline>clock_timestamp() and d.attempts<d.recovery_attempt_limit)
+                  or (live.created_by_subject=d.scope_subject and live.worker_generation=d.request_generation
+                    and (live.state='RUNNING' or (live.state='PENDING' and live.recovery_state='RETRY_WAIT'
+                      and d.busy_until is null)) and exists(
+                      select from ouf_sem.discovery_provider_owner o join ouf_sem.discovery_attempt a
+                        using(scope_subject,provider_id,request_id)
+                      where o.scope_subject=d.scope_subject and o.provider_id=d.provider_id and o.request_id=live.request_id
+                        and a.generation=d.generation and a.request_generation=d.request_generation
+                        and a.completed_at is null and a.outcome is null)))))
         order by r.created_at,r.request_id for update of r skip locked limit 1
-        """.formatted(STEP_DIGEST)).param("providers",required).query().listOfRows();
+        """.formatted(STEP_DIGEST)).param("providers",required).param("fallback",fallback)
+        .param("mirror",it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.ID).query().listOfRows();
     if(rows.isEmpty())return null;
     Job job=new Job(rows.getFirst());
     lockScope(job);
@@ -208,7 +291,7 @@ final class DiscoveryRecovery {
         """).param("actor",job.actor()).param("id",job.id()).query(String.class).list());
   }
 
-  // One common exit for a lost worker, a refused admission and a changed plan.
+  // A lost worker and a refused admission use the same fenced close.
   void closeOpen(Job job,List<Open> open,String code){
     for(var attempt:open){
       boolean deferred=attempt.parked() || attempt.reserved();
@@ -229,8 +312,8 @@ final class DiscoveryRecovery {
       db.sql("""
           update ouf_sem.discovery_dependency d set state='RETRY_WAIT',
             active_request=null,request_generation=null,busy_until=null,
-            budget_deadline=case when :deferred and incident_id is null and retry_not_before is null
-              and next_attempt_at is null and attempts<=:charged then null else budget_deadline end
+            deferred_generation=case when :deferred and ouf_sem.discovery_only_deferred(d,1,:charged) then generation end,
+            budget_deadline=case when :deferred and ouf_sem.discovery_only_deferred(d,1,:charged) then null else budget_deadline end
           where scope_subject=:actor and provider_id=:provider and generation=:token
           """).param("deferred",deferred).param("charged",attempt.reserved()?0:1)
           .param("actor",job.actor()).param("provider",attempt.provider()).param("token",attempt.token()).update();
@@ -274,6 +357,7 @@ final class DiscoveryRecovery {
   }
 
   boolean lock(Job job){
+    DiscoveryFrame.requireExecution(db);
     var current=db.sql("""
         select request_id from ouf_sem.discovery_request where request_id=? and worker_generation=?
           and state='RUNNING' and recovery_state='ACTIVE' and lease_until>clock_timestamp()
@@ -321,23 +405,25 @@ final class DiscoveryRecovery {
   }
 
   Lease admit(Job job,List<String> phase,List<Open> parked){
-    // Idle reservations (including predecessor rows) are not progress.
-    db.sql("""
-        delete from ouf_sem.discovery_provider_owner o using ouf_sem.discovery_request r
-        where o.request_id=r.request_id and o.scope_subject=:actor
-          and (o.request_id=:id or (r.state<>'RUNNING' and exists(
-            select from ouf_sem.discovery_dependency d join ouf_sem.discovery_attempt a using(scope_subject,provider_id,generation)
-            where d.scope_subject=o.scope_subject and d.provider_id=o.provider_id and a.request_id=o.request_id
-              and a.completed_at is not null and a.outcome in ('SUCCESS','DEFERRED'))))
-          and %s
-        """.formatted(DETACHED_OWNER)).param("actor",job.actor()).param("id",job.id()).update();
+    release(job);
     for(String provider:phase.stream().sorted().toList()){
       Denial denied=admission(job,provider);
       if(denied!=null){
         closeOpen(job,parked,denied.code());
         release(job);
         if("RETRY_WAIT".equals(denied.state()))waitFor(job,PAUSED,denied.next());
-        else pause(job,denied.state(),denied.code(),null);
+        else {
+          // A dependent job denied before dispatch has no attempt of its own.
+          // Preserve the exact incident under the existing dependency lock.
+          if("PAUSED_EXHAUSTED".equals(denied.state()))db.sql("""
+              update ouf_sem.discovery_request r set provider_policy=r.provider_policy ||
+                jsonb_build_object('deniedIncident',d.incident_id,'deniedProvider',d.provider_id)
+              from ouf_sem.discovery_dependency d
+              where r.request_id=? and d.scope_subject=r.created_by_subject and d.provider_id=?
+                and d.state='PAUSED_EXHAUSTED' and d.incident_id is not null
+              """).param(job.id()).param(provider).update();
+          pause(job,denied.state(),denied.code(),null);
+        }
         return null;
       }
     }
@@ -438,6 +524,10 @@ final class DiscoveryRecovery {
     Job job=lease.job();
     db.sql("update ouf_sem.discovery_dependency set busy_until=null where active_request=? and provider_id=?")
         .param(job.id()).param(lease.provider()).update();
+    db.sql("""
+        update ouf_sem.discovery_attempt set code=null where request_id=? and provider_id=? and generation=?
+          and request_generation=? and completed_at is null and code='RESUMING'
+        """).param(job.id()).param(lease.provider()).param(lease.token()).param(job.generation()).update();
     if(!waitFor(job,SLOT_BUSY,null)){
       var open=verified(job);
       if(open==null || open.size()!=1)throw new IllegalStateException(INVALID);

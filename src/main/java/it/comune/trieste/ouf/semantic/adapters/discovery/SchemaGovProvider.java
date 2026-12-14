@@ -63,6 +63,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
     this.hLazy=new SchemaGovHLazy(cfg,sparql,clock);
   }
   public String providerId(){return ID;}
+  @Override public String configurationIdentity(){return cfg.toString();}
   @Override public boolean enabled(){return cfg.enabled();}
   @Override public FilteredResult searchWithNamespaceFilter(Query q){
     return searchWithNamespaceFilter(q,DiscoveryTraffic.NONE);

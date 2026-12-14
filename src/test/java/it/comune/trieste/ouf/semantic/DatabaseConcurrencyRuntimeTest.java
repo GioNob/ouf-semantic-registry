@@ -20,6 +20,13 @@ class DatabaseConcurrencyRuntimeTest {
   @Autowired DataSource dataSource;
   @Autowired JdbcClient db;
 
+  @org.junit.jupiter.api.AfterEach void releaseDiscoveryFixtures(){
+    db.sql("""
+        update ouf_sem.discovery_request set state='CANCELLED',lease_until=null
+        where created_by_subject='tester' and intent in ('recover','concurrency') and state in ('RUNNING','PENDING')
+        """).update();
+  }
+
   @Test
   void skipLockedAssignsDifferentJobsWhileFirstTransactionStillOwnsItsLease() throws Exception {
     UUID first=insertPendingDiscovery(),second=insertPendingDiscovery();

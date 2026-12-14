@@ -51,6 +51,156 @@ class DiscoveryProviderLeaseTest {
   HttpServer server;
   SchemaGovProperties config;
 
+  private String frameState(){
+    return db.sql("select state from ouf_sem.discovery_drain_status").query(String.class).single();
+  }
+  private void drain(){
+    assertThat(db.sql("select ouf_sem.begin_discovery_drain(0,30,'fixture-decision')").query(Boolean.class).single()).isTrue();
+    assertThat(frameState()).isEqualTo("DRAINING");
+  }
+  private boolean activate(String digest){
+    return db.sql("select ouf_sem.activate_discovery_frame(0,?,'fixture-handoff')").param(digest).query(Boolean.class).single();
+  }
+
+  @Test void onlyOneActivationWinsAndOldReplicasAreFencedEvenWithTheSameConfiguration() throws Exception {
+    var old=worker();
+    assertThat(old.executeOne()).isZero();
+    assertThatThrownBy(()->db.sql("select ouf_sem.begin_discovery_drain(0,0,'invalid')").query().singleRow())
+        .isInstanceOf(org.springframework.dao.DataAccessException.class);
+    assertThat(frameState()).isEqualTo("ACTIVE");
+    drain();
+    assertThat(old.executeOne()).isZero();
+    var start=new CyclicBarrier(2);
+    Callable<Boolean> command=()->{start.await(5,TimeUnit.SECONDS);return activate(old.configurationDigest());};
+    var first=pool.submit(command);
+    var second=pool.submit(command);
+    assertThat(List.of(first.get(10,TimeUnit.SECONDS),second.get(10,TimeUnit.SECONDS)))
+        .containsExactlyInAnyOrder(true,false);
+    assertThat(count("select count(*) from ouf_sem.discovery_frame_event where action='ACTIVATE'")).isOne();
+    assertThatThrownBy(old::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+    assertThat(worker().executeOne()).isZero();
+  }
+
+  @Test void cooldownCannotConsumeTheBatchAheadOfAnIndependentScope(){
+    server.createContext("/search",x->respond(x,true,false,searches.get()==0?429:200));
+    server.createContext("/fetch",x->respond(x,false,false,200));
+    var active=worker();
+    queue(active,"cooling");
+    assertThat(active.executeOne()).isOne();
+    for(int i=0;i<8;i++)queue(active,"cooling");
+    db.sql("update ouf_sem.discovery_request set created_at=timestamp '1900-01-01'").update();
+    UUID other=queue(active,"other");
+    assertThat(active.executeOne()).isOne();
+    assertThat(state(other)).isEqualTo("SUCCEEDED");
+    assertThat(searches).hasValue(2);
+    assertThat(count("select count(*) from ouf_sem.discovery_request where worker_generation=0")).isEqualTo(8);
+  }
+
+  @Test void freezeRejectsBothProducersAndRechecksBeforeStartingTheSuccessor() throws Exception {
+    server.createContext("/search",x->respond(x,true,true,200));
+    server.createContext("/fetch",x->respond(x,false,false,200));
+    var active=worker();
+    var provider=new SchemaGovProvider(config,json);
+    var keyed=new DiscoveryService(db,List.of(provider),new SafeRdfParser(),json,tx);
+    var jobs=new DiscoveryJobService(db,keyed,List.of(provider),json);
+    String key=UUID.randomUUID().toString();
+    var request=jobs.request("CLASS","term",List.of(),"scope",key);
+    var running=pool.submit(active::executeOne);
+    await(entered);
+    try{
+      drain();
+      assertThat(jobs.request("CLASS","term",List.of(),"scope",key).get("requestId")).isEqualTo(request.get("requestId"));
+      assertThatThrownBy(()->queue(active,"other")).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+      assertThatThrownBy(()->jobs.request("CLASS","term",List.of(),"scope",UUID.randomUUID().toString()))
+          .hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+      assertThat(active.executeOne()).isZero();
+      assertThat(frameState()).isEqualTo("DRAINING");
+      assertThat(activate("LEGACY")).isFalse();
+    }finally{release.countDown();}
+    assertThat(running.get(10,TimeUnit.SECONDS)).isOne();
+    active.executeOne();
+    assertThat(frameState()).isEqualTo("DRAINED");
+    assertThat(active.executeOne()).isZero();
+    var successor=worker(new ProviderCapacityProfile("default",SchemaGovProvider.ID,"2",1,2,60,300,30));
+    db.sql("update ouf_sem.discovery_provider_slot set outcome='UNCERTAIN',ended_at=null").update();
+    assertThat(frameState()).isNotEqualTo("DRAINED");
+    assertThat(activate(successor.configurationDigest())).isFalse();
+    advance(400);
+    db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
+    assertThat(activate(successor.configurationDigest())).isTrue();
+    assertThat(activate(successor.configurationDigest())).isFalse();
+    assertThatThrownBy(active::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+    var next=queue(successor,"other");
+    assertThat(successor.executeOne()).isOne();
+    assertThat(state(next)).isEqualTo("SUCCEEDED");
+  }
+
+  @Test void timeoutAndUrgentReturnFrom47To85FenceReservationsWithoutLosingEvidence(){
+    var active=worker();
+    var id=queue(active,"scope");
+    var waiting=queue(active,"other");
+    db.sql("update ouf_sem.discovery_request set created_at=timestamp '1900-01-01' where request_id=?").param(id).update();
+    // Stop immediately before dispatch, leaving a V33 reservation and V27 physical cell.
+    var stopped=new AssertionError("fixture crash");
+    var crash=worker(new BoundedGatewayClient(config.connectTimeout()){
+      @Override Response postForm(URI base,URI uri,String form,Duration timeout,int limit,Set<String> media,DiscoveryTraffic traffic){
+        traffic.acquire();
+        throw stopped;
+      }
+    });
+    assertThatThrownBy(crash::executeOne).isSameAs(stopped);
+    assertThat(count("select count(*) from ouf_sem.discovery_attempt where code='RESERVED'")).isOne();
+    drain();
+    advance(31);
+    assertThat(frameState()).isEqualTo("DRAIN_FAILED");
+    assertThat(worker().executeOne()).isZero();
+    assertThat(db.sql("select ouf_sem.begin_discovery_drain(0,600,'replay')").query(Boolean.class).single()).isFalse();
+    assertThat(activate("LEGACY")).isFalse();
+    assertThat(count("select count(*) from ouf_sem.discovery_request where state in ('PENDING','RUNNING')")).isEqualTo(2);
+    assertThat(db.sql("select ouf_sem.authorize_discovery_return(0,'fixture-stop-proof')").query(Boolean.class).single()).isTrue();
+    active.executeOne();
+    assertThat(frameState()).isEqualTo("DRAIN_FAILED");
+    advance(400);
+    for(int i=0;i<5;i++)active.executeOne();
+    assertThat(frameState()).isEqualTo("DRAINED");
+    assertThat(activate("LEGACY")).isTrue();
+    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT']::text[])")).isZero();
+    assertThat(count("select count(*) from ouf_sem.claim_discovery_job('predecessor',120)")).isZero();
+    assertThat(state(id)).isEqualTo("FAILED");
+    assertThat(state(waiting)).isEqualTo("FAILED");
+    assertThat(count("select count(*) from ouf_sem.discovery_request where intent='term' and attempt_count=0")).isEqualTo(2);
+    assertThat(count("select count(*) from ouf_sem.discovery_attempt where outcome='DEFERRED' and completed_at is not null")).isOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_terminal_evidence")).isEqualTo(2);
+    assertThat(count("select count(*) from ouf_sem.discovery_provider_slot where outcome='RECONCILED'")).isOne();
+    assertThat(db.sql("select ouf_sem.publish_discovery_candidates(?,1,'[]',0,0,0)").param(id).query(Boolean.class).single()).isFalse();
+    assertThat(searches).hasValue(0);
+  }
+
+  @Test void drainRetiresExhaustionButPreservesIncidentHoldAndCounters(){
+    server.createContext("/search",x->{x.getResponseHeaders().set("Retry-After","7200");respond(x,true,false,429);});
+    var active=worker();
+    UUID id=queue(active,"scope");
+    assertThat(active.executeOne()).isOne();
+    var before=db.sql("select * from ouf_sem.discovery_dependency").query().singleRow();
+    assertThat(before).containsEntry("state","PAUSED_EXHAUSTED").containsEntry("cumulative_attempts",1L);
+    UUID dependent=queue(active,"scope");
+    assertThat(active.executeOne()).isOne();
+    assertThat(searches).hasValue(1);
+    drain();
+    active.executeOne();
+    active.executeOne();
+    assertThat(state(dependent)).isEqualTo("FAILED");
+    assertThat(count("select count(*) from ouf_sem.discovery_terminal_evidence")).isEqualTo(2);
+    assertThat(count("select count(*) from ouf_sem.discovery_incident where state='OPEN'")).isOne();
+    assertThat(frameState()).isEqualTo("DRAINED");
+    assertThat(state(id)).isEqualTo("FAILED");
+    assertThat(db.sql("select * from ouf_sem.discovery_dependency").query().singleRow()).isEqualTo(before);
+    assertThat(count("""
+        select count(*) from ouf_sem.discovery_terminal_evidence e join ouf_sem.discovery_incident i using(incident_id)
+        where i.state='OPEN' and e.attempt_count=1 and e.recovery_state='PAUSED_EXHAUSTED'
+        """)).isOne();
+  }
+
   @BeforeAll static void startDatabase(){postgres.start();}
   @AfterAll static void stopDatabase(){postgres.stop();}
 
@@ -117,7 +267,7 @@ class DiscoveryProviderLeaseTest {
     try(exchange){
       (search?searches:fetches).incrementAndGet();
       if(hold){arrivals.countDown();await(release);}
-      if(status==429)exchange.getResponseHeaders().set("Retry-After","1800");
+      if(status==429 && !exchange.getResponseHeaders().containsKey("Retry-After"))exchange.getResponseHeaders().set("Retry-After","1800");
       exchange.getResponseHeaders().set("Content-Type",search?"application/json":"text/turtle");
       String body=search?searchResponse:"<"+java.net.URLDecoder.decode(exchange.getRequestURI().getRawQuery().substring(4),UTF_8)
           +"> a <urn:fixture:Class> .";
@@ -190,7 +340,9 @@ class DiscoveryProviderLeaseTest {
     UUID id=queue(first,"tenant-a/subject-a");
     assertThatThrownBy(first::executeOne).isSameAs(crash);
     advance(121);
-    var successor=worker(new ProviderCapacityProfile("default","SCHEMA_GOV_IT","2",1,2,60,300,30));
+    var changed=worker(new ProviderCapacityProfile("default","SCHEMA_GOV_IT","2",1,2,60,300,30));
+    assertThatThrownBy(changed::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+    var successor=worker();
     var waiting=pool.submit(successor::executeOne);
     awaitWaiters(1);
     assertThat(count("select count(*) from ouf_sem.discovery_provider_capacity where profile_version='1'")).isOne();
@@ -208,7 +360,7 @@ class DiscoveryProviderLeaseTest {
     assertThat(db.sql("select outcome from ouf_sem.discovery_provider_slot").query(String.class).single()).isEqualTo("RECONCILED");
     assertThat(successor.executeOne()).isOne();
     assertThat(state(id)).isEqualTo("SUCCEEDED");
-    assertThat(count("select count(*) from ouf_sem.discovery_provider_capacity where profile_version='2'")).isOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_provider_capacity where profile_version='1'")).isOne();
     assertThat(count("select count(*) from ouf_sem.discovery_request")).isOne();
     assertThat(count("select count(*) from ouf_sem.discovery_candidate")).isOne();
     assertThatThrownBy(()->abandoned.get().dispatch(Duration.ofSeconds(1),t->searches.incrementAndGet()))
@@ -437,7 +589,7 @@ class DiscoveryProviderLeaseTest {
     var first=pool.submit(a::executeOne);
     await(fetchReady); // A is between search and required GET, with no physical slot.
     assertThat(metric("slotOccupancy")).isZero();
-    var b=worker();
+    var b=waitExceedsBudget?a:worker();
     queue(b,"tenant-b/subject-b");
     var second=pool.submit(b::executeOne);
     await(entered);
@@ -585,13 +737,8 @@ class DiscoveryProviderLeaseTest {
 
   @Test @DisplayName("SEM-55F-06 drain A before B, including later GETs from the A worker")
   void profileRollout() throws Exception {
-    var twoOnB=new CountDownLatch(2);
-    var finishB=new CountDownLatch(1);
-    server.createContext("/search",x->{
-      if(searches.get()>0){twoOnB.countDown();await(finishB);}
-      respond(x,true,searches.get()==0,200);
-    });
-    server.createContext("/fetch",x->{twoOnB.countDown();await(finishB);respond(x,false,false,200);});
+    server.createContext("/search",x->respond(x,true,searches.get()==0,200));
+    server.createContext("/fetch",x->respond(x,false,false,200));
     var a=worker(new ProviderCapacityProfile("default","logical","A",1,1,60,300,30));
     var b=worker(new ProviderCapacityProfile("default","logical","B",1,2,60,300,30));
     UUID original=queue(a,"scope-a");
@@ -599,21 +746,18 @@ class DiscoveryProviderLeaseTest {
     await(entered);
     var deadline=db.sql("select budget_deadline from ouf_sem.discovery_request where request_id=?")
         .param(original).query(java.time.OffsetDateTime.class).single();
-    UUID next=queue(b,"scope-b");
-    var second=pool.submit(b::executeOne);
-    try {
-      awaitWaiters(1);
-      assertThat(count("select count(*) from ouf_sem.discovery_capacity_version")).isEqualTo(2);
-      assertThat(count("select count(*) from ouf_sem.discovery_provider_capacity where profile_version='A'")).isOne();
+    try{
+      assertThatThrownBy(()->queue(b,"scope-b")).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+      drain();
       assertThat(metric("slotOccupancy")).isOne();
-      assertThat(state(next)).isEqualTo("RUNNING");
-      release.countDown();
-      await(twoOnB);
-      assertThat(count("select count(*) from ouf_sem.discovery_provider_capacity where profile_version='B'")).isOne();
-      assertThat(metric("slotOccupancy")).isEqualTo(2);
-    } finally {release.countDown();finishB.countDown();}
+      assertThat(activate(b.configurationDigest())).isFalse();
+    }finally{release.countDown();}
     assertThat(first.get(10,TimeUnit.SECONDS)).isOne();
-    assertThat(second.get(10,TimeUnit.SECONDS)).isOne();
+    a.executeOne();
+    assertThat(activate(b.configurationDigest())).isTrue();
+    UUID next=queue(b,"scope-b");
+    assertThat(b.executeOne()).isOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_provider_capacity where profile_version='B'")).isOne();
     assertThat(state(original)).isEqualTo("SUCCEEDED");
     assertThat(state(next)).isEqualTo("SUCCEEDED");
     assertThat(db.sql("select budget_deadline from ouf_sem.discovery_request where request_id=?")
@@ -662,6 +806,10 @@ class DiscoveryProviderLeaseTest {
     assertThat(first.executeOne()).isOne();
     var changed=worker(new ProviderCapacityProfile(mismatch.equals("installation")?"other":"default",
         mismatch.equals("logical")?"other":"logical","A",1,mismatch.equals("values")?2:1,60,300,30));
+    assertThatThrownBy(()->queue(changed,"scope-b")).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+    drain();
+    first.executeOne();
+    assertThat(activate(changed.configurationDigest())).isTrue();
     UUID id=queue(changed,"scope-b");
     assertThat(changed.executeOne()).isOne();
     assertThat(new DiscoveryJobService(db,changed,List.of(),json).status(id,"scope-b"))

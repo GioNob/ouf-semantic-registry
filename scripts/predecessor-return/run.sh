@@ -96,7 +96,7 @@ exhausted_retry_after() {
     from ouf_sem.discovery_request r
     join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id='SCHEMA_GOV_IT'
     join ouf_sem.discovery_incident i using (incident_id)
-    where r.request_id='$retry_after_request' and r.state='PENDING'
+    where r.request_id='$retry_after_request' and r.state in ('PENDING','FAILED')
       and r.recovery_state='PAUSED_EXHAUSTED' and r.attempt_count=1 and r.lease_until is null
       and isfinite(r.next_attempt_at) and r.next_attempt_at=r.budget_deadline
       and d.state='PAUSED_EXHAUSTED' and d.attempts=1 and d.cumulative_attempts=1
@@ -150,8 +150,9 @@ grep -Eq '^29:V29__table_discovery_assessment\.sql:-?[0-9]+:true$' <<<"$new_hist
 grep -Eq '^30:V30__row_model_catalog_outbox\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^31:V31__row_model_proofs_and_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
 grep -Eq '^32:V32__row_model_csv_checkpoint\.sql:-?[0-9]+:true$' <<<"$new_history"
+grep -Eq '^33:V33__discovery_frame\.sql:-?[0-9]+:true$' <<<"$new_history"
 actual_versions="$(cut -d: -f1 <<<"$new_history" | paste -sd,)"
-expected_versions="$(seq -s, 1 32)"
+expected_versions="$(seq -s, 1 33)"
 [[ "$actual_versions" == "$expected_versions" ]] || {
   echo "::error::Expected Flyway SQL versions $expected_versions, found $actual_versions"
   exit 1
@@ -194,7 +195,16 @@ retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-aft
 retry_after_checkpoint="$(exhausted_retry_after)"
 [[ -n "$retry_after_checkpoint" ]] || { echo "::error::V28 did not persist the exhausted Retry-After hold"; exit 1; }
 [[ "$(sql "select string_agg(state,',' order by state) from ouf_sem.review_batch")" == COLLECTING,DECIDED,UNDER_REVIEW ]]
+# Exercise the release fence with the real candidate worker before returning.
+[[ "$(sql "select ouf_sem.begin_discovery_drain(0,60,'ci-predecessor-return')")" == t ]]
+for i in {1..60}; do
+  [[ "$(sql 'select state from ouf_sem.discovery_drain_status')" == DRAINED ]] && break
+  sleep 1
+done
+[[ "$(sql 'select state from ouf_sem.discovery_drain_status')" == DRAINED ]]
+[[ "$(sql "select count(*) from ouf_sem.discovery_terminal_evidence where request_id='$retry_after_request'")" == 1 ]]
 docker stop "$candidate" >/dev/null
+[[ "$(sql "select ouf_sem.activate_discovery_frame(0,'LEGACY','ci-return')")" == t ]]
 [[ "$(history)" == "$new_history" ]]
 
 # Restart the same container. No migration, clean, snapshot restore or SQL repair.
