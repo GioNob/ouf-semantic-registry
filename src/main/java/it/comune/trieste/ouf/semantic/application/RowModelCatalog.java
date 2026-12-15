@@ -271,17 +271,9 @@ public final class RowModelCatalog {
       var installed = pins;
       var derived = head == null ? new LiveCatalog.Manifest(pins, bytes) : LiveCatalog.derive(pins, bytes, head);
       var reuse = serving ? prior.release : current;
-      Release next;
-      if (reuse != null && reuse.pins().equals(derived.pins()) && installed.equals(reuse.installed())) {
-        next = reuse;
-      } else if (serving) {
-        // Only the set changed. This exact installation already owns the verified, immutable indexes.
-        var hash = derived.pins().catalogHash();
-        var view = new View(new Catalog(reuse.view().catalog().version(), head.target(), hash), reuse.view().generation());
-        next = new Release(derived.pins(), view, derived.bytes(), reuse.evaluator().rebind(hash), installed);
-      } else {
-        next = load(derived.pins(), derived.bytes(), installed, live == null ? null : reuse);
-      }
+      // forCatalog rechecks both files before the admission transaction, even on a warm switch.
+      var next = live == null && reuse != null && reuse.pins().equals(derived.pins()) ? reuse
+          : load(derived.pins(), derived.bytes(), installed, live == null ? null : reuse);
       if (Thread.currentThread().isInterrupted() || !pins.equals(readPins())) throw new Temporary();
       manifest(pins);
       attempts.publish(attempt, () -> {

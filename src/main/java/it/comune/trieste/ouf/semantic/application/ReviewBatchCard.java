@@ -17,8 +17,11 @@ public class ReviewBatchCard {
 
   private final JdbcClient db;
   private final ObjectMapper json;
+  private final boolean live;
 
-  ReviewBatchCard(JdbcClient db, ObjectMapper json) {
+  ReviewBatchCard(JdbcClient db, ObjectMapper json,
+      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
+    this.live = live;
     this.db = db;
     this.json = json;
   }
@@ -90,7 +93,7 @@ public class ReviewBatchCard {
               and prior.revision_no<r.revision_no and prior.published_at is not null
             order by prior.revision_no desc limit 1
           ) end previous_datatype,
-          ra.snapshot_id, p.position previous_position,p.review_batch_id previous_batch,p.comment previous_comment,
+          %s as original_mirror, ra.snapshot_id, p.position previous_position,p.review_batch_id previous_batch,p.comment previous_comment,
           case when p.position is not null then jsonb_build_object('semantic_id',p.submitted_content->'semantic_id',
             'label_json',p.submitted_content->'label_json','description_json',p.submitted_content->'description_json',
             'definition_json',p.submitted_content->'definition_json') end previous
@@ -102,7 +105,8 @@ public class ReviewBatchCard {
         left join ouf_sem.artifact_revision ar on ar.revision_id=active.revision_id
         left join ouf_sem.review_batch_item p on p.review_batch_id=s.supersedes_batch_id and p.position=s.supersedes_position
         order by s.pos
-        """).param("id",batch).param("cap",cap).param("admission",admission)
+        """.formatted(live ? "ouf_sem.original_mirror_definition(r.revision_id,r.definition_json)" : "false"))
+        .param("id",batch).param("cap",cap).param("admission",admission)
         .param("revision",admissionRevision,java.sql.Types.OTHER).query(rs -> {
           long bytes = HEADER_RESERVE;
           try {
@@ -112,9 +116,7 @@ public class ReviewBatchCard {
               if (rs.getString("intent") != null) row.put("discoveryIntent", rs.getString("intent"));
               if (rs.getObject("snapshot_id") != null) {
                 row.set("adoptionProvenance", row.path("definition_json").get("adoptionProvenance"));
-                var note = CandidateAdoptionService.adoptionNote(row.path("artifact_type").asText(),
-                    row.at("/adoptionProvenance/providerId").asText());
-                if (note != null) row.put("adoptionNote", note);
+                if (rs.getBoolean("original_mirror")) row.put("adoptionNote", CandidateAdoptionService.ORIGINAL_NOTE);
                 row.putNull("replacesActiveRevision");
               }
               if (rs.getString("csv_use") != null) {

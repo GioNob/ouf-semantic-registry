@@ -58,9 +58,9 @@ public class PublishedBatchSearch {
     return out.toString();
   }
 
-  static final String SQL = sql(false);
-  private static final String PINNED = sql(true);
-  private static String sql(boolean pinned) {
+  static final String SQL = sql(false, false);
+  private final String current, pinned;
+  private static String sql(boolean pinned, boolean live) {
     return """
       select f.idx, pin.*, evidence.score, evidence.preference
       from jsonb_array_elements(cast(? as jsonb)) with ordinality f(data,idx)
@@ -91,13 +91,20 @@ public class PublishedBatchSearch {
         offset 0
       ) pin
       """.formatted(SemanticReadService.searchJoins(pinned), SemanticReadService.CURRENT_PUBLISHED,
-          SemanticReadService.referenceFilter("DOMAIN","q.filter->>'domain'"),
-          SemanticReadService.referenceFilter("RANGE","q.filter->>'range'"));
+          SemanticReadService.referenceFilter("DOMAIN","q.filter->>'domain'",live),
+          SemanticReadService.referenceFilter("RANGE","q.filter->>'range'",live));
   }
 
   private final JdbcTemplate db;
   private final ObjectMapper json;
   public PublishedBatchSearch(JdbcTemplate db, ObjectMapper json) {
+    this(db, json, false);
+  }
+  @org.springframework.beans.factory.annotation.Autowired
+  PublishedBatchSearch(JdbcTemplate db, ObjectMapper json,
+      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
+    current = live ? sql(false, true) : SQL;
+    pinned = sql(true, live);
     this.db = db;
     this.json = json;
   }
@@ -116,7 +123,7 @@ public class PublishedBatchSearch {
     try {
       String arguments = json.writeValueAsString(byIndex.stream().map(r -> r.intent).toList());
       db.query(connection -> {
-        var query = connection.prepareStatement(publicationSet == null ? SQL : PINNED);
+        var query = connection.prepareStatement(publicationSet == null ? current : pinned);
         query.setString(1, arguments);
         if (publicationSet != null) query.setObject(2, publicationSet);
         query.setFetchSize(128);

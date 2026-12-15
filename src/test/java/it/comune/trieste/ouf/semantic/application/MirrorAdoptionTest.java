@@ -13,7 +13,17 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 
 class MirrorAdoptionTest {
-  private final CandidateAdoptionService adoption = new CandidateAdoptionService(null, JSON, null);
+  private final CandidateAdoptionService adoption = new CandidateAdoptionService(null, JSON, null, true);
+
+  @Test void defaultModePreservesOrdinaryAdoptionEvenForTheMirror() {
+    var legacy = new CandidateAdoptionService(null, JSON, null);
+    var model = ModelFactory.createDefaultModel();
+    var subject = model.createResource("urn:example:relation").addProperty(RDF.type, OWL.ObjectProperty)
+        .addProperty(RDFS.domain, model.createResource()).addProperty(RDFS.range, model.createResource("urn:external:Other"));
+    assertThatThrownBy(() -> legacy.referenceDefinition(subject, "RELATIONSHIP", OntopiaMirrorProvider.ID))
+        .hasMessage("CANDIDATE_REFERENCE_UNRESOLVED");
+    assertThat(legacy.referenceDefinition(subject, "PROPERTY", OntopiaMirrorProvider.ID).isEmpty()).isTrue();
+  }
 
   private com.fasterxml.jackson.databind.JsonNode projection(Resource subject, String type) {
     return adoption.referenceDefinition(subject, type, OntopiaMirrorProvider.ID);
@@ -37,8 +47,6 @@ class MirrorAdoptionTest {
         .addProperty(RDFS.domain, union).addProperty(RDFS.range, model.createResource("urn:external:Other"));
     assertThatThrownBy(() -> adoption.referenceDefinition(subject, "RELATIONSHIP", "OTHER"))
         .hasMessage("CANDIDATE_REFERENCE_UNRESOLVED");
-    assertThat(CandidateAdoptionService.adoptionNote("RELATIONSHIP", OntopiaMirrorProvider.ID))
-        .contains("definizione nazionale originale", "esterni");
     for (String kind : List.of("RELATIONSHIP", "PROPERTY")) {
       var definition = projection(subject, kind);
       assertThat(definition.path("domainRefs").isEmpty()).isTrue();

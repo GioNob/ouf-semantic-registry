@@ -18,8 +18,16 @@ class CandidateAdoptionService {
   private final JdbcClient db;
   private final ObjectMapper json;
   private final DiscoveryService discovery;
+  private final boolean live;
 
   CandidateAdoptionService(JdbcClient db,ObjectMapper json,DiscoveryService discovery) {
+    this(db,json,discovery,false);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  CandidateAdoptionService(JdbcClient db,ObjectMapper json,DiscoveryService discovery,
+      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
+    this.live=live;
     this.discovery=discovery;
     this.db=db;
     this.json=json;
@@ -70,8 +78,8 @@ class CandidateAdoptionService {
     try {
       Resource resource=model.getResource(uri);
       // Only the subject snapshot supplies assertions. The companion supplies publisher/licence metadata.
-      String definition=referenceDefinition(resource,(String)row.get("artifact_type"),
-          (String)row.get("provider_id")).toString();
+      String type=(String)row.get("artifact_type"), provider=(String)row.get("provider_id");
+      String definition=referenceDefinition(resource,type,provider).toString();
       var metadata=metadata(resource,(byte[])row.get("ontology_rdf"),(String)row.get("ontology_sha256"));
       String publisher=metadata.publisher();
       if(publisher==null)throw new GovernanceService.Conflict("CANDIDATE_PUBLISHER_MISSING");
@@ -80,6 +88,22 @@ class CandidateAdoptionService {
           .param("actor",principal)
           .param("publisher",publisher).param("license",metadata.license()).param("definition",definition)
           .param("description",json.valueToTree(metadata.descriptions()).toString()).query(UUID.class).single();
+      if (liveMirror(type,provider)) {
+        // V19 binds this candidate only on INSERT. A find/replay cannot certify an older draft.
+        db.sql("""
+            insert into ouf_sem.live_mirror_adoption(revision_id,definition_sha256)
+            select r.revision_id,sha256(convert_to(r.definition_json::text,'UTF8'))
+            from ouf_sem.discovery_candidate c
+            join ouf_sem.artifact_revision r on r.artifact_id=c.adopted_artifact_id
+            join ouf_sem.revision_adoption b using(revision_id)
+            join ouf_sem.immutable_semantic_snapshot s using(snapshot_id)
+            join ouf_sem.external_semantic_origin o on o.origin_id=s.origin_id and o.artifact_id=r.artifact_id
+            where c.candidate_id=:c and c.adopted_artifact_id=:a and r.revision_no=1 and r.row_version=0
+              and r.lifecycle_status='DRAFT' and o.provider_id='ONTOPIA_MIRROR'
+              and r.definition_json=(cast(:projection as jsonb) ||
+                   jsonb_build_object('adoptionProvenance',ouf_sem.adoption_provenance(o,s)))
+            """).param("c",candidate).param("a",artifact).param("projection",definition).update();
+      }
     } catch(DataAccessException e) {
       if(e.getMostSpecificCause() instanceof java.sql.SQLException sql) {
         if("P1503".equals(sql.getSQLState()))
@@ -188,17 +212,18 @@ class CandidateAdoptionService {
     return source;
   }
 
-  static String adoptionNote(Object type,Object provider) {
-    if (!it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.ID.equals(provider)
-        || !("PROPERTY".equals(type) || "RELATIONSHIP".equals(type))) return null;
-    return "Si adotta la definizione nazionale originale. Può riferirsi a più tipi di oggetti o a tipi esterni "
+  static final String ORIGINAL_NOTE =
+        "Si adotta la definizione nazionale originale. Può riferirsi a più tipi di oggetti o a tipi esterni "
         + "al catalogo. L'approvazione non aggiunge vincoli e l'uso nel CSV va verificato.";
+
+  private boolean liveMirror(String type,String provider) {
+    return live && it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.ID.equals(provider)
+        && ("PROPERTY".equals(type) || "RELATIONSHIP".equals(type));
   }
 
   JsonNode referenceDefinition(Resource subject,String type,String provider) {
     var definition=json.createObjectNode();
-    if(it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.ID.equals(provider)
-        && ("PROPERTY".equals(type) || "RELATIONSHIP".equals(type))) {
+    if(liveMirror(type,provider)) {
       definition.set("domainRefs",json.valueToTree(assertedNames(subject,RDFS.domain)));
       // A literal datatype is not a class dependency. Keep the complete range in the RDF snapshot.
       if(subject.hasProperty(org.apache.jena.vocabulary.RDF.type,org.apache.jena.vocabulary.OWL.ObjectProperty))
@@ -214,7 +239,7 @@ class CandidateAdoptionService {
     return definition;
   }
 
-  private static SortedSet<String> assertedNames(Resource subject,Property predicate) {
+  static SortedSet<String> assertedNames(Resource subject,Property predicate) {
     var result=new TreeSet<String>();
     var statements=subject.listProperties(predicate);
     try {

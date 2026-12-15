@@ -35,7 +35,8 @@ final class LiveCatalog {
     return db.query("""
         select p.publication_set_id,p.publication_no,o.epoch,coalesce(l.base_epoch,o.epoch),
                coalesce(l.base_hash,o.catalog_hash),l.mirror_hash,
-               l.publication_set_id,prior.publication_no,o.state not in ('ACKED','BASELINE')
+               l.publication_set_id,prior.publication_no,o.state not in ('ACKED','BASELINE'),o.state,
+               exists(select from ouf_sem.row_model_live_catalog history where history.tenant_id=o.tenant_id)
         from (values (1)) anchor
         left join (select publication_set_id,publication_no from ouf_sem.semantic_publication_set
               where status='PUBLISHED' order by publication_no desc limit 1) p on true
@@ -44,8 +45,12 @@ final class LiveCatalog {
         left join ouf_sem.row_model_live_catalog l using(tenant_id,epoch)
         left join ouf_sem.semantic_publication_set prior on prior.publication_set_id=l.publication_set_id
         """, rs -> {
-          if (!rs.next() || rs.getObject(1) == null && rs.getObject(3) == null) throw new Temporary();
-          if (rs.getObject(1) == null) throw new Unavailable(); // A published head disappeared.
+          if (!rs.next()) throw new Unavailable();
+          if (rs.getObject(1) == null) {
+            if (rs.getObject(3) == null || "BASELINE".equals(rs.getString(10))
+                && rs.getObject(7) == null && !rs.getBoolean(11)) throw new Temporary();
+            throw new Unavailable();
+          }
           return new Head(rs.getObject(1, UUID.class), rs.getLong(2), rs.getObject(3) == null ? null :
               new Previous(rs.getLong(3), rs.getLong(4), rs.getString(5), rs.getString(6),
                   rs.getObject(7, UUID.class), rs.getLong(8)), rs.getBoolean(9));

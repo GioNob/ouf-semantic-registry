@@ -129,21 +129,78 @@ class LiveCatalogTest {
     verify(attempts, times(1)).begin(anyString());
   }
 
-  @Test void firstPublicationNeedsNoFailedLoadOrNewInstallation() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void firstPublicationNeedsNoFailedLoadOrNewInstallation(boolean baseline) throws Exception {
     var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
     var empty = mock(java.sql.ResultSet.class);
     doReturn(true).when(empty).next();
+    if (baseline) {
+      when(empty.getObject(3)).thenReturn(4L);
+      when(empty.getString(10)).thenReturn("BASELINE");
+    }
     doAnswer(call -> call.getArgument(1, org.springframework.jdbc.core.ResultSetExtractor.class)
         .extractData(empty)).when(db).query(anyString(),
-            any(org.springframework.jdbc.core.ResultSetExtractor.class), eq("tenant"));
-    var live = spy(new LiveCatalog(db, "tenant"));
+            any(org.springframework.jdbc.core.ResultSetExtractor.class), eq("tenant-a"));
+    var live = spy(new LiveCatalog(db, "tenant-a"));
     var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, live);
     for (int i = 0; i < 130; i++) assertThatThrownBy(worker::poll).isInstanceOf(Temporary.class);
+    assertThatThrownBy(worker::snapshot).isInstanceOfSatisfying(Temporary.class,
+        wait -> assertThat(wait.retrySeconds()).isPositive());
+    if (baseline) assertCatalogHttp(worker, "5");
     verifyNoInteractions(attempts);
+    if (baseline) {
+      when(empty.getBoolean(11)).thenReturn(true);
+      assertThatThrownBy(worker::poll).isExactlyInstanceOf(Unavailable.class);
+      when(empty.getBoolean(11)).thenReturn(false);
+      when(empty.getObject(7)).thenReturn(first);
+      assertThatThrownBy(worker::poll).isExactlyInstanceOf(Unavailable.class);
+      assertThat(worker.phase()).isEqualTo(Phase.BLOCKED);
+      assertCatalogHttp(worker, null);
+      return;
+    }
     doReturn(new LiveCatalog.Head(first, 1, null)).when(live).latest();
     doNothing().when(live).fence(any());
     doNothing().when(live).recordRelease(any());
     assertThat(worker.poll().view().catalog().publicationSetId()).isEqualTo(first);
+  }
+
+  private void assertCatalogHttp(RowModelCatalog worker, String retryAfter) throws Exception {
+    var settings = mock(RowModelRemoteProperties.class);
+    when(settings.onboardingClient()).thenReturn("owner");
+    when(settings.tenant()).thenReturn("tenant-a");
+    var negotiation = new RowModelNegotiation(true, List.of());
+    var remote = new RowModelRemote(worker, null, negotiation, null, null);
+    var controller = new it.comune.trieste.ouf.semantic.api.RowModelApi(remote, settings, negotiation,
+        mock(SemanticReadService.class));
+    var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(controller).build();
+    var response = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post("/api/internal/v1/semantic/row-model/catalog").secure(true).with(request -> {
+          it.comune.trieste.ouf.authorization.TestAuthorization.bind(request, "owner", "SERVICE",
+              Set.of("ouf.semantic.row-model.read"));
+          request.setAttribute("jakarta.servlet.request.X509Certificate",
+              new java.security.cert.X509Certificate[]{mock(java.security.cert.X509Certificate.class)});
+          return request;
+        })).andReturn().getResponse();
+    assertThat(response.getStatus()).isEqualTo(503);
+    assertThat(response.getHeader("Retry-After")).isEqualTo(retryAfter);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"manifest.json", "resources.json"})
+  void changingSetRechecksMountedBytesBeforeAdmission(String file) throws Exception {
+    var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, source);
+    var before = worker.poll();
+    when(source.latest()).thenReturn(new LiveCatalog.Head(second, 2, new LiveCatalog.Previous(4, 4,
+        before.pins().catalogHash(), config.manifestSha256(), first, 1)));
+    var path = config.snapshotDirectory().resolve(file);
+    var bytes = Files.readAllBytes(path);
+    bytes[bytes.length / 2] ^= 1;
+    Files.write(path, bytes);
+    assertThatThrownBy(worker::poll).isExactlyInstanceOf(Unavailable.class);
+    assertThat(worker.phase()).isEqualTo(Phase.BLOCKED);
+    verify(attempts, times(1)).publish(any(), any());
+    verify(source, times(1)).recordRelease(any());
   }
 
   @Test void advancingOutboxIsBoundedAndNeverDropsTheVerifiedIndexes() {
