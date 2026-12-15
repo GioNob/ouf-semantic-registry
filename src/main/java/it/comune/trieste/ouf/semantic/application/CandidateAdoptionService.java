@@ -77,12 +77,13 @@ class CandidateAdoptionService {
     UUID artifact;
     try {
       Resource resource=model.getResource(uri);
-      // Only the subject snapshot supplies assertions. The companion supplies publisher/licence metadata.
       String type=(String)row.get("artifact_type"), provider=(String)row.get("provider_id");
-      String definition=referenceDefinition(resource,type,provider).toString();
+      // metadata() merges the companion into the model. Only live mode projects before that merge.
+      String definition=live ? referenceDefinition(resource,type,provider).toString() : null;
       var metadata=metadata(resource,(byte[])row.get("ontology_rdf"),(String)row.get("ontology_sha256"));
       String publisher=metadata.publisher();
       if(publisher==null)throw new GovernanceService.Conflict("CANDIDATE_PUBLISHER_MISSING");
+      if(!live)definition=referenceDefinition(resource,type,provider).toString();
       artifact=db.sql("select ouf_sem.adopt_or_find_candidate(:c,:uri,:ns,:name,:actor,:publisher,:license,cast(:definition as jsonb),cast(:description as jsonb))")
           .param("c",candidate).param("uri",uri).param("ns",resource.getNameSpace()).param("name",resource.getLocalName())
           .param("actor",principal)

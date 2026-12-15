@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -82,9 +83,18 @@ class MirrorUpgradeRuntimeTest extends IsolatedDiscoveryContext {
         """, TENANT, "sha256:"+ANALYSIS, ANALYSIS, ANALYSIS);
     var catalog = new LiveCatalog(db, TENANT);
     assertThatThrownBy(catalog::latest).isExactlyInstanceOf(RowModelCatalog.Temporary.class);
-    var projection = new MirrorDomainProjection(db);
-    projection.rebuild();
-    projection.rebuild();
+    var startup = new ApplicationContextRunner()
+        .withPropertyValues("ouf.semantic.row-model.live-catalog=true")
+        .withBean(JdbcTemplate.class, () -> db)
+        .withBean(ObjectMapper.class, () -> json)
+        .withUserConfiguration(MirrorDomainProjection.class, PublishedBatchSearch.class);
+    assertThat(projectedDomains(revision)).isEmpty();
+    for (int boot = 0; boot < 2; boot++) {
+      startup.run(context -> {
+        assertThat(context).hasSingleBean(MirrorDomainProjection.class);
+        assertThat(projectedDomains(revision)).containsExactly(NS+"Strumento");
+      });
+    }
     assertThat(evidence(revision)).isEqualTo(initial);
     // V38 is installed but the ordinary path still uses V19 for new mirror properties.
     var other = adopt(ontology, "osservataCon");
@@ -97,9 +107,22 @@ class MirrorUpgradeRuntimeTest extends IsolatedDiscoveryContext {
     var published = evidence(revision);
     assertThat(catalog.latest().target()).isEqualTo(set);
     db.update("delete from ouf_sem.mirror_domain_projection");
-    projection.rebuild();
-    assertThat(evidence(revision)).isEqualTo(published);
-    var live = new PublishedBatchSearch(db, json, true);
+    assertThat(projectedDomains(revision)).isEmpty();
+    startup.run(context -> {
+      assertThat(projectedDomains(revision)).containsExactly(NS+"Strumento");
+      assertThat(evidence(revision)).isEqualTo(published);
+      checkSearch(context.getBean(PublishedBatchSearch.class), revision, set);
+    });
+  }
+
+  private List<String> projectedDomains(UUID revision) {
+    return db.queryForList("""
+        select unnest(p.domains) from ouf_sem.mirror_domain_projection p
+        join ouf_sem.revision_adoption b using(snapshot_id) where b.revision_id=?
+        """, String.class, revision);
+  }
+
+  private void checkSearch(PublishedBatchSearch live, UUID revision, UUID set) {
     for (String domain : List.of("Strumento", "Occultazione")) {
       var filter = new PublishedBatchSearch.Filter(PublishedBatchSearch.ArtifactType.PROPERTY, null, NS+domain, null);
       var intents = List.of(new PublishedBatchSearch.Intent("csv", "focale", List.of("it"), filter));
