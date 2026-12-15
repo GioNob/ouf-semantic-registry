@@ -42,7 +42,7 @@ final class RowModelRules {
     var proofs = profile.leaves.values().stream().flatMap(leaf -> strings(leaf.get("evidenceRefs")).stream())
         .distinct().filter(id -> profile.kind(id).equals(profile.schema ? "DECLARED" : "OBSERVED")).toList();
     require(!proofs.isEmpty(), "SOURCE_EVIDENCE_MISSING");
-    if (profile.v2) check("GROUP_PARTITION", "ROW", List.of(), proofs, checks::groups);
+    if (profile.v2) check("GROUP_PARTITION", "ROW", List.of(), proofs, () -> checks.groups(values));
     var roots = profile.plan.get("roots");
     String record = roots.get("record").asText();
     check("RECORD_CLASS", "ROW", List.of(), proofs, () -> {

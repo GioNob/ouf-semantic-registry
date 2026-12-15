@@ -58,6 +58,8 @@ final class RowModelV2Checks {
 
   private final RowModelProfile profile;
   private BitSet represented = new BitSet();
+  private final Map<String, Object[]> converted = new HashMap<>();
+  private final Map<String, Map<List<Object>, Integer>> destinations = new HashMap<>();
   RowModelV2Checks(RowModelProfile profile) { this.profile = profile; }
 
   private boolean text(String field) { return profile.columns.get(field).path("type").asText().equals("string"); }
@@ -130,8 +132,11 @@ final class RowModelV2Checks {
     }
   }
 
+  // Standalone partition checks have no pinned vocabulary or node assessment.
+  void groups() { groups(null); }
+
   // A residual group is selected only when no explicit conjunction matched.
-  void groups() {
+  void groups(RowModelValues readers) {
     var conditions = new LinkedHashMap<String, Map<String, Set<String>>>();
     String fallback = null;
     var dimensions = new TreeSet<String>();
@@ -150,7 +155,7 @@ final class RowModelV2Checks {
       else conditions.put(item.getKey(), tests);
     }
     if (!profile.schema) {
-      csvGroups(conditions, fallback);
+      csvGroups(conditions, fallback, readers);
       return;
     }
     // Count disjoint rectangles in the product of closed domains without enumerating records.
@@ -182,10 +187,10 @@ final class RowModelV2Checks {
     return result;
   }
 
-  private void csvGroups(Map<String, Map<String, Set<String>>> tests, String fallback) {
+  private void csvGroups(Map<String, Map<String, Set<String>>> tests, String fallback, RowModelValues values) {
     if (!profile.values.keySet().containsAll(profile.included)) throw new Violation("VALUE_EVIDENCE_MISSING", "CSV");
-    var identities = new HashMap<String, Set<List<String>>>();
     var includedRows = new BitSet();
+    var membership = new String[Math.toIntExact(profile.rowCount)];
     for (int i = 0; i < profile.rowCount; i++) {
       int row = i;
       String group = null;
@@ -198,48 +203,81 @@ final class RowModelV2Checks {
       if (group == null) throw new Violation("GROUP_GAP", "when");
       if (!include(profile.groups.get(group))) continue;
       includedRows.set(row);
+      membership[row] = group;
+    }
+
+    var targets = values == null ? Set.<String>of() : prepare(values, includedRows);
+    var identities = new HashMap<String, Set<List<String>>>();
+    for (int row = includedRows.nextSetBit(0); row >= 0; row = includedRows.nextSetBit(row + 1)) {
+      String group = membership[row];
       var key = strings(profile.groups.get(group).path("key"));
-      if (key.isEmpty()) continue;
-      var identity = key.stream().map(k -> RowModelValues.trim(Objects.toString(profile.values.get(k).get(row), ""))).toList();
+      if (key.isEmpty() || values != null && key.stream().anyMatch(values::invalid)) continue;
+      var identity = new ArrayList<String>(key.size());
+      for (String field : key) identity.add(RowModelValues.trim(Objects.toString(profile.values.get(field).get(row), "")));
       if (identity.contains("") || !identities.computeIfAbsent(group, ignored -> new HashSet<>()).add(identity))
         throw new Violation("KEY_COMPLETENESS_UNIQUENESS", group);
+      if (targets.contains(group) && converted.keySet().containsAll(key))
+        destinations.computeIfAbsent(group, ignored -> new HashMap<>()).merge(tuple(key, row), 1, Integer::sum);
     }
     if (profile.localKey) {
       if (includedRows.isEmpty()) throw new Violation("GROUP_PARTITION", "CSV");
       identities.forEach(RowModelV2Checks::minimal);
     }
     represented = includedRows;
-    for (var node : profile.nodes.values()) for (var step : node.get("path")) if (step.has("recordGroup")) {
-      String target = step.get("recordGroup").asText();
-      var key = strings(step.get("key"));
-      for (int i = represented.nextSetBit(0); i >= 0; i = represented.nextSetBit(i + 1)) {
-        int row = i;
-        var reference = key.stream().map(k -> RowModelValues.trim(Objects.toString(profile.values.get(k).get(row), ""))).toList();
-        if (step.get("optionalKey").asBoolean() && reference.stream().allMatch(String::isEmpty)) continue;
-        if (!identities.getOrDefault(target, Set.of()).contains(reference))
-          throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
+  }
+
+  // CSV partition and original key uniqueness use source spelling. Only referenced
+  // groups need a second index, with one count per distinct original destination.
+  private Set<String> prepare(RowModelValues values, BitSet rows) {
+    var targets = new HashSet<String>();
+    var columns = new HashSet<String>();
+    for (var node : profile.nodes.values()) for (var step : node.get("path")) {
+      columns.addAll(strings(step.get("key")));
+      if (step.has("recordGroup")) {
+        String target = step.get("recordGroup").asText();
+        targets.add(target);
+        columns.addAll(strings(profile.groups.get(target).get("key")));
       }
     }
+    for (String field : profile.included) {
+      var parts = values.convertCsv(field, rows, columns.contains(field));
+      if (parts != null) converted.put(field, parts);
+    }
+    converted.keySet().removeIf(values::invalid);
+    return targets;
+  }
+
+  private List<Object> tuple(List<String> key, int row) {
+    var parts = new ArrayList<Object>(key.size());
+    for (String field : key) parts.add(converted.get(field)[row]);
+    return parts;
   }
 
   // One set per path step, scoped to this assessment. All pages have already been replayed.
   boolean repeatedKey(String id, JsonNode step, List<String> key) {
     if (!profile.values.keySet().containsAll(key)) throw new Violation("VALUE_EVIDENCE_MISSING", id);
-    var readers = key.stream().map(k -> profile.leaves.get(k).path("reader").asText()).toList();
-    var seen = HashSet.<List<Object>>newHashSet(represented.cardinality());
+    if (represented.isEmpty() || !converted.keySet().containsAll(key)) return false;
+    String target = step.path("recordGroup").textValue();
+    if (target != null) {
+      var names = strings(profile.groups.get(target).get("key"));
+      if (!converted.keySet().containsAll(names)) return false;
+      // UDP tags each component with the reader, even for equal lexical results.
+      for (int i = 0; i < key.size(); i++)
+        if (!profile.leaves.get(key.get(i)).get("reader").equals(profile.leaves.get(names.get(i)).get("reader")))
+          throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
+    }
+    var seen = HashSet.<List<Object>>newHashSet(target == null ? represented.cardinality() : 0);
     boolean repeated = false;
     for (int row = represented.nextSetBit(0); row >= 0; row = represented.nextSetBit(row + 1)) {
-      var tuple = new ArrayList<Object>(key.size());
-      int missing = 0;
-      for (int i = 0; i < key.size(); i++) {
-        String raw = RowModelValues.trim(Objects.toString(profile.values.get(key.get(i)).get(row), ""));
-        if (raw.isEmpty()) missing++;
-        else if (!step.has("recordGroup") && !repeated) tuple.add(RowModelValues.keyPart(raw, readers.get(i)));
-      }
-      if (missing == key.size() && step.get("optionalKey").asBoolean()) continue;
+      var tuple = tuple(key, row);
+      int missing = Collections.frequency(tuple, null);
+      if (target == null && missing == key.size() && step.get("optionalKey").asBoolean()) continue;
       if (missing > 0) throw new Violation("NODE_KEY_INCOMPLETE", id);
-      // Invalid values are reported by the leaf checks, never compared as equal.
-      if (!tuple.isEmpty() && !tuple.contains(null) && !seen.add(tuple)) repeated = true;
+      if (target != null) {
+        int matches = destinations.getOrDefault(target, Map.of()).getOrDefault(tuple, 0);
+        if (matches == 0) throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
+        if (matches > 1) throw new Violation("MULTIPLE_MATCHES", target);
+      } else if (!repeated && !seen.add(tuple)) repeated = true;
     }
     return repeated;
   }

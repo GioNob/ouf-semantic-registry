@@ -454,7 +454,7 @@ class RowModelV2Test {
     assertThat(evaluate(population(codes, Arrays.asList("A", "B", null))).rules())
         .extracting(RowModelAssessmentService.Rule::code).contains("NODE_KEY_INCOMPLETE");
     step.putArray("key").add("titolo");
-    step.put("recordGroup", "all");
+    step.put("recordGroup", "all").put("optionalKey", false);
     assertThat(evaluate(population(List.of("1", "2"), List.of("M0", "M0"))).status())
         .isEqualTo(RowModelAssessmentService.Status.PASS);
     assertThat(evaluate(population(List.of("1", "2"), List.of("M3", "M3"))).rules())
@@ -465,6 +465,121 @@ class RowModelV2Test {
     step.put("optionalKey", false);
     assertThat(evaluate(population(List.of("1", "1"), List.of("A", "A"))).status())
         .isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @Test void referenceRequiresExactlyOneConvertedDestination() throws Exception {
+    linked("INTEGER_V1", "titolo").put("recordGroup", "all");
+    for (int i : List.of(0, 2)) ((ObjectNode) basis.at("/plan/leaves/" + i)).put("reader", "TEXT_NFC_TRIM_V1");
+    var profile = population(List.of("1", "2", "3"), List.of("C", "C", "A\u0300"));
+    profile.values.put("sigla", List.of("A\u0300", "À", "C"));
+    var ambiguous = evaluate(profile);
+    assertThat(ambiguous.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
+    assertThat(ambiguous.rules()).extracting(RowModelAssessmentService.Rule::code)
+        .containsOnlyOnce("MULTIPLE_MATCHES").doesNotContain("KEY_COMPLETENESS_UNIQUENESS", "NODE_KEY_REPEATED");
+
+    // The collision is harmless when neither spelling is referenced.
+    profile = population(List.of("1", "2", "3", "4"), List.of("C", "C", "D", "C"));
+    profile.values.put("sigla", List.of("A\u0300", "À", "C", "D"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put("sigla", List.of("À", " À ", "C", "D"));
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code)
+        .contains("KEY_COMPLETENESS_UNIQUENESS");
+  }
+
+  @Test void referenceResolvesEvenWhenOnlyTheConvertedSpellingMatches() throws Exception {
+    linked("INTEGER_V1", "titolo").put("recordGroup", "all");
+    for (int i : List.of(0, 2)) ((ObjectNode) basis.at("/plan/leaves/" + i)).put("reader", "TEXT_NFC_TRIM_V1");
+    var profile = population(List.of("1", "2"), List.of("C", " A\u0300\u00a0"));
+    profile.values.put("sigla", List.of("À", "C"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"DECIMAL_DOT_V1", "DECIMAL_COMMA_V1", "DECIMAL_GROUP_DOT_COMMA_V1",
+      "DECIMAL_GROUP_COMMA_DOT_V1"})
+  void invalidValuesAreReportedBeforeKeyComparison(String reader) throws Exception {
+    var step = linked(reader, "peso");
+    String fraction = reader.endsWith("COMMA_V1") ? "," : ".";
+    String bad = "0" + fraction + "0".repeat(18) + "1";
+    var profile = population(List.of(bad, "1", bad + "0"), List.of("A", "B", "C"));
+    invalidCells(evaluate(profile), "peso", "[1, 3]");
+    profile.values.put("peso", List.of("2", "1", bad));
+    invalidCells(evaluate(profile), "peso", "[3]");
+    step.putArray("key");
+    invalidCells(evaluate(profile), "peso", "[3]");
+  }
+
+  private static void invalidCells(RowModelAssessmentService.Result result, String field, String rows) {
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
+    assertThat(result.rules()).filteredOn(r -> r.status().equals("FAIL")).singleElement().satisfies(rule -> {
+      assertThat(rule.code()).isEqualTo("TARGET_VALUES_INVALID");
+      assertThat(rule.fields()).containsExactly(field);
+      assertThat(rule.counterexample()).isEqualTo(field + " " + rows + ": Valore non convertibile.");
+    });
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"GEOJSON_V1", "WKT_V1"})
+  void geometryReadersAreNotExecutableLotLeaves(String reader) throws Exception {
+    linked(reader);
+    assertThat(evaluate(population(List.of("{}", "POINT (0 0)"), List.of("A", "B"))).rules())
+        .extracting(RowModelAssessmentService.Rule::code).contains("TRANSFORM_UNSUPPORTED");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"VALUE_MAP_V1", "VALUE_MAP_V2"})
+  void publishedCodesAreTrimmedButNeverGuessed(String reader) throws Exception {
+    linked("INTEGER_V1");
+    var sample = vector("casi-riferimento/prima").at("/model/plan");
+    ((ArrayNode) basis.at("/plan/valueMaps")).add(sample.at("/valueMaps/0"));
+    var leaf = (ObjectNode) basis.at("/plan/leaves/2");
+    leaf.put("reader", reader).set("valueMapRef", sample.at("/leaves/1/valueMapRef"));
+    ((ObjectNode) leaf.get("target")).put("role", "CONCEPT").put("propertyIri", "urn:fixture:prisma:tono");
+    if (reader.equals("VALUE_MAP_V2")) {
+      var list = (ObjectNode) sample.at("/leaves/1/codelist");
+      leaf.set("codelist", list.put("evidenceRef", "file"));
+    }
+    var profile = population(List.of("1", "2"), List.of("\u00a0B ", "R"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put("titolo", List.of("b", "R"));
+    assertThat(evaluate(profile).rules()).filteredOn(r -> r.status().equals("FAIL")).singleElement().satisfies(rule -> {
+      assertThat(rule.code()).isEqualTo("VALUE_COVERAGE");
+      assertThat(rule.fields()).containsExactly("titolo");
+      assertThat(rule.counterexample()).contains("[1]");
+    });
+  }
+
+  @Test void invalidDestinationOrReferenceIsNotAMissingMatch() throws Exception {
+    linked("INTEGER_V1", "titolo").put("recordGroup", "all");
+    for (int i : List.of(0, 2)) {
+      ((ObjectNode) basis.at("/plan/leaves/" + i)).put("reader", "DECIMAL_DOT_V1");
+      ((ObjectNode) basis.at("/plan/leaves/" + i + "/target")).put("propertyIri", "urn:fixture:prisma:peso");
+    }
+    var profile = population(List.of("1", "2"), List.of("2", "1"));
+    profile.values.put("sigla", List.of("invalid", "2"));
+    invalidCells(evaluate(profile), "sigla", "[1]");
+    profile.values.put("sigla", List.of("1", "2"));
+    profile.values.put("titolo", List.of("2", "invalid"));
+    invalidCells(evaluate(profile), "titolo", "[2]");
+    profile.values.put("titolo", List.of("2", "1"));
+    profile.values.put("sigla", List.of("invalid", "invalid"));
+    invalidCells(evaluate(profile), "sigla", "[1, 2]");
+  }
+
+  @Test void constructorInputsUseTheirOwnReaderAndReportTheInputColumn() throws Exception {
+    linked("IDENTITY");
+    var point = (ObjectNode) basis.at("/plan/leaves/1");
+    point.putArray("dependsOn").add("titolo");
+    var constructor = point.putObject("constructor").put("constructorId", "POINT_FROM_LAT_LON_V1");
+    constructor.putObject("params");
+    var inputs = constructor.putArray("inputs");
+    inputs.addObject().put("role", "lat").put("fieldName", "peso").put("reader", "DECIMAL_DOT_V1");
+    inputs.addObject().put("role", "lon").put("fieldName", "titolo").put("reader", "DECIMAL_COMMA_V1");
+    var profile = population(List.of("90", "-90"), List.of("-180,0", "180"));
+    profile.pointRanges.put("peso", "http://www.w3.org/2001/XMLSchema#decimal");
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put("titolo", List.of("0,0000000000000000001", "0.1"));
+    invalidCells(evaluate(profile), "titolo", "[1, 2]");
   }
 
   @Test void duplicateAcrossSavedAndFreshPagesBlocksAfterRestart() throws Exception {
