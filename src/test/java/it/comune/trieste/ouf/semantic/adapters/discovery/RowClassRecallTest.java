@@ -55,7 +55,7 @@ class RowClassRecallTest {
         @prefix : <https://w3id.org/italia/onto/Fixture/> .
         @prefix owl: <http://www.w3.org/2002/07/owl#> .
         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-        :Other a owl:Class ; rdfs:label "biblioteca"@es .
+        :Other a owl:Class ; rdfs:label "biblioteca"@en .
         """);
     int i = 0;
     for (var pair : cases) {
@@ -66,12 +66,16 @@ class RowClassRecallTest {
     var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), ttl.toString()));
     var soft = new org.assertj.core.api.SoftAssertions();
     String base = OntopiaSnapshot.ONTO + "Fixture/";
+    assertThat(table.rowClasses(request("id_biblioteca")).candidates()).extracting(RowClass::classRef)
+        .contains(base + "Other");
+    soft.assertThat(table.rowClasses(request("biblioteche")).candidates()).extracting(RowClass::classRef)
+        .doesNotContain(base + "Other");
     i = 0;
     for (var pair : cases) {
       for (String word : List.of(pair.singular(), pair.plural())) {
         var matches = table.rowClasses(request("id_" + word)).candidates().stream().map(RowClass::classRef).toList();
         soft.assertThat(matches).as(word).contains(base + "S" + i, base + "P" + i);
-        if (!word.equals(pair.singular())) soft.assertThat(matches).doesNotContain(base + "Other");
+        if (word.equals("biblioteche")) soft.assertThat(matches).doesNotContain(base + "Other");
       }
       // Check the given singular. A plural label in -e could itself be a singular in -e.
       for (String invalid : List.of("id_" + pair.invalid(), pair.invalid(), "elenco_" + pair.invalid()))
@@ -79,6 +83,79 @@ class RowClassRecallTest {
             .as(invalid).doesNotContain(base + "S" + i);
       i++;
     }
+    soft.assertAll();
+  }
+
+  @Test void grammaticalOmissionsPreserveTheContentWords(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), """
+        @prefix : <https://w3id.org/italia/onto/Fixture/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :A a owl:Class ; rdfs:label "Tipo di misura"@it .
+        :B a owl:Class ; rdfs:label "Frequenza di aggiornamento"@it .
+        :C a owl:Class ; rdfs:label "Ruolo nel tempo"@it .
+        :D a owl:Class ; rdfs:label "Giorno della settimana"@it .
+        :E a owl:Class ; rdfs:label "Biblioteca del comune"@it .
+        """));
+    var soft = new org.assertj.core.api.SoftAssertions();
+    Map.of("tipo_misura", "A", "frequenza_aggiornamento", "B", "ruolo_tempo", "C",
+        "giorno_settimana", "D", "biblioteca_comune", "E").forEach((name, id) -> {
+      var result = table.rowClasses(request(name));
+      soft.assertThat(result.candidates()).as(name).extracting(RowClass::classRef)
+          .containsExactly(OntopiaSnapshot.ONTO + "Fixture/" + id);
+    });
+    soft.assertThat(table.rowClasses(request("bibliotece_comune")).candidates()).isEmpty();
+    soft.assertAll();
+  }
+
+  @Test void inflectionsOnlyProposeEvenWhenRepeatedOrMixedWithLiteralEvidence(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), """
+        @prefix : <https://w3id.org/italia/onto/Fixture/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :A a owl:Class ; rdfs:label "Radio"@it .
+        :B a owl:Class ; rdfs:label "Blue box"@en .
+        :C a owl:Class ; rdfs:label "Moduli"@it .
+        :D a owl:Class ; rdfs:label "Tipo di misura"@it .
+        :E a owl:Class ; rdfs:label "Serie"@it .
+        :F a owl:Class ; rdfs:label "Specie"@it .
+        """));
+    var soft = new org.assertj.core.api.SoftAssertions();
+    for (var names : List.of(List.of("campioni_radi", "eventi_radi", "segnali_radi"),
+        List.of("radi"), List.of("blue_boxes", "id_blue_boxes"), List.of("modulo", "id_modulo"),
+        List.of("tipi_di_misura", "id_tipi_di_misura"), List.of("tipi_misura"),
+        List.of("serii", "id_serii"), List.of("specii", "id_specii"))) {
+      var result = table.rowClasses(request(names.toArray(String[]::new)));
+      soft.assertThat(result.recommendedRef()).as(names.toString()).isNull();
+      soft.assertThat(result.candidates()).as(names.toString()).singleElement().satisfies(c ->
+          assertThat(c.evidence()).extracting(Evidence::code)
+              .containsExactlyElementsOf(Collections.nCopies(names.size(), "COLUMN_CLASS_LABEL_CONTAINED")));
+    }
+    soft.assertThat(table.rowClasses(request("radio", "id_radi")).recommendedRef()).isNull();
+    var input = request("moduli");
+    var hinted = new RowClassesRequest(input.analysisId(), input.profile(), input.catalogHash(),
+        input.profileSummary(), List.of("modulo"));
+    soft.assertThat(table.rowClasses(hinted).recommendedRef()).as("inflected hint").isNull();
+    soft.assertThat(table.rowClasses(request("radio", "id_radio", "id_modulo")).recommendedRef())
+        .isEqualTo(OntopiaSnapshot.ONTO + "Fixture/A");
+    soft.assertAll();
+  }
+
+  @Test void matchingByStemCannotRestoreARecommendation(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), """
+        @prefix : <https://w3id.org/italia/onto/Fixture/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :Modulo a owl:Class ; rdfs:label "Scheda"@it .
+        :p a owl:DatatypeProperty ; rdfs:domain :Modulo ; rdfs:label "Archivio"@it .
+        :q a owl:DatatypeProperty ; rdfs:domain :Modulo ; rdfs:label "Registro"@it .
+        """));
+    var soft = new org.assertj.core.api.SoftAssertions();
+    for (String word : List.of("moduli", "registri"))
+      soft.assertThat(table.rowClasses(request("scheda", word)).recommendedRef()).as(word).isNull();
+    for (String word : List.of("modulo", "registro"))
+      soft.assertThat(table.rowClasses(request("scheda", word)).recommendedRef()).as(word)
+          .isEqualTo(OntopiaSnapshot.ONTO + "Fixture/Modulo");
     soft.assertAll();
   }
 

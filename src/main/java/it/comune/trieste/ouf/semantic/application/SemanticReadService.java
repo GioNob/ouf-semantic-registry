@@ -25,8 +25,8 @@ public class SemanticReadService {
   static final String REFERENCE_DETAIL = "a.semantic_id,a.artifact_type,"+REVISION_FIELDS;
   private static final String DETAIL = """
       a.semantic_id,a.artifact_id,a.artifact_type,a.namespace,a.local_name,
-      a.owner_ref,a.authority_ref,a.origin_kind,%s,r.label_json::text label,
-      r.description_json::text description,r.definition_json::text definition
+      a.owner_ref,a.authority_ref,a.origin_kind,%s,r.label_json label,
+      r.description_json description,r.definition_json definition
       """.formatted(REVISION_FIELDS);
   static final String PUBLICATION_FIELDS = "m.publication_set_id,s.checksum publication_checksum";
   static final String PUBLICATION_JOINS = """
@@ -143,8 +143,7 @@ public class SemanticReadService {
     }
     sql+=" order by score desc,a.semantic_id,r.revision_no desc limit :n";
     var rows=db.sql(sql).params(params).query().listOfRows();
-    rows.forEach(this::decode);
-    return boundedResult(rows);
+    return boundedResult(JsonbRows.decode(json, rows));
   }
 
   public record ReleaseTerm(String semanticId, String semanticVersion, UUID revisionId,
@@ -199,8 +198,7 @@ public class SemanticReadService {
           and
         """+VISIBLE_REFERENCE).param("p",publicationSet).param("r",revision).param("s",semanticId).query().listOfRows();
     if(rows.size()!=1)throw new NoSuchElementException("SEMANTIC_REFERENCE_NOT_FOUND");
-    var row=rows.get(0);
-    decode(row);
+    var row=JsonbRows.decode(json, rows.getFirst());
     boolean valueMap="VALUE_MAP".equals(row.get("artifact_type"));
     if (valueMap || "DATATYPE".equals(row.get("artifact_type"))) {
       try {
@@ -274,12 +272,6 @@ public class SemanticReadService {
     if((required && (value==null || value.isBlank())) ||
         (value!=null && (value.isBlank() || value.length()>max)))
       throw new IllegalArgumentException("SEM_READ_INPUT_INVALID:"+name);
-  }
-  private void decode(Map<String,Object> row) {
-    for(String key:List.of("label","description","definition")) {
-      try {row.put(key,json.readValue((String)row.get(key),Object.class));}
-      catch(JsonProcessingException e){throw new IllegalStateException("SEM_READ_JSON_INVALID",e);}
-    }
   }
   private int encodedSize(Object result) {
     try {return json.writeValueAsBytes(result).length;}

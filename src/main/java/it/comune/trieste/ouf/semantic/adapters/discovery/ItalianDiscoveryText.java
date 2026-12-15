@@ -79,25 +79,38 @@ final class ItalianDiscoveryText {
       syn("scuola","school"),syn("ordine","level"),syn("anno","year")));
   private static final Set<String> GRAMMAR=Set.of("has","have","ha","is","are");
   private record Alias(List<String> words,String concept){}
-  private static final List<Alias> ALIASES=CONCEPTS.entrySet().stream()
-      .flatMap(entry->java.util.stream.Stream.concat(java.util.stream.Stream.of(entry.getKey()),entry.getValue().stream())
-          .map(phrase->new Alias(contentRoots(phrase),entry.getKey())))
-      .sorted(Comparator.comparingInt((Alias alias)->alias.words().size()).reversed().thenComparing(Alias::concept))
-      .toList();
+  private static final List<Alias> ALIASES=aliases(true);
+  private static final List<Alias> LITERAL_ALIASES=aliases(false);
 
-  static List<String> contentRoots(String text){
-    return tokens(text).stream().filter(word->!ignored(word) && !GRAMMAR.contains(word))
-        .map(word->stem(word)).toList();
+  private static List<Alias> aliases(boolean stemmed){
+    return CONCEPTS.entrySet().stream()
+        .flatMap(entry->java.util.stream.Stream.concat(java.util.stream.Stream.of(entry.getKey()),entry.getValue().stream())
+            .map(phrase->new Alias(contentWords(phrase,stemmed),entry.getKey())))
+        .sorted(Comparator.comparingInt((Alias alias)->alias.words().size()).reversed().thenComparing(Alias::concept))
+        .toList();
+  }
+
+  private static List<String> contentWords(String text,boolean stemmed){
+    var words=tokens(text).stream().filter(word->!ignored(word) && !GRAMMAR.contains(word));
+    return (stemmed?words.map(ItalianDiscoveryText::stem):words).toList();
   }
 
   static Set<String> concepts(String text){return concepts(text,Integer.MAX_VALUE);}
 
   static Set<String> concepts(String text,int limit){
-    var words=contentRoots(text);
+    return concepts(contentWords(text,true),ALIASES,limit);
+  }
+
+  // Keep the same concept aliases without treating a common search stem as literal evidence.
+  static Set<String> literalConcepts(String text){
+    return concepts(contentWords(text,false),LITERAL_ALIASES,Integer.MAX_VALUE);
+  }
+
+  private static Set<String> concepts(List<String> words,List<Alias> aliases,int limit){
     var result=new LinkedHashSet<String>();
     for(int i=0;i<words.size() && result.size()<limit;){
       Alias matched=null;
-      for(var alias:ALIASES){
+      for(var alias:aliases){
         int end=i+alias.words().size();
         if(end<=words.size() && words.subList(i,end).equals(alias.words())){
           matched=alias;

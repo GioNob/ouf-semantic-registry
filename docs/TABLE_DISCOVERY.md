@@ -153,8 +153,11 @@ La sola verifica dello schema lascia i valori come obbligo al lotto.
 La richiesta row-classes usa la forma descritta sopra. La risposta aggiunge
 `catalogHash` e per ciascuna classe pubblicata nella release corrente
 `publicationRef={semanticId,semanticVersion,revisionId,publicationSetId}`.
-La classificazione considera etichette, proprietà, domini e tipi. Una risposta
-senza raccomandazione è ammessa. Con la negoziazione dinamica disabilitata il percorso
+La classificazione considera etichette, proprietà, domini e tipi. Le intestazioni
+possono omettere parole grammaticali dell'etichetta. Una flessione del nome
+propone la classe con la prova più debole (`COLUMN_CLASS_LABEL_CONTAINED`).
+Non pesa nella raccomandazione, anche se compare in più colonne o insieme a
+prove letterali. Con la negoziazione dinamica disabilitata il percorso
 storico conserva ordinamento, segnali e lacune precedenti.
 
 Il Gateway firma l'intera busta. Per assessment e adozione invia

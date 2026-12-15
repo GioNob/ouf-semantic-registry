@@ -28,20 +28,33 @@ public class TableOntology {
         var words = OntopiaKeywords.words(label.text(), italian(label.language()));
         if (words.isEmpty()) continue;
         var forms = words.stream().map(word -> forms(word, label.language())).toList();
-        var phrase = new ClassLabel(entry.uri(), forms);
-        for (String first : forms.getFirst())
-          classLabels.computeIfAbsent(first, ignored -> new ArrayList<>()).add(phrase);
+        var phrase = new ClassLabel(entry.uri(), words.stream().map(ItalianDiscoveryText::stripAccents).toList(), forms);
+        for (int i = 0; i < words.size(); i++) {
+          for (String first : forms.get(i))
+            classLabels.computeIfAbsent(first, ignored -> new ArrayList<>()).add(phrase);
+          if (!DiscoveryStopWords.WORDS.contains(words.get(i))) break;
+        }
       }
     }
   }
 
-  // Keep order, repeated words and stop words. Prefixes and concept aliases are not literal labels.
-  private record ClassLabel(String iri, List<Set<String>> words) {
-    boolean matches(List<String> column, int start) {
-      if (start + words.size() > column.size()) return false;
-      for (int i = 1; i < words.size(); i++)
-        if (!words.get(i).contains(column.get(start + i))) return false;
-      return true;
+  private enum Match { INFLECTED, CONTAINED, EXACT }
+
+  private record ClassLabel(String iri, List<String> literal, List<Set<String>> forms) {
+    Match match(List<String> column, int start) {
+      int at = start;
+      boolean inflected = false;
+      for (int i = 0; i < literal.size(); i++) {
+        if (at == column.size() || !literal.get(i).equals(column.get(at))) {
+          if (DiscoveryStopWords.WORDS.contains(literal.get(i))) continue;
+          if (at == column.size() || !forms.get(i).contains(column.get(at))) return null;
+          inflected = true;
+        }
+        at++;
+      }
+      if (at == start) return null;
+      if (inflected) return Match.INFLECTED;
+      return start == 0 && at == column.size() ? Match.EXACT : Match.CONTAINED;
     }
   }
 
@@ -192,28 +205,23 @@ public class TableOntology {
     return rank(request, true);
   }
 
-  private Map<String, String> classMatches(OntopiaIndex.Corpus corpus, String name, boolean historical) {
-    var codes = new HashMap<String, String>();
+  private Map<String, Match> classMatches(OntopiaIndex.Corpus corpus, String name, boolean historical) {
+    var codes = new HashMap<String, Match>();
     if (!historical) {
       var words = ItalianDiscoveryText.tokens(name);
       for (int i = 0; i < words.size(); i++) {
         for (var label : classLabels.getOrDefault(words.get(i), List.of())) {
-          if (!label.matches(words, i)) continue;
-          if (label.words().size() == words.size()) codes.put(label.iri(), "COLUMN_CLASS_LABEL");
-          else codes.putIfAbsent(label.iri(), "COLUMN_CLASS_LABEL_CONTAINED");
+          var match = label.match(words, i);
+          if (match != null) codes.merge(label.iri(), match, (a, b) -> a.compareTo(b) >= 0 ? a : b);
         }
       }
     }
-    // Keep aliases and local names. After a failed Italian spelling match, the
-    // looser search stem alone cannot establish equality (even after stop words).
+    // A concept search may also match a stem. It must not upgrade an inflection.
     for (var hit : exact(corpus, name)) {
       if (!mirror.admits(hit.uri()) || codes.containsKey(hit.uri())) continue;
-      if (!historical && !ItalianDiscoveryText.tokens(hit.localName()).equals(ItalianDiscoveryText.tokens(name))) {
-        var roots = ItalianDiscoveryText.contentRoots(name);
-        if (hit.term().labels().stream().anyMatch(label -> italian(label.language())
-            && ItalianDiscoveryText.contentRoots(label.text()).equals(roots))) continue;
-      }
-      codes.put(hit.uri(), "COLUMN_CLASS_LABEL");
+      if (historical || literalConceptMatch(hit, name)) codes.put(hit.uri(), Match.EXACT);
+      else if (hit.term().localName().equals(ItalianDiscoveryText.concepts(name, 16)))
+        codes.put(hit.uri(), Match.INFLECTED);
     }
     return codes;
   }
@@ -224,15 +232,23 @@ public class TableOntology {
     if (corpus == null) return new RowClasses(List.of(), null);
     var columns = request.profileSummary().columns().stream().sorted(Comparator.comparing(Column::ordinal)).toList();
     var matches = new HashMap<String, List<Evidence>>();
+    var proposals = new HashMap<String, List<Evidence>>();
     for (var column : columns) {
       if (historical && column.nonNullCount() == 0) continue;
-      classMatches(corpus, column.name(), historical).forEach((iri, code) ->
-          matches.computeIfAbsent(iri, ignored -> new ArrayList<>()).add(observation(code, column)));
+      classMatches(corpus, column.name(), historical).forEach((iri, match) -> {
+        String code = match == Match.EXACT ? "COLUMN_CLASS_LABEL" : "COLUMN_CLASS_LABEL_CONTAINED";
+        var target = match == Match.INFLECTED ? proposals : matches;
+        target.computeIfAbsent(iri, ignored -> new ArrayList<>()).add(observation(code, column));
+      });
     }
     var hinted = new HashSet<String>();
-    for (String hint : request.hints()) for (var hit : exact(corpus, hint))
-      if (mirror.admits(hit.uri()) && hinted.add(hit.uri())) matches.computeIfAbsent(hit.uri(), ignored -> new ArrayList<>())
+    for (String hint : request.hints()) for (var hit : exact(corpus, hint)) {
+      if (!mirror.admits(hit.uri())) continue;
+      var target = historical || literalConceptMatch(hit, hint) ? matches : proposals;
+      if (target == matches && !hinted.add(hit.uri())) continue;
+      target.computeIfAbsent(hit.uri(), ignored -> new ArrayList<>())
           .add(new Evidence("HINT_CLASS_LABEL", null, Map.of("hint", hint)));
+    }
 
     var specificDomains = new HashSet<String>();
     var signals = historical ? historicalSignals(columns) : domainSignals(columns, specificDomains);
@@ -246,10 +262,11 @@ public class TableOntology {
       int score = evidence.stream().mapToInt(e -> e.code().equals("COLUMN_CLASS_LABEL") ? 2 : 1).sum();
       score = signals.score(entry.uri(), evidence, gaps, score);
       if (named) score = Math.max(1, score);
-      if (score <= 0) continue;
+      if (score <= 0 && !proposals.containsKey(entry.uri())) continue;
+      evidence.addAll(proposals.getOrDefault(entry.uri(), List.of()));
       ranked.add(new Ranked(entry, evidence.stream().limit(12).toList(), gaps, score, named));
     }
-    // Reserve the bounded shortlist for named classes before attribute-only inferences.
+    // Compute the recommendation independently of proposal-only matches.
     ranked.sort(Comparator.comparing(Ranked::named).thenComparingInt(Ranked::score).reversed()
         .thenComparing(hit -> hit.entry().uri()));
     String recommended = ranked.isEmpty() || ranked.getFirst().score() < 3
@@ -260,6 +277,12 @@ public class TableOntology {
       if (names == 0 && !specificDomains.contains(recommended)) recommended = null;
       // A single ambiguous heading may itself be an attribute of a competing class.
       if (names == 1 && matches.size() > 1) recommended = null;
+    }
+    // Keep proposed classes in the bounded shortlist without displacing a recommendation.
+    if (!proposals.isEmpty()) {
+      String winner = recommended;
+      ranked.sort(Comparator.comparingInt((Ranked hit) -> hit.entry().uri().equals(winner) ? 0
+          : hit.named() || proposals.containsKey(hit.entry().uri()) ? 1 : 2));
     }
     var candidates = ranked.stream().limit(5).map(hit -> {
       var definition = definition(hit.entry());
@@ -284,7 +307,8 @@ public class TableOntology {
         var terms = mirror.tableIndex().corpus(kind);
         if (terms == null) continue;
         for (var hit : exact(terms, column.name()).stream().sorted(Comparator.comparing(OntopiaIndex.Entry::uri)).toList()) {
-          if (!mirror.admits(hit.uri()) || hit.unsupportedDomain() || hit.domains().size() != 1) continue;
+          if (!mirror.admits(hit.uri()) || hit.unsupportedDomain() || hit.domains().size() != 1
+              || !literalConceptMatch(hit, column.name())) continue;
           String domain = hit.domains().iterator().next();
           if (OWL.Thing.getURI().equals(domain) || !hasClass(domain)) continue;
           owners.add(domain);
@@ -388,6 +412,12 @@ public class TableOntology {
       case "RANGE_TYPE_INCOMPATIBLE" -> -2;
       default -> 1;
     };
+  }
+
+  private static boolean literalConceptMatch(OntopiaIndex.Entry hit, String text) {
+    var words = ItalianDiscoveryText.literalConcepts(text);
+    return ItalianDiscoveryText.literalConcepts(hit.localName()).equals(words)
+        || hit.term().labels().stream().anyMatch(label -> ItalianDiscoveryText.literalConcepts(label.text()).equals(words));
   }
 
   private static List<OntopiaIndex.Entry> exact(OntopiaIndex.Corpus corpus, String text) {
