@@ -1,22 +1,29 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.semantic.application.RowModelCatalog;
+import it.comune.trieste.ouf.semantic.application.RowModelRemote;
 import it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties;
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.net.URI;
 import java.net.http.*;
 import java.time.*;
+import org.springframework.dao.DataAccessException;
+import org.springframework.transaction.TransactionException;
 
 public final class RowModelGatewayClient implements RowModelGateway {
   private final RowModelRemoteProperties config;
   private final boolean v2;
+  private final ObjectMapper json;
   private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
       .followRedirects(HttpClient.Redirect.NEVER).build();
-  private final ClientCredentialsTokenSource attest, invalidate, evidence;
+  private final ClientCredentialsTokenSource attest, invalidate, evidence, pin;
 
   public RowModelGatewayClient(RowModelRemoteProperties config, ObjectMapper json, boolean v2) {
     this.v2 = v2;
+    this.json = json;
     this.config = config;
+    pin = v2 ? tokens("ouf.onboarding.row-model.pin.read", json) : null;
     attest = tokens("ouf.onboarding.row-model.attest", json);
     evidence = tokens("ouf.onboarding.row-model.evidence.read", json);
     invalidate = tokens("ouf.onboarding.row-model.invalidate", json);
@@ -27,16 +34,34 @@ public final class RowModelGatewayClient implements RowModelGateway {
         config.clientId(), config.clientSecretFile(), scope, Duration.ofSeconds(5), Duration.ofSeconds(10), 32768), json, v2);
   }
 
+  @Override public byte[] pin(java.util.UUID profileId, int profileVersion) {
+    return pin(profileId, profileVersion, () -> {}, false);
+  }
+
+  @Override public byte[] pin(java.util.UUID profileId, int profileVersion, Runnable check, boolean durable) {
+    if (!v2 || profileId == null || profileVersion < 1) throw new Rejected();
+    return exchange(config.attestUri().resolve("pin?profileId=" + profileId + "&profileVersion=" + profileVersion),
+        pin, null, durable, check);
+  }
+
   @Override public byte[] csvEvidence(byte[] body) {
-    return post(config.attestUri().resolve("csv-evidence"), evidence, body, true);
+    return csvEvidence(body, () -> {});
+  }
+
+  @Override public byte[] csvEvidence(byte[] body, Runnable check) {
+    return exchange(config.attestUri().resolve("csv-evidence"), evidence, body, true, check);
   }
 
   @Override public byte[] attest(byte[] body) {
-    return post(config.attestUri(), attest, body, true);
+    return exchange(config.attestUri(), attest, body, false, () -> {});
+  }
+
+  @Override public byte[] attest(byte[] body, Runnable check) {
+    return exchange(config.attestUri(), attest, body, true, check);
   }
 
   @Override public void catalogChanged(byte[] body) {
-    post(config.invalidateUri(), invalidate, body, false);
+    exchange(config.invalidateUri(), invalidate, body, true, () -> {});
   }
 
   static void requireCertificate(HttpResponse<?> response) {
@@ -51,17 +76,38 @@ public final class RowModelGatewayClient implements RowModelGateway {
     }
   }
 
-  private byte[] post(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean receipt) {
-    if (v2 && body.length > (tokens == attest ? 2 * 1024 * 1024 : 65536)) throw new Rejected();
+  private byte[] exchange(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable, Runnable check) {
+    boolean receipt = tokens != invalidate;
+    if (v2 && body != null && body.length > (tokens == attest ? 2 * 1024 * 1024 : 65536)) throw new Rejected();
     try {
-      String token = tokens.get(System.nanoTime() + Duration.ofSeconds(5).toNanos(), !receipt || tokens == evidence);
-      var request = HttpRequest.newBuilder(destination).timeout(Duration.ofSeconds(5))
-          .header("Content-Type", "application/json").header("Accept", "application/json")
-          .header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
-      var response = BoundedResponseBody.send(http, request, tokens == evidence ? 2 * 1024 * 1024 : 65536);
+      // Partition the bounded token cache even before Onboarding resolves the opaque selector.
+      String selector = "";
+      if (v2 && receipt) {
+        selector = tokens == pin ? destination.getRawQuery() : json.readTree(body).required("practiceRef").textValue();
+        if (selector == null || selector.isBlank()) throw new Rejected();
+      }
+      String token = tokens.get(System.nanoTime() + Duration.ofSeconds(5).toNanos(),
+          v2 || !receipt || tokens == evidence, selector, durable);
+      var builder = HttpRequest.newBuilder(destination).timeout(Duration.ofSeconds(5))
+          .header("Accept", "application/json").header("Authorization", "Bearer " + token);
+      if (body == null) builder.GET();
+      else builder.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body));
+      HttpResponse<byte[]> response;
+      check.run();
+      try {
+        response = BoundedResponseBody.send(http, builder.build(), tokens == evidence || tokens == pin
+            ? RowModelRemote.LIMIT : 65536);
+      } catch (java.util.concurrent.ExecutionException failure) {
+        if (v2 && receipt && ProviderFailurePolicy.transportLost(failure)) throw new Unavailable(Duration.ZERO);
+        throw failure;
+      }
       if (v2) requireCertificate(response);
+      if (v2 && tokens == invalidate && response.statusCode() == 200) throw new Rejected();
       return accept(response, receipt, tokens == evidence);
-    } catch (Unavailable e) {
+    } catch (DataAccessException | TransactionException local) {
+      // The final fence ran before dispatch. The checkpoint owner classifies its database failure.
+      throw local;
+    } catch (Unavailable | SecurityException | RowModelRemote.Stale | RowModelCatalog.Unavailable e) {
       throw e;
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
@@ -69,7 +115,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
     } catch (Exception e) {
       var decision = ProviderFailurePolicy.exception(e);
       if (v2 && tokens == evidence && "PROVIDER_RESPONSE_TOO_LARGE".equals(decision.code()))
-        throw new it.comune.trieste.ouf.semantic.application.RowModelRemote.TooLarge();
+        throw new RowModelRemote.TooLarge();
       if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT) throw new Unavailable(decision.retryAfter());
       throw new Rejected();
     }

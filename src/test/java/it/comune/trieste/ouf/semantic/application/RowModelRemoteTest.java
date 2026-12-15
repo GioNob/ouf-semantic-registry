@@ -124,6 +124,16 @@ class RowModelRemoteTest {
     assertThat(result.get("rules").findValuesAsText("code")).contains("VALUE_EVIDENCE_MISSING");
   }
 
+  @Test void absentMountIsTemporaryButBrokenIntegrityIsNot() throws Exception {
+    var original = Files.readAllBytes(catalog);
+    Files.delete(catalog);
+    assertThatThrownBy(() -> remote.catalog(id -> {})).isInstanceOf(RowModelCatalog.Temporary.class);
+    Files.writeString(catalog, "{}");
+    assertThatThrownBy(() -> remote.catalog(id -> {})).isExactlyInstanceOf(RowModelCatalog.Unavailable.class);
+    Files.write(catalog, original);
+    assertThat(remote.catalog(id -> {})).isEqualTo(owner.pinned);
+  }
+
   @Test void changedManifestAndSupersededMirrorDoNotUseCachedEvidence() throws Exception {
     var basis = example("prima");
     basis.remove("result");

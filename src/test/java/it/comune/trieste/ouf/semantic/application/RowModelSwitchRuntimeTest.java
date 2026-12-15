@@ -86,9 +86,6 @@ class RowModelSwitchRuntimeTest {
     var key = Files.write(temp.resolve("fixture.key"), generator.generateKey().getEncoded());
     csvBasis = (ObjectNode) RowModelV2Test.vector("casi-riferimento/esclusione").get("model");
     csvBasis.remove("result");
-    var source = csvBasis.get("source");
-    var ref = source.get("unitProfileRef");
-    var rule = "ouf.semantic.row-model.sources[0].";
     runner = new WebApplicationContextRunner()
         .withPropertyValues("spring.config.location=classpath:/application.yml",
             "spring.datasource.url=" + database.create(),
@@ -103,12 +100,7 @@ class RowModelSwitchRuntimeTest {
             "OUF_SEM_ROW_MODEL_TOKEN_ENDPOINT=https://fixture.invalid/token",
             "OUF_SEM_ROW_MODEL_ATTEST_URI=https://fixture.invalid/api/internal/v2/onboarding/row-model/attest",
             "OUF_SEM_ROW_MODEL_INVALIDATE_URI=https://fixture.invalid/api/internal/v2/onboarding/row-model/catalog-changed",
-            "OUF_SEM_ROW_MODEL_CSV_KEY_FILE=" + key,
-            rule + "unit-ref=" + ref.get("unitRef").asText(), rule + "profile-id=" + ref.get("profileId").asText(),
-            rule + "profile-version=" + ref.get("profileVersion").asInt(),
-            rule + "schema-hash=" + ref.get("schemaHash").asText(), rule + "profile-hash=" + hash(source),
-            rule + "source-id=" + source.get("sourceId").asText(),
-            rule + "contracts=ouf.row-model.v2,ouf.mapping-bundle.v1,ouf.lot-outcome.v1")
+            "OUF_SEM_ROW_MODEL_CSV_KEY_FILE=" + key)
         .withInitializer(new ConfigDataApplicationContextInitializer())
         .withUserConfiguration(Application.class);
   }
@@ -165,7 +157,7 @@ class RowModelSwitchRuntimeTest {
                     validated.set(new Validation(full.validated, true));
                     throw full;
                   }
-                }).when(observed).snapshot();
+                }).when(observed).poll();
                 return observed;
               }
               if (bean instanceof RowModelCsvStore store) {
@@ -184,7 +176,7 @@ class RowModelSwitchRuntimeTest {
         })).run(context -> {
           assertThat(context).hasNotFailed();
           if (enabled) {
-            assertThat(context).hasSingleBean(RowModelApi.class).hasSingleBean(RowModelRecoveryApi.class);
+            assertThat(context).hasSingleBean(RowModelApi.class).hasSingleBean(RowModelRecoveryApi.class).hasSingleBean(RowModelPins.class);
             assertThat(context.getBean(RowModelNegotiation.class).v2Enabled()).isTrue();
             assertThat(cycle.await(20, TimeUnit.SECONDS)).as("first worker cycle").isTrue();
           } else {
@@ -192,12 +184,12 @@ class RowModelSwitchRuntimeTest {
                 .doesNotHaveBean(RowModelApi.class).doesNotHaveBean(RowModelRecoveryApi.class)
                 .doesNotHaveBean(RowModelGateway.class).doesNotHaveBean(RowModelAssessmentService.class)
                 .doesNotHaveBean(RowModelCatalog.class).doesNotHaveBean(RowModelOutbox.class)
-                .doesNotHaveBean(RowModelCsvStore.class);
+                .doesNotHaveBean(RowModelCsvStore.class).doesNotHaveBean(RowModelPins.class);
           }
           var db = context.getBean(JdbcTemplate.class);
           assertThat(db.queryForObject("""
               select version from ouf_sem.flyway_schema_history where success order by installed_rank desc limit 1
-              """, String.class)).isEqualTo("33");
+              """, String.class)).isEqualTo(MigrationInventory.scripts().lastKey().toString());
           assertThat(db.queryForObject("""
               select configuration_digest from ouf_sem.discovery_frame where state='ACTIVE' and generation=0
               """, String.class)).isEqualTo(context.getBean(DiscoveryService.class).configurationDigest());
@@ -242,7 +234,7 @@ class RowModelSwitchRuntimeTest {
     // Include ciphertext, fences, lease times, retry histories and Flyway checksums.
     var rows = new ArrayList<String>();
     for (String table : List.of("row_model_catalog_outbox", "row_model_catalog_recovery",
-        "row_model_codelist_proof", "row_model_csv_checkpoint", "row_model_csv_page", "flyway_schema_history")) {
+        "row_model_codelist_proof", "row_model_csv_checkpoint", "row_model_csv_page", "row_model_pin_locator", "row_model_csv_review", "flyway_schema_history")) {
       rows.add(table);
       rows.addAll(db.queryForList("select to_jsonb(t)::text from ouf_sem." + table + " t order by 1", String.class));
     }
@@ -264,6 +256,8 @@ class RowModelSwitchRuntimeTest {
       context.getBean("rowModelNotifications", AutoCloseable.class).close();
       for (int epoch : List.of(2, 3)) {
         publish(epoch);
+        checkCatalog(http, 503);
+        context.getBean(RowModelCatalog.class).poll();
         checkCatalog(http, 200);
       }
       assertThat(states(db)).containsExactly("BASELINE/0", "READY/0", "READY/0");
@@ -275,7 +269,7 @@ class RowModelSwitchRuntimeTest {
       csv.append(paused, paused.cursor(), 1, "synthetic-page".getBytes(UTF_8));
       csv.pause(paused, Duration.ofHours(5));
       var revoked = csv.open("revoked", "snapshot");
-      csv.discard(revoked, "BLOCKED");
+      csv.block(revoked);
       new RowModelProofs(db).save(TENANT, JSON.createObjectNode().put("generation",
           context.getBean(RowModelCatalog.class).snapshot().view().generation()));
       assertThat(db.queryForList("""
@@ -380,6 +374,8 @@ class RowModelSwitchRuntimeTest {
     boot(true, (context, db, http) -> {
       assertThat(sent).startsWith(expected.getFirst());
       assertThat(validatedAtSend).startsWith(new Validation(258, "release-258", true));
+      await().atMost(Duration.ofSeconds(20)).until(() ->
+          context.getBean(RowModelCatalog.class).phase() == RowModelCatalog.Phase.READY);
       checkCatalog(http, 200);
       assertThat(db.queryForObject("select max(epoch) from ouf_sem.row_model_catalog_outbox", Long.class))
           .isEqualTo(258L);

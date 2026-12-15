@@ -9,7 +9,7 @@ import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Triple;
 import java.util.*;
 import org.apache.jena.vocabulary.*;
 
-final class AssessmentRules {
+public final class AssessmentRules {
   static final String VERSION = "d129-assess-v2";
   private static final String XSD = "http://www.w3.org/2001/XMLSchema#";
   private final List<Evidence> evidence = new ArrayList<>();
@@ -131,7 +131,7 @@ final class AssessmentRules {
 
   static boolean missingValues(long nonNullCount) { return nonNullCount == 0; }
 
-  static DataType literalType(String range) {
+  public static DataType literalType(String range) {
     return switch (range) {
       case XSD + "string" -> DataType.STRING;
       case XSD + "integer" -> DataType.INTEGER;

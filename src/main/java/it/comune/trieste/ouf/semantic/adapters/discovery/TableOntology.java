@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.semantic.adapters.discovery;
 import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 
 import it.comune.trieste.ouf.semantic.application.GovernanceService;
+import it.comune.trieste.ouf.semantic.application.AssessmentRules;
 import java.util.*;
 import org.apache.jena.rdf.model.*;
 import org.apache.jena.riot.Lang;
@@ -13,7 +14,6 @@ import org.springframework.stereotype.Component;
 /** Asserted terms and subclass paths from the verified local release. */
 @Component
 public class TableOntology {
-  private static final String SCHOOL = OntopiaSnapshot.ONTO + "School/";
   private final OntopiaMirrorProvider mirror;
   private final Map<String, OntopiaIndex.Entry> properties;
   private final Map<String, OntopiaIndex.Entry> relationships;
@@ -110,6 +110,14 @@ public class TableOntology {
   }
 
   public RowClasses rowClasses(RowClassesRequest request) {
+    return rank(request, false);
+  }
+
+  public RowClasses historicalRowClasses(RowClassesRequest request) {
+    return rank(request, true);
+  }
+
+  private RowClasses rank(RowClassesRequest request, boolean historical) {
     generation();
     var corpus = mirror.tableIndex().corpus("CLASS");
     if (corpus == null) return new RowClasses(List.of(), null);
@@ -125,6 +133,69 @@ public class TableOntology {
       if (hinted.add(hit.uri())) matches.computeIfAbsent(hit.uri(), ignored -> new ArrayList<>())
           .add(new Evidence("HINT_CLASS_LABEL", null, Map.of("hint", hint)));
 
+    var signals = historical ? historicalSignals(columns) : domainSignals(columns);
+    record Ranked(OntopiaIndex.Entry entry, List<Evidence> evidence, List<String> gaps, int score) {}
+    var ranked = new ArrayList<Ranked>();
+    for (var entry : corpus.terms()) {
+      if (!mirror.admits(entry.uri())) continue;
+      var evidence = new ArrayList<>(matches.getOrDefault(entry.uri(), List.of()));
+      var gaps = new ArrayList<String>();
+      int score = evidence.stream().mapToInt(e -> e.ordinal() == null ? 1 : 2).sum();
+      score = signals.score(entry.uri(), evidence, gaps, score);
+      if (score <= 0) continue;
+      ranked.add(new Ranked(entry, evidence.stream().limit(12).toList(), gaps, score));
+    }
+    ranked.sort(Comparator.comparingInt(Ranked::score).reversed().thenComparing(hit -> hit.entry().uri()));
+    String recommended = ranked.isEmpty() || ranked.getFirst().score() < 3
+        || (ranked.size() > 1 && ranked.get(1).score() == ranked.getFirst().score()) ? null : ranked.getFirst().entry().uri();
+    var candidates = ranked.stream().limit(5).map(hit -> {
+      var definition = definition(hit.entry());
+      if (definition.predicate().equals(RDF.type.getURI())) hit.gaps().add("CLASS_DESCRIPTION_MISSING");
+      return new RowClass(hit.entry().uri(), definition, hit.evidence(), List.copyOf(hit.gaps()));
+    }).toList();
+    return new RowClasses(candidates, recommended);
+  }
+
+  @FunctionalInterface
+  private interface Signals {
+    int score(String iri, List<Evidence> evidence, List<String> gaps, int score);
+  }
+
+  private Signals domainSignals(List<Column> columns) {
+    // Each observed column counts once per domain, even for synonymous properties.
+    var domains = new HashMap<String, Map<Integer, Evidence>>();
+    for (var column : columns) {
+      if (column.nonNullCount() == 0) continue;
+      for (String kind : List.of("PROPERTY", "RELATIONSHIP")) {
+        var terms = mirror.tableIndex().corpus(kind);
+        if (terms == null) continue;
+        for (var hit : exact(terms, column.name()).stream().sorted(Comparator.comparing(OntopiaIndex.Entry::uri)).toList()) {
+          if (!mirror.admits(hit.uri()) || hit.unsupportedDomain() || hit.domains().size() != 1) continue;
+          String domain = hit.domains().iterator().next();
+          if (OWL.Thing.getURI().equals(domain) || !hasClass(domain)) continue;
+          String code = compatibility(hit, column);
+          var evidence = new Evidence(code, column.ordinal(), Map.of("propertyIri", hit.uri(), "domain", domain,
+              "dataType", column.dataType(), "nonNullCount", column.nonNullCount()));
+          domains.computeIfAbsent(domain, ignored -> new TreeMap<>()).merge(column.ordinal(), evidence,
+              (left, right) -> weight(left) >= weight(right) ? left : right);
+        }
+      }
+    }
+    return (iri, evidence, gaps, score) -> {
+      var covered = domains.getOrDefault(iri, Map.of());
+      for (var signal : covered.values()) {
+        evidence.add(signal);
+        score += weight(signal);
+        if (weight(signal) < 0 && !gaps.contains(signal.code())) gaps.add(signal.code());
+      }
+      if (!covered.isEmpty() && covered.size() < columns.size()) gaps.add("PARTIAL_COLUMN_COVERAGE");
+      return score;
+    };
+  }
+
+  // Preserve the pre-v2 D-129 ranking only for requests without dynamic negotiation.
+  private static Signals historicalSignals(List<Column> columns) {
+    final String SCHOOL = OntopiaSnapshot.ONTO + "School/";
     var referenceCode = columns.stream().filter(TableOntology::institutionReference)
         .filter(c -> columnKey(c).contains("codice")).findFirst();
     var referenceName = columns.stream().filter(TableOntology::institutionReference)
@@ -143,15 +214,9 @@ public class TableOntology {
         .filter(c -> Set.of("codice_meccanografico", "codicescuola", "codice_scuola", "codiceistituto")
             .contains(c.name().toLowerCase(Locale.ROOT))).findFirst();
 
-    record Ranked(OntopiaIndex.Entry entry, List<Evidence> evidence, List<String> gaps, int score) {}
-    var ranked = new ArrayList<Ranked>();
-    for (var entry : corpus.terms()) {
-      if (!mirror.admits(entry.uri())) continue;
-      var evidence = new ArrayList<>(matches.getOrDefault(entry.uri(), List.of()));
-      var gaps = new ArrayList<String>();
-      int score = evidence.stream().mapToInt(e -> e.ordinal() == null ? 1 : 2).sum();
-      boolean site = Set.of(SCHOOL + "Sede", SCHOOL + "Plesso", SCHOOL + "PlessoScolastico").contains(entry.uri());
-      boolean institution = (SCHOOL + "IstituzioneScolastica").equals(entry.uri());
+    return (iri, evidence, gaps, score) -> {
+      boolean site = Set.of(SCHOOL + "Sede", SCHOOL + "Plesso", SCHOOL + "PlessoScolastico").contains(iri);
+      boolean institution = (SCHOOL + "IstituzioneScolastica").equals(iri);
       if ((site || institution) && (referenceCode.isPresent() || referenceName.isPresent() || !siteFlags.isEmpty()
           || localCode.isPresent())) {
         referenceCode.ifPresent(c -> evidence.add(observation("REFERENCE_INSTITUTION_CODE", c)));
@@ -170,18 +235,8 @@ public class TableOntology {
         }
         score = Math.max(1, score);
       }
-      if (score == 0) continue;
-      ranked.add(new Ranked(entry, evidence.stream().limit(12).toList(), gaps, score));
-    }
-    ranked.sort(Comparator.comparingInt(Ranked::score).reversed().thenComparing(hit -> hit.entry().uri()));
-    String recommended = ranked.isEmpty() || ranked.getFirst().score() < 3
-        || (ranked.size() > 1 && ranked.get(1).score() == ranked.getFirst().score()) ? null : ranked.getFirst().entry().uri();
-    var candidates = ranked.stream().limit(5).map(hit -> {
-      var definition = definition(hit.entry());
-      if (definition.predicate().equals(RDF.type.getURI())) hit.gaps().add("CLASS_DESCRIPTION_MISSING");
-      return new RowClass(hit.entry().uri(), definition, hit.evidence(), List.copyOf(hit.gaps()));
-    }).toList();
-    return new RowClasses(candidates, recommended);
+      return score;
+    };
   }
 
   private static String columnKey(Column column) {
@@ -194,8 +249,31 @@ public class TableOntology {
         && (name.contains("istitut") || name.contains("circolo"));
   }
 
+  private static String compatibility(OntopiaIndex.Entry entry, Column column) {
+    if (entry.unsupportedRange() || entry.term().ranges().isEmpty() || column.dataType() == DataType.UNKNOWN)
+      return "DOMAIN_ONLY";
+    if (entry.types().contains(OWL.ObjectProperty.getURI()))
+      return column.dataType() == DataType.IRI ? "DOMAIN_COMPATIBLE" : "OBJECT_RESOLUTION_REQUIRED";
+    for (String range : entry.term().ranges()) {
+      var expected = AssessmentRules.literalType(range);
+      if (expected == DataType.UNKNOWN) return "DOMAIN_ONLY";
+      if (column.dataType() != expected && !(column.dataType() == DataType.INTEGER && expected == DataType.DECIMAL))
+        return "RANGE_TYPE_INCOMPATIBLE";
+    }
+    return "DOMAIN_COMPATIBLE";
+  }
+
+  private static int weight(Evidence signal) {
+    return switch (signal.code()) {
+      case "DOMAIN_COMPATIBLE" -> 2;
+      case "RANGE_TYPE_INCOMPATIBLE" -> -2;
+      default -> 1;
+    };
+  }
+
   private static List<OntopiaIndex.Entry> exact(OntopiaIndex.Corpus corpus, String text) {
     var tokens = ItalianDiscoveryText.concepts(text, 16);
+    if (tokens.isEmpty()) return List.of();
     return corpus.matching(tokens).stream().filter(entry -> entry.term().localName().equals(tokens)
         || entry.term().labels().stream().anyMatch(label -> label.tokens().equals(tokens))).toList();
   }

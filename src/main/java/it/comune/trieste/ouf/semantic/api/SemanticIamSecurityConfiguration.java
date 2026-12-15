@@ -186,6 +186,12 @@ public class SemanticIamSecurityConfiguration {
       if(authentication!=null&&authentication.isAuthenticated()
           &&authentication.getPrincipal() instanceof TrustedPrincipal principal) {
         request.setAttribute(ServletAuthorization.TRUSTED_PRINCIPAL,principal);
+        if (recovery && authentication instanceof TrustedJwtAuthenticationToken trusted
+            && trusted.jwt().getClaims().containsKey("source_id")) {
+          // A malformed claim is never an absent claim.
+          Object source = trusted.jwt().getClaims().get("source_id");
+          request.setAttribute(RowModelApi.SOURCE, source instanceof String id ? id : Boolean.FALSE);
+        }
         if (recovery && "GET".equals(request.getMethod())
             && request.getRequestURI().startsWith(request.getContextPath() + "/api/trusted-human/v1/")
             && principal.context().actorType() == PrincipalContext.ActorType.HUMAN

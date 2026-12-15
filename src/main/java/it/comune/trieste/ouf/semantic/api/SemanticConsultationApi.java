@@ -35,7 +35,17 @@ public class SemanticConsultationApi {
   @PostMapping("/get") public Object get(@RequestBody byte[] raw,HttpServletRequest request) {
     var a=arguments(raw,request,"ouf.semantic.consultation.read","READ","semantic.validation",Set.of("semanticId","revisionId","publicationSetId"));
     String revision=text(a,"revisionId",false);
-    return reads.resolve(text(a,"semanticId",true),revision==null?null:referenceUuid(revision),referenceUuid(text(a,"publicationSetId",true)));
+    String id = text(a,"semanticId",true);
+    UUID set = referenceUuid(text(a,"publicationSetId",true));
+    var pins = receipts.pins();
+    if (pins == null) return reads.resolve(id, revision == null ? null : referenceUuid(revision), set);
+    var tenant = it.comune.trieste.ouf.authorization.OwnerAuthorization.bind(request).principal().tenantId();
+    var release = pins.current(tenant);
+    if (!release.catalog().publicationSetId().equals(set)) throw new NoSuchElementException("SEMANTIC_REFERENCE_NOT_FOUND");
+    if (revision == null) throw new IllegalArgumentException("SEM_REFERENCE_INVALID");
+    var result = reads.exact(id, referenceUuid(revision), set);
+    if (!release.equals(pins.current(tenant))) throw new NoSuchElementException("SEMANTIC_REFERENCE_NOT_FOUND");
+    return result;
   }
   private static UUID referenceUuid(String value) {
     try {

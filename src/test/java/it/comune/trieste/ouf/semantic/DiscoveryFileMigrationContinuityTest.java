@@ -1,13 +1,171 @@
 package it.comune.trieste.ouf.semantic;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.*;
 import java.sql.*;
 import java.util.*;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 
-/** Disposable CI database only: exercise upgrades through V33 using populated schemas. */
+/** Disposable CI database only: exercise upgrades through the latest migration using populated schemas. */
 class DiscoveryFileMigrationContinuityTest {
+  // SHA-256 of the ordered SQL bodies captured before consolidation (LF, no blank/comment lines).
+  // Keep the reference outside Flyway's inventory. Only these verified bodies may be run separately.
+  private static List<String> referenceSql() throws Exception {
+    var hashes = List.of(
+        "649877ccd1ce15be5f7df531c31d9128927f946cb4fcee35786775c052f697b2",
+        "4e33f45b35e5b70f4904995d62a0ca2a468e9c64abbe9bc0cc9367b7e7fd091a",
+        "9b43b8af4e762ddc78018a81e79c5a1f58034eda7e6321faadee903f119f3b95");
+    var name = MigrationInventory.scripts().higherEntry(35).getValue();
+    assertThat(name).endsWith("__csv_admission_and_catalog_load.sql");
+    var resource = new org.springframework.core.io.ClassPathResource("db/migration/" + name);
+    var sql = resource.getContentAsString(UTF_8).replace("\r\n", "\n");
+    // Data reconciliation is new in V36 and must never run on the reference path.
+    var blocks = sql.split("\n\n-- Reconcile ACKED", -1);
+    assertThat(blocks).hasSize(2);
+    assertThat(blocks[1]).contains("delete from ouf_sem.row_model_csv_checkpoint");
+    var parts = blocks[0].split("\n\n(?=-- )", hashes.size());
+    assertThat(parts).hasSize(hashes.size());
+    var digest = java.security.MessageDigest.getInstance("SHA-256");
+    for (int i = 0; i < parts.length; i++) {
+      var body = parts[i].lines().filter(line -> !line.isBlank() && !line.startsWith("--"))
+          .collect(java.util.stream.Collectors.joining("\n"));
+      assertThat(HexFormat.of().formatHex(digest.digest(body.getBytes(UTF_8)))).isEqualTo(hashes.get(i));
+    }
+    return List.of(parts);
+  }
+
+  @Test void migrationInventoryIncludesTheCsvAdmissionGuard() throws Exception {
+    var source = java.nio.file.Path.of("src/main/resources/db/migration");
+    try (var files = java.nio.file.Files.list(source)) {
+      assertThat(MigrationInventory.scripts().values()).containsExactlyInAnyOrderElementsOf(
+          files.map(p -> p.getFileName().toString()).filter(n -> n.endsWith(".sql")).toList());
+    }
+    referenceSql();
+  }
+
+  @Test void consolidatedUpgradeMatchesTheReferencePostgresCatalog() throws Exception {
+    var reference = upgradedCatalog(35, referenceSql());
+    for (int from : List.of(33, 34, 35))
+      assertThat(upgradedCatalog(from, List.of())).as("upgrade from V%d", from).isEqualTo(reference);
+  }
+
+  private static List<String> upgradedCatalog(int from, List<String> reference) throws Exception {
+    String url = Objects.requireNonNull(System.getenv("OUF_SEM_DB_URL"), "isolated PostgreSQL fixture required");
+    String user = Objects.requireNonNull(System.getenv("OUF_SEM_DB_USER"));
+    String password = Objects.requireNonNull(System.getenv("OUF_SEM_DB_PASSWORD"));
+    String database = "csv_upgrade_" + UUID.randomUUID().toString().replace("-", "");
+    String dbUrl = url.substring(0, url.lastIndexOf('/') + 1) + database;
+    try (var control = DriverManager.getConnection(url, user, password); var admin = control.createStatement()) {
+      admin.execute("create database " + database);
+      try {
+        var config = Flyway.configure().dataSource(dbUrl, user, password).schemas("ouf_sem")
+            .defaultSchema("ouf_sem").locations("classpath:db/migration");
+        config.target(Integer.toString(from)).load().migrate();
+        try (var db = DriverManager.getConnection(dbUrl, user, password); var sql = db.createStatement()) {
+          sql.executeUpdate("""
+              insert into ouf_sem.row_model_csv_checkpoint(scope_hash,snapshot_hash,state,attempt,next_at,deadline)
+              values ('prefix','pin','PAUSED',7,now(),now()+interval '1 hour')
+              """);
+          boolean checkReplay = from == 35 && reference.isEmpty();
+          if (checkReplay) seedV35Replays(db);
+          var prior = history(db);
+          if (reference.isEmpty()) {
+            var inventory = MigrationInventory.scripts();
+            int target = inventory.higherKey(35);
+            var upgrade = config.target(Integer.toString(target)).load();
+            assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(inventory.subMap(from, false, target, true).size());
+            upgrade.validate();
+            assertThat(history(db)).startsWith(prior.toArray(String[]::new));
+          } else {
+            // Each original body commits independently, without installing obsolete Flyway versions.
+            for (var body : reference) sql.execute(body);
+          }
+          if (checkReplay) verifyReplays(db);
+          assertThat(value(db, "select phase||'/'||attempt from ouf_sem.row_model_csv_status where scope_hash='prefix'"))
+              .isEqualTo("PAUSED/7");
+          return rowModelCatalog(db);
+        }
+      } finally {
+        admin.execute("drop database " + database + " with (force)");
+      }
+    }
+  }
+
+  private static final String FREE_SLOTS = """
+      select 32-count(*) from ouf_sem.row_model_csv_checkpoint where state in ('READING','PAUSED')
+      """;
+
+  private static void seedV35Replays(Connection db) throws SQLException {
+    try (var sql = db.createStatement()) {
+      sql.executeUpdate("""
+          insert into ouf_sem.row_model_csv_review
+            (practice_hash,expected_version,revision,basis_hash,identity_hash,scope_hash,pin_hash,state,receipt)
+          select 'practice-'||i,3,1,'basis','identity','ack-'||i,'old-pin','ACKED',
+                 jsonb_build_object('receiptRef','ref-'||i,'version',4,'state','PASS')
+          from generate_series(1,30) i
+          """);
+      sql.executeUpdate("""
+          insert into ouf_sem.row_model_csv_review
+            (practice_hash,expected_version,revision,basis_hash,identity_hash,scope_hash,pin_hash,state,sealed)
+          values ('practice-1',5,2,'other','identity','sending','old-pin','SENDING',decode(repeat('ab',29),'hex'))
+          """);
+      sql.executeUpdate("""
+          insert into ouf_sem.row_model_csv_checkpoint(scope_hash,snapshot_hash,state,attempt,next_at,deadline,page_count)
+          select scope_hash,'intent',case when scope_hash='ack-30' then 'PAUSED' else 'READING' end,
+                 2,now()+interval '1 hour',now()+interval '2 hours',1 from ouf_sem.row_model_csv_review
+          """);
+      sql.executeUpdate("""
+          insert into ouf_sem.row_model_csv_page(scope_hash,page_index,sealed)
+          select scope_hash,0,decode(repeat('cd',29),'hex') from ouf_sem.row_model_csv_checkpoint where page_count=1
+          """);
+    }
+    assertThat(value(db, FREE_SLOTS)).isEqualTo("0");
+  }
+
+  private static void verifyReplays(Connection db) throws SQLException {
+    assertThat(value(db, FREE_SLOTS)).isEqualTo("30");
+    assertThat(value(db, """
+        select count(*) from ouf_sem.row_model_csv_review r join ouf_sem.row_model_csv_status s using(scope_hash)
+        where s.phase='ACKED' and s.checkpoint is null and r.receipt=jsonb_build_object(
+          'receiptRef',replace(r.scope_hash,'ack-','ref-'),'version',4,'state','PASS')
+        """)).isEqualTo("30");
+    assertThat(value(db, "select count(*) from ouf_sem.row_model_csv_page")).isEqualTo("1");
+    assertThat(value(db, """
+        select count(*) from ouf_sem.row_model_csv_status join ouf_sem.row_model_csv_page using(scope_hash)
+        where scope_hash='sending' and phase='SENDING' and attempt=2 and sealed=decode(repeat('cd',29),'hex')
+        """)).isEqualTo("1");
+  }
+
+  // Compare definitions, not database-specific OIDs, timestamps or Flyway's intentionally different history.
+  private static List<String> rowModelCatalog(Connection db) throws SQLException {
+    var definitions = new ArrayList<String>();
+    try (var sql = db.createStatement(); var rows = sql.executeQuery("""
+        with rel as (
+          select oid,relname,relkind from pg_class where relnamespace='ouf_sem'::regnamespace
+            and starts_with(relname,'row_model_') and relkind in ('r','v')
+        )
+        select jsonb_build_array('column',relname,relkind,attnum,attname,format_type(atttypid,atttypmod),
+               attnotnull,attidentity,attgenerated,pg_get_expr(adbin,adrelid))::text
+          from rel r join pg_attribute a on a.attrelid=r.oid
+          left join pg_attrdef d on d.adrelid=r.oid and d.adnum=a.attnum
+          where a.attnum>0 and not a.attisdropped
+        union all select jsonb_build_array('constraint',relname,conname,convalidated,pg_get_constraintdef(c.oid))::text
+          from rel r join pg_constraint c on c.conrelid=r.oid
+        union all select pg_get_indexdef(indexrelid) from rel r join pg_index i on i.indrelid=r.oid
+        union all select pg_get_viewdef(oid) from rel where relkind='v'
+        union all select pg_get_triggerdef(t.oid)||'/'||t.tgenabled::text
+          from rel r join pg_trigger t on t.tgrelid=r.oid where not t.tgisinternal
+        union all select pg_get_functiondef(oid) from pg_proc
+          where pronamespace='ouf_sem'::regnamespace and proname='require_csv_pin_version'
+        order by 1
+        """)) {
+      while (rows.next()) definitions.add(rows.getString(1));
+    }
+    assertThat(definitions).isNotEmpty();
+    return definitions;
+  }
+
   @Test void predecessorReturnDefaultsIdentifyThePr85V32Image() throws Exception {
     var workflow=java.nio.file.Files.readAllLines(java.nio.file.Path.of(".github/workflows/module-ci.yml"));
     assertThat(workflow).contains(
@@ -196,25 +354,49 @@ class DiscoveryFileMigrationContinuityTest {
           legacyHold=seedV27RetryAfter(connection,"D429",true);
           crashHold=seedV27RetryAfter(connection,"D429CRASH",false);
         }
-        // Location reopening applies V28 through V33 on the populated V27 schema.
+        // Reopen on V35 to verify which pre-existing review serials V36 can prove.
+        var delivery=Flyway.configure().dataSource(dbUrl,user,password).schemas("ouf_sem")
+            .defaultSchema("ouf_sem").locations("classpath:db/migration").target("35").load();
+        var inventory = MigrationInventory.scripts();
+        assertThat(delivery.migrate().migrationsExecuted).isEqualTo(inventory.subMap(t2History.size(), false, 35, true).size());
+        try(var connection=DriverManager.getConnection(dbUrl,user,password); var sql=connection.createStatement()) {
+          sql.executeUpdate("""
+              insert into ouf_sem.row_model_pin_locator
+              (tenant_id,source_id,profile_hash,profile_id,profile_version,practice_ref,pin_version,pin_hash)
+              values ('tenant','source','profile',gen_random_uuid(),1,gen_random_uuid(),4,'current')
+              """);
+          sql.executeUpdate("""
+              insert into ouf_sem.row_model_csv_review
+              (practice_hash,expected_version,revision,basis_hash,identity_hash,scope_hash,pin_hash,state)
+              values ('practice',3,1,'basis1','identity','first','former','READING'),
+                     ('practice',5,2,'basis2','identity','second','current','READING')
+              """);
+        }
         var reopened=Flyway.configure().dataSource(dbUrl,user,password).schemas("ouf_sem")
             .defaultSchema("ouf_sem").locations("classpath:db/migration").load();
-        assertThat(reopened.migrate().migrationsExecuted).isEqualTo(6);
+        assertThat(reopened.migrate().migrationsExecuted).isEqualTo(inventory.tailMap(35, false).size());
         assertThat(reopened.migrate().migrationsExecuted).isZero();
         reopened.validate();
         try(var connection=DriverManager.getConnection(dbUrl,user,password)) {
           var upgradedHistory=history(connection);
-          assertThat(upgradedHistory).hasSize(33);
-          assertThat(upgradedHistory.get(32)).startsWith("33:V33__discovery_frame.sql:");
+          assertThat(upgradedHistory).hasSize(inventory.size());
+          inventory.forEach((version, name) ->
+              assertThat(upgradedHistory.get(version - 1)).startsWith(version + ":" + name + ":"));
+          assertThat(value(connection,"select count(*) from ouf_sem.row_model_catalog_load")).isEqualTo("0");
+          assertThat(value(connection,"select count(*) from ouf_sem.row_model_csv_review where scope_hash='first' and pin_version is null")).isEqualTo("1");
+          try (var sql = connection.createStatement()) {
+            assertThatThrownBy(() -> sql.executeUpdate("""
+                insert into ouf_sem.row_model_csv_review
+                  (practice_hash,expected_version,revision,basis_hash,identity_hash,scope_hash,pin_hash,state)
+                values ('practice',7,3,'basis3','identity','third','former','READING')
+                """)).isInstanceOfSatisfying(SQLException.class, e -> assertThat(e.getSQLState()).isEqualTo("23502"));
+          }
+          assertThat(value(connection,"select pin_version from ouf_sem.row_model_csv_review where scope_hash='second'")).isEqualTo("4");
+          assertThat(value(connection,"select count(*) from ouf_sem.row_model_pin_locator")).isEqualTo("1");
           assertThat(upgradedHistory.subList(0,27)).isEqualTo(t2History);
-          assertThat(upgradedHistory.get(27)).startsWith("28:V28__governed_discovery_recovery.sql:");
-          assertThat(upgradedHistory.get(28)).startsWith("29:V29__table_discovery_assessment.sql:");
-          assertThat(upgradedHistory.get(31)).startsWith("32:V32__row_model_csv_checkpoint.sql:");
           assertThat(value(connection,"select count(*) from ouf_sem.row_model_csv_checkpoint")).isEqualTo("0");
           assertThat(value(connection,"select count(*) from ouf_sem.row_model_csv_page")).isEqualTo("0");
-          assertThat(upgradedHistory.get(30)).startsWith("31:V31__row_model_proofs_and_recovery.sql:");
           assertThat(value(connection,"select count(*) from ouf_sem.row_model_codelist_proof")).isEqualTo("0");
-          assertThat(upgradedHistory.get(29)).startsWith("30:V30__row_model_catalog_outbox.sql:");
           assertThat(value(connection,"select count(*) from ouf_sem.row_model_catalog_outbox")).isEqualTo("0");
           assertThat(value(connection,"select count(*) from ouf_sem.discovery_assessment")).isEqualTo("0");
           assertThat(value(connection,"select count(*) from ouf_sem.discovery_job_traffic")).isEqualTo("0");

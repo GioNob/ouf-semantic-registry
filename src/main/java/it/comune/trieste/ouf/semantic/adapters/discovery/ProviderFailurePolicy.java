@@ -59,6 +59,19 @@ public final class ProviderFailurePolicy {
     return new Decision(transientStatus?Kind.TRANSIENT:Kind.BLOCKED,"PROVIDER_HTTP_"+status,delay);
   }
 
+  // Only for the HTTP exchange with a durable budget, never file or JSON decoding.
+  static boolean transportLost(Throwable error) {
+    boolean lost = false;
+    for (int depth = 0; error != null && depth < 8; depth++, error = error.getCause()) {
+      if (error instanceof SSLException || error instanceof InterruptedException
+          || error instanceof BoundedGatewayClient.ProviderFailure) return false;
+      if (error instanceof java.io.EOFException || error instanceof java.net.SocketTimeoutException
+          || error instanceof java.net.SocketException || error instanceof java.nio.channels.ClosedChannelException)
+        lost = true;
+    }
+    return lost && error == null;
+  }
+
   public static Decision exception(Throwable error) {
     // Security failures and interruption cannot become retryable merely because a transport wrapper hides it.
     Throwable nested=error;

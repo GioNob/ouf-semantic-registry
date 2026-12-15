@@ -147,6 +147,45 @@ public class SemanticReadService {
     return boundedResult(rows);
   }
 
+  public record ReleaseTerm(String semanticId, String semanticVersion, UUID revisionId,
+                            UUID publicationSetId, String artifactType) {}
+
+  // One snapshot of the requested publication, including members carried over from prior sets.
+  Map<String, ReleaseTerm> releaseTerms(UUID publicationSet, List<String> ids) {
+    var rows = db.sql("""
+        select a.semantic_id,r.semantic_version,r.revision_id,m.publication_set_id,a.artifact_type
+        """ + PUBLICATION_JOINS + """
+        join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id and ar.revision_id=r.revision_id
+        where a.semantic_id=m.semantic_id and s.status='PUBLISHED' and r.lifecycle_status='ACTIVE'
+          and a.retired_at is null and m.publication_set_id=:set and m.semantic_id in (:ids)
+        """).param("set", publicationSet).param("ids", ids)
+        .query((rs, i) -> new ReleaseTerm(rs.getString(1), rs.getString(2), rs.getObject(3, UUID.class),
+            rs.getObject(4, UUID.class), rs.getString(5))).list();
+    var terms = new HashMap<String, ReleaseTerm>();
+    for (var term : rows)
+      if (terms.putIfAbsent(term.semanticId(), term) != null) throw new RowModelRemote.TermNotInRelease();
+    return terms;
+  }
+
+  public record ExactPublication(String semanticId, String semanticVersion, UUID revisionId,
+                                 UUID publicationSetId, String artifactType, String status) {}
+
+  public ExactPublication exact(String semanticId, UUID revision, UUID publicationSet) {
+    bounded(semanticId, "semanticId", 2048, true);
+    if (revision == null || publicationSet == null) throw new IllegalArgumentException("SEM_REFERENCE_INVALID");
+    var rows = db.sql("""
+        select a.semantic_id,r.semantic_version,r.revision_id,m.publication_set_id,a.artifact_type,r.lifecycle_status
+        """ + PUBLICATION_JOINS + """
+        join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id and ar.revision_id=r.revision_id
+        where a.semantic_id=m.semantic_id and s.status='PUBLISHED' and r.lifecycle_status='ACTIVE'
+          and a.retired_at is null and m.semantic_id=:id and m.revision_id=:revision and m.publication_set_id=:set
+        """).param("id", semanticId).param("revision", revision).param("set", publicationSet)
+        .query((rs, i) -> new ExactPublication(rs.getString(1), rs.getString(2), rs.getObject(3, UUID.class),
+            rs.getObject(4, UUID.class), rs.getString(5), rs.getString(6))).list();
+    if (rows.size() != 1) throw new NoSuchElementException("SEMANTIC_REFERENCE_NOT_FOUND");
+    return boundedResult(rows.getFirst());
+  }
+
   public Map<String,Object> resolve(String semanticId,UUID revision,UUID publicationSet) {
     bounded(semanticId,"semanticId",2048,true);
     if(publicationSet==null)throw new IllegalArgumentException("SEM_REFERENCE_INVALID");

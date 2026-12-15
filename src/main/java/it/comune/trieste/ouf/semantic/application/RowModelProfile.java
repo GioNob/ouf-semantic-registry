@@ -103,8 +103,15 @@ final class RowModelProfile {
   private void csv(JsonNode projection, JsonNode observed, Map<String, List<String>> csvColumns) {
     require(!projection.get("delimiter").equals(projection.get("quote")), "CSV_DIALECT");
     projection.get("columns").properties().forEach(item -> columns.put(item.getKey(), item.getValue()));
+    if (v2) {
+      require("UTF-8".equals(projection.path("encoding").asText())
+          && Set.of(",", ";").contains(projection.path("delimiter").asText())
+          && "\"".equals(projection.path("quote").asText()), "CSV_DIALECT");
+      RowModelLimits.CONTRACT.check(rowCount, columns.size());
+    }
     var stats = observed.get("columns");
-    require(columns.keySet().equals(new HashSet<>(strings(projection.get("header"))))
+    require((!v2 || projection.path("header").size() == columns.size())
+        && columns.keySet().equals(new HashSet<>(strings(projection.get("header"))))
         && stats.size() == columns.size() && columns.keySet().stream().allMatch(stats::has)
         && columns.keySet().containsAll(csvColumns.keySet()), "CSV_HEADER");
     arrays.put("", Set.of());
@@ -145,6 +152,7 @@ final class RowModelProfile {
     require(groups.values().stream().anyMatch(RowModelProfile::include), "NO_RECORD_GROUP");
     int defaults = 0;
     for (var group : groups.values()) {
+      if (v2 && !include(group)) require(!group.path("reason").asText().isBlank(), "EXCLUSION_REASON");
       var key = strings(group.path("key"));
       require(mandatory.containsAll(key) && included.containsAll(key), "RECORD_KEY");
       if (v2 && include(group) && key.size() > 1)
@@ -217,6 +225,7 @@ final class RowModelProfile {
 
   private void leaf(String field, JsonNode leaf) {
     proofs(leaf);
+    if (v2 && !include(leaf)) require(!leaf.path("reason").asText().isBlank(), "EXCLUSION_REASON");
     for (String dep : strings(leaf.get("dependsOn"))) {
       require(columns.containsKey(dep) && !field.equals(dep), "DEPENDENCY_REF");
       require(arrays.get(field).containsAll(arrays.get(dep)), "ARRAY_DEPENDENCY");

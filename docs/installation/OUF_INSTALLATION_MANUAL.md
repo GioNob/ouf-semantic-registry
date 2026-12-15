@@ -629,8 +629,7 @@ Distribuire il mirror OntoPiA abilitato e il catalogo approvato. Montare separat
 il file di controllo dell'operatore con i soli campi `epoch` (intero positivo crescente),
 `catalogHash` (H del catalogo) e `mirrorManifestSha256` (64 cifre esadecimali minuscole).
 Sostituire atomicamente questo file per ultimo. Verificare che ogni replica osservi
-la medesima coppia prima del cambio successivo. Il nuovo indice è privato del canale
-row-model. Il mirror di discovery conserva i propri pin. Una coppia incoerente o
+la medesima coppia prima del cambio successivo. Il mirror di discovery conserva i propri pin. Una coppia incoerente o
 un ritorno a un'epoca precedente blocca la lettura. Il primo caricamento registra
 la base. I cambi di hash o generazione creano un evento per tenant ed epoca osservata.
 
@@ -653,6 +652,33 @@ Il primo evento BLOCKED o EXHAUSTED sospende la coda e richiede intervento.
 Controllare le metriche `ouf.semantic.row.model.catalog.ready`,
 `ouf.semantic.row.model.notifications.pending`, `.stopped` ed `.errors`.
 La disponibilità del catalogo resta distinta dalla vitalità del processo.
+
+Con v2 attivo il worker prepara la release all'avvio. La readiness rimane DOWN
+fino alla verifica dei file, della generazione e dell'ammissione nell'outbox.
+La liveness resta indipendente. La metrica `ouf.semantic.row.model.catalog.phase`
+espone lo stato corrente con etichetta `state` e vale 1 per la sola fase attiva.
+Se il pin coincide con quello di discovery, il
+worker ricontrolla i digest di manifest e artefatto e riusa la proiezione immutabile.
+Il catalogo non modifica i pin di discovery. Durante il cambio di epoca, il lettore
+che osserva i nuovi pin risponde 503 con `Retry-After` senza servire la vecchia
+release. Il controllo ordinario ha cadenza di 5 secondi, dopo ogni ciclo.
+
+V36 conserva in `ouf_sem.row_model_catalog_load` un solo caricamento aperto per tenant.
+Includere la tabella nel backup coerente con l'outbox. Lo stato BUILDING prenota
+un tentativo per al massimo 300 secondi, inclusa la ricostruzione di un mirror
+diverso da discovery. Un esito tardivo non può pubblicare. PAUSED applica le attese
+5/15/60/300/900 secondi più jitter fino al 20%, con 128 tentativi entro 24 ore.
+BLOCKED richiede la verifica della configurazione e dei file prima di distribuire
+nuovi pin approvati. EXHAUSTED richiede intervento umano. Nessun rinnovo automatico.
+Il rinnovo dell'outbox riguarda soltanto le notifiche. Se PostgreSQL è irraggiungibile,
+il processo sospende i caricamenti e limita localmente le sonde al database.
+Un guasto transitorio comprovato del database durante la pubblicazione porta
+a PAUSED e permette di riprovare con gli stessi pin. Per SQLSTATE 57014 la
+diagnosi primaria PostgreSQL riconosciuta è `canceling statement due to statement timeout`
+(`lc_messages=C`). Una cancellazione esplicita o una diagnosi non riconosciuta
+restano bloccanti. Il solo errore Spring di acquisizione
+o di apertura della transazione non basta. Credenziali, configurazione,
+integrità e cause ignote restano bloccanti.
 
 ### 14.7 D-135 ondata 2, profilo privato Semantic
 
@@ -690,15 +716,30 @@ Imporre mTLS al Gateway prima di accettare il corpo e sul connettore verso Seman
 Il runtime richiede HTTPS, catena client del container e scope SERVICE esatto quando
 v2 è abilitato. Qualificare anche la corrispondenza tra certificati e workload.
 Il limite richiesta è 65536 byte per `csv-evidence` e `catalog-changed`, 2 MiB per
-`assess`, `attest` e `codelist`.
+`assess`, `attest`, `codelist` e `terms`. Esporre per Onboarding il POST privato
+`/api/internal/v1/semantic/row-model/terms` con lo stesso scope del catalogo
+`ouf.semantic.row-model.read`, corpo JSON e senza `Idempotency-Key`.
+La lettura `catalog` continua a richiedere un corpo di zero byte.
 
-La lista `ouf.semantic.row-model.sources` è vuota per default. Ogni voce autorizza un solo
-`sourceId` nel tenant di `remote.tenant`, un UUID `profileId`, un intero `profileVersion`
-positivo, `unitRef` (`collection:0` o `table:0`), il pin nativo `schemaHash`,
-`profileHash=H(source)` e `contracts` nell'ordine
-`ouf.row-model.v2`, `ouf.mapping-bundle.v1`, `ouf.lot-outcome.v1`. O fissa la terna alla
-creazione di una pratica nuova. Non convertire le pratiche precedenti. Per la versione
-corrente configurare solo le attestazioni governate che seguono.
+Con IAM e i tre interruttori row-model attivi, per CSV non configurare singoli file
+in `ouf.semantic.row-model.sources`. Il percorso storico SCHEMA usa ancora la lista
+per le collezioni (`collection:0`). Non convertire pratiche precedenti.
+Per `table:0` abilitare sul Gateway la lettura
+`GET /api/internal/v2/onboarding/row-model/pin?profileId=…&profileVersion=…`
+con scope `ouf.onboarding.row-model.pin.read` sulla stessa base di `attest`.
+O negozia alla creazione della pratica la terna ordinata `ouf.row-model.v2`,
+`ouf.mapping-bundle.v1`, `ouf.lot-outcome.v1`. Il pin attivo deve concordare con
+tenant, fonte, pratica, profilo, file, catalogo e generazione. Se la lettura fallisce
+nessuna nuova approvazione è possibile. Per le API mantenere il claim SERVICE
+`source_id` e i grant della fonte. Per le sole bozze CSV usare token senza
+`source_id`, con mTLS e scope singolo. Per assess e codelist serve la conferma
+THS della [regola D-147](../TABLE_DISCOVERY.md#pratiche-csv-in-bozza-d-147)
+nel tenant per il `servicePrincipalId` di Onboarding. Non configurare un grant
+generico come sostituto. Per codelist iniziare con la risoluzione
+del profilo, ad esempio in row-classes. V34 conserva il selettore e la versione
+massima in `row_model_pin_locator`. Ogni uso richiede una nuova lettura da O.
+
+Le prove seguenti arrivano nel pin per CSV e dalla configurazione per SCHEMA.
 
 | Lista per fonte | Prova di configurazione |
 |---|---|
@@ -716,8 +757,8 @@ La classificazione eredita i pin di fonte e unità. `evidenceRef` deve risolvere
 l'attestazione della relazione e comparire in `evidenceRefs`. Includere la
 dipendenza testuale `descriptionField` nella stessa occorrenza.
 
-`evidenceHash` è H dell'intero oggetto ATTESTED approvato. Aggiornare le copie di
-configurazione in modo coordinato dopo ogni cambio. Conservare nel backup V31
+`evidenceHash` è H dell'intero oggetto ATTESTED approvato. Aggiornare il pin in O per CSV e le
+copie di configurazione per SCHEMA dopo ogni cambio. Conservare nel backup V31
 `row_model_codelist_proof` (digest protetti e coperture), `row_model_catalog_recovery`
 (operatore, decisione, motivazione, limiti e storico) e l'outbox con sessione e cumulativo.
 Per D-080 bloccare nuove richieste, drenare o isolare le pratiche e le notifiche, spegnere
@@ -725,19 +766,36 @@ anche i due flag remoti del §14.6, fermare i worker e tornare sullo stesso DB p
 Mantenere tabelle, storico, pin e sessioni per la ripresa. La prova in
 `scripts/predecessor-return/run.sh` verifica la permanenza della prova e dei checkpoint.
 
-V32 aggiunge `row_model_csv_checkpoint` e `row_model_csv_page`. Per `table:0` montare
+V32 aggiunge `row_model_csv_checkpoint` e `row_model_csv_page`. Con v2 remoto e IAM attivi, anche senza fonti configurate, montare
 in sola lettura, con ACL riservata al servizio, un file regolare di 32 byte casuali
 per AES-256-GCM. Configurare il percorso assoluto in `ouf.semantic.row-model.csv-key-file`
 (`OUF_SEM_ROW_MODEL_CSV_KEY_FILE`). Custodire la chiave separatamente dal DB, uguale
 fra repliche e riavvii. Drenare o isolare prima di ruotarla. Non inserire chiavi,
 CSV o prove di produzione nel repository o nei log.
 
-La capacità è di 32 letture attive o sospese per DB. Ogni sessione dura al massimo
+Le proprietà `ouf.semantic.row-model.csv` consentono di ridurre i massimi
+`max-rows=10000`, `max-columns=512`, `max-cells=2000000` e `page-rows=512`.
+V34 registra la testa in `row_model_csv_review`. V35 aggiunge l'identità cifrata
+del servizio e la vista `row_model_csv_status`. V36 conserva in ogni verifica
+la versione del pin all'ammissione. Aggiornare le repliche prima di ammettere
+nuovi comandi. Per lo storico V36 recupera il numero solo a parità di impronta
+con il pin ancora disponibile. Senza questa prova serve intervento per un
+salto di revisione. V36 impedisce nuovi inserimenti senza numero del pin
+e rende visibili anche i checkpoint privi di verifica nella vista di stato.
+Per questi ultimi la pratica e la revisione sono nulle. Prima della migrazione
+fermare i vecchi scrittori. V36 libera i posti delle riletture già `ACKED`
+con ricevuta persistita nello stesso scope e conserva le ricevute. Dopo
+l'aggiornamento verificare nella vista che per quelle righe `checkpoint` sia nullo.
+Dopo un timeout del callback
+Semantic ripete autonomamente l'attestazione identica. Conservare le tabelle
+nei backup. Per stati e transizioni consultare [TABLE_DISCOVERY](../TABLE_DISCOVERY.md#macchina-a-stati-della-verifica-csv-e-della-consegna).
+
+La capacità è di 32 ambiti attivi, sospesi o in attesa di ricevuta per DB. Ogni sessione dura al massimo
 24 ore e ammette 128 tentativi inclusi i crash, con lease di 30 secondi rinnovato
 per pagina. Attese di 5, 15, 60, 300 e 900 secondi più jitter fino al 20%,
 rispettando eventuali attese superiori di Onboarding. A ogni ripresa riautorizzare
-l'intero snapshot. In caso di deriva, lettura conclusa o scadenza, eliminare le
-pagine temporanee. Mantenere la fonte originale presso Onboarding. Monitorare
+l'intero snapshot. Le consegne in RECONCILE trattengono le prove cifrate
+fuori dalla capacità ordinaria. Mantenere la fonte originale presso Onboarding. Monitorare
 `ouf.semantic.row.model.csv.paused` e `ouf.semantic.row.model.csv.stopped`.
 BLOCKED ed EXHAUSTED richiedono intervento. Il riarmo seguente riguarda solo
 le notifiche di catalogo.

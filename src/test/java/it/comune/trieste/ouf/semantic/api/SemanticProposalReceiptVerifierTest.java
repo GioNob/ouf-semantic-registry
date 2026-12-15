@@ -46,22 +46,30 @@ class SemanticProposalReceiptVerifierTest {
     var envelope=(ObjectNode)json.readTree(body);
     envelope.put("CapabilityID",capability).put("GatewayBindingRef","capability://"+capability);
     ((ObjectNode)envelope.required("Identity")).put("ActorType","HUMAN");
-    var arguments=envelope.putObject("Arguments").put("commandKey","intent-1").put("analysisId","school-analysis")
+    String commandKey=UUID.randomUUID().toString();
+    envelope.put("IdempotencyKey",commandKey);
+    var arguments=envelope.putObject("Arguments").put("commandKey",commandKey).put("analysisId","c".repeat(64))
         .put("assessRef",UUID.randomUUID().toString());
     var context=envelope.putObject("TableContext").put("profileDigest","a".repeat(64)).put("catalogHash","b".repeat(64))
         .put("rowClassRef","https://w3id.org/italia/onto/School/Sede");
     byte[] raw=json.writeValueAsBytes(envelope);
     var r=receipt();
+    r.put("idempotencyKey",commandKey);
     r.put("path",adoptPath);r.put("capability",capability);r.put("actor","HUMAN");r.put("scope","ouf.semantic.discovery");
     r.put("bodyHash",HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw)));
     String signed=sign(r);
     var verified=verifier().verify(signed,adoptPath,raw);
-    assertThat(verified.analysisId()).isEqualTo("school-analysis");
+    assertThat(verified.analysisId()).isEqualTo("c".repeat(64));
     assertThat(verified.tableContext().profileDigest()).isEqualTo("a".repeat(64));
     var delegatedArguments=json.readTree(verified.arguments());
     assertThat(delegatedArguments.size()).isEqualTo(2);
-    assertThat(delegatedArguments.required("analysisId").asText()).isEqualTo("school-analysis");
+    assertThat(delegatedArguments.required("analysisId").asText()).isEqualTo("c".repeat(64));
     assertThat(delegatedArguments.required("assessRef")).isEqualTo(arguments.required("assessRef"));
+    var duplicate=envelope.deepCopy();
+    duplicate.set("tableContext",context);
+    byte[] ambiguous=json.writeValueAsBytes(duplicate);
+    r.put("bodyHash",HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(ambiguous)));
+    assertThatThrownBy(()->verifier().verify(sign(r),adoptPath,ambiguous)).hasMessage("SEM_PROPOSAL_RECEIPT_INVALID");
     context.put("catalogHash","e".repeat(64));
     assertThatThrownBy(()->verifier().verify(signed,adoptPath,json.writeValueAsBytes(envelope)))
         .hasMessage("SEM_PROPOSAL_RECEIPT_INVALID");

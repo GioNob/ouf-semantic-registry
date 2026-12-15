@@ -11,12 +11,20 @@ import java.util.*;
 final class RowModelCodelist {
   private final RowModelCatalog.Release release;
   private final Source source;
-  private final String tenant;
+  private final String tenant, pinHash;
   private final RowModelProofs proofs;
+  private final Runnable beforeProof;
   private final Map<String, JsonNode> maps;
   private static final long SAFE = (1L << 53) - 1;
 
   RowModelCodelist(RowModelCatalog.Release release, Source source, String tenant, RowModelProofs proofs) {
+    this(release, source, tenant, proofs, null, () -> {});
+  }
+
+  RowModelCodelist(RowModelCatalog.Release release, Source source, String tenant, RowModelProofs proofs,
+      String pinHash, Runnable beforeProof) {
+    this.beforeProof = beforeProof;
+    this.pinHash = pinHash;
     this.release = release;
     this.source = source;
     this.tenant = tenant;
@@ -102,12 +110,13 @@ final class RowModelCodelist {
     proof.remove("values");
     proof.put("valuesHash", hash(values(observations, counts))).put("basis", counts ? "DISTINCT" : "ENUM");
     proof.put("distinctHash", hash(JSON.valueToTree(observations.stream().map(Observation::code).distinct().toList())));
-    proof.put("policyHash", hash(JSON.valueToTree(source)));
+    proof.put("policyHash", pinHash == null ? hash(JSON.valueToTree(source)) : pinHash);
     var coverage = proof.putObject("coverage");
     distinct.write(coverage);
     coverage.set("rejected", rejected);
     if (counts) rows.write(proof.putObject("rows"));
     if (best != null) proof.set("definitionSha256", best.map.get("definitionSha256"));
+    beforeProof.run();
     String ref = save ? proofs.save(tenant, proof) : proofs.find(tenant, proof);
     response.put("assessmentRef", ref);
     if (selected != null) {

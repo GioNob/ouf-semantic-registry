@@ -6,7 +6,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import java.io.IOException;
 import java.nio.file.*;
+import java.time.*;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** The trusted release file is mounted separately from the data it authenticates. */
 public final class RowModelCatalog {
@@ -18,26 +20,50 @@ public final class RowModelCatalog {
     Revision revision() { return new Revision(pins.epoch(), view); }
   }
   public static class Unavailable extends RuntimeException {}
+  public static class Temporary extends Unavailable {
+    final Instant next;
+    Temporary() { this(Instant.EPOCH); }
+    Temporary(Instant next) { this.next = next; }
+    public long retrySeconds() { return Math.max(5, Duration.between(Instant.now(), next).toSeconds() + 1); }
+  }
+  static final class Exhausted extends Unavailable {}
   // Only after load, pin recheck and destination verification. Reads still return 503.
-  static final class AdmissionFull extends Unavailable {
+  static final class AdmissionFull extends Temporary {
     final Revision validated;
     AdmissionFull(Revision validated) { this.validated = validated; }
   }
 
+  enum Phase { BUILDING, READY, PAUSED, BLOCKED, EXHAUSTED }
+  private record State(Phase phase, Release release, Instant next) {}
+  private final AtomicReference<State> state = new AtomicReference<>(new State(Phase.BUILDING, null, Instant.EPOCH));
   private final Path releaseFile, catalogFile;
   private final OntopiaMirrorProperties mirror;
   private final RowModelOutbox outbox;
+  private final OntopiaMirrorProvider discovery;
+  private final RowModelCatalogAttempts attempts;
   private volatile Release current;
+  private int storageFailures;
+  private Instant storageDeadline;
 
   public RowModelCatalog(Path releaseFile, Path catalogFile, OntopiaMirrorProperties mirror, RowModelOutbox outbox) {
+    this(releaseFile, catalogFile, mirror, outbox, null, null);
+  }
+
+  RowModelCatalog(Path releaseFile, Path catalogFile, OntopiaMirrorProperties mirror, RowModelOutbox outbox,
+      OntopiaMirrorProvider discovery, RowModelCatalogAttempts attempts) {
     this.releaseFile = releaseFile;
     this.catalogFile = catalogFile;
     this.mirror = mirror;
     this.outbox = outbox;
+    this.discovery = discovery;
+    this.attempts = attempts;
   }
 
+  Phase phase() { return state.get().phase; }
+
   private static byte[] bounded(Path path, int limit) throws IOException {
-    if (!Files.isRegularFile(path)) throw new Unavailable();
+    if (!Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class).isRegularFile())
+      throw new Unavailable();
     try (var stream = Files.newInputStream(path)) {
       var bytes = stream.readNBytes(limit + 1);
       if (bytes.length > limit) throw new Unavailable();
@@ -48,53 +74,151 @@ public final class RowModelCatalog {
   private Pins readPins() throws IOException {
     var file = read(bounded(releaseFile, 4096));
     var epoch = file.path("epoch");
-    if (file.size() != 3 || !epoch.isIntegralNumber() || epoch.longValue() <= 0
+    if (file.size() != 3 || !epoch.isIntegralNumber() || !epoch.canConvertToLong() || epoch.longValue() <= 0
         || !file.path("catalogHash").asText().matches("sha256:[a-f0-9]{64}")
         || !file.path("mirrorManifestSha256").asText().matches("[a-f0-9]{64}")) throw new Unavailable();
     return new Pins(epoch.longValue(), file.get("catalogHash").textValue(), file.get("mirrorManifestSha256").textValue());
   }
 
-  private Release load(Pins pins, byte[] manifest, ObjectNode parsed) {
+  private byte[] manifest(Pins pins) throws IOException {
+    byte[] bytes = bounded(catalogFile, RowModelRemote.LIMIT);
+    if (!hash(read(bytes)).equals(pins.catalogHash())) throw new Unavailable();
+    if (!pins.equals(readPins())) throw attempts == null ? new Unavailable() : new Temporary();
+    return bytes;
+  }
+
+  private Release load(Pins pins, byte[] manifest) throws IOException {
+    ObjectNode parsed = read(manifest);
     var id = UUID.fromString(parsed.path("publicationSetId").asText());
     String version = parsed.path("version").textValue();
     if (version == null || version.isBlank() || !id.toString().equals(parsed.path("publicationSetId").textValue())
         || !parsed.path("valueMaps").isArray() || !mirror.enabled()) throw new Unavailable();
     var config = new OntopiaMirrorProperties(true, mirror.snapshotDirectory(), pins.mirrorManifestSha256(),
         mirror.provenanceBaseUrl(), mirror.namespacePrefixes(), mirror.maxCandidates(), mirror.ranking());
-    var evaluator = new RowModelAssessmentService(new OntopiaMirrorProvider(config), pins.catalogHash());
+    var provider = attempts == null ? new OntopiaMirrorProvider(config)
+        : OntopiaMirrorProvider.forCatalog(config, discovery);
+    var evaluator = new RowModelAssessmentService(provider, pins.catalogHash());
     var view = new View(new Catalog(version, id, pins.catalogHash()), evaluator.generation());
     return new Release(pins, view, manifest, evaluator);
   }
 
+  private static Unavailable classify(Exception error) {
+    if (error instanceof Unavailable known) return known;
+    if (error instanceof NoSuchFileException || RowModelFailure.transientDatabase(error)) return new Temporary();
+    return new Unavailable();
+  }
+
   Release snapshot() {
+    var seen = state.get();
+    if (attempts != null && seen.phase != Phase.READY) {
+      if (seen.phase == Phase.BLOCKED) throw new Unavailable();
+      throw new Temporary(seen.next);
+    }
     try {
       var pins = readPins();
-      byte[] manifest = bounded(catalogFile, RowModelRemote.LIMIT);
-      var parsed = read(manifest);
-      if (!hash(parsed).equals(pins.catalogHash()) || !pins.equals(readPins())) throw new Unavailable();
-      var cached = current;
-      if (cached != null && cached.pins().equals(pins)) {
-        outbox.requireCurrent(cached);
-        return cached;
+      var cached = attempts == null ? current : seen.release;
+      if (attempts != null && !pins.equals(cached.pins())) {
+        if (pins.epoch() <= cached.pins().epoch()) throw new Unavailable();
+        throw new Temporary();
       }
-      return refresh(pins, manifest, parsed);
-    } catch (AdmissionFull full) {
-      throw full;
-    } catch (IOException | RuntimeException invalid) {
-      throw new Unavailable();
+      var bytes = manifest(pins);
+      if (cached == null || !pins.equals(cached.pins())) return legacyRefresh(pins, bytes);
+      outbox.requireCurrent(cached);
+      if (attempts != null && state.get() != seen) throw new Temporary();
+      return cached;
+    } catch (IOException | RuntimeException error) {
+      var failure = classify(error);
+      if (attempts != null) state.compareAndSet(seen, new State(Phase.BUILDING, null, Instant.EPOCH));
+      throw failure;
     }
   }
 
-  // Serialise index builds within this process. No lock is held during the owner callback.
-  private synchronized Release refresh(Pins pins, byte[] manifest, ObjectNode parsed) throws IOException {
+  // Only legacy callers retain lazy loading. V2 has a single writer, the existing notification worker.
+  private synchronized Release legacyRefresh(Pins pins, byte[] bytes) throws IOException {
     if (current != null && current.pins().epoch() > pins.epoch()) throw new Unavailable();
     if (current == null || !current.pins().equals(pins)) {
-      var next = load(pins, manifest, parsed);
+      var next = load(pins, bytes);
       if (!readPins().equals(pins)) throw new Unavailable();
       outbox.observe(next);
       current = next;
     }
     outbox.requireCurrent(current);
     return current;
+  }
+
+  Release poll() {
+    if (attempts == null) return snapshot();
+    if (phase() == Phase.READY) {
+      try { return snapshot(); }
+      catch (Unavailable changed) { /* Validate again under a durable reservation. */ }
+    }
+    var seen = state.get();
+    if (seen.phase == Phase.EXHAUSTED) throw new Exhausted();
+    if (Instant.now().isBefore(seen.next)) throw new Temporary(seen.next);
+    try {
+      return build();
+    } catch (Exhausted exhausted) {
+      state.set(new State(Phase.EXHAUSTED, null, Instant.EPOCH));
+      throw exhausted;
+    } catch (Temporary paused) {
+      if (!(paused instanceof AdmissionFull)) state.set(new State(Phase.PAUSED, null, paused.next));
+      throw paused;
+    } catch (RuntimeException error) {
+      if (!(classify(error) instanceof Temporary)) {
+        state.set(new State(Phase.BLOCKED, null, Instant.EPOCH));
+        throw new Unavailable();
+      }
+      // If the budget store itself is offline, do not build. Its outstanding lease survives restart.
+      var now = Instant.now();
+      if (storageFailures == 0) storageDeadline = now.plus(Duration.ofHours(24));
+      var next = RowModelCatalogAttempts.retryAt(now, ++storageFailures);
+      if (storageFailures >= 128 || !next.isBefore(storageDeadline)) {
+        state.set(new State(Phase.EXHAUSTED, null, Instant.EPOCH));
+        throw new Exhausted();
+      }
+      state.set(new State(Phase.PAUSED, null, next));
+      throw new Temporary(next);
+    }
+  }
+
+  private Release build() {
+    Pins pins = null;
+    Exception missing = null;
+    try { pins = readPins(); }
+    catch (IOException | RuntimeException failure) { missing = failure; }
+    String key = pins == null ? "invalid" : pins.toString();
+    var attempt = attempts.begin(key);
+    storageFailures = 0;
+    state.set(new State(Phase.BUILDING, null, Instant.EPOCH));
+    try {
+      if (missing != null) throw classify(missing);
+      if (current != null && !current.pins().equals(pins) && pins.epoch() <= current.pins().epoch())
+        throw new Unavailable();
+      var bytes = manifest(pins);
+      var next = current != null && current.pins().equals(pins) ? current : load(pins, bytes);
+      if (Thread.currentThread().isInterrupted() || !pins.equals(readPins())) throw new Temporary();
+      manifest(pins);
+      attempts.publish(attempt, () -> {
+        outbox.observe(next);
+        outbox.requireCurrent(next);
+        try {
+          if (!next.pins().equals(readPins())) throw new Temporary();
+        } catch (IOException changed) {
+          throw classify(changed);
+        }
+      });
+      current = next;
+      state.set(new State(Phase.READY, next, Instant.EPOCH));
+      return next;
+    } catch (IOException | RuntimeException error) {
+      var failure = classify(error);
+      var retry = attempts.failed(attempt, failure instanceof Temporary ? null : key);
+      if (failure instanceof AdmissionFull full) {
+        state.set(new State(Phase.PAUSED, null, retry));
+        throw full;
+      }
+      if (failure instanceof Temporary) throw new Temporary(retry);
+      throw failure;
+    }
   }
 }

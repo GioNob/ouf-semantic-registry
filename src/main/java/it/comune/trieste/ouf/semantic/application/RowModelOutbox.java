@@ -184,19 +184,21 @@ public final class RowModelOutbox {
     if (claim == null) return;
     try {
       gateway.catalogChanged(canonical(JSON.valueToTree(claim.event)).getBytes(UTF_8));
-    } catch (RowModelGateway.Unavailable transientFailure) {
+    } catch (RuntimeException failure) {
+      var requested = RowModelFailure.retryAfter(failure);
+      if (requested == null) {
+        finish(claim, "BLOCKED", clock.instant());
+        return;
+      }
       long base = DELAYS[Math.min(claim.attempts, DELAYS.length) - 1] * 1000L;
       Duration delay = Duration.ofMillis(base + ThreadLocalRandom.current().nextLong(base / 5 + 1));
-      if (transientFailure.retryAfter.compareTo(delay) > 0) delay = transientFailure.retryAfter;
+      if (requested.compareTo(delay) > 0) delay = requested;
       var now = clock.instant();
       if (claim.attempts >= 128 || delay.compareTo(Duration.between(now, claim.deadline.minusSeconds(LEASE))) > 0) {
         // An unrepresentable hold must never be shortened into a renewable budget.
         if (delay.compareTo(Duration.ofDays(365000)) > 0) finish(claim, "BLOCKED", now);
         else finish(claim, "EXHAUSTED", now.plus(delay));
       } else finish(claim, "READY", now.plus(delay));
-      return;
-    } catch (RuntimeException blocked) {
-      finish(claim, "BLOCKED", clock.instant());
       return;
     }
     finish(claim, "ACKED", clock.instant());

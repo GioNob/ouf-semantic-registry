@@ -143,26 +143,17 @@ note "Predecessor seeded through $old_last_migration"
 migrate "$tmp/new-sql" "$new_id"
 new_history="$(history)"
 [[ "$new_history" == "$old_history"* ]]
-grep -Eq '^19:V19__adoption_description.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^20:V20__structured_datatypes.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^21:V21__published_component_vocabulary.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^22:V22__published_value_maps.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^23:V23__published_batch_terms.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^24:V24__discovery_traffic\.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^25:V25__discovery_candidate_pages\.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^26:V26__semantic_review_batch\.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^27:V27__discovery_provider_slots\.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^28:V28__governed_discovery_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^29:V29__table_discovery_assessment\.sql:-?[0-9]+:true$' <<<"$new_history" || {
-  echo "::error::Flyway history is missing a successful V29 table discovery assessment migration with a checksum"
-  exit 1
-}
-grep -Eq '^30:V30__row_model_catalog_outbox\.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^31:V31__row_model_proofs_and_recovery\.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^32:V32__row_model_csv_checkpoint\.sql:-?[0-9]+:true$' <<<"$new_history"
-grep -Eq '^33:V33__discovery_frame\.sql:-?[0-9]+:true$' <<<"$new_history"
 actual_versions="$(cut -d: -f1 <<<"$new_history" | paste -sd,)"
-expected_versions="$(seq -s, 1 33)"
+inventory=("$root/src/main/resources/db/migration"/V*__*.sql)
+packaged=("$tmp/new-sql/sql"/V*__*.sql)
+[[ ${#inventory[@]} -eq ${#packaged[@]} ]]
+expected_versions="$(seq -s, 1 "${#inventory[@]}")"
+for migration in "${inventory[@]}"; do
+  name="${migration##*/}"
+  cmp "$migration" "$tmp/new-sql/sql/$name"
+  version="${name%%__*}"
+  grep -Eq "^${version#V}:${name%.sql}\\.sql:-?[0-9]+:true$" <<<"$new_history"
+done
 [[ "$actual_versions" == "$expected_versions" ]] || {
   echo "::error::Expected Flyway SQL versions $expected_versions, found $actual_versions"
   exit 1

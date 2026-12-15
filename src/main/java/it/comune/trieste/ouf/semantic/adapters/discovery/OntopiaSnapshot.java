@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.security.DigestException;
 import java.security.NoSuchAlgorithmException;
 import java.security.DigestInputStream;
 import java.time.OffsetDateTime;
@@ -61,7 +62,7 @@ final class OntopiaSnapshot {
     var manifestBytes = bounded(directory.resolve(MANIFEST), MAX_MANIFEST_BYTES);
     String manifestHash = sha256(manifestBytes);
     if (!manifestHash.equalsIgnoreCase(pin.strip())) {
-      throw new IOException("Manifest digest mismatch");
+      throw new IOException("Manifest digest mismatch", new DigestException());
     }
     var manifest = JSON.readValue(manifestBytes, Manifest.class);
     if (manifest == null || manifest.formatVersion() != VERSION
@@ -85,7 +86,7 @@ final class OntopiaSnapshot {
       definitions = JSON.readValue(parser, Definition[].class);
     }
     if (!HexFormat.of().formatHex(hash.digest()).equals(manifest.artifactSha256())) {
-      throw new IOException("Snapshot digest mismatch");
+      throw new IOException("Snapshot digest mismatch", new DigestException());
     }
     var keys = new HashSet<Key>();
     for (var definition : definitions) {
@@ -109,6 +110,18 @@ final class OntopiaSnapshot {
       throw new TopConceptRebuildRequired();
     }
     return new Verified(manifest, manifestHash, entries);
+  }
+
+  static void verifyFiles(Path directory, Verified verified) throws IOException {
+    if (!verified.manifestSha256().equals(sha256(bounded(directory.resolve(MANIFEST), MAX_MANIFEST_BYTES))))
+      throw new IOException("Manifest digest mismatch", new DigestException());
+    var digest = sha256Digest();
+    try (var file = Files.newInputStream(directory.resolve(ARTIFACT));
+         var input = new DigestInputStream(new BoundedInput(file, MAX_ARTIFACT_BYTES), digest)) {
+      input.transferTo(java.io.OutputStream.nullOutputStream());
+    }
+    if (!HexFormat.of().formatHex(digest.digest()).equals(verified.manifest().artifactSha256()))
+      throw new IOException("Snapshot digest mismatch", new DigestException());
   }
 
   private static boolean validText(Map<String, List<String>> values) {

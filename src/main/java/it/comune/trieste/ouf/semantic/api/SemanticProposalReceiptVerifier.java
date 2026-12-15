@@ -116,7 +116,7 @@ public class SemanticProposalReceiptVerifier {
       String analysisId=null;
       TableDiscovery.CurrentContext tableContext=null;
       if(adoption) {
-        if(copy.size()!=2 || !args.required("commandKey").isTextual() || !envelope.required("IdempotencyKey").isTextual())
+        if(envelope.has("tableContext") || envelope.has("arguments") || copy.size()!=2 || !args.required("commandKey").isTextual() || !envelope.required("IdempotencyKey").isTextual())
           throw new SecurityException();
         if(copy.has("assessRef")){
           requireUuid(copy,"assessRef");
