@@ -11,8 +11,18 @@ mvn -o -B -ntp -DskipTests package
 $jar = 'target/semantic-registry-1.0.3.jar'
 $launcher = 'org.springframework.boot.loader.launch.PropertiesLauncher'
 $package = 'it.comune.trieste.ouf.semantic.adapters.discovery'
-java "-Dloader.main=$package.OntopiaSnapshotBuilder" -cp $jar $launcher 'C:/path/to/ontopia' 'target/ontopia-696a5b5'
+java -Xmx4g "-Dloader.main=$package.OntopiaSnapshotBuilder" -cp $jar $launcher 'C:/path/to/ontopia' 'target/ontopia-696a5b5'
 ```
+
+Il limite predefinito per ciascun Turtle è **128 MiB** (134.217.728 byte). Al commit `696a5b505bb03ae7518e5586350ba0f5713359a8` il Turtle più grande occupa 85.972.588 byte nel blob Git e 86.879.344 byte nel checkout Windows con CRLF. Il valore predefinito lascia margine per la crescita e per i fine riga. Il controllo riguarda i byte su disco prima della normalizzazione. Un file di dimensione pari al limite è ammesso.
+
+Per cambiare la soglia per una sola esecuzione, aggiungi `--max-turtle-bytes=<byte>` dopo le due directory. Sono ammessi interi decimali da 1 a 268.435.456 (256 MiB), senza separatori o suffissi. Il tetto protegge da input anomali perché il costruttore tiene in memoria i byte e il modello RDF. Per esempio, per consentire fino a 96 MiB per file usa questo comando.
+
+```powershell
+java -Xmx4g "-Dloader.main=$package.OntopiaSnapshotBuilder" -cp $jar $launcher 'C:/path/to/ontopia' 'target/ontopia-96m' --max-turtle-bytes=100663296
+```
+
+Un valore non valido interrompe il comando prima di aprire il checkout. Se un file supera la soglia, il costruttore indica percorso relativo, dimensione e limite in byte e interrompe la costruzione senza pubblicare lo snapshot. L'opzione riguarda solo lo strumento offline. A parità di input ammessi, le risorse, il manifesto e i rispettivi digest restano identici.
 
 Il comando verifica `resources.json` e `manifest.json` prima di pubblicare la coppia insieme in una nuova directory. Il manifesto include commit completo del checkout, data del commit, conteggi per tipo, SHA-256 dei Turtle e SHA-256 di `resources.json`. Il comando stampa lo SHA-256 del manifesto da conservare con il pin di installazione.
 

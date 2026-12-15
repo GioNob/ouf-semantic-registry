@@ -52,7 +52,9 @@ public final class OntopiaSnapshotBuilder {
   private static final List<Property> COMMENTS = List.of(RDFS.comment, SKOS.definition, DCTerms.description, DC.description);
   private static final List<Property> ONTOLOGY_METADATA = List.of(DCTerms.publisher, DCTerms.license,
       DCTerms.rightsHolder, DC.publisher, OWL.versionInfo, ResourceFactory.createProperty(OWL.NS + "versionIRI"), RDFS.label);
-  private static final int MAX_TURTLE_BYTES = 64 * 1024 * 1024;
+  private static final String LIMIT_OPTION = "--max-turtle-bytes=";
+  private static final int DEFAULT_TURTLE_BYTES = 128 * 1024 * 1024;
+  private static final int MAX_TURTLE_BYTES = 256 * 1024 * 1024;
   private static final String POI_ALIGNMENT_SHA256 = "da21af742fe1e3733274b308335fb959768b871251ab6eeb5c7e5068d26f913c";
   private static final String POI_EXCLUSION = "UNPARSEABLE_LEGACY_ALIGNMENT_OUTSIDE_SCOPE";
   private static final String PARSER_BASE = "https://ontopia-checkout.invalid/";
@@ -60,15 +62,29 @@ public final class OntopiaSnapshotBuilder {
   private OntopiaSnapshotBuilder() {}
 
   public static void main(String[] args) throws Exception {
-    if (args.length != 2) throw new IllegalArgumentException("Usage: OntopiaSnapshotBuilder <checkout> <new-snapshot-dir>");
+    int limit = maxTurtleBytes(args);
     Path checkout = Path.of(args[0]).toRealPath();
     String[] head = gitText(checkout, "show", "-s", "--format=%H %cI", "HEAD").split(" ", 2);
     String commit = head[0];
     if (!commit.matches("[0-9a-f]{40}")) throw new IOException("Invalid Git HEAD");
     Path output = Path.of(args[1]).toAbsolutePath().normalize();
     var blobs = trackedTurtle(checkout, commit);
-    write(build(blobs, path -> checkoutBytes(checkout, path), commit, head[1]), output);
+    write(build(blobs, path -> checkoutBytes(checkout, path, limit), commit, head[1]), output);
     System.out.println("manifestSha256=" + sha256(Files.readAllBytes(output.resolve(MANIFEST))));
+  }
+
+  static int maxTurtleBytes(String[] args) {
+    if (args.length == 2) return DEFAULT_TURTLE_BYTES;
+    if (args.length != 3 || !args[2].startsWith(LIMIT_OPTION)) {
+      throw new IllegalArgumentException("Usage: OntopiaSnapshotBuilder <checkout> <new-snapshot-dir> ["
+          + LIMIT_OPTION + "<bytes>]");
+    }
+    String value = args[2].substring(LIMIT_OPTION.length());
+    if (value.matches("[0-9]{1,9}")) {
+      int limit = Integer.parseInt(value);
+      if (limit >= 1 && limit <= MAX_TURTLE_BYTES) return limit;
+    }
+    throw new IllegalArgumentException(LIMIT_OPTION + "<bytes> must be an integer from 1 to " + MAX_TURTLE_BYTES);
   }
 
   record Build(String commit, String date, Map<String, String> files, Map<String, String> exclusions,
@@ -86,7 +102,7 @@ public final class OntopiaSnapshotBuilder {
     for (var entry : new TreeMap<>(blobs).entrySet()) {
       String path = entry.getKey();
       byte[] bytes = source.read(path);
-      if (bytes.length > MAX_TURTLE_BYTES) throw new IOException("Turtle size limit exceeded: " + path);
+      checkTurtleSize(path, bytes.length, MAX_TURTLE_BYTES);
       if (!gitBlob(bytes).equals(entry.getValue())) {
         // core.autocrlf changes the worktree byte representation on Windows.
         bytes = new String(bytes, StandardCharsets.UTF_8).replace("\r\n", "\n").getBytes(StandardCharsets.UTF_8);
@@ -131,14 +147,24 @@ public final class OntopiaSnapshotBuilder {
     return blobs;
   }
 
-  private static byte[] checkoutBytes(Path checkout, String path) throws IOException {
+  private static void checkTurtleSize(String path, long size, int limit) throws IOException {
+    if (size > limit) {
+      throw new IOException("Turtle size limit exceeded: " + path + " (" + size + " bytes, limit " + limit + " bytes)");
+    }
+  }
+
+  static byte[] checkoutBytes(Path checkout, String path, int limit) throws IOException {
     var file = checkout.resolve(path);
     var actual = file.toRealPath();
     if (!actual.startsWith(checkout) || Files.isSymbolicLink(file) || !Files.isRegularFile(actual)) {
       throw new IOException("Invalid Turtle path: " + path);
     }
+    checkTurtleSize(path, Files.size(actual), limit);
     try (var input = Files.newInputStream(actual)) {
-      return input.readNBytes(MAX_TURTLE_BYTES + 1);
+      // Keep the read bounded even if the file grows after the size check.
+      byte[] bytes = input.readNBytes(limit + 1);
+      if (bytes.length > limit) checkTurtleSize(path, Math.max(bytes.length, Files.size(actual)), limit);
+      return bytes;
     }
   }
 
