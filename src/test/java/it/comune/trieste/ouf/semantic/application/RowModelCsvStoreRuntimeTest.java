@@ -70,6 +70,73 @@ class RowModelCsvStoreRuntimeTest {
     assertThat(restarted.load(resumed, 0)).isEqualTo(page);
   }
 
+  @Test void localCompositeKeyIsRecheckedAcrossEncryptedPagesAfterRestart() throws Exception {
+    var vector = RowModelLocalKeyTest.vector("V2");
+    var basis = RowModelLocalKeyTest.basis(vector.get("revision2"));
+    var command = RowModelJson.read(RowModelLocalKeyTest.command(basis, 3));
+    var binding = RowModelAssessmentService.binding(basis);
+    var draft = new RowModelProfile(basis, java.util.Map.of());
+    var gateway = org.mockito.Mockito.mock(RowModelGateway.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+    var offsets = new java.util.ArrayList<Integer>();
+    org.mockito.Mockito.when(gateway.csvEvidence(org.mockito.Mockito.any())).thenAnswer(call -> {
+      byte[] request = call.getArgument(0);
+      offsets.add(RowModelJson.read(request).get("offset").intValue());
+      if (offsets.size() == 2) throw new RowModelGateway.Unavailable(Duration.ofHours(2));
+      return RowModelLocalKeyTest.page(vector.get("rawRows"), request);
+    });
+    var first = restart(0);
+    var review = new RowModelCsvStore.Review(scope, 3, 2, binding.basisHash(), scope, "pin", binding.profileHash());
+    var change = basis.at("/plan/change");
+    var claim = first.admit(scope, review, binding.basisHash(), change).claim();
+    assertThatThrownBy(() -> first.attempt(claim, () -> RowModelCsv.evidence(gateway, command,
+        binding.profileHash(), draft, () -> {}, first, claim, 1))).isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThat(state()).isEqualTo("PAUSED/1/1");
+    var resumed = restart(7500);
+    var next = resumed.admit(scope, review, binding.basisHash(), change).claim();
+    assertThat(next.session()).isEqualTo(claim.session());
+    assertThat(next.attempt()).isEqualTo(2);
+    var columns = RowModelCsv.evidence(gateway, command, binding.profileHash(), draft, () -> {}, resumed, next, 1);
+    assertThat(offsets).containsExactly(0, 1, 1, 2);
+    assertThat(columns.get("numero")).containsExactly(" 01 ", "02", "01");
+    var profile = new RowModelProfile(basis, columns);
+    new RowModelV2Checks(profile).groups();
+    profile.values.get("numero").set(2, "03");
+    assertThatThrownBy(() -> new RowModelV2Checks(profile).groups())
+        .isInstanceOfSatisfying(it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Violation.class,
+            failure -> assertThat(failure.code).isEqualTo("KEY_NOT_MINIMAL"));
+  }
+
+  @Test void accessRevisionWithoutChangeKeepsBothSealedAssessments() throws Exception {
+    var vector = RowModelLocalKeyTest.vector("V1");
+    var second = scope + "-access";
+    try {
+      for (int revision = 1; revision <= 2; revision++) {
+        var scenario = vector.get("revision" + revision);
+        var basis = RowModelLocalKeyTest.basis(scenario);
+        var change = basis.at("/plan/change");
+        assertThat(change.isMissingNode()).isTrue();
+        var binding = RowModelAssessmentService.binding(basis);
+        var review = new RowModelCsvStore.Review(scope, 2L * revision, revision, binding.basisHash(),
+            revision == 1 ? scope : second, "pin", binding.profileHash());
+        var store = restart(revision);
+        var claim = store.admit(scope, review, binding.basisHash(), change).claim();
+        var model = (com.fasterxml.jackson.databind.node.ObjectNode) scenario.at("/reviewInput/model");
+        RowModelJson.validate(model, true);
+        var body = RowModelJson.canonical(model).getBytes(UTF_8);
+        store.sending(claim, review, body);
+        store.beforeSend(claim, review);
+        store.acknowledge(claim, review, "{}");
+        assertThat(store.admit(scope, review, binding.basisHash(), change).phase()).isEqualTo(RowModelCsvStore.Phase.ACKED);
+      }
+      assertThat(db.queryForList("""
+          select basis_hash from ouf_sem.row_model_csv_review where practice_hash=? and state='ACKED' order by revision
+          """, String.class, scope)).containsExactly(vector.at("/revision1/hashes/basisHash").asText(),
+              vector.at("/revision2/hashes/basisHash").asText());
+    } finally {
+      db.update("delete from ouf_sem.row_model_csv_checkpoint where scope_hash=?", second);
+    }
+  }
+
   @Test void permanentPostgresFailureBlocksTheSameReviewAcrossRestart() {
     var store = restart(0);
     var review = new RowModelCsvStore.Review(scope, 2, 1, "basis", scope, "pin", "identity");

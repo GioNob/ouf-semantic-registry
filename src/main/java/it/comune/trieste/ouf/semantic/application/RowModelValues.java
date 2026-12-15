@@ -53,6 +53,7 @@ final class RowModelValues {
   }
 
   void verify(String field, JsonNode leaf, Set<String> subjects) {
+    if (profile.localKey && RowModelLocalKey.technical(leaf)) return;
     var column = profile.columns.get(field);
     var target = leaf.get("target");
     String property = target.get("propertyIri").asText();

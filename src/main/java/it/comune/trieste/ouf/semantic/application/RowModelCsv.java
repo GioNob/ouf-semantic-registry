@@ -11,6 +11,28 @@ import java.util.function.Function;
 final class RowModelCsv {
   private static final int PAGE = 512;
 
+  /** Only called on a negotiated, owner-pinned basis, after collecting the entire CSV. */
+  static RowModelAssessmentService.Receipt assessLocal(ObjectNode basis, RowModelCatalog.Release release,
+      Map<String, List<String>> columns, RowModelCodelist codes) {
+    require(!basis.has("result") && V2.equals(basis.path("contract").textValue())
+        && RowModelLocalKey.present(basis.path("plan")), "ROW_MODEL_NEGOTIATION");
+    validate(basis, true);
+    var manifest = read(release.manifest());
+    var catalog = basis.get("catalog");
+    var digest = hash(manifest);
+    require((release.pins() == null || digest.equals(release.pins().catalogHash()))
+        && catalog.equals(JSON.valueToTree(release.view().catalog()))
+        && digest.equals(catalog.path("hash").textValue())
+        && catalog.get("publicationSetId").equals(manifest.get("publicationSetId"))
+        && catalog.get("version").equals(manifest.get("version")), "CATALOG_HASH");
+    var binding = RowModelAssessmentService.binding(basis);
+    var profile = new RowModelProfile(basis, columns);
+    codes.verify(basis, profile);
+    var evaluator = release.evaluator();
+    var result = new RowModelRules(evaluator.second(), profile, manifest).evaluate(binding);
+    return new RowModelAssessmentService.Receipt(evaluator.generation(), digest, result);
+  }
+
   static RowModelAssessmentService.Receipt assess(RowModelGateway gateway, ObjectNode command, String profileHash,
       RowModelProfile profile, Runnable fence, RowModelCsvStore store, String generation, String policyHash,
       Function<Map<String, List<String>>, RowModelAssessmentService.Receipt> evaluate) {

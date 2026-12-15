@@ -7,7 +7,7 @@ import java.util.*;
 
 /** Cross-field invariants. A malformed document is distinct from a well-formed rejected plan. */
 final class RowModelProfile {
-  final boolean schema, v2;
+  final boolean schema, v2, localKey;
   final long rowCount;
   final Set<String> included = new HashSet<>();
   final JsonNode plan;
@@ -36,6 +36,7 @@ final class RowModelProfile {
       csv(projection, source.get("observed"), csvColumns);
     }
     plan = model.get("plan");
+    localKey = v2 && RowModelLocalKey.present(plan);
     evidence = index(model.get("evidence"), "id");
     nodes = index(plan.get("nodes"), "id");
     groups = index(plan.get("groups"), "id");
@@ -48,6 +49,9 @@ final class RowModelProfile {
       if (leaf.has("valueMapRef")) used.add(leaf.get("valueMapRef").asText());
     });
     require(used.equals(maps.keySet()), "MAP_REFERENCE");
+    if (v2 && !schema && !localKey && RowModelLocalKey.governed(model))
+      for (var group : groups.values()) if (include(group))
+        require(included.containsAll(strings(group.path("key"))), "CSV_LOCAL_KEY_USAGE");
     groups(projection.path("key"), included);
     nodes(included);
     leaves.forEach(this::leaf);
@@ -155,7 +159,7 @@ final class RowModelProfile {
       if (v2 && !include(group)) require(!group.path("reason").asText().isBlank(), "EXCLUSION_REASON");
       var key = strings(group.path("key"));
       require(mandatory.containsAll(key) && included.containsAll(key), "RECORD_KEY");
-      if (v2 && include(group) && key.size() > 1)
+      if (v2 && !localKey && include(group) && key.size() > 1)
         for (String field : key) require(columns.get(field).path("enum").size() != 1, "KEY_NOT_MINIMAL");
       if (schema && include(group) && !declared.isEmpty()) require(declared.equals(group.get("key")), "DECLARED_KEY_ORDER");
       keys.addAll(key);

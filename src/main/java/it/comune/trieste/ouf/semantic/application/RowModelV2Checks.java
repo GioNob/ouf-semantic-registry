@@ -185,6 +185,10 @@ final class RowModelV2Checks {
       if (identity.contains("") || !identities.computeIfAbsent(group, ignored -> new HashSet<>()).add(identity))
         throw new Violation("KEY_COMPLETENESS_UNIQUENESS", group);
     }
+    if (profile.localKey) {
+      if (represented.isEmpty()) throw new Violation("GROUP_PARTITION", "CSV");
+      identities.forEach(RowModelV2Checks::minimal);
+    }
     for (var node : profile.nodes.values()) for (var step : node.get("path")) if (step.has("recordGroup")) {
       String target = step.get("recordGroup").asText();
       var key = strings(step.get("key"));
@@ -195,6 +199,21 @@ final class RowModelV2Checks {
         if (!identities.getOrDefault(target, Set.of()).contains(reference))
           throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
       }
+    }
+  }
+
+  // A proper subset can be unique only if some single-component deletion is unique.
+  private static void minimal(String group, Set<List<String>> tuples) {
+    int width = tuples.iterator().next().size();
+    if (width < 2) return;
+    for (int omitted = 0; omitted < width; omitted++) {
+      var reduced = new HashSet<List<String>>();
+      for (var tuple : tuples) {
+        var projection = new ArrayList<>(tuple);
+        projection.remove(omitted);
+        if (!reduced.add(projection)) break;
+      }
+      if (reduced.size() == tuples.size()) throw new Violation("KEY_NOT_MINIMAL", group);
     }
   }
 }

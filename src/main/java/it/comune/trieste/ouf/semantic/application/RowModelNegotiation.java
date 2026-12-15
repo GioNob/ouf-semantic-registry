@@ -7,7 +7,14 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /** Validate the negotiated reader tuple and unit. Only legacy collections use installed sources. */
 @ConfigurationProperties("ouf.semantic.row-model")
-public record RowModelNegotiation(boolean v2Enabled, List<Source> sources) {
+public record RowModelNegotiation(boolean v2Enabled, List<Source> sources, boolean csvLocalKeyEnabled) {
+  @org.springframework.boot.context.properties.bind.ConstructorBinding
+  public RowModelNegotiation {}
+
+  public RowModelNegotiation(boolean v2Enabled, List<Source> sources) {
+    this(v2Enabled, sources, false);
+  }
+
   public record Source(String sourceId, UUID profileId, int profileVersion, String unitRef,
                        String schemaHash, String profileHash, List<String> contracts,
                        List<Classification> classifications, List<SharedList> sharedLists, List<GeographicPoint> points) {}

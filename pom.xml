@@ -35,7 +35,10 @@
     </resource>
     <resource>
       <directory>contracts/ouf.row-model.v2</directory>
-      <includes><include>ouf.row-model.v2.schema.json</include></includes>
+      <includes>
+        <include>ouf.row-model.v2.schema.json</include>
+        <include>ouf.row-model.v2.csv-key-128.schema.json</include>
+      </includes>
     </resource>
   </resources>
   <plugins><plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId>

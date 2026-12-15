@@ -57,7 +57,7 @@ final class RowModelRules {
         .anyMatch(node -> node.get("parent").asText().equals("dataset"))) {
       String dataset = roots.get("dataset").asText();
       check("DATASET_CLASS", "MODEL", List.of(), proofs, () -> {
-        index.checkClass(dataset);
+        if (profile.schema || !profile.v2 || !RowModelLocalKey.DATASET.equals(dataset)) index.checkClass(dataset);
         owners.put("dataset", Set.of(dataset));
       });
     }
@@ -139,10 +139,12 @@ final class RowModelRules {
     if (!check("TARGET_OWNER", "FIELDS", fields, proofs, () -> {
       if (subjects == null) throw new Violation("OWNER_UNPROVEN", name);
       String role = target.get("role").asText();
-      if (profile.keys.contains(field) != role.equals("IDENTITY")
-          || role.equals("IDENTITY") && !name.equals("record")
+      boolean identity = role.equals("IDENTITY") || profile.localKey && RowModelLocalKey.technical(leaf);
+      if (profile.keys.contains(field) != identity
+          || identity && !name.equals("record")
           || name.equals("dataset") != role.equals("METADATA")) throw new Violation("TARGET_ROLE", field);
     })) return;
+    if (profile.localKey && RowModelLocalKey.technical(leaf)) return;
     boolean map = leaf.has("valueMapRef");
     check(map ? "VOCABULARY_MEMBERSHIP" : "TERMINAL_RANGE", map ? "VALUES" : "FIELDS", fields, proofs,
         () -> values.verify(field, leaf, subjects));
