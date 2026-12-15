@@ -467,6 +467,36 @@ class RowModelV2Test {
         .isEqualTo(RowModelAssessmentService.Status.PASS);
   }
 
+  @ParameterizedTest
+  @CsvSource({"M3,xyz", "M3,0.0000000000000000001", "M0,xyz"})
+  void conversionIsReportedOnceRegardlessOfReference(String reference, String bad) throws Exception {
+    linked("IDENTITY", "peso").put("recordGroup", "all");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("propertyIri", "urn:fixture:prisma:titolo");
+    ((ObjectNode) basis.at("/plan/leaves/2")).put("reader", "DECIMAL_DOT_V1");
+    var result = evaluate(population(List.of(reference, "M1"), List.of("1", bad)));
+    var failures = result.rules().stream().filter(r -> r.status().equals("FAIL")).toList();
+    if (reference.equals("M3")) assertThat(failures).extracting(RowModelAssessmentService.Rule::code)
+        .containsExactlyInAnyOrder("RECORD_REFERENCE_UNRESOLVED", "OWNER_UNPROVEN", "TARGET_VALUES_INVALID");
+    else assertThat(failures).hasSize(1);
+    assertThat(failures).filteredOn(r -> r.code().equals("TARGET_VALUES_INVALID")).singleElement()
+        .satisfies(r -> assertThat(r.counterexample()).startsWith("titolo [2]:"));
+  }
+
+  @Test void propertyFailureDoesNotHideInvalidValues() throws Exception {
+    linked("INTEGER_V1");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("propertyIri", "urn:fixture:prisma:unknown");
+    var result = evaluate(population(List.of("1", "xyz"), List.of("A", "B")));
+    assertThat(result.rules()).filteredOn(r -> r.status().equals("FAIL")).extracting(RowModelAssessmentService.Rule::code)
+        .containsExactlyInAnyOrder("PROPERTY_UNRESOLVED", "TARGET_VALUES_INVALID");
+  }
+
+  @Test void repeatedKeySurvivesALaterIncompleteKey() throws Exception {
+    linked("INTEGER_V1", "peso");
+    var result = evaluate(population(List.of("1", "01", "1", " "), List.of("A", "B", "C", "D")));
+    assertThat(result.rules()).extracting(RowModelAssessmentService.Rule::code)
+        .containsOnlyOnce("NODE_KEY_REPEATED", "NODE_KEY_INCOMPLETE");
+  }
+
   @Test void referenceRequiresExactlyOneConvertedDestination() throws Exception {
     linked("INTEGER_V1", "titolo").put("recordGroup", "all");
     for (int i : List.of(0, 2)) ((ObjectNode) basis.at("/plan/leaves/" + i)).put("reader", "TEXT_NFC_TRIM_V1");
@@ -566,7 +596,7 @@ class RowModelV2Test {
     invalidCells(evaluate(profile), "sigla", "[1, 2]");
   }
 
-  @Test void constructorInputsUseTheirOwnReaderAndReportTheInputColumn() throws Exception {
+  private void pointPlan() throws Exception {
     linked("IDENTITY");
     var point = (ObjectNode) basis.at("/plan/leaves/1");
     point.putArray("dependsOn").add("titolo");
@@ -575,6 +605,35 @@ class RowModelV2Test {
     var inputs = constructor.putArray("inputs");
     inputs.addObject().put("role", "lat").put("fieldName", "peso").put("reader", "DECIMAL_DOT_V1");
     inputs.addObject().put("role", "lon").put("fieldName", "titolo").put("reader", "DECIMAL_COMMA_V1");
+  }
+
+  @Test void pointRequiresBothCoordinatesOnlyOnIncludedRows() throws Exception {
+    pointPlan();
+    var lat = List.of("45", " ");
+    var lon = List.of("13", " ");
+    var profile = population(lat, lon);
+    profile.pointRanges.put("peso", "http://www.w3.org/2001/XMLSchema#decimal");
+    var result = evaluate(profile);
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
+    assertThat(result.rules()).extracting(RowModelAssessmentService.Rule::code).containsOnlyOnce("POINT_INCOMPLETE");
+    var exclude = ((ArrayNode) basis.at("/plan/groups")).addObject().put("id", "skip")
+        .put("action", "EXCLUDE").put("reason", "Fuori perimetro.");
+    exclude.putArray("when").addObject().put("field", "titolo").putArray("in").add(" ");
+    profile = population(lat, lon);
+    profile.pointRanges.put("peso", "http://www.w3.org/2001/XMLSchema#decimal");
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @Test void pointErrorsSurviveInvalidInputAndUnprovenRange() throws Exception {
+    pointPlan();
+    var profile = population(List.of("91", "bad", "92"), List.of("13", " ", "13"));
+    assertThat(evaluate(profile).rules()).filteredOn(r -> r.status().equals("FAIL"))
+        .extracting(RowModelAssessmentService.Rule::code)
+        .containsExactlyInAnyOrder("POINT_COORDINATE", "POINT_INCOMPLETE", "TARGET_VALUES_INVALID");
+  }
+
+  @Test void constructorInputsUseTheirOwnReaderAndReportTheInputColumn() throws Exception {
+    pointPlan();
     var profile = population(List.of("90", "-90"), List.of("-180,0", "180"));
     profile.pointRanges.put("peso", "http://www.w3.org/2001/XMLSchema#decimal");
     assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);

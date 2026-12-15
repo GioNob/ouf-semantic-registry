@@ -41,7 +41,7 @@ final class RowModelValues {
   private final RowModelProfile profile;
   private final Map<String, Map<String, String>> mappings = new HashMap<>();
   private final Map<String, BitSet> badRows = new HashMap<>();
-  private final Map<String, Violation> pointErrors = new HashMap<>();
+  private final Map<String, Set<String>> pointErrors = new HashMap<>();
 
   RowModelValues(RowModelIndex index, RowModelProfile profile, JsonNode manifest) {
     this.index = index;
@@ -128,9 +128,10 @@ final class RowModelValues {
         Object value = scalar(raw, output(reader), reader);
         if (value == null) reject(name, row);
         else if (point && outside((BigDecimal) value, input))
-          pointErrors.putIfAbsent(field, new Violation("POINT_COORDINATE", field));
+          pointErrors.computeIfAbsent(field, ignored -> new LinkedHashSet<>()).add("POINT_COORDINATE");
       }
-      if (point && present == 1) pointErrors.putIfAbsent(field, new Violation("POINT_INCOMPLETE", field));
+      if (point && present != 2)
+        pointErrors.computeIfAbsent(field, ignored -> new LinkedHashSet<>()).add("POINT_INCOMPLETE");
     }
   }
 
@@ -139,8 +140,24 @@ final class RowModelValues {
     return value.abs().compareTo(BigDecimal.valueOf(bound)) > 0;
   }
 
-  void verify(String field, JsonNode leaf, Set<String> types) {
-    if (profile.localKey && RowModelLocalKey.technical(leaf)) return;
+  // CSV findings belong to the input field even when its target cannot be checked.
+  List<Violation> errors(String field, JsonNode leaf, Set<String> types) {
+    var errors = new ArrayList<Violation>();
+    boolean incompatible = false;
+    if (types != null) {
+      try {
+        verify(field, leaf, types);
+      } catch (Violation failure) {
+        incompatible = invalid(field) && failure.code.equals("RANGE_TYPE_INCOMPATIBLE");
+        if (!incompatible) errors.add(failure);
+      }
+    }
+    if (invalid(field)) errors.add(conversionError(field, incompatible));
+    for (String code : pointErrors.getOrDefault(field, Set.of())) errors.add(new Violation(code, field));
+    return errors;
+  }
+
+  private void verify(String field, JsonNode leaf, Set<String> types) {
     var column = profile.columns.get(field);
     var target = leaf.get("target");
     String property = target.get("propertyIri").asText();
@@ -149,8 +166,7 @@ final class RowModelValues {
     var subjects = types.stream().map(typeIri -> new Subject(typeIri, constant)).toList();
     String reader = leaf.get("reader").asText();
     String type = column.get("type").asText();
-    if (invalid(field) && (leaf.has("valueMapRef") || leaf.has("constructor") || leaf.has("nativeList")))
-      throw conversionError(field, false);
+    if (invalid(field) && (leaf.has("valueMapRef") || leaf.has("constructor") || leaf.has("nativeList"))) return;
     String format = column.path("format").asText();
     if (profile.schema) reader(field, type, format, reader);
     else {
@@ -188,22 +204,22 @@ final class RowModelValues {
       int position = 0;
       for (String value : profile.values.get(field)) {
         position++;
-        if (present(value, reader) && !valid(transform(value, leaf), actual, reader)) bad.add(position);
+        if (present(value, reader) && !validV1(transform(value, leaf), actual, reader)) bad.add(position);
       }
       if (!bad.isEmpty()) throw new Violation("TARGET_VALUES_INVALID",
           field + " " + bad + ": Classe, percorso o valori incompatibili nelle righe indicate.");
     }
     for (String range : ranges) {
       var expected = AssessmentRules.literalType(range);
-      if (actual != expected && !(actual == INTEGER && expected == DECIMAL)) {
-        if (invalid(field)) throw conversionError(field, true);
+      if (actual != expected && !(actual == INTEGER && expected == DECIMAL))
         throw new Violation("RANGE_TYPE_INCOMPATIBLE", field + " " + range);
-      }
     }
-    if (invalid(field)) throw conversionError(field, false);
-    for (var value : column.path("enum")) if (!value.isNull() && (value.isObject() || present(value.asText(), reader))
-        && !valid(transform(value.isObject() ? value.get("decimal").asText() : value.asText(), leaf), actual, reader))
-      throw new Violation("ENUM_VALUE_INVALID", field);
+    if (invalid(field)) return;
+    for (var value : column.path("enum")) if (!value.isNull() && (value.isObject() || present(value.asText(), reader))) {
+      String raw = transform(value.isObject() ? value.get("decimal").asText() : value.asText(), leaf);
+      if (profile.v2 ? scalar(raw, actual, reader) == null : !validV1(raw, actual, reader))
+        throw new Violation("ENUM_VALUE_INVALID", field);
+    }
   }
 
   private static String transform(String raw, JsonNode leaf) {
@@ -238,10 +254,7 @@ final class RowModelValues {
     }
     if (!profile.pointRanges.containsKey(field)) throw new Violation("CRS_UNPROVEN", field);
     if (!ranges.equals(Set.of(profile.pointRanges.get(field)))) throw new Violation("POINT_RANGE", field);
-    if (!profile.schema) {
-      if (pointErrors.containsKey(field)) throw pointErrors.get(field);
-      return;
-    }
+    if (!profile.schema) return;
     for (var input : constructor.get("inputs")) {
       String name = input.get("fieldName").asText();
       String reader = input.get("reader").asText();
@@ -307,8 +320,39 @@ final class RowModelValues {
     return value.substring(start, end);
   }
 
-  private static boolean valid(String raw, DataType type, String reader) {
-    return scalar(raw, type, reader) != null;
+  // V1 validates the spelling only, without the v2 lot conversion limits.
+  private static boolean validV1(String raw, DataType type, String reader) {
+    if (type == STRING) return true;
+    String value = trim(raw);
+    try {
+      return switch (type) {
+        case INTEGER -> (reader.equals("INTEGER_GROUP_DOT_V1") ? GROUPED : WHOLE).matcher(value).matches();
+        case DECIMAL -> DECIMALS.getOrDefault(reader, DOT).matcher(value).matches();
+        case BOOLEAN -> Set.of("sì", "si", "s", "vero", "v", "true", "1", "no", "n", "falso", "f", "false", "0")
+            .contains(value.toLowerCase(Locale.ROOT));
+        case DATE -> {
+          LocalDate.parse(value, switch (reader) {
+            case "DATE_DMY_V1" -> DMY;
+            case "DATE_DMY_DASH_V1" -> DMY_DASH;
+            default -> dateFormat("uuuu-MM-dd");
+          });
+          yield true;
+        }
+        case DATETIME -> {
+          if (reader.equals("DATETIME_LOCAL_ROME_V1")) {
+            if (!ROME.matcher(value.replace(' ', 'T')).matches()) yield false;
+            var local = LocalDateTime.parse(value.replace(' ', 'T'));
+            yield ROME_ZONE.getRules().getValidOffsets(local).size() == 1;
+          }
+          if (!value.matches(".*(?:Z|[+-][0-9]{2}:[0-9]{2})")) yield false;
+          OffsetDateTime.parse(value);
+          yield true;
+        }
+        default -> false;
+      };
+    } catch (DateTimeException | IllegalArgumentException invalid) {
+      return false;
+    }
   }
 
   static Object keyPart(String value, String reader) {

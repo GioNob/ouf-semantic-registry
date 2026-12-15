@@ -254,13 +254,13 @@ final class RowModelV2Checks {
   }
 
   // One set per path step, scoped to this assessment. All pages have already been replayed.
-  boolean repeatedKey(String id, JsonNode step, List<String> key) {
+  void checkKey(String id, JsonNode step, List<String> key, Runnable onRepeated) {
     if (!profile.values.keySet().containsAll(key)) throw new Violation("VALUE_EVIDENCE_MISSING", id);
-    if (represented.isEmpty() || !converted.keySet().containsAll(key)) return false;
+    if (represented.isEmpty() || !converted.keySet().containsAll(key)) return;
     String target = step.path("recordGroup").textValue();
     if (target != null) {
       var names = strings(profile.groups.get(target).get("key"));
-      if (!converted.keySet().containsAll(names)) return false;
+      if (!converted.keySet().containsAll(names)) return;
       // UDP tags each component with the reader, even for equal lexical results.
       for (int i = 0; i < key.size(); i++)
         if (!profile.leaves.get(key.get(i)).get("reader").equals(profile.leaves.get(names.get(i)).get("reader")))
@@ -277,9 +277,11 @@ final class RowModelV2Checks {
         int matches = destinations.getOrDefault(target, Map.of()).getOrDefault(tuple, 0);
         if (matches == 0) throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
         if (matches > 1) throw new Violation("MULTIPLE_MATCHES", target);
-      } else if (!repeated && !seen.add(tuple)) repeated = true;
+      } else if (!repeated && !seen.add(tuple)) {
+        onRepeated.run();
+        repeated = true;
+      }
     }
-    return repeated;
   }
 
   // A proper subset can be unique only if some single-component deletion is unique.

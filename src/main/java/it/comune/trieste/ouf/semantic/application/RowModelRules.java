@@ -90,13 +90,13 @@ final class RowModelRules {
         }
         if (profile.v2 && !profile.schema && !step.get("key").isEmpty()) {
           var key = strings(step.get("key"));
-          if (checks.repeatedKey(id, step, key)) {
+          checks.checkKey(id, step, key, () -> {
             // Report one-based document positions, even if parent resolution reordered the nodes.
             int nodeIndex = List.copyOf(profile.nodes.keySet()).indexOf(id) + 1;
             var columns = key.stream().map(k -> profile.header.indexOf(k) + 1).toList();
             rules.add(new Rule("NODE_KEY_REPEATED", "FAIL", "ERROR", "SEMANTIC", "VALUES", List.of(), null,
                 "NODE_" + nodeIndex + "_STEP_" + stepNumber + " COLUMNS " + columns, null));
-          }
+          });
         }
         if (step.has("identityScope")) identity(node, step, proofs);
       });
@@ -138,18 +138,20 @@ final class RowModelRules {
     var target = leaf.get("target");
     String name = target.get("node").asText();
     var subjects = owners.get(name);
-    if (!check("TARGET_OWNER", "FIELDS", fields, proofs, () -> {
+    boolean owner = check("TARGET_OWNER", "FIELDS", fields, proofs, () -> {
       if (subjects == null) throw new Violation("OWNER_UNPROVEN", name);
       String role = target.get("role").asText();
       boolean identity = role.equals("IDENTITY") || profile.localKey && RowModelLocalKey.technical(leaf);
       if (profile.keys.contains(field) != identity
           || identity && !name.equals("record")
           || name.equals("dataset") != role.equals("METADATA")) throw new Violation("TARGET_ROLE", field);
-    })) return;
-    if (profile.localKey && RowModelLocalKey.technical(leaf)) return;
+    });
+    boolean terminal = owner && !(profile.localKey && RowModelLocalKey.technical(leaf));
     boolean map = leaf.has("valueMapRef");
-    check(map ? "VOCABULARY_MEMBERSHIP" : "TERMINAL_RANGE", map ? "VALUES" : "FIELDS", fields, proofs,
-        () -> values.verify(field, leaf, subjects));
+    String phase = map ? "VALUES" : "FIELDS";
+    var errors = values.errors(field, leaf, terminal ? subjects : null);
+    for (var error : errors) fail(error, phase, fields);
+    if (terminal && errors.isEmpty()) pass(map ? "VOCABULARY_MEMBERSHIP" : "TERMINAL_RANGE", phase, fields, proofs);
   }
 
   private void obligations() {
@@ -177,9 +179,13 @@ final class RowModelRules {
       pass(code, phase, fields, proofs);
       return true;
     } catch (Violation failure) {
-      rules.add(new Rule(failure.code, "FAIL", "ERROR", "SEMANTIC", phase, fields, null, failure.getMessage(), null));
+      fail(failure, phase, fields);
       return false;
     }
+  }
+
+  private void fail(Violation failure, String phase, List<String> fields) {
+    rules.add(new Rule(failure.code, "FAIL", "ERROR", "SEMANTIC", phase, fields, null, failure.getMessage(), null));
   }
 
   private void pass(String code, String phase, List<String> fields, List<String> proofs) {

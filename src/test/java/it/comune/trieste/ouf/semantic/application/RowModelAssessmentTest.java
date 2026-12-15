@@ -100,6 +100,21 @@ class RowModelAssessmentTest {
     }
   }
 
+  @Test void v1CsvKeepsHistoricalOffsetDateTimes() throws Exception {
+    var model = draft("csv");
+    ((ObjectNode) model.at("/plan/leaves/1")).put("reader", "DATETIME_ISO_OFFSET_V1");
+    var rows = columns(read(Files.readAllBytes(ROOT.resolve("casi-riferimento/csv.json"))));
+    var times = List.of("2026-01-01t18:00Z", "2026-01-01T18:00:00.Z");
+    rows.put("titolo", times);
+    ((ObjectNode) model.at("/source/observed/columns/titolo")).put("frequenciesHash",
+        hash(JSON.valueToTree(Map.of(times.getFirst(), 1, times.getLast(), 1))));
+    var dated = RowModelMirror.load(temp.resolve("datetime"), turtle.replace(
+        ":titolo a owl:DatatypeProperty ; rdfs:domain :Modulo ; rdfs:range xsd:string",
+        ":titolo a owl:DatatypeProperty ; rdfs:domain :Modulo ; rdfs:range xsd:dateTime"));
+    var result = new RowModelAssessmentService(dated, pin).assess(bytes(model), catalog, rows).result();
+    assertThat(result.status()).as("%s", result.rules()).isEqualTo(Status.PASS);
+  }
+
   @Test void rejectsAllNegativeExamplesForTheirSpecifiedReason() throws Exception {
     var reasons = example("motivi");
     assertThat(reasons.size()).isEqualTo(9);
