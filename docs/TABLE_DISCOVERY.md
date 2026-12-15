@@ -153,12 +153,18 @@ La sola verifica dello schema lascia i valori come obbligo al lotto.
 La richiesta row-classes usa la forma descritta sopra. La risposta aggiunge
 `catalogHash` e per ciascuna classe pubblicata nella release corrente
 `publicationRef={semanticId,semanticVersion,revisionId,publicationSetId}`.
-La classificazione considera etichette, proprietà, domini e tipi. Le intestazioni
-possono omettere parole grammaticali dell'etichetta. Una flessione del nome
-propone la classe con la prova più debole (`COLUMN_CLASS_LABEL_CONTAINED`).
-Non pesa nella raccomandazione, anche se compare in più colonne o insieme a
-prove letterali. Con la negoziazione dinamica disabilitata il percorso
-storico conserva ordinamento, segnali e lacune precedenti.
+Intestazioni e suggerimenti usano lo stesso confronto per etichette, alias,
+nomi locali IRI e proprietà. Si possono omettere le preposizioni. La forza
+di un percorso è quella del passaggio più debole (`NONE < INFLECTED < EXACT`).
+Una proprietà con dominio unico trasmette al dominio la forza del confronto.
+Anche una forma flessa presente tra gli alias resta una prova debole.
+
+Da `INFLECTED` la classe entra tra le proposte. Solo le prove `EXACT`
+concorrono a punteggio, specificità e spareggi. Una frase esatta contenuta
+in un'intestazione più lunga pesa meno dell'uguaglianza completa. La risposta
+espone al massimo cinque classi e conserva l'eventuale raccomandazione.
+Con la negoziazione dinamica disabilitata il percorso storico conserva
+ordinamento, segnali e lacune precedenti.
 
 Il Gateway firma l'intera busta. Per assessment e adozione invia
 `TableContext` accanto ad `Arguments`. Il digest degli argomenti esclude il contesto.

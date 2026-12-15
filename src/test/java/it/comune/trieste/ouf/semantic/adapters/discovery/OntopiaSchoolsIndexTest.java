@@ -207,6 +207,11 @@ class OntopiaSchoolsIndexTest {
     assertThat(legacy.recommendedRef()).isEqualTo(SCHOOL + "Sede");
     assertThat(legacy.candidates().getFirst().evidence()).extracting(Evidence::code)
         .containsExactly("REFERENCE_INSTITUTION_CODE", "SITE_FLAG");
-    assertThat(ontology.rowClasses(request).candidates()).isEmpty();
+    var csv = ontology.rowClasses(request);
+    assertThat(csv.recommendedRef()).isNull();
+    assertThat(csv.candidates()).singleElement().satisfies(candidate -> {
+      assertThat(candidate.classRef()).isEqualTo(SCHOOL + "Sede");
+      assertThat(candidate.evidence()).extracting(Evidence::code).containsExactly("COLUMN_CLASS_LABEL_CONTAINED");
+    });
   }
 }

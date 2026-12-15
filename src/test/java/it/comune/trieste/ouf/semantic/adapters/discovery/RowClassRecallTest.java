@@ -10,6 +10,140 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
 class RowClassRecallTest {
+  private static final String PREFIX = """
+      @prefix : <https://w3id.org/italia/onto/Fixture/> .
+      @prefix owl: <http://www.w3.org/2002/07/owl#> .
+      @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+      """;
+  private static final String BASE = OntopiaSnapshot.ONTO + "Fixture/";
+
+  private static RowClassesRequest withHint(String hint, String... columns) {
+    var input = request(columns);
+    return new RowClassesRequest(input.analysisId(), input.profile(), input.catalogHash(),
+        input.profileSummary(), List.of(hint));
+  }
+
+  @Test void aliasesHintsAndPropertiesCannotPromoteInflections(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), PREFIX + """
+        :A a owl:Class ; rdfs:label "City"@en .
+        :B a owl:Class ; rdfs:label "Comune"@it .
+        :C a owl:Class ; rdfs:label "Coordinata"@it .
+        :D a owl:Class ; rdfs:label "Archivio"@it .
+        :p a owl:DatatypeProperty ; rdfs:domain :D ; rdfs:label "Coordinata"@it .
+        :E a owl:Class ; rdfs:label "Scuola"@it .
+        :F a owl:Class ; rdfs:label "Indirizzo completo"@it .
+        :G a owl:Class ; rdfs:label "Biblioteca"@it .
+        :q a owl:DatatypeProperty ; rdfs:domain :G ; rdfs:label "Libro"@it .
+        :r a owl:DatatypeProperty ; rdfs:domain :G ; rdfs:label "Scaffale"@it .
+        """));
+    var soft = new org.assertj.core.api.SoftAssertions();
+    for (var input : List.of(request("city", "cities"), withHint("coordinate", "coordinata"),
+        request("archivio", "coordinate")))
+      soft.assertThat(table.rowClasses(input).recommendedRef()).as(input.toString()).isNull();
+    for (var pair : Map.of("schools", "E", "indirizzi", "F", "libro scaffale", "G", "libri scaffali", "G").entrySet()) {
+      var result = table.rowClasses(request(pair.getKey().split(" ")));
+      soft.assertThat(result.candidates()).as(pair.getKey()).extracting(RowClass::classRef)
+          .containsExactly(BASE + pair.getValue());
+      soft.assertThat(result.recommendedRef()).isNull();
+    }
+    soft.assertAll();
+  }
+
+  @Test void onlyExactPropertiesAffectSpecificityAndTies(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), PREFIX + """
+        :A a owl:Class .
+        :B a owl:Class ; rdfs:label "Comune"@it .
+        :p a owl:DatatypeProperty ; rdfs:domain :A ; rdfs:label "Libri"@it .
+        :q a owl:DatatypeProperty ; rdfs:domain :B ; rdfs:label "Libro"@it .
+        :r a owl:DatatypeProperty ; rdfs:domain :A ; rdfs:label "Peso"@it, "Colore"@it, "Dimensione"@it .
+        :s a owl:DatatypeProperty ; rdfs:domain :B ; rdfs:label "Peso"@it, "Colore"@it, "Dimensione"@it .
+        :t a owl:DatatypeProperty ; rdfs:domain :A ; rdfs:label "Scaffale"@it .
+        :u a owl:DatatypeProperty ; rdfs:domain :A ; rdfs:label "Prezzo"@it ;
+            rdfs:range <http://www.w3.org/2001/XMLSchema#decimal> .
+        """));
+    for (String name : List.of("prezzo", "prezzi")) {
+      var incompatible = table.rowClasses(request(name));
+      assertThat(incompatible.candidates()).extracting(RowClass::classRef).containsExactly(BASE + "A");
+      assertThat(incompatible.recommendedRef()).isNull();
+    }
+    // Only A has an exact owner for libri. Counting the weak owner would erase its specificity.
+    assertThat(table.rowClasses(request("peso", "colore", "libri")).recommendedRef()).isEqualTo(BASE + "A");
+    for (String extra : List.of("scaffali", "cities")) {
+      var result = table.rowClasses(request("peso", "colore", "dimensione", extra));
+      assertThat(result.recommendedRef()).as(extra).isNull();
+    }
+  }
+
+  @Test void aliasOnTheMirrorSideAlsoCarriesItsStrength(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), PREFIX + """
+        :A a owl:Class ; rdfs:label "Cities"@en, "Ancora"@it .
+        :B a owl:Class ; rdfs:label "Scaffale di archivio"@it .
+        """));
+    assertThat(table.rowClasses(request("ancora", "cities")).recommendedRef()).isEqualTo(BASE + "A");
+    for (var input : List.of(request("ancora", "comune"), withHint("comune", "ancora")))
+      assertThat(table.rowClasses(input).recommendedRef()).isNull();
+    for (String header : List.of("archivio_scaffale", "archivio_scaffali", "scaffale_colonna_archivio")) {
+      var input = request(header);
+      assertThat(table.historicalRowClasses(input).candidates()).extracting(RowClass::classRef).contains(BASE + "B");
+      assertThat(table.rowClasses(input).candidates()).as(header).extracting(RowClass::classRef).contains(BASE + "B");
+    }
+  }
+
+  private enum Route { LABEL, LOCAL, HINT, PROPERTY, PROPERTY_LOCAL }
+
+  // One reachable class per generated release. Requiring it even when both older
+  // implementations abstain is stronger than checking inclusion of their results.
+  @Test void generatedRecallAndRemovalLaw(@TempDir Path temp) throws Exception {
+    record Form(String label, String exact, String inflected) {}
+    var forms = List.of(new Form("Biblioteca", "biblioteca", "biblioteche"),
+        new Form("Comune", "city", "cities"), new Form("Scuola", "school", "schools"),
+        new Form("Indirizzo completo", "indirizzo", "indirizzi"),
+        new Form("Coordinata", "coordinata", "coordinate"));
+    int fixture = 0;
+    for (var form : forms) for (var route : Route.values()) for (boolean compound : List.of(false, true)) {
+      String label = form.label() + (compound ? " di Zona" : "");
+      String local = label.replace(" ", "_");
+      String target = route == Route.LOCAL ? local : "Target";
+      String term = switch (route) {
+        case LABEL, HINT -> ":%s rdfs:label \"%s\"@it .".formatted(target, label);
+        case LOCAL -> "";
+        case PROPERTY -> ":p a owl:DatatypeProperty ; rdfs:domain :Target ; rdfs:label \"%s\"@it .".formatted(label);
+        case PROPERTY_LOCAL -> ":%s a owl:DatatypeProperty ; rdfs:domain :Target .".formatted(local);
+      };
+      var table = new TableOntology(RowModelMirror.load(temp.resolve("m" + fixture++), PREFIX
+          + ":Other a owl:Class ; rdfs:label \"Rivale\"@it .\n"
+          + ":%s a owl:Class ; rdfs:label \"Ancora\"@it .\n".formatted(target) + term));
+      for (String tail : compound ? List.of("_di_zona", "_zona") : List.of(""))
+        for (String pattern : List.of("%s", "id_%s_esterno")) {
+          String exact = pattern.formatted(form.exact() + tail);
+          String weak = pattern.formatted(form.inflected() + tail);
+          for (String name : List.of(exact, weak)) {
+            var input = route == Route.HINT ? withHint(name, "estraneo") : request(name);
+            var result = table.rowClasses(input);
+            assertThat(result.candidates()).as("%s %s", route, name).extracting(RowClass::classRef)
+                .containsAll(table.historicalRowClasses(input).candidates().stream().map(RowClass::classRef).toList())
+                .containsExactly(BASE + target);
+            assertThat(result.recommendedRef()).isNull();
+          }
+          var control = route == Route.HINT ? withHint(exact, "ancora") : request("ancora", exact);
+          assertThat(table.rowClasses(control).recommendedRef()).as("exact %s %s", route, exact)
+              .isEqualTo(BASE + target);
+          for (var retained : List.of(List.of("estraneo"), List.of("ancora"), List.of("ancora", "id_ancora"),
+              List.of("rivale", "id_rivale"), List.of("ancora", "rivale"))) {
+            var columns = new ArrayList<>(retained);
+            var without = table.rowClasses(request(columns.toArray(String[]::new)));
+            columns.add(weak);
+            columns.add("altro_" + weak);
+            columns.add(weak + "_finale");
+            var replaced = route == Route.HINT ? withHint(weak, retained.toArray(String[]::new))
+                : request(columns.toArray(String[]::new));
+            assertThat(table.rowClasses(replaced).recommendedRef()).as("%s %s %s", route, weak, retained)
+                .isEqualTo(without.recommendedRef());
+          }
+        }
+    }
+  }
+
   private static RowClassesRequest request(String... names) {
     return request(2L, names);
   }

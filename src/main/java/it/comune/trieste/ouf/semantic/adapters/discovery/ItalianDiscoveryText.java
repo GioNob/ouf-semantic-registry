@@ -78,9 +78,9 @@ final class ItalianDiscoveryText {
       syn("nota","note","notes"),syn("fonte","source","provenienza"),
       syn("scuola","school"),syn("ordine","level"),syn("anno","year")));
   private static final Set<String> GRAMMAR=Set.of("has","have","ha","is","are");
-  private record Alias(List<String> words,String concept){}
+  record Alias(List<String> words,String concept){}
   private static final List<Alias> ALIASES=aliases(true);
-  private static final List<Alias> LITERAL_ALIASES=aliases(false);
+  static final List<Alias> LITERAL_ALIASES=aliases(false);
 
   private static List<Alias> aliases(boolean stemmed){
     return CONCEPTS.entrySet().stream()
@@ -90,27 +90,23 @@ final class ItalianDiscoveryText {
         .toList();
   }
 
+  static boolean contentWord(String word){
+    return !ignored(word) && !GRAMMAR.contains(word);
+  }
+
   private static List<String> contentWords(String text,boolean stemmed){
-    var words=tokens(text).stream().filter(word->!ignored(word) && !GRAMMAR.contains(word));
+    var words=OntopiaKeywords.words(text,!stemmed).stream().filter(ItalianDiscoveryText::contentWord);
     return (stemmed?words.map(ItalianDiscoveryText::stem):words).toList();
   }
 
   static Set<String> concepts(String text){return concepts(text,Integer.MAX_VALUE);}
 
   static Set<String> concepts(String text,int limit){
-    return concepts(contentWords(text,true),ALIASES,limit);
-  }
-
-  // Keep the same concept aliases without treating a common search stem as literal evidence.
-  static Set<String> literalConcepts(String text){
-    return concepts(contentWords(text,false),LITERAL_ALIASES,Integer.MAX_VALUE);
-  }
-
-  private static Set<String> concepts(List<String> words,List<Alias> aliases,int limit){
+    var words=contentWords(text,true);
     var result=new LinkedHashSet<String>();
     for(int i=0;i<words.size() && result.size()<limit;){
       Alias matched=null;
-      for(var alias:aliases){
+      for(var alias:ALIASES){
         int end=i+alias.words().size();
         if(end<=words.size() && words.subList(i,end).equals(alias.words())){
           matched=alias;
