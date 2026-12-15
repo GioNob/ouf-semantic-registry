@@ -209,9 +209,10 @@ class OntopiaSchoolsIndexTest {
         .containsExactly("REFERENCE_INSTITUTION_CODE", "SITE_FLAG");
     var csv = ontology.rowClasses(request);
     assertThat(csv.recommendedRef()).isNull();
-    assertThat(csv.candidates()).singleElement().satisfies(candidate -> {
-      assertThat(candidate.classRef()).isEqualTo(SCHOOL + "Sede");
-      assertThat(candidate.evidence()).extracting(Evidence::code).containsExactly("COLUMN_CLASS_LABEL_CONTAINED");
-    });
+    assertThat(csv.candidates()).extracting(RowClass::classRef)
+        .containsExactly(SCHOOL + "Sede", SCHOOL + "IstituzioneScolastica");
+    assertThat(csv.candidates().getFirst().evidence()).extracting(Evidence::code)
+        .containsExactly("COLUMN_CLASS_LABEL_CONTAINED");
+    assertThat(csv.candidates().getLast()).isEqualTo(legacy.candidates().getLast());
   }
 }

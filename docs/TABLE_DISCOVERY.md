@@ -153,16 +153,17 @@ La sola verifica dello schema lascia i valori come obbligo al lotto.
 La richiesta row-classes usa la forma descritta sopra. La risposta aggiunge
 `catalogHash` e per ciascuna classe pubblicata nella release corrente
 `publicationRef={semanticId,semanticVersion,revisionId,publicationSetId}`.
-Intestazioni e suggerimenti usano lo stesso confronto per etichette, alias,
-nomi locali IRI e proprietà. Si possono omettere le preposizioni. La forza
-di un percorso è quella del passaggio più debole (`NONE < INFLECTED < EXACT`).
-Una proprietà con dominio unico trasmette al dominio la forza del confronto.
-Anche una forma flessa presente tra gli alias resta una prova debole.
+Il confronto `EXACT` richiede tutti i token originali dell'etichetta o del
+nome locale della classe o proprietà, contigui e nello stesso ordine.
+Si normalizzano maiuscole, accenti e separatori. Una frase letterale contenuta
+in un'intestazione più lunga pesa meno dell'uguaglianza completa. La stessa
+regola vale per i suggerimenti di classe. Solo le prove letterali concorrono
+a punteggio, specificità, spareggi e raccomandazione. Alias, flessioni,
+omissioni e proiezioni storiche sono prove `WEAK` utili solo per proporre.
 
-Da `INFLECTED` la classe entra tra le proposte. Solo le prove `EXACT`
-concorrono a punteggio, specificità e spareggi. Una frase esatta contenuta
-in un'intestazione più lunga pesa meno dell'uguaglianza completa. La risposta
-espone al massimo cinque classi e conserva l'eventuale raccomandazione.
+La lista conserva tutte le classi restituite dal percorso storico e aggiunge
+nuove classi solo nei posti liberi, fino a cinque. Se la classe vincente non
+trova posto, la risposta omette la raccomandazione.
 Con la negoziazione dinamica disabilitata il percorso storico conserva
 ordinamento, segnali e lacune precedenti.
 

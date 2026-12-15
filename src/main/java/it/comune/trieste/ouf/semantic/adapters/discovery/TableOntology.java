@@ -1,6 +1,6 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
-import static it.comune.trieste.ouf.semantic.adapters.discovery.RowClassMatcher.Strength.EXACT;
+import static it.comune.trieste.ouf.semantic.adapters.discovery.RowClassMatcher.Match.*;
 import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 
 import it.comune.trieste.ouf.semantic.application.GovernanceService;
@@ -117,11 +117,11 @@ public class TableOntology {
   }
 
   public RowClasses rowClasses(RowClassesRequest request) {
-    return rank(request, false);
+    return rank(request, false, historicalRowClasses(request).candidates());
   }
 
   public RowClasses historicalRowClasses(RowClassesRequest request) {
-    return rank(request, true);
+    return rank(request, true, List.of());
   }
 
   private Map<String, RowClassMatcher.Match> classMatches(String text, boolean historical) {
@@ -132,13 +132,13 @@ public class TableOntology {
     final Map<String, List<Evidence>> exact = new HashMap<>();
     final Map<String, List<Evidence>> weak = new HashMap<>();
 
-    void add(String iri, RowClassMatcher.Match match, Evidence evidence) {
-      var target = match.strength() == EXACT ? exact : weak;
+    void add(String iri, boolean scored, Evidence evidence) {
+      var target = scored ? exact : weak;
       target.computeIfAbsent(iri, ignored -> new ArrayList<>()).add(evidence);
     }
   }
 
-  private RowClasses rank(RowClassesRequest request, boolean historical) {
+  private RowClasses rank(RowClassesRequest request, boolean historical, List<RowClass> previous) {
     generation();
     var corpus = mirror.tableIndex().corpus("CLASS");
     if (corpus == null) return new RowClasses(List.of(), null);
@@ -147,20 +147,23 @@ public class TableOntology {
     for (var column : columns) {
       if (historical && column.nonNullCount() == 0) continue;
       classMatches(column.name(), historical).forEach((iri, match) -> {
-        String code = match.strength() == EXACT && match.whole() ? "COLUMN_CLASS_LABEL" : "COLUMN_CLASS_LABEL_CONTAINED";
-        labels.add(iri, match, observation(code, column));
+        String code = historical || match == EXACT ? "COLUMN_CLASS_LABEL" : "COLUMN_CLASS_LABEL_CONTAINED";
+        labels.add(iri, historical || match != WEAK, observation(code, column));
       });
     }
     var hinted = new HashSet<String>();
     for (String hint : request.hints()) classMatches(hint, historical).forEach((iri, match) -> {
-      if (match.strength() == EXACT && !hinted.add(iri)) return;
-      labels.add(iri, match, new Evidence("HINT_CLASS_LABEL", null, Map.of("hint", hint)));
+      boolean scored = historical || match != WEAK;
+      if (scored && !hinted.add(iri)) return;
+      labels.add(iri, scored, new Evidence("HINT_CLASS_LABEL", null, Map.of("hint", hint)));
     });
 
     var specificDomains = new HashSet<String>();
     var domains = new Observations();
     var signals = historical ? historicalSignals(columns) : domainSignals(columns, domains, specificDomains);
     var ranked = new ArrayList<Ranked>();
+    var extraNames = new TreeMap<String, Ranked>();
+    var extraDomains = new TreeMap<String, Ranked>();
     for (var entry : corpus.terms()) {
       if (!mirror.admits(entry.uri())) continue;
       var evidence = new ArrayList<>(labels.exact.getOrDefault(entry.uri(), List.of()));
@@ -170,32 +173,35 @@ public class TableOntology {
       score = signals.score(entry.uri(), evidence, gaps, score);
       if (named) score = Math.max(1, score);
       // An incompatible range lowers the score, but the domain remains a proposal.
-      if (score > 0 || domains.exact.containsKey(entry.uri()))
-        ranked.add(new Ranked(entry, evidence, gaps, score, named));
+      var hit = new Ranked(entry, evidence, gaps, score, named);
+      if (score > 0 || domains.exact.containsKey(entry.uri())) ranked.add(hit);
+      else if (labels.weak.containsKey(entry.uri())) extraNames.put(entry.uri(), hit);
+      else if (domains.weak.containsKey(entry.uri())) extraDomains.put(entry.uri(), hit);
     }
     ranked.sort(Comparator.comparing(Ranked::named).thenComparingInt(Ranked::score).reversed()
         .thenComparing(hit -> hit.entry().uri()));
     String recommended = recommendation(ranked, historical, labels.exact, specificDomains);
 
-    // Only after the decision may weak evidence enter the shortlist.
-    var proposals = new TreeSet<>(labels.weak.keySet());
-    proposals.addAll(domains.weak.keySet());
-    for (var hit : ranked) proposals.remove(hit.entry().uri());
-    for (var iri : proposals)
-      ranked.add(new Ranked(mirror.tableIndex().classEntry(iri), new ArrayList<>(), new ArrayList<>(), 0, false));
-    if (!labels.weak.isEmpty()) {
-      ranked.sort(Comparator.comparingInt(hit -> hit.entry().uri().equals(recommended) ? 0
-          : hit.named() || labels.weak.containsKey(hit.entry().uri()) ? 1 : 2));
-    }
-    var candidates = ranked.stream().limit(5).map(hit -> {
-      var definition = definition(hit.entry());
-      if (definition.predicate().equals(RDF.type.getURI())) hit.gaps().add("CLASS_DESCRIPTION_MISSING");
+    // Keep the relative order of scored classes. Offer additional names
+    // before generic attributes, without re-sorting or breaking a tie.
+    int position = recommended == null ? 0 : 1;
+    while (position < ranked.size() && ranked.get(position).named()) position++;
+    ranked.addAll(position, extraNames.values());
+    ranked.addAll(extraDomains.values());
+    // Reserve the historical shortlist first. CSV evidence may describe the
+    // same class, but a new IRI can only occupy a free slot.
+    var selected = new LinkedHashMap<String, RowClass>();
+    for (var prior : previous) selected.put(prior.classRef(), prior);
+    for (var hit : ranked) {
       String iri = hit.entry().uri();
+      if (selected.size() == 5 && !selected.containsKey(iri)) continue;
+      var definition = selected.containsKey(iri) ? selected.get(iri).definition() : definition(hit.entry());
+      if (definition.predicate().equals(RDF.type.getURI())) hit.gaps().add("CLASS_DESCRIPTION_MISSING");
       hit.evidence().addAll(labels.weak.getOrDefault(iri, List.of()));
       hit.evidence().addAll(domains.weak.getOrDefault(iri, List.of()));
-      return new RowClass(iri, definition, hit.evidence().stream().limit(12).toList(), List.copyOf(hit.gaps()));
-    }).toList();
-    return new RowClasses(candidates, recommended);
+      selected.put(iri, new RowClass(iri, definition, hit.evidence().stream().limit(12).toList(), List.copyOf(hit.gaps())));
+    }
+    return new RowClasses(List.copyOf(selected.values()), selected.containsKey(recommended) ? recommended : null);
   }
 
   private record Ranked(OntopiaIndex.Entry entry, List<Evidence> evidence, List<String> gaps, int score, boolean named) {}
@@ -220,11 +226,10 @@ public class TableOntology {
   }
 
   private Signals domainSignals(List<Column> columns, Observations domains, Set<String> specificDomains) {
-    // The asserted, single domain preserves the strength of the property match.
-    record Signal(RowClassMatcher.Match match, Evidence evidence) {}
     for (var column : columns) {
       if (column.nonNullCount() == 0) continue;
-      var best = new HashMap<String, Signal>();
+      var best = new HashMap<String, Evidence>();
+      var weak = new HashMap<String, Evidence>();
       var matches = attributes.match(column.name());
       for (String iri : new TreeSet<>(matches.keySet())) {
         var hit = properties.getOrDefault(iri, relationships.get(iri));
@@ -233,15 +238,15 @@ public class TableOntology {
         if (OWL.Thing.getURI().equals(domain) || !hasClass(domain)) continue;
         var evidence = new Evidence(compatibility(hit, column), column.ordinal(), Map.of("propertyIri", iri,
             "domain", domain, "dataType", column.dataType(), "nonNullCount", column.nonNullCount()));
-        best.merge(domain, new Signal(matches.get(iri), evidence), (a, b) -> {
-          if (a.match().strength() != b.match().strength()) return a.match().strength() == EXACT ? a : b;
-          return a.match().strength() == EXACT && weight(b.evidence()) > weight(a.evidence()) ? b : a;
-        });
+        if (matches.get(iri) == WEAK) weak.putIfAbsent(domain, evidence);
+        else best.merge(domain, evidence, (a, b) -> weight(b) > weight(a) ? b : a);
       }
-      best.forEach((domain, signal) -> domains.add(domain, signal.match(), signal.evidence()));
-      var owners = best.entrySet().stream().filter(e -> e.getValue().match().strength() == EXACT).toList();
-      if (owners.size() == 1 && weight(owners.getFirst().getValue().evidence()) > 0)
-        specificDomains.add(owners.getFirst().getKey());
+      best.forEach((domain, evidence) -> {
+        domains.add(domain, true, evidence);
+        if (best.size() == 1 && weight(evidence) > 0) specificDomains.add(domain);
+      });
+      weak.keySet().removeAll(best.keySet());
+      weak.forEach((domain, evidence) -> domains.add(domain, false, evidence));
     }
     return (iri, evidence, gaps, score) -> {
       var covered = domains.exact.getOrDefault(iri, List.of());

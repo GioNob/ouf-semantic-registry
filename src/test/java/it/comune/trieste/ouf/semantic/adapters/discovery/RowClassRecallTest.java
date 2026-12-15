@@ -91,14 +91,75 @@ class RowClassRecallTest {
 
   private enum Route { LABEL, LOCAL, HINT, PROPERTY, PROPERTY_LOCAL }
 
-  // One reachable class per generated release. Requiring it even when both older
-  // implementations abstain is stronger than checking inclusion of their results.
+  @Test void onlyOriginalTokensCanRecommend(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), PREFIX + """
+        :X a owl:Class ; rdfs:label "Provincia di residenza"@it .
+        :Invio a owl:Class ; rdfs:label "Spedizione"@it .
+        :Y a owl:Class ; rdfs:label "Invio"@it .
+        :Z a owl:Class ; rdfs:label "IT"@en .
+        """));
+    var soft = new org.assertj.core.api.SoftAssertions();
+    for (String weak : List.of("province_di_residenza", "provincia_residenza", "residenza_provincia")) {
+      var result = table.rowClasses(request("estraneo", weak, "id_" + weak));
+      soft.assertThat(result.candidates()).extracting(RowClass::classRef).containsExactly(BASE + "X");
+      soft.assertThat(result.recommendedRef()).as(weak).isNull();
+    }
+    for (var input : List.of(request("invii"), withHint("invii", "estraneo")))
+      soft.assertThat(table.rowClasses(input).candidates()).extracting(RowClass::classRef)
+          .containsExactlyInAnyOrder(BASE + "Invio", BASE + "Y");
+    soft.assertThat(table.rowClasses(request("id_it")).candidates()).extracting(RowClass::classRef)
+        .containsExactly(BASE + "Z");
+    soft.assertThat(table.rowClasses(request("IT", "id_it")).recommendedRef()).isEqualTo(BASE + "Z");
+    soft.assertThat(table.rowClasses(request("PROVÍNCIA-di-residenza", "id_provincia_di_residenza"))
+        .recommendedRef()).isEqualTo(BASE + "X");
+    soft.assertAll();
+  }
+
+  @Test void newAliasesCannotDisplaceModulo(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), PREFIX + """
+        :Z a owl:Class ; rdfs:label "Modulo"@it .
+        :A a owl:Class ; rdfs:label "Comune"@it .
+        :B a owl:Class ; rdfs:label "Scuola"@it .
+        :C a owl:Class ; rdfs:label "Indirizzo completo"@it .
+        :D a owl:Class ; rdfs:label "Nome"@it .
+        :E a owl:Class ; rdfs:label "Anno"@it .
+        """));
+    var input = request("moduli", "id_city", "id_school", "id_address", "id_name", "id_year");
+    assertThat(table.historicalRowClasses(input).candidates()).extracting(RowClass::classRef)
+        .containsExactly(BASE + "Z");
+    assertThat(table.rowClasses(input).candidates()).hasSize(5).extracting(RowClass::classRef).contains(BASE + "Z");
+  }
+
+  @Test void historicalShortlistSurvivesMoreThanFiveCompetitors(@TempDir Path temp) throws Exception {
+    for (int count = 1; count <= 8; count++) {
+      var ttl = new StringBuilder(PREFIX);
+      for (int i = 0; i < count; i++) ttl.append(":Z%d a owl:Class ; rdfs:label \"Modulo\"@it .\n".formatted(i));
+      var columns = new ArrayList<>(List.of("moduli", "id_nuovo0", "altro_nuovo0", "nuovo0_flag"));
+      for (int i = 0; i < 7; i++) {
+        ttl.append(":A%d a owl:Class ; rdfs:label \"Nuovo%d\"@it .\n".formatted(i, i));
+        columns.add("campo_nuovo" + i + "_esterno");
+      }
+      var table = new TableOntology(RowModelMirror.load(temp.resolve("m" + count), ttl.toString()));
+      for (var order : List.of(columns, columns.reversed())) {
+        var input = request(order.toArray(String[]::new));
+        var previous = table.historicalRowClasses(input).candidates().stream().map(RowClass::classRef).toList();
+        assertThat(previous).hasSize(Math.min(count, 5));
+        var result = table.rowClasses(input);
+        assertThat(result.candidates()).hasSize(5).extracting(RowClass::classRef)
+            .doesNotHaveDuplicates().containsAll(previous);
+        assertThat(result.recommendedRef()).isEqualTo(count < 5 ? BASE + "A0" : null);
+      }
+    }
+  }
+
+  // Each route has a literal control, weak variants and an independent competitor.
   @Test void generatedRecallAndRemovalLaw(@TempDir Path temp) throws Exception {
-    record Form(String label, String exact, String inflected) {}
+    record Form(String label, String alternative, String inflected) {}
     var forms = List.of(new Form("Biblioteca", "biblioteca", "biblioteche"),
         new Form("Comune", "city", "cities"), new Form("Scuola", "school", "schools"),
         new Form("Indirizzo completo", "indirizzo", "indirizzi"),
-        new Form("Coordinata", "coordinata", "coordinate"));
+        new Form("Coordinata", "coordinata", "coordinate"),
+        new Form("Provincia di residenza", "provincia_residenza", "province_di_residenza"));
     int fixture = 0;
     for (var form : forms) for (var route : Route.values()) for (boolean compound : List.of(false, true)) {
       String label = form.label() + (compound ? " di Zona" : "");
@@ -115,9 +176,10 @@ class RowClassRecallTest {
           + ":%s a owl:Class ; rdfs:label \"Ancora\"@it .\n".formatted(target) + term));
       for (String tail : compound ? List.of("_di_zona", "_zona") : List.of(""))
         for (String pattern : List.of("%s", "id_%s_esterno")) {
-          String exact = pattern.formatted(form.exact() + tail);
-          String weak = pattern.formatted(form.inflected() + tail);
-          for (String name : List.of(exact, weak)) {
+          String exact = pattern.formatted(local.toLowerCase(Locale.ROOT));
+          var variants = new LinkedHashSet<>(List.of(exact, pattern.formatted(form.alternative() + tail),
+              pattern.formatted(form.inflected() + tail)));
+          for (String name : variants) {
             var input = route == Route.HINT ? withHint(name, "estraneo") : request(name);
             var result = table.rowClasses(input);
             assertThat(result.candidates()).as("%s %s", route, name).extracting(RowClass::classRef)
@@ -128,8 +190,10 @@ class RowClassRecallTest {
           var control = route == Route.HINT ? withHint(exact, "ancora") : request("ancora", exact);
           assertThat(table.rowClasses(control).recommendedRef()).as("exact %s %s", route, exact)
               .isEqualTo(BASE + target);
-          for (var retained : List.of(List.of("estraneo"), List.of("ancora"), List.of("ancora", "id_ancora"),
-              List.of("rivale", "id_rivale"), List.of("ancora", "rivale"))) {
+          variants.remove(exact);
+          var contexts = List.of(List.of("estraneo"), List.of("ancora"), List.of("ancora", "id_ancora"),
+              List.of("rivale", "id_rivale"), List.of("ancora", "rivale"));
+          for (String weak : variants) for (var retained : contexts) {
             var columns = new ArrayList<>(retained);
             var without = table.rowClasses(request(columns.toArray(String[]::new)));
             columns.add(weak);
@@ -211,10 +275,15 @@ class RowClassRecallTest {
         soft.assertThat(matches).as(word).contains(base + "S" + i, base + "P" + i);
         if (word.equals("biblioteche")) soft.assertThat(matches).doesNotContain(base + "Other");
       }
-      // Check the given singular. A plural label in -e could itself be a singular in -e.
-      for (String invalid : List.of("id_" + pair.invalid(), pair.invalid(), "elenco_" + pair.invalid()))
-        soft.assertThat(table.rowClasses(request(invalid)).candidates().stream().map(RowClass::classRef).toList())
-            .as(invalid).doesNotContain(base + "S" + i);
+      // Some misspellings share a historical stem. Only those may retain the singular.
+      for (String invalid : List.of("id_" + pair.invalid(), pair.invalid(), "elenco_" + pair.invalid())) {
+        var input = request(invalid);
+        String singular = base + "S" + i;
+        var result = table.rowClasses(input);
+        soft.assertThat(result.candidates().stream().anyMatch(c -> c.classRef().equals(singular))).as(invalid)
+            .isEqualTo(table.historicalRowClasses(input).candidates().stream().anyMatch(c -> c.classRef().equals(singular)));
+        soft.assertThat(result.recommendedRef()).as(invalid).isNull();
+      }
       i++;
     }
     soft.assertAll();
@@ -238,7 +307,11 @@ class RowClassRecallTest {
       soft.assertThat(result.candidates()).as(name).extracting(RowClass::classRef)
           .containsExactly(OntopiaSnapshot.ONTO + "Fixture/" + id);
     });
-    soft.assertThat(table.rowClasses(request("bibliotece_comune")).candidates()).isEmpty();
+    var input = request("bibliotece_comune");
+    soft.assertThat(table.historicalRowClasses(input).candidates()).extracting(RowClass::classRef).containsExactly(BASE + "E");
+    soft.assertThat(table.rowClasses(input).candidates()).extracting(RowClass::classRef).containsExactly(BASE + "E");
+    soft.assertThat(table.rowClasses(request("bibliotece_comune", "biblioteca_comune")).recommendedRef()).isNull();
+    soft.assertThat(table.rowClasses(request("id_bibliotece_comune")).candidates()).isEmpty();
     soft.assertAll();
   }
 
@@ -386,7 +459,7 @@ class RowClassRecallTest {
     }
     System.out.printf("%s noise=%s total=%d found=%d right=%d wrong=%d%n",
         variant, noise, sample.size(), found, right, wrong);
-    if (!variant.equals("embedded-iri")) assertThat(found).isEqualTo(sample.size());
+    assertThat(found).isEqualTo(sample.size());
   }
 
   // Keep the original label, including its language. Prefer Italian if tagged both ways.
