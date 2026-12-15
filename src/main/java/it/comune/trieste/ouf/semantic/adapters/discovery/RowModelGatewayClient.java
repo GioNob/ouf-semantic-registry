@@ -12,6 +12,11 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.transaction.TransactionException;
 
 public final class RowModelGatewayClient implements RowModelGateway {
+  /** Permanent, code-only failure. Never carry issuer content or credentials to HTTP or logs. */
+  public static final class CredentialFailure extends RuntimeException {
+    private CredentialFailure(String code) { super(code); }
+  }
+
   private final RowModelRemoteProperties config;
   private final boolean v2;
   private final ObjectMapper json;
@@ -102,18 +107,26 @@ public final class RowModelGatewayClient implements RowModelGateway {
         throw failure;
       }
       if (v2) requireCertificate(response);
+      if (v2 && response.statusCode() == 401) throw new CredentialFailure("GATEWAY_TOKEN_REJECTED");
       if (v2 && tokens == invalidate && response.statusCode() == 200) throw new Rejected();
       return accept(response, receipt, tokens == evidence);
     } catch (DataAccessException | TransactionException local) {
       // The final fence ran before dispatch. The checkpoint owner classifies its database failure.
       throw local;
-    } catch (Unavailable | SecurityException | RowModelRemote.Stale | RowModelCatalog.Unavailable e) {
+    } catch (CredentialFailure | Unavailable | SecurityException | RowModelRemote.Stale | RowModelCatalog.Unavailable e) {
       throw e;
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new Rejected();
     } catch (Exception e) {
       var decision = ProviderFailurePolicy.exception(e);
+      if (v2 && e instanceof BoundedGatewayClient.ProviderFailure) {
+        switch (decision.code()) {
+          case "GATEWAY_CREDENTIAL_FILE_INVALID", "GATEWAY_TOKEN_INVALID", "GATEWAY_TOKEN_REJECTED",
+              "GATEWAY_TOKEN_UNAVAILABLE", "GATEWAY_AUTH_CONFIGURATION_INVALID", "GATEWAY_AUTH_REQUIRED" ->
+              throw new CredentialFailure(decision.code());
+        }
+      }
       if (v2 && tokens == evidence && "PROVIDER_RESPONSE_TOO_LARGE".equals(decision.code()))
         throw new RowModelRemote.TooLarge();
       if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT) throw new Unavailable(decision.retryAfter());

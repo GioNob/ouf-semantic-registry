@@ -4,6 +4,7 @@ import it.comune.trieste.ouf.semantic.application.ArtifactService.Conflict;
 import it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser.UnsafeRdf;
 import it.comune.trieste.ouf.semantic.adapters.discovery.BoundedGatewayClient.ProviderFailure;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelGatewayClient.CredentialFailure;
 import java.net.URI;
 import java.util.NoSuchElementException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -13,6 +14,14 @@ import org.springframework.web.bind.annotation.*;
 
 @RestControllerAdvice
 public class ProblemHandler {
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ProblemHandler.class);
+
+  @ExceptionHandler(CredentialFailure.class)
+  ResponseEntity<ProblemDetail> rowCredentials(CredentialFailure failure, HttpServletRequest request) {
+    log.warn("{}", failure.getMessage());
+    return problem(HttpStatus.SERVICE_UNAVAILABLE, failure.getMessage(), request);
+  }
+
   @ExceptionHandler({it.comune.trieste.ouf.semantic.application.RowModelCatalog.Unavailable.class,
       it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable.class})
   ResponseEntity<Void> rowUnavailable(RuntimeException failure) {

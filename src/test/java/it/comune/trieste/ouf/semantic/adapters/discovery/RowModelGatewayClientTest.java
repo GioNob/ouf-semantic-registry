@@ -12,6 +12,51 @@ import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.Test;
 
 class RowModelGatewayClientTest {
+  @org.springframework.web.bind.annotation.RestController
+  static class PinController {
+    final RowModelGateway gateway;
+    PinController(RowModelGateway gateway) { this.gateway = gateway; }
+    @org.springframework.web.bind.annotation.GetMapping("/pin")
+    byte[] read() { return gateway.pin(java.util.UUID.randomUUID(), 1); }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"GATEWAY_CREDENTIAL_FILE_INVALID", "GATEWAY_TOKEN_INVALID",
+      "GATEWAY_TOKEN_REJECTED", "GATEWAY_TOKEN_UNAVAILABLE"})
+  void invalidCredentialsGiveOnlyTheSafeCode(String code, @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp)
+      throws Exception {
+    var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", temp.resolve("absent"));
+    var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(
+        it.comune.trieste.ouf.semantic.api.ProblemHandler.class);
+    var logs = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+    logs.start();
+    logger.addAppender(logs);
+    try (var tokens = code.equals("GATEWAY_CREDENTIAL_FILE_INVALID") ? null :
+        mockConstruction(ClientCredentialsTokenSource.class, (source, context) ->
+            when(source.get(anyLong(), anyBoolean(), anyString(), anyBoolean()))
+                .thenThrow(new BoundedGatewayClient.ProviderFailure(code, new Exception("sensitive"))))) {
+      var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+      var http = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new PinController(gateway))
+          .setControllerAdvice(new it.comune.trieste.ouf.semantic.api.ProblemHandler())
+          .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter()).build();
+      var response = http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/pin"))
+          .andReturn().getResponse();
+      assertThat(response.getStatus()).isEqualTo(503);
+      assertThat(response.getHeader("Retry-After")).isNull();
+      assertThat(new com.fasterxml.jackson.databind.ObjectMapper().readTree(response.getContentAsByteArray())
+          .path("code").asText()).isEqualTo(code);
+      assertThat(logs.list).singleElement().satisfies(event -> {
+        assertThat(event.getFormattedMessage()).isEqualTo(code);
+        assertThat(event.getThrowableProxy()).isNull();
+      });
+    } finally {
+      logger.detachAppender(logs);
+    }
+  }
+
   @Test void renewalAfterExpiryClassifiesOnlyProvenBudgetedTransportLoss(
       @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
     var file = java.nio.file.Files.writeString(temp.resolve("fixture"), "synthetic");
@@ -59,14 +104,17 @@ class RowModelGatewayClientTest {
       var profile = java.util.UUID.randomUUID();
       var request = "{\"practiceRef\":\"fixture\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
       Runnable noDispatch = () -> fail("no dispatch without bearer");
-      assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, false)).isInstanceOf(RowModelGateway.Rejected.class);
+      assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, false))
+          .isInstanceOf(RowModelGatewayClient.CredentialFailure.class).hasMessage("GATEWAY_TOKEN_UNAVAILABLE");
       assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, true)).isInstanceOf(RowModelGateway.Unavailable.class);
       assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, true)).isInstanceOf(RowModelGateway.Unavailable.class);
-      for (int i = 0; i < 3; i++) // TLS, rejected credentials, malformed response
-        assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, true)).isInstanceOf(RowModelGateway.Rejected.class);
+      for (String code : java.util.List.of("GATEWAY_TOKEN_UNAVAILABLE", "GATEWAY_TOKEN_REJECTED", "GATEWAY_TOKEN_UNAVAILABLE"))
+        assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, true))
+            .isInstanceOf(RowModelGatewayClient.CredentialFailure.class).hasMessage(code);
       assertThatThrownBy(() -> gateway.csvEvidence(request, noDispatch)).isInstanceOf(RowModelGateway.Unavailable.class);
       assertThatThrownBy(() -> gateway.attest(request, noDispatch)).isInstanceOf(RowModelGateway.Unavailable.class);
-      assertThatThrownBy(() -> gateway.attest(request)).isInstanceOf(RowModelGateway.Rejected.class);
+      assertThatThrownBy(() -> gateway.attest(request)).isInstanceOf(RowModelGatewayClient.CredentialFailure.class)
+          .hasMessage("GATEWAY_TOKEN_UNAVAILABLE");
     }
   }
 

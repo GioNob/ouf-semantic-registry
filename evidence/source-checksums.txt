@@ -9,6 +9,7 @@ d0df0ed58fa9be495feae12c4a2d7dd9950040db907a44762f859da3665a023a  .github/workfl
 c3a7ab7fb0ba5ddecd2d8e433be1cc03400eda26bff276be873afac301c4587d  contracts/artifact-detail-v1.json
 5f5b534692df7821c4bb5c464b49eb2398e129df1eb3f8f1673f04cf61297f58  contracts/artifact-revision-v1.json
 6f3cc0a5f1d7bf14fd1737cd8ed813c5d512fab632cea7e1e4dbfae3a23baba1  contracts/discovery-candidate-v1.json
+58cdcbacbff12f878f4953d4fb726d0e83dfc2e2a7bbc0cf8b5502962f82649d  contracts/discovery-candidates-page-v1.json
 57a844d53684380df657cef3995c78c505219f6c610ccd8254e42c7ad1ff486b  contracts/discovery-request-v1.json
 b32b9c7999be473eef154ef0ea64db1e683178309048bf3ecac74eee0ad5fd85  contracts/external-origin-v1.json
 f852116c384d070065e96860f0980ce9d963f1cd0a22a3b398d428db2d6ca8e8  contracts/impact-report-v1.json
@@ -123,7 +124,7 @@ ef472f530c72aa586d4c92c447379050e57e5a07a6b0410ab55a4b97c51f9414  src/main/java/
 7132e4f79866e9dacf62ef07ecbca1bf3a7ea46cde1bd525157246c914c3e9f7  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/ProviderFailurePolicy.java
 1ec8f6eff5c91107ab8749cbf2a16cfeb8c272f5094ea1b4d22d33079a4c1fc7  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/RateLimitOriginConfiguration.java
 5a89bf3c45e48b3f140424da4515672d9f669cf9c1b93fecbd393405779e58f1  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/RateLimitOriginVerifier.java
-102397ee1f6ff1d6e8ec7991eb737e29fc318b23c8ca1f50b37b4b58f07f8cf1  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowModelGatewayClient.java
+b58c2adc49d4e69a823982736e8cce9186c313c41b8e20aee23d09c8aaeb9047  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowModelGatewayClient.java
 d436e38865186af7946fd6ede8974a9728a9ebf412170e90e15c0b6724ae20b8  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowModelIndex.java
 b53658f55dd1172151784bdf1ea0ff70e5a699b955b3989936d30295b724141a  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowModelOntology.java
 5d8b92f83c06b73295675cc8227732d2cb47ae96a18833eac44d67b74c43e957  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovHLazy.java
@@ -131,7 +132,7 @@ b53658f55dd1172151784bdf1ea0ff70e5a699b955b3989936d30295b724141a  src/main/java/
 a440ce91bcb5177b6f9ed06b958cb85ec615fbf5ec06f84a7bf773b6677f7fcc  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovProvider.java
 56245e5a4b26efcecf9c38e3840ddcc3741a7f834f61f6469228b483b9726196  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovRanking.java
 26b7a7be58abd5263957a86aed6cd6597d3a401c4b700647fb2c642c82ba2b95  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovSparql.java
-7d4e467f4b7cdeaf83f24363699cc5ec27a70f295e82208d4f50444917036d7a  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/TableOntology.java
+f057499216146a03fff29e815215ed97ec5800a7528151f05a0f018135249b2d  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/TableOntology.java
 de25ecca0ff7e720a816fae5c957d2b47653f898a13c0fb267b1b95f25a9478c  src/main/java/it/comune/trieste/ouf/semantic/api/ArtifactApi.java
 f4ec301fa7f7d15c80186fa242834d2558e0c4aeeed7ed9a46afdb26d7edaf2c  src/main/java/it/comune/trieste/ouf/semantic/api/ChangeGovernanceApi.java
 69dab2a493713f437eb517c824cfa081ee39309265b187ff3e225a3168309745  src/main/java/it/comune/trieste/ouf/semantic/api/DiscoveryApi.java
@@ -139,7 +140,7 @@ cc67a0ebc6ccc31c2dd9c9755ca2eb2793bf4e87f91750f400c20e3acc280eb0  src/main/java/
 b9c6e105d69b9fddeedf09258ea58392949a5e717a89baf087b7734a0e48b27e  src/main/java/it/comune/trieste/ouf/semantic/api/DiscoveryOperationsApi.java
 d39bbeb0eaf83db9b6bc40343c6a8147862c10ff76879af407b52ca6f67d7e6c  src/main/java/it/comune/trieste/ouf/semantic/api/GovernanceApi.java
 f3621f07c6934e14324cd26f9e14ce51f8f4d42ae2e5dd2445c4fe374200a447  src/main/java/it/comune/trieste/ouf/semantic/api/InterchangeApi.java
-17c6bca63adb919c6f1d84b31f24592b0e474a4a7182954460bfb7330ff1a0b2  src/main/java/it/comune/trieste/ouf/semantic/api/ProblemHandler.java
+fa6b10035ed9d130841ee6d7d6ef1b92e375429b50ba98cdbc8a25f7025a989b  src/main/java/it/comune/trieste/ouf/semantic/api/ProblemHandler.java
 ffbc4956993aa0e7a3b8515e7cb2cf628a6ef96291cbb1a48e34844f7531b14a  src/main/java/it/comune/trieste/ouf/semantic/api/ProposalCommandApi.java
 f127bb5ab8e05ff68f40723ac83b35704009103c363320371500ee38039ae558  src/main/java/it/comune/trieste/ouf/semantic/api/ReferenceBatchBody.java
 8112bc648c0f4e648eb9d4a4e830a681f3a7d9e35cea671445e7fc579affb39c  src/main/java/it/comune/trieste/ouf/semantic/api/RequestObservabilityFilter.java
@@ -169,13 +170,14 @@ e339108d66c586bb556546b605ec1d2cf4ef4fc4e63bf786e44a9bebb8c23ae8  src/main/java/
 561bdc215d3b3514a76141a252a0bb642b5f1d6c2b22c648bc093813b280abcf  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryJobService.java
 1a74259b1fc755b21bd8d7b63416b8b3d76c33b35800fc8338da3732677c650e  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryOperations.java
 49cad1221fbfa124cf4257898547ef643ef71e0050eb48692adc3137166b37dc  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryRecovery.java
-b0417cc5e3867d4c64b6dc1544b20e66ab3de8606bd5d760e91692acc2fec0f1  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryService.java
+9f980bfaf9d63829ff971561bf771342cdf9e0e42986ee18e1be35bbb3b6d5ff  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryService.java
 f93f3eb2706573a22cf3ab91780d483ac437776120b59030fb27695163ca354c  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoverySourcePolicy.java
 6a52d828f470a3cd8dc63454fab82f00c158f5ef349bb024e515ea576436ae38  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryTrafficMeters.java
 d3b77edfaf079b9ede8ecabf96ddda87c6de7fba6a1b44825b878f1e6fff3e01  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryWorker.java
 0e97e69ca900738b3f98383d258b63f10ef08a713e6ad28efec5ea9f7c0d112b  src/main/java/it/comune/trieste/ouf/semantic/application/GovernanceService.java
 af244a337e248824e7db8d324a8ef3426a0f7c7daa2e7190a45efdf50a8bbb48  src/main/java/it/comune/trieste/ouf/semantic/application/InterchangeService.java
 d4842d3c7f2e5ca76ecc489c8b7c3f745f05ad217e10773afb0416649ced5528  src/main/java/it/comune/trieste/ouf/semantic/application/JobDiscoveryTraffic.java
+8e0cbbe18644f555675ed3748cd022c060f65e86bb933b6dd2731ed81183b06d  src/main/java/it/comune/trieste/ouf/semantic/application/JsonbRows.java
 c32d3a0cce059dab14a4484a4e6af7b8a2966fcc4773a10cfae44bd09829755a  src/main/java/it/comune/trieste/ouf/semantic/application/ProposalCommandService.java
 0aa736acfeb788194dfa6a0973ba459e1f512b86fb0bc5b5b2f28274015bf8a4  src/main/java/it/comune/trieste/ouf/semantic/application/ProposalObservation.java
 1d7439389d8208bf4f6e5fecb7d071d996c08a3730b75efe603052e5b3738b25  src/main/java/it/comune/trieste/ouf/semantic/application/ProviderCapacityProfile.java
@@ -203,7 +205,7 @@ dc3f46042e1504350636061f6166b47913c00e55e0240042ace027597458f750  src/main/java/
 e2803f599a559b9c5b8f37ea43c7795b7cc5baef7fe854f74627ab7e2da65a78  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelValues.java
 ebbc156c494c1e5552fc658d8909858ae671cb840c56f683822d4cedc0f20c08  src/main/java/it/comune/trieste/ouf/semantic/application/SemanticReadService.java
 0a38a61a6e35b68a01deb7878d85ebbabef93796cfb1aae189009f79678f8c67  src/main/java/it/comune/trieste/ouf/semantic/application/TableDiscovery.java
-b41684cb8f3bdadc8fd0d53839a18ece1dfcf1c57acea57d471bab9748ba4b54  src/main/java/it/comune/trieste/ouf/semantic/application/ValidationService.java
+106c54e69004960b707f6a88c11fac6ddc248eb41d5cdf8e1e0b50a6398fbb92  src/main/java/it/comune/trieste/ouf/semantic/application/ValidationService.java
 a0a89195fd78c47b854df0f09bb082f0d6f8bcc279c99ff0a189886125dae4c5  src/main/java/it/comune/trieste/ouf/semantic/application/ValueMapReviewCard.java
 16eb98e35333eac5bfb1fa3f1afb3142822b92cd81ac1ff0bb5adfbbfc025dde  src/main/java/it/comune/trieste/ouf/semantic/application/WorkflowAction.java
 bf32569cc6454065d88ba949c16c4ba314ac281caf55ccd2a10393f4f0101b6d  src/main/java/it/comune/trieste/ouf/semantic/domain/RdfInterchangeCodec.java
@@ -252,7 +254,7 @@ e32573988472207bf981699e2e6ba262b9dc4117b84e02c2bb726d0028a227ec  src/test/java/
 f6342696b5bf41a33bfd776d4e942791f47643c1016c638ae2a1ea9fefeac331  src/test/java/it/comune/trieste/ouf/semantic/DiscoveryAvailabilityRuntimeTest.java
 4a922f21d3636373c16d3efd1c62a50fcb8b8e169dea579a3b438bc3c9d73c97  src/test/java/it/comune/trieste/ouf/semantic/DiscoveryDurableRecoveryRuntimeTest.java
 5a85a702496ba0cfc9ca6a6e8030a50b658f20a6f3376fda25ae7f75320a7436  src/test/java/it/comune/trieste/ouf/semantic/DiscoveryFileMigrationContinuityTest.java
-073b2bffe0431b550a67bdc3a666fb36598a9f467b14ab8c66bc9ef1c2a8ebb4  src/test/java/it/comune/trieste/ouf/semantic/DiscoveryJobRuntimeTest.java
+210efda280474c35116760769ac7926971c407f9899d65f06b42a0d30d51c5c9  src/test/java/it/comune/trieste/ouf/semantic/DiscoveryJobRuntimeTest.java
 9092c3d30580277bcdaeb7eb1055dbf148715dea2f74c68efc57c86b8e81d32b  src/test/java/it/comune/trieste/ouf/semantic/DiscoveryOperationsRuntimeTest.java
 ee6fcdcc0849f3527d7a4407b4f4c4e60f2320742af8ec1456ebd460e66c1626  src/test/java/it/comune/trieste/ouf/semantic/DiscoveryWorkerBoundedTest.java
 090d1af8ecabd39e7902ada89f847790ba000a02337d5605038a907f45866e5e  src/test/java/it/comune/trieste/ouf/semantic/HttpApiRuntimeTest.java
@@ -262,7 +264,7 @@ b0374ecc4901f937bdc489d5dcdc8e934d88f9ebd35875d8bd624604fb88e5f4  src/test/java/
 e64f74501942fdd53023bb938cb943ac527c9789195aafd0f903057a6f671719  src/test/java/it/comune/trieste/ouf/semantic/OpenApiBoundaryTest.java
 29ca5014ab86e16821f3000c71da1e44b2b4d68b6fe34c594533dd0daf10bcf5  src/test/java/it/comune/trieste/ouf/semantic/Postgres17RuntimeTest.java
 ac45fa2487ef1817b02dcd609a8b2e5ce0f94b0629907f8ece741ff87ca73770  src/test/java/it/comune/trieste/ouf/semantic/ProposalCommandRuntimeTest.java
-c4423b5cbe6bc12c1d1a899be1897d95b191de09bf2f9b26137d56ad33f5a972  src/test/java/it/comune/trieste/ouf/semantic/SemanticDiscoveryMcpTest.java
+32729c63ba95e7371c77d853c4ad3555222142888dcb40330f07bf8dff70f1ef  src/test/java/it/comune/trieste/ouf/semantic/SemanticDiscoveryMcpTest.java
 5a84ac7b4db32120895df1a8c70226a96eecd5b525b855e7223b0c8adbd67106  src/test/java/it/comune/trieste/ouf/semantic/SemanticReadRuntimeTest.java
 b990bacdb50fb529a5092da263ffddc84bd7b30a0ed17da70a9ec47a7b88590a  src/test/java/it/comune/trieste/ouf/semantic/StructuredDatatypeRuntimeTest.java
 1ffba61ff8e7eb2d7af3d1bd77ee2addc17c0504edbf2b9ba8af28f29065ecd6  src/test/java/it/comune/trieste/ouf/semantic/ValueMapRuntimeTest.java
@@ -280,7 +282,8 @@ d518e96bbd00d3fe1c8a8bf7bcc446b852ae8c8a786ef8ffc6013982f33aa330  src/test/java/
 ffb9f2931d32e13959d4e28396dd2257192a9a3a984c9dfe7b3770df22fdd2c8  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaSnapshotBuilderTest.java
 2088e88b325b4c39b0c1280a91da0854d85d1bbd37273cae4e26f9693419b3cf  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/OriginAttestationFixture.java
 4bac38643b2f81be706fff05ae0c03ef1bc11da857d55e8ed2abcc386ae69a55  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/ProviderFailurePolicyTest.java
-8b9a7ccae9e9c0af956c27e03e83ecd6a943ec4b55fd6f2d8cd627d3539cbdfa  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowModelGatewayClientTest.java
+17e12cc15dc4454f673a5ac32d6be6e909d8d8e5b4d27de754b42817c6fe5fbc  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowClassRecallTest.java
+26e87d90dbbf3ac5316d12cf9d109d3b39443ef55115712aaefe768db83983ae  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowModelGatewayClientTest.java
 74117def453d84757cb3b57b5f9ed7086c9d2d9fcaff358adea89ba0d80328e1  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowModelMirror.java
 c59e027dac6b63ffae73c7502853bb922806fc4336812b037d0ea03ae4b789b7  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovFetchFixture.java
 69b213f4040ce072bdb3813a1e5a63899901f2ff504a1b3afcd6d68f6becda6c  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/SchemaGovGeneratedQueriesTest.java

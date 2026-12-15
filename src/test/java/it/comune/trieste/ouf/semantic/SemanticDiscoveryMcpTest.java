@@ -31,6 +31,82 @@ class SemanticDiscoveryMcpTest {
   final ObjectMapper json=new ObjectMapper();
   final String key="ab".repeat(32),prefix="/api/internal/v1/semantic/discovery/";
   @TempDir Path tmp;
+  JsonNode candidatesPage(DiscoveryJobService jobs, ObjectMapper mapper, Map<String,Object> args) throws Exception {
+    String cap = "ouf.semantic.discovery.candidates";
+    var raw = body(cap, "READ", args);
+    var signed = request(raw, cap, "candidates", Set.of(cap));
+    var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders
+        .standaloneSetup(new SemanticDiscoveryMcpApi(verifier(), jobs, mapper))
+        .setMessageConverters(new org.springframework.http.converter.ByteArrayHttpMessageConverter(),
+            new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(mapper)).build();
+    mvc.getDispatcherServlet().getServletContext().setAttribute(ServletAuthorization.RUNTIME,
+        signed.getServletContext().getAttribute(ServletAuthorization.RUNTIME));
+    var result = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post(prefix + "candidates").contentType("application/json").content(raw)
+        .header("X-OUF-Semantic-Discovery-Receipt", signed.getHeader("X-OUF-Semantic-Discovery-Receipt")))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn();
+    return mapper.readTree(result.getResponse().getContentAsByteArray());
+  }
+
+  @Test void driverValuesBecomeListsBeforeSerialization() throws Exception {
+    var db = mock(org.springframework.jdbc.core.simple.JdbcClient.class, RETURNS_DEEP_STUBS);
+    var id = UUID.randomUUID();
+    var reasons = new org.postgresql.util.PGobject();
+    reasons.setType("jsonb");
+    reasons.setValue("[\"A\",\"B\"]");
+    var gaps = new org.postgresql.util.PGobject();
+    gaps.setType("jsonb");
+    gaps.setValue("[]");
+    when(db.sql(anyString()).param("r", id).query().listOfRows())
+        .thenReturn(List.of(new LinkedHashMap<>(Map.of("match_reasons", reasons, "gaps", gaps))));
+    var service = new it.comune.trieste.ouf.semantic.application.DiscoveryService(db, List.of(), null, json, null);
+    assertThat(service.candidates(id).getFirst()).containsEntry("match_reasons", List.of("A", "B"))
+        .containsEntry("gaps", List.of());
+  }
+
+  @Test void validationAndImpactKeepNestedJsonTypes() throws Exception {
+    var db = mock(org.springframework.jdbc.core.simple.JdbcClient.class, RETURNS_DEEP_STUBS);
+    var id = UUID.randomUUID();
+    var details = new org.postgresql.util.PGobject();
+    details.setType("jsonb");
+    details.setValue("{\"nested\":[true,3]}");
+    var issues = new org.postgresql.util.PGobject();
+    issues.setType("jsonb");
+    issues.setValue("[\"BLOCKED\"]");
+    when(db.sql(contains("validation_run where")).param("i", id).query().singleRow()).thenReturn(Map.of());
+    when(db.sql(contains("validation_issue")).param("i", id).query().listOfRows())
+        .thenReturn(List.of(new LinkedHashMap<>(Map.of("details_json", details))));
+    when(db.sql(contains("impact_report")).param("i", id).query().singleRow())
+        .thenReturn(new LinkedHashMap<>(Map.of("impacts", details, "blocking_issues", issues)));
+    var service = new it.comune.trieste.ouf.semantic.application.ValidationService(db, null, json);
+    assertThat(json.valueToTree(service.validation(id)).at("/issues/0/details_json")).isEqualTo(json.readTree(details.getValue()));
+    assertThat(service.impact(id)).containsEntry("impacts", Map.of("nested",List.of(true,3)))
+        .containsEntry("blocking_issues",List.of("BLOCKED"));
+  }
+
+  @Test void mcpControllerSerializesTheSharedPage() throws Exception {
+    var page = json.readTree(Files.readString(Path.of("contracts/discovery-candidates-page-v1.json")));
+    var jobs = mock(DiscoveryJobService.class);
+    var id = UUID.fromString(page.path("requestId").textValue());
+    Map<String,Object> row = json.convertValue(page.at("/candidates/0"), new com.fasterxml.jackson.core.type.TypeReference<>() {});
+    row.put("candidate_id", UUID.fromString((String)row.get("candidate_id")));
+    row.put("expires_at", java.sql.Timestamp.from(Instant.parse((String)row.get("expires_at"))));
+    for (String field : List.of("match_reasons", "gaps")) {
+      var pg = new org.postgresql.util.PGobject();
+      pg.setType("jsonb");
+      pg.setValue(json.writeValueAsString(row.get(field)));
+      row.put(field, pg);
+    }
+    var db = mock(org.springframework.jdbc.core.simple.JdbcClient.class, RETURNS_DEEP_STUBS);
+    when(db.sql(anyString()).param("r", id).query().listOfRows()).thenReturn(List.of(row));
+    var discovery = new it.comune.trieste.ouf.semantic.application.DiscoveryService(db, List.of(), null, json, null);
+    var candidates = discovery.candidates(id);
+    when(jobs.candidatePage(eq(id), anyString(), eq(4), eq(false), isNull())).thenReturn(
+        new CandidatePage(1, 1, Instant.now().plusSeconds(60), DiscoveryJobService.State.SUCCEEDED,
+            DiscoveryJobService.RecoveryState.ACTIVE, 5, candidates));
+    var mapper = json.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    assertThat(candidatesPage(jobs, mapper, Map.of("requestId", id, "limit", 4))).isEqualTo(page);
+  }
   SemanticDiscoveryDelegation verifier() throws Exception {
     Path file=tmp.resolve("discovery-key");Files.writeString(file,key);
     return new SemanticDiscoveryDelegation(json,file.toString(),"fixture-issuer","fixture-audience","workload");
