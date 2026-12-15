@@ -14,6 +14,8 @@ public class SemanticReadService {
   private final JdbcClient db;
   private final ObjectMapper json;
   private final int maxResultBytes;
+  @Value("${ouf.semantic.row-model.live-catalog:false}")
+  private boolean live;
   public SemanticReadService(JdbcClient db, ObjectMapper json,
       @Value("${ouf.semantic.read.max-result-bytes:262144}") int maxResultBytes) {
     if (maxResultBytes < 1024 || maxResultBytes > 1048576)
@@ -39,7 +41,9 @@ public class SemanticReadService {
       a.semantic_id=m.semantic_id and s.status='PUBLISHED'
       and r.lifecycle_status in ('ACTIVE','DEPRECATED','RETIRED')
       """;
-  static final String SEARCH_JOINS = """
+  static final String SEARCH_JOINS = searchJoins(false);
+  static String searchJoins(boolean pinned) {
+    return """
       from ouf_sem.semantic_artifact a
       join ouf_sem.artifact_revision r on r.artifact_id=a.artifact_id
       left join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id
@@ -48,14 +52,24 @@ public class SemanticReadService {
         from ouf_sem.semantic_publication_member m
         join ouf_sem.semantic_publication_set s using(publication_set_id)
         where m.revision_id=r.revision_id and m.semantic_id=a.semantic_id and s.status='PUBLISHED'
+        %s
         order by s.publication_no desc,m.publication_set_id limit 1
       ) p on true
-      """;
+      """.formatted(pinned ? "and m.publication_set_id=?" : "");
+  }
   static final String CURRENT_PUBLISHED =
       "a.retired_at is null and ar.revision_id=r.revision_id and p.publication_set_id is not null";
   static String referenceFilter(String role,String parameter) {
+    return referenceFilter(role,parameter,false);
+  }
+  static String referenceFilter(String role,String parameter,boolean live) {
     String key=role.toLowerCase(Locale.ROOT);
-    return "(jsonb_exists(r.definition_json->'"+key+"Refs',"+parameter+") or exists(select 1 from ouf_sem.semantic_dependency d where d.source_revision_id=r.revision_id and d.dependency_role='"+role+"' and d.target_semantic_id="+parameter+"))";
+    String historical = live && "DOMAIN".equals(role) ? """
+        or exists(select from ouf_sem.revision_adoption b
+          join ouf_sem.mirror_domain_projection mp using(snapshot_id)
+          where b.revision_id=r.revision_id and (%s)=any(mp.domains))
+        """.formatted(parameter) : "";
+    return "(jsonb_exists(r.definition_json->'"+key+"Refs',"+parameter+") or exists(select 1 from ouf_sem.semantic_dependency d where d.source_revision_id=r.revision_id and d.dependency_role='"+role+"' and d.target_semantic_id="+parameter+") "+historical+")";
   }
 
   public record LocalizedText(String it, String en) {}
@@ -137,7 +151,7 @@ public class SemanticReadService {
     for(var filter:Map.of("DOMAIN",domain==null?"":domain,"RANGE",range==null?"":range).entrySet()) {
       if(!filter.getValue().isEmpty()) {
         String key=filter.getKey().toLowerCase(Locale.ROOT);
-        sql+=" and "+referenceFilter(filter.getKey(),":"+key);
+        sql+=" and "+referenceFilter(filter.getKey(),":"+key,live);
         params.put(key,filter.getValue());
       }
     }

@@ -27,6 +27,7 @@ server:
 ouf:
   semantic:
     row-model:
+      live-catalog: ${OUF_SEM_ROW_MODEL_LIVE_CATALOG:false}
       v2-enabled: ${OUF_SEM_ROW_MODEL_V2_ENABLED:false}
       csv-key-file: ${OUF_SEM_ROW_MODEL_CSV_KEY_FILE:}
       enabled: ${OUF_SEM_ROW_MODEL_ENABLED:false}

@@ -37,6 +37,8 @@ public final class RowModelPins {
     this.clock = clock;
   }
 
+  boolean live() { return catalog.live(); }
+
   int pageSize(long rows, int width) {
     limits.check(rows, width);
     return limits.pageRows();

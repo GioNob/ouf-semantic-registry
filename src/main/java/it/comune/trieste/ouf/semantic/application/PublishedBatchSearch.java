@@ -58,7 +58,10 @@ public class PublishedBatchSearch {
     return out.toString();
   }
 
-  static final String SQL = """
+  static final String SQL = sql(false, false);
+  private final String current, pinned;
+  private static String sql(boolean pinned, boolean live) {
+    return """
       select f.idx, pin.*, evidence.score, evidence.preference
       from jsonb_array_elements(cast(? as jsonb)) with ordinality f(data,idx)
       cross join lateral (select convert_to(f.data->>'term','UTF8') as term, f.data->'filter' as filter) q
@@ -87,19 +90,32 @@ public class PublishedBatchSearch {
           and (q.filter->>'range' is null or %s)
         offset 0
       ) pin
-      """.formatted(SemanticReadService.SEARCH_JOINS, SemanticReadService.CURRENT_PUBLISHED,
-          SemanticReadService.referenceFilter("DOMAIN","q.filter->>'domain'"),
-          SemanticReadService.referenceFilter("RANGE","q.filter->>'range'"));
+      """.formatted(SemanticReadService.searchJoins(pinned), SemanticReadService.CURRENT_PUBLISHED,
+          SemanticReadService.referenceFilter("DOMAIN","q.filter->>'domain'",live),
+          SemanticReadService.referenceFilter("RANGE","q.filter->>'range'",live));
+  }
 
   private final JdbcTemplate db;
   private final ObjectMapper json;
   public PublishedBatchSearch(JdbcTemplate db, ObjectMapper json) {
+    this(db, json, false);
+  }
+  @org.springframework.beans.factory.annotation.Autowired
+  PublishedBatchSearch(JdbcTemplate db, ObjectMapper json,
+      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
+    current = live ? sql(false, true) : SQL;
+    pinned = sql(true, live);
     this.db = db;
     this.json = json;
   }
 
   @Transactional(readOnly=true)
   public Response search(List<Intent> intents, int limit, Predicate<UUID> visible) {
+    return search(intents, limit, visible, null);
+  }
+
+  @Transactional(readOnly=true)
+  public Response search(List<Intent> intents, int limit, Predicate<UUID> visible, UUID publicationSet) {
     var ordered = intents.stream().map(intent -> new Ranking(intent, limit)).toList();
     // PostgreSQL text cannot contain NUL, so these intents can only return NONE.
     var byIndex = ordered.stream().filter(r -> r.intent.filter().representable()
@@ -107,8 +123,9 @@ public class PublishedBatchSearch {
     try {
       String arguments = json.writeValueAsString(byIndex.stream().map(r -> r.intent).toList());
       db.query(connection -> {
-        var query = connection.prepareStatement(SQL);
+        var query = connection.prepareStatement(publicationSet == null ? current : pinned);
         query.setString(1, arguments);
+        if (publicationSet != null) query.setObject(2, publicationSet);
         query.setFetchSize(128);
         return query;
       }, (RowCallbackHandler) row -> {

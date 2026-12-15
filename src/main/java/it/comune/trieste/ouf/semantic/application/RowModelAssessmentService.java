@@ -28,25 +28,42 @@ public final class RowModelAssessmentService {
 
   private final OntopiaMirrorProvider mirror;
   private final RowModelIndex index;
-  private TableOntology table;
-
-  synchronized TableOntology table() {
-    if (table == null) table = new TableOntology(mirror);
-    return table;
+  private static final class TableIndex {
+    private TableOntology value;
+    synchronized TableOntology get(OntopiaMirrorProvider mirror) {
+      if (value == null) value = new TableOntology(mirror);
+      return value;
+    }
   }
+  private final TableIndex table;
+  TableOntology table() { return table.get(mirror); }
   private final String catalogHash;
   private final RowModelIndex second;
 
   RowModelIndex second() { return second; }
 
+  @org.springframework.beans.factory.annotation.Autowired
   public RowModelAssessmentService(OntopiaMirrorProvider mirror,
       @Value("${ouf.semantic.row-model.catalog-hash:}") String catalogHash) {
     require(catalogHash.matches("sha256:[0-9a-f]{64}"), "CATALOG_PIN_REQUIRED");
     this.catalogHash = catalogHash;
     this.mirror = mirror;
+    this.table = new TableIndex();
     this.index = new RowModelIndex(mirror);
     this.second = index.forV2();
   }
+
+  // Bind the new manifest without rebuilding any mirror projection.
+  private RowModelAssessmentService(RowModelAssessmentService base, String hash) {
+    mirror = base.mirror;
+    index = base.index;
+    second = base.second;
+    table = base.table;
+    catalogHash = hash;
+  }
+
+  RowModelAssessmentService rebind(String hash) { return new RowModelAssessmentService(this, hash); }
+  OntopiaMirrorProvider mirror() { return mirror; }
 
   String generation() { return index.generation(); }
 

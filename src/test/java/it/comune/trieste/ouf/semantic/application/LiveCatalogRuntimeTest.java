@@ -1,0 +1,329 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.authorization.PrincipalContext;
+import it.comune.trieste.ouf.semantic.IsolatedDiscoveryContext;
+import it.comune.trieste.ouf.semantic.adapters.discovery.*;
+import it.comune.trieste.ouf.semantic.api.ArtifactApi.CreateArtifact;
+import it.comune.trieste.ouf.semantic.api.ProposalCommandApi.*;
+import it.comune.trieste.ouf.semantic.api.SemanticDiscoveryDelegation;
+import java.nio.file.*;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@SpringBootTest(properties = {"ouf.semantic.row-model.live-catalog=true",
+    "ouf.semantic.review-batch.enabled=true", "ouf.semantic.discovery-worker.enabled=false",
+    "ouf.semantic.providers.schema-gov.enabled=false", "ouf.authorization.ths.public-origin=https://ths.example.test"})
+class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
+  private static final String NS = "https://w3id.org/italia/onto/Orbite/";
+  private static final String TENANT = "tenant-a", ACTOR = "mapper", ANALYSIS = "a".repeat(64);
+  private static final PrincipalContext HUMAN = new PrincipalContext(ACTOR, TENANT, PrincipalContext.ActorType.HUMAN,
+      "gateway", "1", "issuer", "audience", Set.of("ouf.semantic.discovery"));
+  private static final DiscoveryAssessmentService.AuthorityGeneration AUTH =
+      new DiscoveryAssessmentService.AuthorityGeneration("fixture", 1, "b".repeat(64));
+  @Autowired JdbcTemplate db;
+  @Autowired TransactionTemplate tx;
+  @Autowired ProposalCommandService commands;
+  @Autowired GovernanceService governance;
+  @Autowired ReviewBatchGovernance ths;
+  @Autowired DiscoveryAssessmentService discovery;
+  @Autowired CandidateAdoptionService adoption;
+  @Autowired SemanticReadService reads;
+  @Autowired PublishedBatchSearch search;
+  @Autowired ObjectMapper json;
+  @TempDir Path temp;
+  private static String key() { return UUID.randomUUID().toString(); }
+  private static UUID id(Object value) { return UUID.fromString(value.toString()); }
+
+  private UUID publishClass(String name) {
+    var body = new CreateArtifact(NS+name, "CLASS", NS, name, "owner", "authority", "1.0.0",
+        Map.of("it", name), Map.of());
+    return publish(body);
+  }
+
+  private UUID publish(CreateArtifact body) {
+    UUID revision = id(commands.create(TENANT, ACTOR, "HUMAN", key(), body, ANALYSIS).get("revisionId"));
+    var validation = commands.validate(TENANT, ACTOR, key(), revision, 0);
+    var review = commands.review(TENANT, ACTOR, "HUMAN", key(), revision, 0,
+        id(validation.get("validation_run_id")), ANALYSIS);
+    var decision = governance.decide(id(review.get("challengeId")), "APPROVED", "reviewer", "HUMAN", "fixture", ANALYSIS);
+    return id(governance.publish(revision, id(decision.get("decisionId")), key(),
+        (String) review.get("targetContentHash"), ACTOR, "HUMAN", ANALYSIS).get("publicationSetId"));
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void assessRejectsPublishedRangeAndReconcilesEveryEarlierFit() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Discordanza/");
+    for (var name : List.of("Occultazione", "Altro"))
+      publish(new CreateArtifact(ns+name, "CLASS", ns, name, "owner", "authority", "1.0.0",
+          Map.of("it", name), Map.of()));
+    var link = ns+"osservataCon";
+    var set = publish(new CreateArtifact(link, "RELATIONSHIP", ns, "osservataCon", "owner", "authority",
+        "1.0.0", Map.of("it","Osservata con"), Map.of("domainRefs", List.of(ns+"Occultazione"),
+        "rangeRefs", List.of(ns+"Altro"))));
+    var dir = temp.resolve("link");
+    RowModelMirror.load(dir, LiveCatalogTest.TURTLE.replace(NS,ns));
+    var ontology = new TableOntology(new OntopiaMirrorProvider(RowModelMirror.settings(dir)));
+    var pins = mock(RowModelPins.class);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("v1", set, "sha256:"+ANALYSIS), ontology.generation());
+    var selected = new RowModelPins.Selection(view, ontology, "sha256:"+"9".repeat(64));
+    var profile = new Profile(key(), 1, "table:0", "b".repeat(64), "d".repeat(64));
+    when(pins.live()).thenReturn(true);
+    when(pins.discovery(TENANT, profile, ANALYSIS)).thenReturn(selected);
+    when(pins.current(TENANT)).thenReturn(view);
+    var target = new TargetProfile(0, "row", DataType.INTEGER, 3L, 0L, null);
+    var fields = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(target);
+    fields.remove("valueClassRef");
+    var context = new AssessContext(profile, ANALYSIS, ns+"Occultazione", hash(fields).substring(7), target, null, null);
+    var scope = SemanticDiscoveryDelegation.jobSubject(HUMAN, json);
+    var candidate = adoption.capture(ontology.csvCandidate(ns+"focale", "PROPERTY"), scope, Instant.now().plusSeconds(600));
+    var request = new AssessRequest(ANALYSIS, 1L, candidate, new Target(0, "row",
+        List.of(link, ns+"focale"), new Transform("IDENTITY", 1, JSON.createObjectNode())));
+    // Reproduce a legacy issuer trusting the mirror range, keeping the real pin, rows and receipt keys.
+    var codec = spy(new it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec(
+        new it.comune.trieste.ouf.semantic.domain.SafeRdfParser()));
+    var legacy = new DiscoveryAssessmentService(org.springframework.jdbc.core.simple.JdbcClient.create(db), json,
+        new ReviewBatchProperties(true, 10, Duration.ofMinutes(15), 100), ontology, codec);
+    legacy.configure(tx.getTransactionManager(), Optional.of(pins));
+    doAnswer(call -> {
+      var definition = call.getArgument(4, com.fasterxml.jackson.databind.node.ObjectNode.class);
+      definition.putArray("rangeRefs").add(ns+"Strumento");
+      return call.callRealMethod();
+    }).when(codec).nativeView(eq(link), eq("RELATIONSHIP"), isNull(), isNull(), any());
+    var previous = legacy.assess(HUMAN, AUTH, () -> AUTH, request, context);
+    assertThat(previous.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(previous.terms()).hasSize(4);
+    discovery.configure(tx.getTransactionManager(), Optional.of(pins));
+    var rejected = discovery.assess(HUMAN, AUTH, () -> AUTH, request, context);
+    assertThat(rejected.verdict()).isEqualTo(Verdict.INSUFFICIENT_EVIDENCE);
+    assertThat(rejected.reasonCodes()).containsExactly("PUBLISHED_LINK_MISMATCH");
+    assertThat(rejected.terms()).isEmpty();
+    assertThat(discovery.assess(HUMAN, AUTH, () -> AUTH, request, context)).isEqualTo(rejected);
+    var current = new CurrentContext(profile.profileDigest(), ANALYSIS, context.rowClassRef());
+    for (var term : previous.terms()) {
+      assertThat(legacy.requireFit(term.assessRef(), ANALYSIS, scope, current, TENANT,
+          selected, AUTH, () -> AUTH).ref()).isEqualTo(term.assessRef());
+      assertThatThrownBy(() -> discovery.requireFit(term.assessRef(), ANALYSIS, scope, current, TENANT,
+          selected, AUTH, () -> AUTH)).hasMessage("SEM_ASSESS_BINDING_STALE");
+    }
+    assertThatThrownBy(() -> discovery.requireFit(rejected.assessRef(), ANALYSIS, scope, current, TENANT,
+        selected, AUTH, () -> AUTH)).hasMessage("SEM_ASSESS_FIT_REQUIRED");
+    assertThat(db.queryForObject("select count(*) from ouf_sem.discovery_assessment where verdict='FIT' and scope_ref=? and binding->>'pinHash'=?",
+        Integer.class, scope, selected.pinHash())).isEqualTo(4);
+  }
+
+  private RowModelCatalog restart() throws Exception {
+    var clock = Clock.systemUTC();
+    return new RowModelCatalog(temp.resolve("release"), temp.resolve("catalog"), RowModelMirror.settings(temp.resolve("mirror")),
+        new RowModelOutbox(db, tx, TENANT, "e".repeat(64), clock), null,
+        new RowModelCatalogAttempts(db, tx, TENANT, clock), new LiveCatalog(db, TENANT));
+  }
+
+  private UUID review(String action, UUID batch, Item item) {
+    return id(commands.reviewBatch(TENANT, ACTOR, "HUMAN", key(),
+        new Review(null, null, null, action, ANALYSIS, batch, item), ANALYSIS).get("reviewBatchId"));
+  }
+
+  @Test void ordinaryCollectionNeedsNoAnalysisAndOnlyAdoptedAssertionsCanBeExternal() throws Exception {
+    String turtle = (LiveCatalogTest.TURTLE + """
+        x:modificata a owl:DatatypeProperty ; rdfs:label "Modificata"@it ; rdfs:isDefinedBy x: ;
+          rdfs:domain x:Occultazione ; rdfs:range <http://www.w3.org/2001/XMLSchema#integer> .
+        x:relazione a owl:ObjectProperty ; rdfs:label "Relazione"@it ; rdfs:isDefinedBy x: ;
+          rdfs:domain [ a owl:Class ; owl:unionOf (x:Occultazione x:Strumento) ] ;
+          rdfs:range <https://example.test/External> .
+        """).replace("/Orbite/", "/Lotto/");
+    var dir = temp.resolve("ordinary");
+    RowModelMirror.load(dir, turtle);
+    var mirror = new OntopiaMirrorProvider(RowModelMirror.settings(dir));
+    var scope = SemanticDiscoveryDelegation.jobSubject(HUMAN, json);
+    UUID batch = null;
+    for (var term : MirrorTerms.all(mirror).filter(c -> c.canonicalUri().endsWith("/Strumento")
+        || c.canonicalUri().endsWith("/modificata")
+        || c.canonicalUri().endsWith("/focale") || c.canonicalUri().endsWith("/relazione")
+        && c.artifactType().equals("RELATIONSHIP")).sorted(Comparator.comparing(c -> c.canonicalUri())).toList()) {
+      var candidate = tx.execute(status -> adoption.capture(term, scope, Instant.now().plusSeconds(600)));
+      boolean relation = term.artifactType().equals("RELATIONSHIP");
+      if (relation) {
+        var off = new CandidateAdoptionService(org.springframework.jdbc.core.simple.JdbcClient.create(db), json, null);
+        assertThatThrownBy(() -> tx.execute(status -> off.adopt(candidate.requestId(), candidate.candidateId(), scope, ACTOR)))
+            .hasMessage("CANDIDATE_REFERENCE_UNRESOLVED");
+      }
+      var receipt = commands.adopt(HUMAN, key(), candidate.requestId(), candidate.candidateId());
+      var revision = id(receipt.get("revisionId"));
+      boolean edited = term.canonicalUri().endsWith("/modificata");
+      if (edited) db.update("""
+          update ouf_sem.artifact_revision set definition_json=jsonb_build_object('domainRefs',jsonb_build_array(?::text)),
+            row_version=row_version+1 where revision_id=? and lifecycle_status='DRAFT'
+          """, term.canonicalUri().replace("/modificata","/Strumento"), revision);
+      if (relation) {
+        var off = new ValidationService(org.springframework.jdbc.core.simple.JdbcClient.create(db), reads, new com.fasterxml.jackson.databind.ObjectMapper());
+        var ordinary = tx.execute(status -> off.validate(revision, ACTOR));
+        assertThat(ordinary.get("issues").toString()).contains("VAL-002", "VAL-003");
+      }
+      long version = edited ? 1 : 0;
+      var validation = commands.validate(TENANT, ACTOR, key(), revision, version);
+      assertThat(validation).containsEntry("status", "PASS");
+      if (!term.artifactType().equals("CLASS"))
+        assertThat(validation.get("validator_version")).isEqualTo(edited ? "ouf-sem-validator/1.0" : "ouf-sem-validator/1.1-mirror");
+      var collected = review("ADD", null, new Item(revision, version, id(validation.get("validation_run_id"))));
+      if (batch == null) batch = collected;
+      assertThat(collected).isEqualTo(batch);
+    }
+    review("SUBMIT", batch, null);
+    var items = json.valueToTree(ths.card(batch)).path("items");
+    assertThat(items.size()).isEqualTo(4);
+    for (var item : items) {
+      boolean original = !item.path("artifact_type").asText().equals("CLASS")
+          && !item.path("semantic_id").asText().endsWith("/modificata");
+      var single = governance.card(id(item.path("challengeId").asText()));
+      assertThat(item.has("adoptionNote")).isEqualTo(original);
+      assertThat(single.containsKey("adoptionNote")).isEqualTo(original);
+      if (original) assertThat(item.path("adoptionNote").asText()).contains("definizione nazionale originale")
+          .isEqualTo(single.get("adoptionNote"));
+    }
+    var nativeTerm = new CreateArtifact(NS+"Locale", "RELATIONSHIP", NS, "Locale", "owner", "authority",
+        "1.0.0", Map.of("it", "Locale"), Map.of("rangeRefs", List.of("https://example.test/External"),
+        "adoptionProvenance", Map.of("providerId", "ONTOPIA_MIRROR")));
+    var revision = id(commands.create(TENANT, ACTOR, "HUMAN", key(), nativeTerm, ANALYSIS).get("revisionId"));
+    assertThat(commands.validate(TENANT, ACTOR, key(), revision, 0).get("issues").toString())
+        .contains("VAL-002", "VAL-003");
+  }
+
+  @Test void oneHumanDecisionThenRestartConcurrentPublicationsAndLateReplica() throws Exception {
+    var initial = publishClass("Corpo");
+    var dir = temp.resolve("mirror");
+    RowModelMirror.load(dir, LiveCatalogTest.TURTLE);
+    var data = JSON.createObjectNode().put("version", "v1").put("publicationSetId", initial.toString());
+    data.putArray("valueMaps");
+    Files.writeString(temp.resolve("catalog"), canonical(data));
+    Files.writeString(temp.resolve("release"), JSON.createObjectNode().put("epoch", 1).put("catalogHash", hash(data))
+        .put("mirrorManifestSha256", RowModelMirror.settings(dir).manifestSha256()).toString());
+    var replica = restart();
+    var before = replica.poll();
+    assertThat(db.queryForObject("select count(*) from ouf_sem.semantic_publication_member", Integer.class)).isOne();
+    var pins = mock(RowModelPins.class);
+    when(pins.live()).thenReturn(true);
+    discovery.configure(tx.getTransactionManager(), Optional.of(pins));
+    var profile = new Profile(key(), 1, "table:0", "b".repeat(64), "d".repeat(64));
+    var target = new TargetProfile(0, "row", DataType.INTEGER, 3L, 0L, null);
+    var fields = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(target);
+    fields.remove("valueClassRef");
+    var context = new AssessContext(profile, hash(data).substring(7), NS+"Occultazione", hash(fields).substring(7),
+        target, null, null);
+    var selected = new RowModelPins.Selection(before.view(), before.evaluator().table(), "sha256:"+"f".repeat(64));
+    when(pins.discovery(TENANT, profile, context.catalogHash())).thenReturn(selected);
+    when(pins.current(TENANT)).thenReturn(before.view());
+    var scope = SemanticDiscoveryDelegation.jobSubject(HUMAN, json);
+    var candidate = tx.execute(status -> adoption.capture(selected.ontology().csvCandidate(NS+"focale", "PROPERTY"),
+        scope, Instant.now().plusSeconds(600)));
+    var request = new AssessRequest(ANALYSIS, 1L, candidate, new Target(0, "row",
+        List.of(NS+"osservataCon", NS+"focale"), new Transform("IDENTITY", 1, JSON.createObjectNode())));
+    var fit = discovery.assess(HUMAN, AUTH, () -> AUTH, request, context);
+    assertThat(fit.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(discovery.assess(HUMAN, AUTH, () -> AUTH, request, context)).isEqualTo(fit);
+    assertThat(fit.terms()).hasSize(4);
+    var current = new CurrentContext(profile.profileDigest(), context.catalogHash(), context.rowClassRef());
+    UUID batch = null;
+    for (var term : fit.terms()) {
+      assertThat(term.published()).isNull();
+      String key = key();
+      var receipt = commands.adoptAssessed(HUMAN, key, ANALYSIS, term.assessRef(), current, AUTH, () -> AUTH);
+      assertThat(commands.adoptAssessed(HUMAN, key, ANALYSIS, term.assessRef(), current, AUTH, () -> AUTH)).isEqualTo(receipt);
+      assertThat(receipt).containsEntry("status", "DRAFT").containsEntry("semanticId", term.semanticId());
+      var revision = id(receipt.get("revisionId"));
+      var validation = commands.validate(TENANT, ACTOR, key(), revision, 0);
+      var collected = review("ADD", null, new Item(revision, 0L, id(validation.get("validation_run_id"))));
+      if (batch == null) batch = collected;
+      assertThat(collected).isEqualTo(batch);
+    }
+    review("SUBMIT", batch, null);
+    var card = json.valueToTree(ths.card(batch));
+    var choices = new ArrayList<ReviewBatchGovernance.Choice>();
+    for (var item : card.path("items")) {
+      assertThat(item.at("/csvReview/definition").asText()).isNotBlank();
+      assertThat(item.at("/csvReview/use").asText()).contains("CSV");
+      assertThat(item.at("/csvReview/consequence").asText()).contains("altre pratiche");
+      assertThat(item.at("/adoptionProvenance/providerId").asText()).isEqualTo("ONTOPIA_MIRROR");
+      choices.add(new ReviewBatchGovernance.Choice(item.path("position").asInt(),
+          id(item.path("revision_id").asText()), "APPROVED", null));
+    }
+    assertThat(choices).hasSize(4);
+    var vote = new ReviewBatchGovernance.Decision(card.get("target_content_hash").asText(), choices);
+    var result = ths.decide(batch, vote, "reviewer", "HUMAN", "fixture", ANALYSIS);
+    assertThat(ths.decide(batch, vote, "reviewer", "HUMAN", "fixture", ANALYSIS)).isEqualTo(result);
+    assertThatThrownBy(() -> commands.adoptAssessed(HUMAN, key(), ANALYSIS, fit.assessRef(), current, AUTH, () -> AUTH))
+        .hasMessage("SEM_ASSESS_BINDING_STALE");
+    var worker = restart();
+    var after = worker.poll();
+    var set = after.view().catalog().publicationSetId();
+    var iris = fit.terms().stream().map(AssessedTerm::semanticId).sorted().toList();
+    var confirmed = reads.releaseTerms(set, iris);
+    assertThat(confirmed).hasSize(4);
+    var remote = new RowModelRemote(worker, null, new RowModelNegotiation(true, List.of()), null, null);
+    var query = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(after.view());
+    query.set("terms", JSON.valueToTree(iris));
+    var response = remote.terms(JSON.writeValueAsBytes(query), ignored -> {}, reads);
+    assertThat(response.get("terms").size()).isEqualTo(4);
+    assertThat(response.at("/terms/0/publicationSetId").asText()).isEqualTo(set.toString());
+    assertThat(reads.releaseTerms(initial, iris)).isEmpty();
+    assertThat(Files.readString(temp.resolve("catalog"))).isEqualTo(canonical(data));
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var start = new CountDownLatch(1);
+      var a = pool.submit(() -> { start.await(); return publishClass("Satellite"); });
+      var b = pool.submit(() -> { start.await(); return publishClass("Pianeta"); });
+      start.countDown();
+      assertThat(a.get(20, TimeUnit.SECONDS)).isNotEqualTo(b.get(20, TimeUnit.SECONDS));
+    }
+    // Onboarding rejects a callback whose view has already been superseded.
+    assertThat(worker.poll().view()).isEqualTo(after.view());
+    assertThat(restart().poll().view()).isEqualTo(after.view());
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    var queue = new RowModelOutbox(db, tx, TENANT, "e".repeat(64), Clock.systemUTC());
+    queue.deliver(owner, after.revision());
+    verify(owner).catalogChanged(any());
+    assertThat(queue.pending()).isZero();
+    var newest = worker.poll();
+    var latest = db.queryForObject("select publication_set_id from ouf_sem.semantic_publication_set where status='PUBLISHED' order by publication_no desc limit 1", UUID.class);
+    assertThat(newest.view().catalog().publicationSetId()).isEqualTo(latest);
+    assertThat(replica.poll().view()).isEqualTo(newest.view());
+    assertThat(restart().poll().view()).isEqualTo(newest.view());
+    assertThat(reads.releaseTerms(set, iris)).isEqualTo(confirmed);
+    assertThatThrownBy(() -> remote.terms(JSON.writeValueAsBytes(query), ignored -> {}, reads))
+        .isInstanceOf(RowModelRemote.Stale.class);
+    assertThat(reads.releaseTerms(latest, iris)).hasSize(4);
+    var advanced = new RowModelPins.Selection(newest.view(), newest.evaluator().table(), "sha256:"+"2".repeat(64));
+    String digest = newest.view().catalog().hash().substring(7);
+    when(pins.discovery(TENANT, profile, digest)).thenReturn(advanced);
+    when(pins.current(TENANT)).thenReturn(newest.view());
+    var renewed = new AssessContext(profile, digest, context.rowClassRef(), context.targetContextDigest(), target, null, null);
+    var rechecked = discovery.assess(HUMAN, AUTH, () -> AUTH, request, renewed);
+    assertThat(rechecked.terms()).hasSize(4).allMatch(t -> t.published().publicationSetId().equals(latest));
+    String activeKey = key();
+    var active = commands.adoptAssessed(HUMAN, activeKey, ANALYSIS, rechecked.assessRef(),
+        new CurrentContext(profile.profileDigest(), digest, context.rowClassRef()), AUTH, () -> AUTH);
+    assertThat(active).containsEntry("status", "ACTIVE").containsEntry("publicationSetId", latest.toString())
+        .containsEntry("revisionId", confirmed.get(NS+"focale").revisionId().toString());
+    assertThat(active).containsEntry("requestId", candidate.requestId().toString())
+        .containsEntry("candidateId", candidate.candidateId().toString());
+    assertThat(commands.receipt(TENANT, ACTOR, activeKey).get("result")).isEqualTo(active);
+    var filter = new PublishedBatchSearch.Filter(PublishedBatchSearch.ArtifactType.PROPERTY, null, NS+"Strumento", null);
+    var intents = List.of(new PublishedBatchSearch.Intent("csv", "focale", List.of("it"), filter));
+    assertThat(search.search(intents, 5, ignored -> true, set).results().getFirst().hits().getFirst().publicationSetId())
+        .isEqualTo(set);
+    assertThat(search.search(intents, 5, ignored -> true, initial).results().getFirst().hits()).isEmpty();
+    assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_live_catalog where tenant_id=?", Integer.class, TENANT))
+        .isEqualTo(3);
+  }
+}

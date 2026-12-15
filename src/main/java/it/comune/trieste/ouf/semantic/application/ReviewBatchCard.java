@@ -17,8 +17,11 @@ public class ReviewBatchCard {
 
   private final JdbcClient db;
   private final ObjectMapper json;
+  private final boolean live;
 
-  ReviewBatchCard(JdbcClient db, ObjectMapper json) {
+  ReviewBatchCard(JdbcClient db, ObjectMapper json,
+      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
+    this.live = live;
     this.db = db;
     this.json = json;
   }
@@ -74,6 +77,15 @@ public class ReviewBatchCard {
               and not exists(select from selected t where t.artifact_id=dest.artifact_id)
               and not exists(select from ouf_sem.artifact_active_revision x where x.artifact_id=dest.artifact_id)))
         ) as content, j.intent, ar.revision_no active_no,ar.semantic_version active_version,
+          (select jsonb_build_object('term',d.binding->'csv'->'term',
+                  'ordinal',d.binding#>'{request,target,ordinal}','profile',d.binding#>'{context,profile,profileId}')
+           from ouf_sem.proposal_command_receipt c
+           join ouf_sem.discovery_assessment d on d.assess_ref=cast(c.result_json->>'assessRef' as uuid)
+           join ouf_sem.review_batch b on b.review_batch_id=s.review_batch_id
+           where c.tenant_id=b.tenant_id and c.principal_id=b.principal_id and c.operation='ADOPT'
+             and c.result_json->>'revisionId'=cast(r.revision_id as text) and d.analysis_id=b.context_ref
+             and d.binding#>>'{csv,term,iri}'=a.semantic_id and d.verdict='FIT'
+           order by d.created_at desc,d.assess_ref limit 1) csv_use,
           case when a.artifact_type='DATATYPE' then (
             select jsonb_build_object('semantic_version',prior.semantic_version,'definition_json',prior.definition_json,
               'label_json',prior.label_json,'description_json',prior.description_json)
@@ -81,7 +93,7 @@ public class ReviewBatchCard {
               and prior.revision_no<r.revision_no and prior.published_at is not null
             order by prior.revision_no desc limit 1
           ) end previous_datatype,
-          ra.snapshot_id, p.position previous_position,p.review_batch_id previous_batch,p.comment previous_comment,
+          %s as original_mirror, ra.snapshot_id, p.position previous_position,p.review_batch_id previous_batch,p.comment previous_comment,
           case when p.position is not null then jsonb_build_object('semantic_id',p.submitted_content->'semantic_id',
             'label_json',p.submitted_content->'label_json','description_json',p.submitted_content->'description_json',
             'definition_json',p.submitted_content->'definition_json') end previous
@@ -93,7 +105,8 @@ public class ReviewBatchCard {
         left join ouf_sem.artifact_revision ar on ar.revision_id=active.revision_id
         left join ouf_sem.review_batch_item p on p.review_batch_id=s.supersedes_batch_id and p.position=s.supersedes_position
         order by s.pos
-        """).param("id",batch).param("cap",cap).param("admission",admission)
+        """.formatted(live ? "ouf_sem.original_mirror_definition(r.revision_id,r.definition_json)" : "false"))
+        .param("id",batch).param("cap",cap).param("admission",admission)
         .param("revision",admissionRevision,java.sql.Types.OTHER).query(rs -> {
           long bytes = HEADER_RESERVE;
           try {
@@ -103,7 +116,26 @@ public class ReviewBatchCard {
               if (rs.getString("intent") != null) row.put("discoveryIntent", rs.getString("intent"));
               if (rs.getObject("snapshot_id") != null) {
                 row.set("adoptionProvenance", row.path("definition_json").get("adoptionProvenance"));
+                if (rs.getBoolean("original_mirror")) row.put("adoptionNote", CandidateAdoptionService.ORIGINAL_NOTE);
                 row.putNull("replacesActiveRevision");
+              }
+              if (rs.getString("csv_use") != null) {
+                var usage = json.readTree(rs.getString("csv_use"));
+                var term = usage.path("term");
+                var column = Integer.toString(usage.path("ordinal").asInt() + 1);
+                var use = switch (term.path("role").asText()) {
+                  case "ROW_CLASS" -> "Indica che cosa rappresenta ogni riga del CSV.";
+                  case "LINK" -> "Collega la riga del CSV all'oggetto descritto nella colonna " + column + ".";
+                  case "RANGE_CLASS" -> "Indica il tipo di oggetto collegato alla riga del CSV per la colonna " + column + ".";
+                  default -> "Specifica il significato dei valori della colonna " + column + " del CSV.";
+                };
+                var meaning = term.at("/definition/text").asText();
+                if (org.apache.jena.vocabulary.RDF.type.getURI().equals(term.at("/definition/predicate").asText()))
+                  meaning = "La fonte indica solo il tipo " + meaning + ". Non fornisce una definizione descrittiva.";
+                row.putObject("csvReview").put("definition", meaning)
+                    .put("source", term.at("/definition/sourceRef").asText())
+                    .put("use", use).put("profileId", usage.path("profile").asText())
+                    .put("consequence", "Con l'approvazione il termine viene pubblicato e diventa disponibile anche alle altre pratiche.");
               }
               if (rs.getObject("active_no") != null) {
                 row.putObject("replacesActiveRevision").put("revisionNo", rs.getInt("active_no"))
