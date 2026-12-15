@@ -79,20 +79,18 @@ public class ProposalCommandService {
           var binding=receipt.binding();
           var candidate=binding.request().candidate();
           Map<String,Object> result;
-          if(binding.published()!=null) {
-            var publication=binding.published();
-            result=new LinkedHashMap<>();
-            result.put("requestId",null);
-            result.put("candidateId",null);
-            result.put("artifactId",publication.artifactId());
-            result.put("semanticId",publication.semanticId());
-            result.put("semanticVersion",publication.semanticVersion());
-            result.put("revisionId",publication.revisionId());
-            result.put("publicationSetId",publication.publicationSetId());
-            result.put("expectedRowVersion",publication.rowVersion());
-            result.put("status","ACTIVE");
+          var csv = binding.csv();
+          var publication = csv == null ? binding.published() : csv.publication();
+          if(publication!=null) {
+            result = activeReference(publication, candidate, binding.discovered() == null ? null : binding.discovered().iri());
           } else {
             try {
+              if (csv != null && (binding.discovered() == null ||
+                  !csv.term().iri().equals(binding.discovered().iri()) ||
+                  !csv.term().type().equals(binding.discovered().type()))) {
+                var exact = selected.ontology().csvCandidate(csv.term().iri(), csv.term().type());
+                candidate = adoption.capture(exact, scope, receipt.expiresAt());
+              }
               result=resolveAdoptionChallenge(adoption.adopt(candidate.requestId(),candidate.candidateId(),scope,principal.subjectId()));
             } catch (GovernanceService.Conflict conflict) {
               if("CANDIDATE_EXPIRED".equals(conflict.getMessage()))
@@ -102,9 +100,18 @@ public class ProposalCommandService {
             result.put("semanticVersion",db.sql("select semantic_version from ouf_sem.artifact_revision where revision_id=:id")
                 .param("id",result.get("revisionId")).query(String.class).single());
           }
-          if (selected != null && "ACTIVE".equals(result.get("status")) &&
-              !selected.view().catalog().publicationSetId().equals(receiptRevision(result.get("publicationSetId"))))
+          if (csv != null && !csv.term().iri().equals(result.get("semanticId")))
             throw new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE");
+          if (selected != null && "ACTIVE".equals(result.get("status"))) {
+            var set = selected.view().catalog().publicationSetId();
+            // The original audit event can predate the selected set. Require this exact revision there.
+            if (csv != null) {
+              assessments.requireCurrentPublication(receiptRevision(result.get("revisionId")), set);
+              result.put("publicationSetId", set);
+            } else if (!set.equals(receiptRevision(result.get("publicationSetId")))) {
+              throw new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE");
+            }
+          }
           result.put("origin","ACTIVE".equals(result.get("status"))?"PUBLISHED":"DISCOVERY");
           result.put("assessRef",receipt.ref());
           result.put("targetOrdinal",binding.request().target().ordinal());
@@ -120,6 +127,22 @@ public class ProposalCommandService {
           return stored;
         },false));
     return adoptionResult(response, selected != null);
+  }
+
+  static Map<String,Object> activeReference(DiscoveryAssessmentService.Publication publication,
+      TableDiscovery.CandidateRef candidate, String discoveredIri) {
+    boolean terminal = publication.semanticId().equals(discoveredIri);
+    var result = new LinkedHashMap<String,Object>();
+    result.put("requestId", terminal ? candidate.requestId() : null);
+    result.put("candidateId", terminal ? candidate.candidateId() : null);
+    result.put("artifactId", publication.artifactId());
+    result.put("semanticId", publication.semanticId());
+    result.put("semanticVersion", publication.semanticVersion());
+    result.put("revisionId", publication.revisionId());
+    result.put("publicationSetId", publication.publicationSetId());
+    result.put("expectedRowVersion", publication.rowVersion());
+    result.put("status", "ACTIVE");
+    return result;
   }
 
   private static Map<String,Object> adoptionResult(Map<String,Object> response, boolean dynamic) {

@@ -13,6 +13,8 @@ import org.springframework.transaction.annotation.Transactional;
 public class GovernanceService {
   private final JdbcClient db;private final ObjectMapper json;private final String thsOrigin;
   private final ReviewBatchLocks batchLocks;
+  @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}")
+  private boolean live;
   public GovernanceService(JdbcClient db,ObjectMapper json,ReviewBatchLocks batchLocks,@org.springframework.beans.factory.annotation.Value("${ouf.authorization.ths.public-origin:}") String origin){
     this.batchLocks=batchLocks;this.db=db;this.json=json;this.thsOrigin=origin.replaceAll("/+$", "");
     if(!thsOrigin.isBlank()) {
@@ -137,6 +139,9 @@ public class GovernanceService {
         "select exists(select 1 from ouf_sem.revision_adoption where revision_id=:r)")
         .param("r",row.get("revision_id")).query(Boolean.class).single()) {
       out.put("adoptionProvenance",definition.get("adoptionProvenance"));
+      if (live && db.sql("select ouf_sem.original_mirror_definition(:r,cast(:definition as jsonb))")
+          .param("r",row.get("revision_id")).param("definition",row.get("definition_json")).query(Boolean.class).single())
+        out.put("adoptionNote", CandidateAdoptionService.ORIGINAL_NOTE);
     }
     boolean valueMap="VALUE_MAP".equals(row.get("artifact_type"));
     if (valueMap && !includeValueMapDetails) out.remove("definition_json");

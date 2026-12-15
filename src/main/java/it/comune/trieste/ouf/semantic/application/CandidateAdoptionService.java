@@ -17,15 +17,51 @@ class CandidateAdoptionService {
   private static final int MAX_DESCRIPTION_CODE_POINTS=4096;
   private final JdbcClient db;
   private final ObjectMapper json;
+  private final DiscoveryService discovery;
+  private final boolean live;
 
-  CandidateAdoptionService(JdbcClient db,ObjectMapper json) {
+  CandidateAdoptionService(JdbcClient db,ObjectMapper json,DiscoveryService discovery) {
+    this(db,json,discovery,false);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  CandidateAdoptionService(JdbcClient db,ObjectMapper json,DiscoveryService discovery,
+      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
+    this.live=live;
+    this.discovery=discovery;
     this.db=db;
     this.json=json;
   }
 
+  // Persist the exact projection only inside the authorized adoption transaction.
+  // V33 admission, candidate immutability and the normal V19 identity checks still apply.
+  TableDiscovery.CandidateRef capture(it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate term,
+      String scope, java.time.Instant expires) {
+    var request = UUID.randomUUID();
+    var candidate = UUID.randomUUID();
+    long generation = discovery.requireActiveFrame();
+    db.sql("""
+        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject,
+          provider_policy,completed_at) values(?,?,?,'SUCCEEDED',?,
+          jsonb_build_object('frameDigest',cast(? as text),'frameGeneration',cast(? as bigint)),clock_timestamp())
+        """).param(request).param(term.artifactType()).param(term.canonicalUri()).param(scope)
+        .param(discovery.configurationDigest()).param(generation).update();
+    db.sql("""
+        insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,
+            artifact_type,provider_trust,score,normalized_payload,content_bytes,content_hash,media_type,
+            ontology_rdf,ontology_sha256,discovery_labels,expires_at,match_reasons)
+        values(?,?,'ONTOPIA_MIRROR',?,?,?,'HIGH',1,'{}',?,encode(sha256(?),'hex'),?,
+            ?,encode(sha256(?),'hex'),cast(? as jsonb),?,'["ASSERTED_CSV_PATH"]')
+        """).param(candidate).param(request).param(term.canonicalUri()).param(term.sourceLocation())
+        .param(term.artifactType()).param(term.content()).param(term.content()).param(term.mediaType())
+        .param(term.ontologyProvenance()).param(term.ontologyProvenance()).param(json.valueToTree(term.labels()).toString())
+        .param(java.sql.Timestamp.from(expires)).update();
+    return new TableDiscovery.CandidateRef(request,candidate,null);
+  }
+
   Map<String,Object> adopt(UUID request,UUID candidate,String jobSubject,String principal) {
     var row=db.sql("""
-        select c.canonical_uri,c.artifact_type,c.media_type,c.content_hash,c.content_bytes,c.ontology_rdf,c.ontology_sha256,c.adopted_artifact_id,
+        select c.canonical_uri,c.artifact_type,c.provider_id,c.media_type,c.content_hash,c.content_bytes,c.ontology_rdf,c.ontology_sha256,c.adopted_artifact_id,
                c.expires_at<=clock_timestamp() expired
           from ouf_sem.discovery_request j join ouf_sem.discovery_candidate c using(request_id)
          where j.request_id=:r and c.candidate_id=:c and j.created_by_subject=:actor and j.state='SUCCEEDED'
@@ -41,15 +77,34 @@ class CandidateAdoptionService {
     UUID artifact;
     try {
       Resource resource=model.getResource(uri);
+      String type=(String)row.get("artifact_type"), provider=(String)row.get("provider_id");
+      // metadata() merges the companion into the model. Only live mode projects before that merge.
+      String definition=live ? referenceDefinition(resource,type,provider).toString() : null;
       var metadata=metadata(resource,(byte[])row.get("ontology_rdf"),(String)row.get("ontology_sha256"));
       String publisher=metadata.publisher();
       if(publisher==null)throw new GovernanceService.Conflict("CANDIDATE_PUBLISHER_MISSING");
-      String definition=referenceDefinition(resource,(String)row.get("artifact_type")).toString();
+      if(!live)definition=referenceDefinition(resource,type,provider).toString();
       artifact=db.sql("select ouf_sem.adopt_or_find_candidate(:c,:uri,:ns,:name,:actor,:publisher,:license,cast(:definition as jsonb),cast(:description as jsonb))")
           .param("c",candidate).param("uri",uri).param("ns",resource.getNameSpace()).param("name",resource.getLocalName())
           .param("actor",principal)
           .param("publisher",publisher).param("license",metadata.license()).param("definition",definition)
           .param("description",json.valueToTree(metadata.descriptions()).toString()).query(UUID.class).single();
+      if (liveMirror(type,provider)) {
+        // V19 binds this candidate only on INSERT. A find/replay cannot certify an older draft.
+        db.sql("""
+            insert into ouf_sem.live_mirror_adoption(revision_id,definition_sha256)
+            select r.revision_id,sha256(convert_to(r.definition_json::text,'UTF8'))
+            from ouf_sem.discovery_candidate c
+            join ouf_sem.artifact_revision r on r.artifact_id=c.adopted_artifact_id
+            join ouf_sem.revision_adoption b using(revision_id)
+            join ouf_sem.immutable_semantic_snapshot s using(snapshot_id)
+            join ouf_sem.external_semantic_origin o on o.origin_id=s.origin_id and o.artifact_id=r.artifact_id
+            where c.candidate_id=:c and c.adopted_artifact_id=:a and r.revision_no=1 and r.row_version=0
+              and r.lifecycle_status='DRAFT' and o.provider_id='ONTOPIA_MIRROR'
+              and r.definition_json=(cast(:projection as jsonb) ||
+                   jsonb_build_object('adoptionProvenance',ouf_sem.adoption_provenance(o,s)))
+            """).param("c",candidate).param("a",artifact).param("projection",definition).update();
+      }
     } catch(DataAccessException e) {
       if(e.getMostSpecificCause() instanceof java.sql.SQLException sql) {
         if("P1503".equals(sql.getSQLState()))
@@ -158,9 +213,23 @@ class CandidateAdoptionService {
     return source;
   }
 
-  private JsonNode referenceDefinition(Resource subject,String type) {
+  static final String ORIGINAL_NOTE =
+        "Si adotta la definizione nazionale originale. Può riferirsi a più tipi di oggetti o a tipi esterni "
+        + "al catalogo. L'approvazione non aggiunge vincoli e l'uso nel CSV va verificato.";
+
+  private boolean liveMirror(String type,String provider) {
+    return live && it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.ID.equals(provider)
+        && ("PROPERTY".equals(type) || "RELATIONSHIP".equals(type));
+  }
+
+  JsonNode referenceDefinition(Resource subject,String type,String provider) {
     var definition=json.createObjectNode();
-    if("RELATIONSHIP".equals(type)) {
+    if(liveMirror(type,provider)) {
+      definition.set("domainRefs",json.valueToTree(assertedNames(subject,RDFS.domain)));
+      // A literal datatype is not a class dependency. Keep the complete range in the RDF snapshot.
+      if(subject.hasProperty(org.apache.jena.vocabulary.RDF.type,org.apache.jena.vocabulary.OWL.ObjectProperty))
+        definition.set("rangeRefs",json.valueToTree(assertedNames(subject,RDFS.range)));
+    } else if("RELATIONSHIP".equals(type)) {
       definition.set("domainRefs",json.valueToTree(references(subject,RDFS.domain)));
       definition.set("rangeRefs",json.valueToTree(references(subject,RDFS.range)));
     } else if("CONCEPT".equals(type)) {
@@ -169,6 +238,20 @@ class CandidateAdoptionService {
       definition.put("vocabularyRef",schemes.first());
     }
     return definition;
+  }
+
+  static SortedSet<String> assertedNames(Resource subject,Property predicate) {
+    var result=new TreeSet<String>();
+    var statements=subject.listProperties(predicate);
+    try {
+      while(statements.hasNext()) {
+        var target=statements.next().getObject();
+        if(target.isURIResource())result.add(target.asResource().getURI());
+        else if(!target.isAnon())throw new GovernanceService.Conflict("CANDIDATE_REFERENCE_UNRESOLVED");
+        // A blank node can denote a union or restriction. Its operands are not separate assertions.
+      }
+    } finally {statements.close();}
+    return result;
   }
 
   private SortedSet<String> references(Resource subject,Property predicate) {

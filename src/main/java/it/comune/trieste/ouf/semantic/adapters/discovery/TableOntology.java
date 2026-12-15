@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
+import static it.comune.trieste.ouf.semantic.adapters.discovery.RowClassMatcher.Match.*;
 import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 
 import it.comune.trieste.ouf.semantic.application.GovernanceService;
@@ -17,86 +18,17 @@ public class TableOntology {
   private final OntopiaMirrorProvider mirror;
   private final Map<String, OntopiaIndex.Entry> properties;
   private final Map<String, OntopiaIndex.Entry> relationships;
-  private final Map<String, List<ClassLabel>> classLabels = new HashMap<>();
+  private final RowClassMatcher names;
+  private final RowClassMatcher attributes;
 
   public TableOntology(OntopiaMirrorProvider mirror) {
     this.mirror = mirror;
     this.properties = entries("PROPERTY");
     this.relationships = entries("RELATIONSHIP");
-    for (var entry : entries("CLASS").values()) {
-      for (var label : entry.term().labels()) {
-        var words = OntopiaKeywords.words(label.text(), italian(label.language()));
-        if (words.isEmpty()) continue;
-        var forms = words.stream().map(word -> forms(word, label.language())).toList();
-        var phrase = new ClassLabel(entry.uri(), forms);
-        for (String first : forms.getFirst())
-          classLabels.computeIfAbsent(first, ignored -> new ArrayList<>()).add(phrase);
-      }
-    }
-  }
-
-  // Keep order, repeated words and stop words. Prefixes and concept aliases are not literal labels.
-  private record ClassLabel(String iri, List<Set<String>> words) {
-    boolean matches(List<String> column, int start) {
-      if (start + words.size() > column.size()) return false;
-      for (int i = 1; i < words.size(); i++)
-        if (!words.get(i).contains(column.get(start + i))) return false;
-      return true;
-    }
-  }
-
-  private static boolean italian(String language) {
-    return language.equals("it") || language.equals("und");
-  }
-
-  private static Set<String> forms(String spelling, String language) {
-    String word = ItalianDiscoveryText.stripAccents(spelling);
-    var forms = new HashSet<String>();
-    forms.add(word);
-    if (word.length() < 3) return forms;
-    String root = word.substring(0, word.length() - 1);
-    // Keep literal matching accent-insensitive, but a stressed final vowel is invariable.
-    if (italian(language) && spelling.charAt(spelling.length() - 1) == word.charAt(word.length() - 1))
-      italianForms(word, root, forms);
-    if (language.equals("en") || language.equals("und")) {
-      if (word.endsWith("ies")) forms.add(word.substring(0, word.length() - 3) + "y");
-      if (word.endsWith("y")) forms.add(root + "ies");
-      if (word.endsWith("s") && !word.endsWith("ss")) forms.add(root);
-      if (word.matches(".*(ss|ch|sh|x|z)es")) forms.add(word.substring(0, word.length() - 2));
-      forms.add(word + (word.matches(".*(s|ch|sh|x|z)") ? "es" : "s"));
-    }
-    return forms;
-  }
-
-  // One step only. Without stress or a lexicon both hard and soft -co/-go plurals
-  // are possible, and a plural in -i can have several singulars.
-  private static void italianForms(String word, String root, Set<String> forms) {
-    switch (word.charAt(word.length() - 1)) {
-      case 'a' -> forms.add(root + (root.endsWith("c") || root.endsWith("g") ? "he" : "e"));
-      case 'o' -> {
-        if (root.endsWith("c") || root.endsWith("g")) forms.add(root + "hi");
-        // Includes -cio/-ci and -gio/-gi. Never double the unstressed i.
-        forms.add(root.endsWith("i") ? root : root + "i");
-      }
-      case 'e' -> {
-        if (word.endsWith("che") || word.endsWith("ghe"))
-          forms.add(root.substring(0, root.length() - 1) + "a");
-        else {
-          if (!root.endsWith("c") && !root.endsWith("g")) forms.add(root + "a");
-          forms.add(root + "i");
-        }
-      }
-      case 'i' -> {
-        if (word.endsWith("ii")) return;
-        forms.add(word + "o");
-        if (word.endsWith("chi") || word.endsWith("ghi"))
-          forms.add(root.substring(0, root.length() - 1) + "o");
-        else {
-          forms.add(root + "o");
-          forms.add(root + "e");
-        }
-      }
-    }
+    names = new RowClassMatcher(entries("CLASS").values());
+    var terms = new ArrayList<>(properties.values());
+    terms.addAll(relationships.values());
+    attributes = new RowClassMatcher(terms);
   }
 
   private Map<String, OntopiaIndex.Entry> entries(String kind) {
@@ -139,6 +71,63 @@ public class TableOntology {
     return new Term(ref, entry.definition().type().name(), entry.types(), entry.domains(), entry.term().ranges(),
         entry.unsupportedDomain(), entry.unsupportedRange(), new Release(mirror.tableRelease(), mirror.tableSource(entry),
         mirror.tableContentHash(entry), mirror.tableCompanionHash(entry)));
+  }
+
+  // OWL object properties have two index entries. CSV always uses the PROPERTY projection.
+  private OntopiaIndex.Entry csvEntry(String iri, String kind) {
+    if (!mirror.admits(iri)) return null;
+    return switch (kind) {
+      case "CLASS" -> mirror.tableIndex().classEntry(iri);
+      case "PROPERTY" -> properties.get(iri);
+      default -> null;
+    };
+  }
+
+  public it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate csvCandidate(String iri, String kind) {
+    var entry = csvEntry(iri, kind);
+    if (entry == null) throw new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE");
+    return mirror.exact(entry);
+  }
+
+  /** Only called after a complete FIT proof. A partial path cannot authorize adoption. */
+  public List<CsvTerm> csvTerms(String row, List<String> path, String valueClass) {
+    return csvTerms(row, path, valueClass, null);
+  }
+
+  public List<CsvTerm> csvTerms(String row, List<String> path, String valueClass, Term published) {
+    var terms = new LinkedHashMap<String,CsvTerm>();
+    if (!append(terms, row, "CLASS", "ROW_CLASS")) return List.of();
+    for (int i = 0; i < path.size(); i++) {
+      String iri = path.get(i);
+      boolean last = i == path.size() - 1;
+      Term step;
+      if (last && published != null) {
+        // The validated revision is the source for an active terminal, including native terms.
+        // No adoption is authorized by this entry and it needs no mirror definition.
+        if (!iri.equals(published.iri()) || !"PROPERTY".equals(published.type())) return List.of();
+        var prior = terms.putIfAbsent(iri, new CsvTerm(iri, "PROPERTY", "COLUMN", null));
+        if (prior != null && !"PROPERTY".equals(prior.type())) return List.of();
+        step = published;
+      } else {
+        if (!append(terms, iri, "PROPERTY", last ? "COLUMN" : "LINK")) return List.of();
+        step = property(iri);
+      }
+      if (!last && !step.objectProperty()) return List.of();
+      if (step.objectProperty()) for (String range : new TreeSet<>(step.ranges()))
+        if (!OWL.Thing.getURI().equals(range) && !append(terms, range, "CLASS", "RANGE_CLASS")) return List.of();
+    }
+    if (valueClass != null && !append(terms, valueClass, "CLASS", "RANGE_CLASS")) return List.of();
+    return List.copyOf(terms.values());
+  }
+
+  private boolean append(Map<String,CsvTerm> terms, String iri, String type, String role) {
+    var entry = csvEntry(iri, type);
+    if (entry == null) return false;
+    var prior = terms.get(iri);
+    if (prior != null) return prior.type().equals(type);
+    if (terms.size() >= 512) return false;
+    terms.put(iri, new CsvTerm(iri, type, role, definition(entry)));
+    return true;
   }
 
   public static Term assertedTerm(Model model, String ref, String type, Release release) {
@@ -185,73 +174,97 @@ public class TableOntology {
   }
 
   public RowClasses rowClasses(RowClassesRequest request) {
-    return rank(request, false);
+    return rank(request, false, historicalRowClasses(request).candidates());
   }
 
   public RowClasses historicalRowClasses(RowClassesRequest request) {
-    return rank(request, true);
+    return rank(request, true, List.of());
   }
 
-  private Map<String, String> classMatches(OntopiaIndex.Corpus corpus, String name, boolean historical) {
-    var codes = new HashMap<String, String>();
-    if (!historical) {
-      var words = ItalianDiscoveryText.tokens(name);
-      for (int i = 0; i < words.size(); i++) {
-        for (var label : classLabels.getOrDefault(words.get(i), List.of())) {
-          if (!label.matches(words, i)) continue;
-          if (label.words().size() == words.size()) codes.put(label.iri(), "COLUMN_CLASS_LABEL");
-          else codes.putIfAbsent(label.iri(), "COLUMN_CLASS_LABEL_CONTAINED");
-        }
-      }
-    }
-    // Keep aliases and local names. After a failed Italian spelling match, the
-    // looser search stem alone cannot establish equality (even after stop words).
-    for (var hit : exact(corpus, name)) {
-      if (!mirror.admits(hit.uri()) || codes.containsKey(hit.uri())) continue;
-      if (!historical && !ItalianDiscoveryText.tokens(hit.localName()).equals(ItalianDiscoveryText.tokens(name))) {
-        var roots = ItalianDiscoveryText.contentRoots(name);
-        if (hit.term().labels().stream().anyMatch(label -> italian(label.language())
-            && ItalianDiscoveryText.contentRoots(label.text()).equals(roots))) continue;
-      }
-      codes.put(hit.uri(), "COLUMN_CLASS_LABEL");
-    }
-    return codes;
+  private Map<String, RowClassMatcher.Match> classMatches(String text, boolean historical) {
+    return historical ? names.historical(text) : names.match(text);
   }
 
-  private RowClasses rank(RowClassesRequest request, boolean historical) {
+  private static final class Observations {
+    final Map<String, List<Evidence>> exact = new HashMap<>();
+    final Map<String, List<Evidence>> weak = new HashMap<>();
+
+    void add(String iri, boolean scored, Evidence evidence) {
+      var target = scored ? exact : weak;
+      target.computeIfAbsent(iri, ignored -> new ArrayList<>()).add(evidence);
+    }
+  }
+
+  private RowClasses rank(RowClassesRequest request, boolean historical, List<RowClass> previous) {
     generation();
     var corpus = mirror.tableIndex().corpus("CLASS");
     if (corpus == null) return new RowClasses(List.of(), null);
     var columns = request.profileSummary().columns().stream().sorted(Comparator.comparing(Column::ordinal)).toList();
-    var matches = new HashMap<String, List<Evidence>>();
+    var labels = new Observations();
     for (var column : columns) {
       if (historical && column.nonNullCount() == 0) continue;
-      classMatches(corpus, column.name(), historical).forEach((iri, code) ->
-          matches.computeIfAbsent(iri, ignored -> new ArrayList<>()).add(observation(code, column)));
+      classMatches(column.name(), historical).forEach((iri, match) -> {
+        String code = historical || match == EXACT ? "COLUMN_CLASS_LABEL" : "COLUMN_CLASS_LABEL_CONTAINED";
+        labels.add(iri, historical || match != WEAK, observation(code, column));
+      });
     }
     var hinted = new HashSet<String>();
-    for (String hint : request.hints()) for (var hit : exact(corpus, hint))
-      if (mirror.admits(hit.uri()) && hinted.add(hit.uri())) matches.computeIfAbsent(hit.uri(), ignored -> new ArrayList<>())
-          .add(new Evidence("HINT_CLASS_LABEL", null, Map.of("hint", hint)));
+    for (String hint : request.hints()) classMatches(hint, historical).forEach((iri, match) -> {
+      boolean scored = historical || match != WEAK;
+      if (scored && !hinted.add(iri)) return;
+      labels.add(iri, scored, new Evidence("HINT_CLASS_LABEL", null, Map.of("hint", hint)));
+    });
 
     var specificDomains = new HashSet<String>();
-    var signals = historical ? historicalSignals(columns) : domainSignals(columns, specificDomains);
-    record Ranked(OntopiaIndex.Entry entry, List<Evidence> evidence, List<String> gaps, int score, boolean named) {}
+    var domains = new Observations();
+    var signals = historical ? historicalSignals(columns) : domainSignals(columns, domains, specificDomains);
     var ranked = new ArrayList<Ranked>();
+    var extraNames = new TreeMap<String, Ranked>();
+    var extraDomains = new TreeMap<String, Ranked>();
     for (var entry : corpus.terms()) {
       if (!mirror.admits(entry.uri())) continue;
-      var evidence = new ArrayList<>(matches.getOrDefault(entry.uri(), List.of()));
+      var evidence = new ArrayList<>(labels.exact.getOrDefault(entry.uri(), List.of()));
       var gaps = new ArrayList<String>();
       boolean named = !historical && !evidence.isEmpty();
       int score = evidence.stream().mapToInt(e -> e.code().equals("COLUMN_CLASS_LABEL") ? 2 : 1).sum();
       score = signals.score(entry.uri(), evidence, gaps, score);
       if (named) score = Math.max(1, score);
-      if (score <= 0) continue;
-      ranked.add(new Ranked(entry, evidence.stream().limit(12).toList(), gaps, score, named));
+      // An incompatible range lowers the score, but the domain remains a proposal.
+      var hit = new Ranked(entry, evidence, gaps, score, named);
+      if (score > 0 || domains.exact.containsKey(entry.uri())) ranked.add(hit);
+      else if (labels.weak.containsKey(entry.uri())) extraNames.put(entry.uri(), hit);
+      else if (domains.weak.containsKey(entry.uri())) extraDomains.put(entry.uri(), hit);
     }
-    // Reserve the bounded shortlist for named classes before attribute-only inferences.
     ranked.sort(Comparator.comparing(Ranked::named).thenComparingInt(Ranked::score).reversed()
         .thenComparing(hit -> hit.entry().uri()));
+    String recommended = recommendation(ranked, historical, labels.exact, specificDomains);
+
+    // Keep the relative order of scored classes. Offer additional names
+    // before generic attributes, without re-sorting or breaking a tie.
+    int position = recommended == null ? 0 : 1;
+    while (position < ranked.size() && ranked.get(position).named()) position++;
+    ranked.addAll(position, extraNames.values());
+    ranked.addAll(extraDomains.values());
+    // Reserve the historical shortlist first. CSV evidence may describe the
+    // same class, but a new IRI can only occupy a free slot.
+    var selected = new LinkedHashMap<String, RowClass>();
+    for (var prior : previous) selected.put(prior.classRef(), prior);
+    for (var hit : ranked) {
+      String iri = hit.entry().uri();
+      if (selected.size() == 5 && !selected.containsKey(iri)) continue;
+      var definition = selected.containsKey(iri) ? selected.get(iri).definition() : definition(hit.entry());
+      if (definition.predicate().equals(RDF.type.getURI())) hit.gaps().add("CLASS_DESCRIPTION_MISSING");
+      hit.evidence().addAll(labels.weak.getOrDefault(iri, List.of()));
+      hit.evidence().addAll(domains.weak.getOrDefault(iri, List.of()));
+      selected.put(iri, new RowClass(iri, definition, hit.evidence().stream().limit(12).toList(), List.copyOf(hit.gaps())));
+    }
+    return new RowClasses(List.copyOf(selected.values()), selected.containsKey(recommended) ? recommended : null);
+  }
+
+  private record Ranked(OntopiaIndex.Entry entry, List<Evidence> evidence, List<String> gaps, int score, boolean named) {}
+
+  private static String recommendation(List<Ranked> ranked, boolean historical, Map<String, List<Evidence>> matches,
+                                       Set<String> specificDomains) {
     String recommended = ranked.isEmpty() || ranked.getFirst().score() < 3
         || (ranked.size() > 1 && ranked.get(1).score() == ranked.getFirst().score()) ? null : ranked.getFirst().entry().uri();
     if (!historical && recommended != null) {
@@ -261,12 +274,7 @@ public class TableOntology {
       // A single ambiguous heading may itself be an attribute of a competing class.
       if (names == 1 && matches.size() > 1) recommended = null;
     }
-    var candidates = ranked.stream().limit(5).map(hit -> {
-      var definition = definition(hit.entry());
-      if (definition.predicate().equals(RDF.type.getURI())) hit.gaps().add("CLASS_DESCRIPTION_MISSING");
-      return new RowClass(hit.entry().uri(), definition, hit.evidence(), List.copyOf(hit.gaps()));
-    }).toList();
-    return new RowClasses(candidates, recommended);
+    return recommended;
   }
 
   @FunctionalInterface
@@ -274,35 +282,32 @@ public class TableOntology {
     int score(String iri, List<Evidence> evidence, List<String> gaps, int score);
   }
 
-  private Signals domainSignals(List<Column> columns, Set<String> specificDomains) {
-    // Each observed column counts once per domain, even for synonymous properties.
-    var domains = new HashMap<String, Map<Integer, Evidence>>();
+  private Signals domainSignals(List<Column> columns, Observations domains, Set<String> specificDomains) {
     for (var column : columns) {
       if (column.nonNullCount() == 0) continue;
-      var owners = new HashSet<String>();
-      for (String kind : List.of("PROPERTY", "RELATIONSHIP")) {
-        var terms = mirror.tableIndex().corpus(kind);
-        if (terms == null) continue;
-        for (var hit : exact(terms, column.name()).stream().sorted(Comparator.comparing(OntopiaIndex.Entry::uri)).toList()) {
-          if (!mirror.admits(hit.uri()) || hit.unsupportedDomain() || hit.domains().size() != 1) continue;
-          String domain = hit.domains().iterator().next();
-          if (OWL.Thing.getURI().equals(domain) || !hasClass(domain)) continue;
-          owners.add(domain);
-          String code = compatibility(hit, column);
-          var evidence = new Evidence(code, column.ordinal(), Map.of("propertyIri", hit.uri(), "domain", domain,
-              "dataType", column.dataType(), "nonNullCount", column.nonNullCount()));
-          domains.computeIfAbsent(domain, ignored -> new TreeMap<>()).merge(column.ordinal(), evidence,
-              (left, right) -> weight(left) >= weight(right) ? left : right);
-        }
+      var best = new HashMap<String, Evidence>();
+      var weak = new HashMap<String, Evidence>();
+      var matches = attributes.match(column.name());
+      for (String iri : new TreeSet<>(matches.keySet())) {
+        var hit = properties.getOrDefault(iri, relationships.get(iri));
+        if (hit.unsupportedDomain() || hit.domains().size() != 1) continue;
+        String domain = hit.domains().iterator().next();
+        if (OWL.Thing.getURI().equals(domain) || !hasClass(domain)) continue;
+        var evidence = new Evidence(compatibility(hit, column), column.ordinal(), Map.of("propertyIri", iri,
+            "domain", domain, "dataType", column.dataType(), "nonNullCount", column.nonNullCount()));
+        if (matches.get(iri) == WEAK) weak.putIfAbsent(domain, evidence);
+        else best.merge(domain, evidence, (a, b) -> weight(b) > weight(a) ? b : a);
       }
-      if (owners.size() == 1) {
-        String domain = owners.iterator().next();
-        if (weight(domains.get(domain).get(column.ordinal())) > 0) specificDomains.add(domain);
-      }
+      best.forEach((domain, evidence) -> {
+        domains.add(domain, true, evidence);
+        if (best.size() == 1 && weight(evidence) > 0) specificDomains.add(domain);
+      });
+      weak.keySet().removeAll(best.keySet());
+      weak.forEach((domain, evidence) -> domains.add(domain, false, evidence));
     }
     return (iri, evidence, gaps, score) -> {
-      var covered = domains.getOrDefault(iri, Map.of());
-      for (var signal : covered.values()) {
+      var covered = domains.exact.getOrDefault(iri, List.of());
+      for (var signal : covered) {
         evidence.add(signal);
         score += weight(signal);
         if (weight(signal) < 0 && !gaps.contains(signal.code())) gaps.add(signal.code());
@@ -390,13 +395,6 @@ public class TableOntology {
     };
   }
 
-  private static List<OntopiaIndex.Entry> exact(OntopiaIndex.Corpus corpus, String text) {
-    var tokens = ItalianDiscoveryText.concepts(text, 16);
-    if (tokens.isEmpty()) return List.of();
-    return corpus.matching(tokens).stream().filter(entry -> entry.term().localName().equals(tokens)
-        || entry.term().labels().stream().anyMatch(label -> label.tokens().equals(tokens))).toList();
-  }
-
   private static Evidence observation(String code, Column column) {
     return new Evidence(code, column.ordinal(), Map.of("name", column.name(), "dataType", column.dataType(),
         "nonNullCount", column.nonNullCount()));
@@ -415,7 +413,9 @@ public class TableOntology {
                 .thenComparing(Literal::getLanguage));
         if (quote.isPresent()) return citation(entry, predicate, quote.get().getLexicalForm());
       }
-      return citation(entry, RDF.type, subject.hasProperty(RDF.type, OWL.Class) ? OWL.Class.getURI() : RDFS.Class.getURI());
+      return citation(entry, RDF.type, entry.definition().type() == OntopiaSnapshot.Kind.CLASS
+          ? (subject.hasProperty(RDF.type, OWL.Class) ? OWL.Class.getURI() : RDFS.Class.getURI())
+          : new TreeSet<>(entry.types()).first());
     } finally {
       model.close();
     }

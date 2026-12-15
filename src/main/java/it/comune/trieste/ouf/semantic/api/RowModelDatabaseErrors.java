@@ -16,3 +16,10 @@ interface RowModelDatabaseErrors {
     return ResponseEntity.internalServerError().build();
   }
 }
+
+@org.springframework.web.bind.annotation.RestControllerAdvice(
+    assignableTypes = {TableDiscoveryApi.class, ProposalCommandApi.class})
+@org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(
+    name = "ouf.semantic.row-model.live-catalog", havingValue = "true")
+@org.springframework.core.annotation.Order(org.springframework.core.Ordered.HIGHEST_PRECEDENCE)
+class LiveCatalogDatabaseErrors implements RowModelDatabaseErrors {}

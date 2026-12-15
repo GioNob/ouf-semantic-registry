@@ -153,9 +153,19 @@ La sola verifica dello schema lascia i valori come obbligo al lotto.
 La richiesta row-classes usa la forma descritta sopra. La risposta aggiunge
 `catalogHash` e per ciascuna classe pubblicata nella release corrente
 `publicationRef={semanticId,semanticVersion,revisionId,publicationSetId}`.
-La classificazione considera etichette, proprietà, domini e tipi. Una risposta
-senza raccomandazione è ammessa. Con la negoziazione dinamica disabilitata il percorso
-storico conserva ordinamento, segnali e lacune precedenti.
+Il confronto `EXACT` richiede tutti i token originali dell'etichetta o del
+nome locale della classe o proprietà, contigui e nello stesso ordine.
+Si normalizzano maiuscole, accenti e separatori. Una frase letterale contenuta
+in un'intestazione più lunga pesa meno dell'uguaglianza completa. La stessa
+regola vale per i suggerimenti di classe. Solo le prove letterali concorrono
+a punteggio, specificità, spareggi e raccomandazione. Alias, flessioni,
+omissioni e proiezioni storiche sono prove `WEAK` utili solo per proporre.
+
+La lista conserva tutte le classi restituite dal percorso storico e aggiunge
+nuove classi solo nei posti liberi, fino a cinque. Se la classe vincente non
+trova posto, la risposta omette la raccomandazione.
+Con la negoziazione dinamica disabilitata il percorso storico conserva
+ordinamento, segnali e lacune precedenti.
 
 Il Gateway firma l'intera busta. Per assessment e adozione invia
 `TableContext` accanto ad `Arguments`. Il digest degli argomenti esclude il contesto.

@@ -1,6 +1,10 @@
 # Semantic · Letture PostgreSQL jsonb nelle risposte HTTP
 
-Inventario delle proiezioni in `application/` fino a V36. Ogni riga indica il punto di lettura condiviso dai controller, inclusi MCP e THS. Le colonne usate soltanto per condizioni, integrità e stato interno sono distinte dai valori restituiti.
+Spring registra `JsonbRows` sul mapper Jackson condiviso da MVC e dai servizi che producono direttamente byte JSON. Quando incontra un `PGobject` di tipo `jsonb`, anche dentro mappe e liste annidate, il mapper ne serializza il valore JSON. La regola dipende dal tipo del driver ed è indipendente da nomi, alias e costruzione della query. Gli altri tipi mantengono il proprio serializzatore.
+
+I servizi che devono esaminare i dati Java prima della serializzazione possono anticipare la stessa conversione con `JsonbRows.decode`. Una proiezione SQL `::text` produce invece una stringa e richiede una lettura esplicita se deve tornare JSON.
+
+Esempi delle proiezioni in `application/` fino a V36, inclusi MCP e THS.
 
 | Tabella e colonne | Lettura | Proiezione |
 |---|---|---|
@@ -11,7 +15,7 @@ Inventario delle proiezioni in `application/` fino a V36. Ogni riga indica il pu
 | `impact_report.impacts_json`, `blocking_issues` | `ValidationService.impact` (creazione e lettura) | `JsonbRows.decode` sulla riga, alias `impacts` |
 | `semantic_migration_proposal.replacement_refs` | `ChangeGovernanceService.proposal` anche dopo proposta, decisione e lettura THS | `JsonbRows.decode` sulla riga |
 | `artifact_revision.label_json`, `description_json`, `definition_json` | `InterchangeService.export` | `JsonbRows.decode` prima dei byte JSON, alberi per CSV e RDF |
-| Stesse tre colonne | `SemanticReadService.search`, `resolve`, `publishedTerms` | `::text` e `decode` oppure scalari localizzati e provenienza estratti in SQL |
+| Stesse tre colonne | `SemanticReadService.search`, `resolve`, `publishedTerms` | `JsonbRows.decode` prima del limite e del digest, scalari localizzati e provenienza estratti in SQL per i termini pubblicati |
 | Stesse tre colonne | `GovernanceService.card`, `valueMapLabels`, `ReviewBatchCard.project` | Testo o aggregati JSON letti con Jackson, etichette scalari per le mappe |
 | `artifact_revision.definition_json` | `ReferenceBatchService.resolve`, `DiscoveryAssessmentService.publishedTerm` | Testo decodificato per definizione, digest o modello RDF |
 | `proposal_command_receipt.result_json` | `ProposalCommandService.receipt`, `execute`, `receiptIdentity` | Testo decodificato per ricevuta e replay, identificativi scalari per la consultazione |
@@ -28,6 +32,4 @@ Uso interno senza proiezione della colonna nella risposta
 
 ## Controllo
 
-`JsonbProjectionTest` analizza l'albero Java di tutti i sorgenti di produzione. Le nuove letture JDBC non tipizzate devono passare direttamente per `JsonbRows.decode`. Il test confronta le altre con un inventario chiuso, incluse le ripetizioni, le colonne jsonb rilevate nelle migrazioni e gli asterischi SQL. Una nuova chiamata con SQL dinamico viene contata anche se il testo della query non è disponibile nel punto di lettura.
-
-Le modifiche a frammenti SQL esterni alla chiamata e ai mapper tipizzati richiedono anche la verifica della proiezione. Le prove MockMvc controllano il JSON effettivo, incluso l'export già serializzato.
+`JsonbProjectionTest` simula la colonna aggiuntiva `r.definition_json AS raw_definition` nella ricerca e verifica la definizione canonica in `resolve`. Una prova MockMvc passa al controller una riga immutabile con una chiave casuale e valori annidati. Il test confronta anche i byte prodotti direttamente dal mapper Spring. `SemanticDiscoveryMcpTest` copre le proiezioni di migrazione, export, validazione e discovery.
