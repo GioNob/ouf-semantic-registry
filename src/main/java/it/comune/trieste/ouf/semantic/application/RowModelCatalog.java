@@ -16,7 +16,10 @@ public final class RowModelCatalog {
   public record View(Catalog catalog, String generation) {}
   record Pins(long epoch, String catalogHash, String mirrorManifestSha256) {}
   record Revision(long epoch, View view) {}
-  record Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator) {
+  record Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator, Pins installed) {
+    Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator) {
+      this(pins, view, manifest, evaluator, pins);
+    }
     Revision revision() { return new Revision(pins.epoch(), view); }
   }
   public static class Unavailable extends RuntimeException {}
@@ -43,6 +46,8 @@ public final class RowModelCatalog {
   private final RowModelOutbox outbox;
   private final OntopiaMirrorProvider discovery;
   private final RowModelCatalogAttempts attempts;
+  private final LiveCatalog live;
+  boolean live() { return live != null; }
   private volatile Release current;
   private int storageFailures;
   private Instant storageDeadline;
@@ -53,6 +58,12 @@ public final class RowModelCatalog {
 
   RowModelCatalog(Path releaseFile, Path catalogFile, OntopiaMirrorProperties mirror, RowModelOutbox outbox,
       OntopiaMirrorProvider discovery, RowModelCatalogAttempts attempts) {
+    this(releaseFile, catalogFile, mirror, outbox, discovery, attempts, null);
+  }
+
+  RowModelCatalog(Path releaseFile, Path catalogFile, OntopiaMirrorProperties mirror, RowModelOutbox outbox,
+      OntopiaMirrorProvider discovery, RowModelCatalogAttempts attempts, LiveCatalog live) {
+    this.live = live;
     this.releaseFile = releaseFile;
     this.catalogFile = catalogFile;
     this.mirror = mirror;
@@ -91,6 +102,10 @@ public final class RowModelCatalog {
   }
 
   private Release load(Pins pins, byte[] manifest) throws IOException {
+    return load(pins, manifest, pins, null);
+  }
+
+  private Release load(Pins pins, byte[] manifest, Pins installed, Release reuse) throws IOException {
     ObjectNode parsed = read(manifest);
     var id = UUID.fromString(parsed.path("publicationSetId").asText());
     String version = parsed.path("version").textValue();
@@ -99,10 +114,11 @@ public final class RowModelCatalog {
     var config = new OntopiaMirrorProperties(true, mirror.snapshotDirectory(), pins.mirrorManifestSha256(),
         mirror.provenanceBaseUrl(), mirror.namespacePrefixes(), mirror.maxCandidates(), mirror.ranking());
     var provider = attempts == null ? new OntopiaMirrorProvider(config)
-        : OntopiaMirrorProvider.forCatalog(config, discovery);
-    var evaluator = new RowModelAssessmentService(provider, pins.catalogHash());
+        : OntopiaMirrorProvider.forCatalog(config, reuse == null ? discovery : reuse.evaluator().mirror());
+    var evaluator = reuse != null && provider == reuse.evaluator().mirror()
+        ? reuse.evaluator().rebind(pins.catalogHash()) : new RowModelAssessmentService(provider, pins.catalogHash());
     var view = new View(new Catalog(version, id, pins.catalogHash()), evaluator.generation());
-    return new Release(pins, view, manifest, evaluator);
+    return new Release(pins, view, manifest, evaluator, installed);
   }
 
   private static Unavailable classify(Exception error) {
@@ -113,7 +129,7 @@ public final class RowModelCatalog {
 
   Release snapshot() {
     var seen = state.get();
-    if (attempts != null && seen.phase != Phase.READY) {
+    if (attempts != null && seen.phase != Phase.READY && seen.release == null) {
       if (seen == DATABASE_BLOCKED) throw new RowModelFailure.DatabaseBlocked();
       if (seen.phase == Phase.BLOCKED) throw new Unavailable();
       throw new Temporary(seen.next);
@@ -121,11 +137,12 @@ public final class RowModelCatalog {
     try {
       var pins = readPins();
       var cached = attempts == null ? current : seen.release;
-      if (attempts != null && !pins.equals(cached.pins())) {
-        if (pins.epoch() <= cached.pins().epoch()) throw new Unavailable();
+      if (attempts != null && !pins.equals(cached.installed())) {
+        if (pins.epoch() <= cached.installed().epoch()) throw new Unavailable();
         throw new Temporary();
       }
       var bytes = manifest(pins);
+      if (live != null) return follow(seen, pins);
       if (cached == null || !pins.equals(cached.pins())) return legacyRefresh(pins, bytes);
       outbox.requireCurrent(cached);
       if (attempts != null && state.get() != seen) throw new Temporary();
@@ -139,6 +156,28 @@ public final class RowModelCatalog {
       if (attempts != null) state.compareAndSet(seen, new State(Phase.BUILDING, null, Instant.EPOCH));
       throw failure;
     }
+  }
+
+  // A lagging replica can serve an already admitted manifest with the same verified installation.
+  // Never publish, advance a checkpoint or construct a mirror on the request thread.
+  private Release follow(State seen, Pins base) {
+    var cached = seen.release;
+    var revision = outbox.currentRevision();
+    if (revision.equals(cached.revision())) return cached;
+    if (revision.epoch() <= cached.pins().epoch()) throw new Unavailable();
+    if (!revision.view().generation().equals(cached.view().generation())) throw new Temporary();
+    byte[] bytes = live.admitted(base, revision);
+    var catalog = revision.view().catalog();
+    var data = read(bytes);
+    if (!hash(data).equals(catalog.hash()) || !catalog.version().equals(data.path("version").asText())
+        || !catalog.publicationSetId().toString().equals(data.path("publicationSetId").asText())) throw new Unavailable();
+    var next = new Release(new Pins(revision.epoch(), catalog.hash(), base.mirrorManifestSha256()),
+        revision.view(), bytes, cached.evaluator().rebind(catalog.hash()), base);
+    outbox.requireCurrent(next);
+    if (state.compareAndSet(seen, new State(Phase.READY, next, Instant.EPOCH))) return next;
+    var actual = state.get();
+    if (actual.phase == Phase.READY && actual.release.revision().equals(revision)) return actual.release;
+    throw new Temporary();
   }
 
   // Only legacy callers retain lazy loading. V2 has a single writer, the existing notification worker.
@@ -156,8 +195,9 @@ public final class RowModelCatalog {
 
   Release poll() {
     if (attempts == null) return snapshot();
+    Release ready = null;
     if (phase() == Phase.READY) {
-      try { return snapshot(); }
+      try { ready = snapshot(); }
       catch (RowModelFailure.DatabaseBlocked blocked) { throw new Unavailable(); }
       catch (Unavailable changed) { /* Validate again under a durable reservation. */ }
     }
@@ -166,12 +206,16 @@ public final class RowModelCatalog {
     if (seen.phase == Phase.EXHAUSTED) throw new Exhausted();
     if (Instant.now().isBefore(seen.next)) throw new Temporary(seen.next);
     try {
+      if (ready != null && (live == null || live.latest().target().equals(ready.view().catalog().publicationSetId())))
+        return ready;
       return build();
     } catch (Exhausted exhausted) {
       state.set(new State(Phase.EXHAUSTED, null, Instant.EPOCH));
       throw exhausted;
     } catch (Temporary paused) {
-      if (!(paused instanceof AdmissionFull)) state.set(new State(Phase.PAUSED, null, paused.next));
+      // Another replica may hold the reservation. Keep serving only the fenced, admitted release.
+      if (!(paused instanceof AdmissionFull)) state.updateAndGet(s -> s == DATABASE_BLOCKED ? s :
+          new State(Phase.PAUSED, live == null ? null : s.release, paused.next));
       throw paused;
     } catch (RuntimeException error) {
       if (!(classify(error) instanceof Temporary)) {
@@ -199,27 +243,50 @@ public final class RowModelCatalog {
     String key = pins == null ? "invalid" : pins.toString();
     var attempt = attempts.begin(key);
     storageFailures = 0;
-    state.set(new State(Phase.BUILDING, null, Instant.EPOCH));
+    var prior = state.get();
+    boolean serving = live != null && prior.release != null && prior.release.installed().equals(pins);
     try {
+      if (prior == DATABASE_BLOCKED) throw new RowModelFailure.DatabaseBlocked();
+      if (!serving) state.compareAndSet(prior, new State(Phase.BUILDING, null, Instant.EPOCH));
       if (missing != null) throw classify(missing);
-      if (current != null && !current.pins().equals(pins) && pins.epoch() <= current.pins().epoch())
+      if (current != null && !current.installed().equals(pins) && pins.epoch() <= current.installed().epoch())
         throw new Unavailable();
       var bytes = manifest(pins);
-      var next = current != null && current.pins().equals(pins) ? current : load(pins, bytes);
+      var installed = pins;
+      var head = live == null ? null : live.latest();
+      var derived = head == null ? new LiveCatalog.Manifest(pins, bytes) : LiveCatalog.derive(pins, bytes, head);
+      var reuse = serving ? prior.release : current;
+      var next = reuse != null && reuse.pins().equals(derived.pins()) && installed.equals(reuse.installed())
+          ? reuse : load(derived.pins(), derived.bytes(), installed, live == null ? null : reuse);
       if (Thread.currentThread().isInterrupted() || !pins.equals(readPins())) throw new Temporary();
       manifest(pins);
       attempts.publish(attempt, () -> {
+        if (state.get() == DATABASE_BLOCKED) throw new RowModelFailure.DatabaseBlocked();
+        if (live != null) {
+          live.fence(head);
+          var previous = head.previous();
+          if (previous != null && previous.set() == null && installed.epoch() == previous.epoch()
+              && !outbox.currentRevision().view().generation().equals(next.view().generation())) throw new Unavailable();
+        }
         outbox.observe(next);
+        if (live != null) live.recordRelease(next);
         outbox.requireCurrent(next);
         try {
-          if (!next.pins().equals(readPins())) throw new Temporary();
+          if (!installed.equals(readPins())) throw new Temporary();
         } catch (IOException changed) {
           throw classify(changed);
         }
       });
       current = next;
-      state.set(new State(Phase.READY, next, Instant.EPOCH));
-      return next;
+      var active = state.updateAndGet(s -> {
+        if (s == DATABASE_BLOCKED) return s;
+        // A request may already have followed this commit (or a newer one) on this replica.
+        var admitted = live != null && s.release != null && s.release.pins().epoch() >= next.pins().epoch()
+            ? s.release : next;
+        return new State(Phase.READY, admitted, Instant.EPOCH);
+      });
+      if (active == DATABASE_BLOCKED) throw new RowModelFailure.DatabaseBlocked();
+      return active.release;
     } catch (IOException | RuntimeException error) {
       var failure = classify(error);
       // Do not reacquire the failed database or reject a valid pin. The existing lease survives restart.

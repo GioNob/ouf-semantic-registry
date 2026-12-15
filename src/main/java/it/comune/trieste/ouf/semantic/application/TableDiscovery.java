@@ -126,9 +126,19 @@ public final class TableDiscovery {
   public record Evidence(String code, Integer ordinal, Map<String, ?> details) {}
   public record Definition(String text, String predicate, String sourceRef, String release, String fileSha256) {}
   public record PublicationRef(String semanticId, String semanticVersion, UUID revisionId, UUID publicationSetId) {}
+  public record CsvTerm(String iri, String type, String role, Definition definition) {}
+  public record AssessedTerm(String semanticId, String artifactType, String role,
+                             @JsonInclude(JsonInclude.Include.ALWAYS) PublicationRef published,
+                             UUID assessRef, String bindingHash) {}
+  public record Availability(@JsonInclude(JsonInclude.Include.ALWAYS) PublicationRef published) {}
   @JsonInclude(JsonInclude.Include.NON_NULL)
   public record RowClass(String classRef, Definition definition, List<Evidence> evidence, List<String> gaps,
-                         PublicationRef publicationRef) {
+                         PublicationRef publicationRef,
+                         @com.fasterxml.jackson.annotation.JsonUnwrapped Availability availability) {
+    public RowClass(String classRef, Definition definition, List<Evidence> evidence, List<String> gaps,
+                    PublicationRef publicationRef) {
+      this(classRef, definition, evidence, gaps, publicationRef, null);
+    }
     public RowClass(String classRef, Definition definition, List<Evidence> evidence, List<String> gaps) {
       this(classRef, definition, evidence, gaps, null);
     }
@@ -141,7 +151,14 @@ public final class TableDiscovery {
   }
   public record Assessment(Verdict verdict, UUID assessRef, String bindingHash,
                            @JsonFormat(shape = JsonFormat.Shape.STRING) Instant expiresAt,
-                           List<Evidence> evidence, List<String> gaps, List<String> reasonCodes) {}
+                           List<Evidence> evidence, List<String> gaps, List<String> reasonCodes,
+                           @JsonInclude(JsonInclude.Include.NON_NULL) List<AssessedTerm> terms,
+                           @com.fasterxml.jackson.annotation.JsonUnwrapped Availability availability) {
+    public Assessment(Verdict verdict, UUID assessRef, String bindingHash, Instant expiresAt,
+        List<Evidence> evidence, List<String> gaps, List<String> reasonCodes) {
+      this(verdict, assessRef, bindingHash, expiresAt, evidence, gaps, reasonCodes, null, null);
+    }
+  }
 
   public static void text(String value) {
     require(value != null && !value.isBlank() && value.length() <= 2048 &&

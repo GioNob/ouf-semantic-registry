@@ -66,6 +66,63 @@ public class TableOntology {
         mirror.tableContentHash(entry), mirror.tableCompanionHash(entry)));
   }
 
+  // OWL object properties have two index entries. CSV always uses the PROPERTY projection.
+  private OntopiaIndex.Entry csvEntry(String iri, String kind) {
+    if (!mirror.admits(iri)) return null;
+    return switch (kind) {
+      case "CLASS" -> mirror.tableIndex().classEntry(iri);
+      case "PROPERTY" -> properties.get(iri);
+      default -> null;
+    };
+  }
+
+  public it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate csvCandidate(String iri, String kind) {
+    var entry = csvEntry(iri, kind);
+    if (entry == null) throw new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE");
+    return mirror.exact(entry);
+  }
+
+  /** Only called after a complete FIT proof. A partial path cannot authorize adoption. */
+  public List<CsvTerm> csvTerms(String row, List<String> path, String valueClass) {
+    return csvTerms(row, path, valueClass, null);
+  }
+
+  public List<CsvTerm> csvTerms(String row, List<String> path, String valueClass, Term published) {
+    var terms = new LinkedHashMap<String,CsvTerm>();
+    if (!append(terms, row, "CLASS", "ROW_CLASS")) return List.of();
+    for (int i = 0; i < path.size(); i++) {
+      String iri = path.get(i);
+      boolean last = i == path.size() - 1;
+      Term step;
+      if (last && published != null) {
+        // The validated revision is the source for an active terminal, including native terms.
+        // No adoption is authorized by this entry and it needs no mirror definition.
+        if (!iri.equals(published.iri()) || !"PROPERTY".equals(published.type())) return List.of();
+        var prior = terms.putIfAbsent(iri, new CsvTerm(iri, "PROPERTY", "COLUMN", null));
+        if (prior != null && !"PROPERTY".equals(prior.type())) return List.of();
+        step = published;
+      } else {
+        if (!append(terms, iri, "PROPERTY", last ? "COLUMN" : "LINK")) return List.of();
+        step = property(iri);
+      }
+      if (!last && !step.objectProperty()) return List.of();
+      if (step.objectProperty()) for (String range : new TreeSet<>(step.ranges()))
+        if (!OWL.Thing.getURI().equals(range) && !append(terms, range, "CLASS", "RANGE_CLASS")) return List.of();
+    }
+    if (valueClass != null && !append(terms, valueClass, "CLASS", "RANGE_CLASS")) return List.of();
+    return List.copyOf(terms.values());
+  }
+
+  private boolean append(Map<String,CsvTerm> terms, String iri, String type, String role) {
+    var entry = csvEntry(iri, type);
+    if (entry == null) return false;
+    var prior = terms.get(iri);
+    if (prior != null) return prior.type().equals(type);
+    if (terms.size() >= 512) return false;
+    terms.put(iri, new CsvTerm(iri, type, role, definition(entry)));
+    return true;
+  }
+
   public static Term assertedTerm(Model model, String ref, String type, Release release) {
     var subject = model.getResource(ref);
     var domains = objects(subject, RDFS.domain);
@@ -296,7 +353,9 @@ public class TableOntology {
                 .thenComparing(Literal::getLanguage));
         if (quote.isPresent()) return citation(entry, predicate, quote.get().getLexicalForm());
       }
-      return citation(entry, RDF.type, subject.hasProperty(RDF.type, OWL.Class) ? OWL.Class.getURI() : RDFS.Class.getURI());
+      return citation(entry, RDF.type, entry.definition().type() == OntopiaSnapshot.Kind.CLASS
+          ? (subject.hasProperty(RDF.type, OWL.Class) ? OWL.Class.getURI() : RDFS.Class.getURI())
+          : new TreeSet<>(entry.types()).first());
     } finally {
       model.close();
     }

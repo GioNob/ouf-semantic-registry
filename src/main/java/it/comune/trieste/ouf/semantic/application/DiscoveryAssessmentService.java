@@ -64,7 +64,10 @@ public class DiscoveryAssessmentService {
                  AssessRequest request, AssessContext context, CandidateEvidence discovered, Publication published,
                  String candidateEvidenceHash, AssessmentRules.Result result, String expiresAt,
                  @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-                 String pinHash) {}
+                 String pinHash,
+                 @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                 CsvBinding csv) {}
+  record CsvBinding(CsvTerm term, Publication publication) {}
   record Receipt(Binding binding, UUID ref, String hash, Instant expiresAt) {}
   record CandidateRow(CandidateEvidence evidence, Instant expiresAt) {}
 
@@ -89,8 +92,11 @@ public class DiscoveryAssessmentService {
     var selected = pins.discovery(principal.tenantId(), request.profile(), request.catalogHash());
     var result = selected.ontology().rowClasses(request);
     var set = selected.view().catalog().publicationSetId();
-    var classes = result.candidates().stream().map(candidate -> new RowClass(candidate.classRef(),
-        candidate.definition(), candidate.evidence(), candidate.gaps(), publishedClass(candidate.classRef(), set))).toList();
+    var classes = result.candidates().stream().map(candidate -> {
+      var publication = publishedClass(candidate.classRef(), set);
+      return new RowClass(candidate.classRef(), candidate.definition(), candidate.evidence(), candidate.gaps(),
+          publication, pins.live() ? new Availability(publication) : null);
+    }).toList();
     if (!selected.view().equals(pins.current(principal.tenantId()))) throw stale();
     return new RowClasses(classes, result.recommendedRef(), request.catalogHash());
   }
@@ -156,12 +162,26 @@ public class DiscoveryAssessmentService {
     }
 
     var result = AssessmentRules.evaluate(ontology, request, context, term, admitted);
+    List<CsvTerm> terms = List.of();
+    if (selected != null && pins.live() && result.verdict() == Verdict.FIT) {
+      terms = ontology.csvTerms(context.rowClassRef(), request.target().path(), context.targetProfile().valueClassRef(),
+          published == null ? null : term);
+      if (terms.isEmpty()) result = new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, result.evidence(),
+          List.of("CSV_PATH_UNRESOLVED"), List.of("CSV_PATH_UNRESOLVED"));
+    }
     String evidenceHash = hash(encode(ref.termRef() == null ? discovered : published));
     var binding = new Binding(AssessmentRules.VERSION, scope, mirrorGeneration, generation, request, context,
-        discovered, published, evidenceHash, result, expiresAt.toString(), selected == null ? null : selected.pinHash());
+        discovered, published, evidenceHash, result, expiresAt.toString(), selected == null ? null : selected.pinHash(), null);
     if (selected != null) {
       fenceRelease(principal.tenantId(), selected);
-      return reconcile(binding, generation, active);
+      if (!terms.isEmpty()) return prepareTerms(binding, terms, selected, active);
+      var receipt = reconcile(binding, generation, active);
+      if (!pins.live()) return receipt;
+      var set = selected.view().catalog().publicationSetId();
+      var member = published;
+      if (member == null && admitted) member = member(term.iri(), set);
+      return new Assessment(receipt.verdict(), receipt.assessRef(), receipt.bindingHash(), receipt.expiresAt(),
+          receipt.evidence(), receipt.gaps(), receipt.reasonCodes(), List.of(), new Availability(reference(member)));
     }
     UUID id = UUID.randomUUID();
     fenceAtCommit(generation, active, expiresAt);
@@ -175,11 +195,63 @@ public class DiscoveryAssessmentService {
     return new Assessment(result.verdict(), id, hash, expiresAt, result.evidence(), result.gaps(), result.reasons());
   }
 
+  private Publication member(String iri, UUID set) {
+    var revision = db.sql("""
+        select revision_id from ouf_sem.semantic_publication_member
+        where publication_set_id=:set and semantic_id=:iri
+        """).param("set", set).param("iri", iri).query(UUID.class).optional();
+    return revision.map(id -> publication(id, true, set)).orElse(null);
+  }
+
+  private static PublicationRef reference(Publication member) {
+    return member == null ? null : new PublicationRef(member.semanticId(), member.semanticVersion(),
+        member.revisionId(), member.publicationSetId());
+  }
+
+  // Every member is authorized by the same column proof, not by an arbitrary caller-supplied IRI.
+  private Assessment prepareTerms(Binding proof, List<CsvTerm> terms, RowModelPins.Selection selection,
+      Supplier<AuthorityGeneration> active) {
+    var set = selection.view().catalog().publicationSetId();
+    var target = proof.request().target().path().getLast();
+    var members = new ArrayList<AssessedTerm>();
+    Assessment terminal = null;
+    PublicationRef published = null;
+    for (var term : terms) {
+      var member = member(term.iri(), set);
+      if (target.equals(term.iri()) && proof.published() != null && !proof.published().equals(member)) throw stale();
+      if (member != null) {
+        if (!term.type().equals(member.artifactType()) &&
+            !("LINK".equals(term.role()) && "RELATIONSHIP".equals(member.artifactType()))) throw stale();
+        if (target.equals(term.iri()) && proof.discovered() != null &&
+            !proof.discovered().contentHash().equals(member.rdfHash())) throw stale();
+      }
+      var binding = new Binding(proof.rules(), proof.scope(), proof.mirrorGeneration(), proof.authority(),
+          proof.request(), proof.context(), proof.discovered(), proof.published(), proof.candidateEvidenceHash(),
+          proof.result(), proof.expiresAt(), proof.pinHash(), new CsvBinding(term, member));
+      var receipt = reconcile(binding, proof.authority(), active);
+      var ref = reference(member);
+      members.add(new AssessedTerm(term.iri(), member == null ? term.type() : member.artifactType(), term.role(),
+          ref, receipt.assessRef(), receipt.bindingHash()));
+      if (target.equals(term.iri())) {
+        terminal = receipt;
+        published = ref;
+      }
+    }
+    if (terminal == null) throw stale();
+    return new Assessment(terminal.verdict(), terminal.assessRef(), terminal.bindingHash(), terminal.expiresAt(),
+        terminal.evidence(), terminal.gaps(), terminal.reasonCodes(), List.copyOf(members), new Availability(published));
+  }
+
   private Assessment reconcile(Binding binding, AuthorityGeneration generation, Supplier<AuthorityGeneration> active) {
     var request = binding.request();
     var result = binding.result();
-    String key = RowModelJson.hash(RowModelJson.JSON.valueToTree(List.of(binding.scope(), request.analysisId(),
-        request.expectedRevision(), request.target().ordinal(), request.candidate())));
+    var identity = new ArrayList<Object>(List.of(binding.scope(), request.analysisId(),
+        request.expectedRevision(), request.target().ordinal(), request.candidate()));
+    if (pins.live()) {
+      identity.add(binding.pinHash());
+      if (binding.csv() != null) identity.add(binding.csv().term().iri());
+    }
+    String key = RowModelJson.hash(RowModelJson.JSON.valueToTree(identity));
     String payload = encode(binding);
     db.sql("""
         insert into ouf_sem.discovery_assessment
@@ -279,6 +351,17 @@ public class DiscoveryAssessmentService {
       throw stale();
     }
     if (!binding.candidateEvidenceHash().equals(currentEvidenceHash)) throw stale();
+    if (selected != null && pins.live() != (binding.csv() != null)) throw stale();
+    if (binding.csv() != null) {
+      if (selected == null) throw stale();
+      var resolved = binding.csv().publication();
+      if (resolved != null) {
+        try {
+          if (!resolved.equals(publication(resolved.revisionId(), true, selected.view().catalog().publicationSetId())))
+            throw stale();
+        } catch (NoSuchElementException missing) { throw stale(); }
+      }
+    }
     return receipt;
   }
 

@@ -39,7 +39,9 @@ public class SemanticReadService {
       a.semantic_id=m.semantic_id and s.status='PUBLISHED'
       and r.lifecycle_status in ('ACTIVE','DEPRECATED','RETIRED')
       """;
-  static final String SEARCH_JOINS = """
+  static final String SEARCH_JOINS = searchJoins(false);
+  static String searchJoins(boolean pinned) {
+    return """
       from ouf_sem.semantic_artifact a
       join ouf_sem.artifact_revision r on r.artifact_id=a.artifact_id
       left join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id
@@ -48,9 +50,11 @@ public class SemanticReadService {
         from ouf_sem.semantic_publication_member m
         join ouf_sem.semantic_publication_set s using(publication_set_id)
         where m.revision_id=r.revision_id and m.semantic_id=a.semantic_id and s.status='PUBLISHED'
+        %s
         order by s.publication_no desc,m.publication_set_id limit 1
       ) p on true
-      """;
+      """.formatted(pinned ? "and m.publication_set_id=?" : "");
+  }
   static final String CURRENT_PUBLISHED =
       "a.retired_at is null and ar.revision_id=r.revision_id and p.publication_set_id is not null";
   static String referenceFilter(String role,String parameter) {

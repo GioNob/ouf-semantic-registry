@@ -1,0 +1,101 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelCatalog.*;
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+import java.util.UUID;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+/** Only the existing loader admits a release. Intermediate publications may coalesce between polls. */
+final class LiveCatalog {
+  private final JdbcTemplate db;
+  private final String tenant;
+
+  LiveCatalog(JdbcTemplate db, String tenant) {
+    this.db = db;
+    this.tenant = tenant;
+  }
+
+  record Previous(long epoch, long baseEpoch, String baseHash, String mirror, UUID set, long number) {}
+  record Head(UUID set, long number, Previous previous, boolean pending) {
+    Head(UUID set, long number, Previous previous) { this(set, number, previous, false); }
+
+    // Onboarding compares the event to /catalog before acknowledging even a replay.
+    // Keep serving its exact release until delivery is reconciled, including across restart.
+    UUID target() {
+      if (!pending) return set;
+      if (previous == null || previous.set() == null) throw new Unavailable();
+      return previous.set();
+    }
+  }
+  record Manifest(Pins pins, byte[] bytes) {}
+
+  Head latest() {
+    return db.query("""
+        select p.publication_set_id,p.publication_no,o.epoch,coalesce(l.base_epoch,o.epoch),
+               coalesce(l.base_hash,o.catalog_hash),l.mirror_hash,
+               l.publication_set_id,prior.publication_no,o.state not in ('ACKED','BASELINE')
+        from (select publication_set_id,publication_no from ouf_sem.semantic_publication_set
+              where status='PUBLISHED' order by publication_no desc limit 1) p
+        left join (select tenant_id,epoch,state,catalog_hash from ouf_sem.row_model_catalog_outbox
+                   where tenant_id=? order by epoch desc limit 1) o on true
+        left join ouf_sem.row_model_live_catalog l using(tenant_id,epoch)
+        left join ouf_sem.semantic_publication_set prior on prior.publication_set_id=l.publication_set_id
+        """, rs -> {
+          if (!rs.next()) throw new Unavailable();
+          return new Head(rs.getObject(1, UUID.class), rs.getLong(2), rs.getObject(3) == null ? null :
+              new Previous(rs.getLong(3), rs.getLong(4), rs.getString(5), rs.getString(6),
+                  rs.getObject(7, UUID.class), rs.getLong(8)), rs.getBoolean(9));
+        }, tenant);
+  }
+
+  static Manifest derive(Pins installed, byte[] bytes, Head head) {
+    var prior = head.previous();
+    long epoch = installed.epoch();
+    if (prior != null) {
+      if (installed.epoch() < prior.baseEpoch() || head.number() < prior.number()) throw new Unavailable();
+      boolean sameBase = installed.epoch() == prior.baseEpoch();
+      if (head.pending() && !sameBase) throw new Unavailable();
+      if (sameBase && (!installed.catalogHash().equals(prior.baseHash())
+          || prior.set() != null && !installed.mirrorManifestSha256().equals(prior.mirror()))) throw new Unavailable();
+      epoch = sameBase && head.target().equals(prior.set()) ? prior.epoch()
+          : Math.max(epoch, Math.incrementExact(prior.epoch()));
+    }
+    var data = read(bytes);
+    var original = data.path("publicationSetId").asText();
+    if (!UUID.fromString(original).toString().equals(original)) throw new Unavailable();
+    data.put("publicationSetId", head.target().toString());
+    var manifest = canonical(data).getBytes(UTF_8);
+    if (manifest.length > RowModelRemote.LIMIT) throw new Unavailable();
+    return new Manifest(new Pins(epoch, hash(data), installed.mirrorManifestSha256()), manifest);
+  }
+
+  // Called inside attempts.publish, before outbox admission. Same lock as V26, no index work here.
+  void fence(Head expected) {
+    db.query("select ouf_sem.lock_publication()", rs -> {});
+    if (!expected.equals(latest())) throw new Temporary();
+  }
+
+  void recordRelease(Release release) {
+    var base = release.installed();
+    db.update("""
+        insert into ouf_sem.row_model_live_catalog
+          (tenant_id,epoch,base_epoch,base_hash,mirror_hash,publication_set_id,manifest)
+        values (?,?,?,?,?,?,?) on conflict (tenant_id,epoch) do nothing
+        """, tenant, release.pins().epoch(), base.epoch(), base.catalogHash(), base.mirrorManifestSha256(),
+        release.view().catalog().publicationSetId(), new String(release.manifest(), UTF_8));
+    if (!java.util.Arrays.equals(release.manifest(), admitted(base, release.revision()))) throw new Unavailable();
+  }
+
+  byte[] admitted(Pins base, Revision revision) {
+    return db.query("""
+        select manifest from ouf_sem.row_model_live_catalog
+        where tenant_id=? and epoch=? and base_epoch=? and base_hash=? and mirror_hash=? and publication_set_id=?
+        """, rs -> {
+          if (!rs.next()) throw new Temporary();
+          return rs.getString(1).getBytes(UTF_8);
+        }, tenant, revision.epoch(), base.epoch(), base.catalogHash(), base.mirrorManifestSha256(),
+        revision.view().catalog().publicationSetId());
+  }
+}

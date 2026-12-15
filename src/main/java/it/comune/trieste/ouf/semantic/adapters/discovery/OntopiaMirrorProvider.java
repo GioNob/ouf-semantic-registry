@@ -143,6 +143,14 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   }
 
   private Candidate candidate(OntopiaIndex.Entry entry, DiscoveryLexicalRanking.Match match) {
+    return candidate(entry, match.score(), List.of(match.reason()));
+  }
+
+  Candidate exact(OntopiaIndex.Entry entry) {
+    return candidate(entry, 1, List.of("ASSERTED_CSV_PATH"));
+  }
+
+  private Candidate candidate(OntopiaIndex.Entry entry, double score, List<String> reasons) {
     var definition = entry.definition();
     String source = tableSource(entry);
     var labels = new TreeMap<String, String>();
@@ -152,7 +160,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     var gap = entry.domainGap();
     var gaps = gap == null ? List.<String>of() : List.of(gap);
     return new Candidate(definition.uri(), source, definition.type().name(), "HIGH",
-        match.score(), List.of(match.reason()), gaps,
+        score, reasons, gaps,
         definition.rdf().getBytes(StandardCharsets.UTF_8), "application/n-triples",
         companion(entry).getBytes(StandardCharsets.UTF_8), Map.copyOf(labels));
   }

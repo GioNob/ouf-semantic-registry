@@ -17,10 +17,38 @@ class CandidateAdoptionService {
   private static final int MAX_DESCRIPTION_CODE_POINTS=4096;
   private final JdbcClient db;
   private final ObjectMapper json;
+  private final DiscoveryService discovery;
 
-  CandidateAdoptionService(JdbcClient db,ObjectMapper json) {
+  CandidateAdoptionService(JdbcClient db,ObjectMapper json,DiscoveryService discovery) {
+    this.discovery=discovery;
     this.db=db;
     this.json=json;
+  }
+
+  // Persist the exact projection only inside the authorized adoption transaction.
+  // V33 admission, candidate immutability and the normal V19 identity checks still apply.
+  TableDiscovery.CandidateRef capture(it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate term,
+      String scope, java.time.Instant expires) {
+    var request = UUID.randomUUID();
+    var candidate = UUID.randomUUID();
+    long generation = discovery.requireActiveFrame();
+    db.sql("""
+        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject,
+          provider_policy,completed_at) values(?,?,?,'SUCCEEDED',?,
+          jsonb_build_object('frameDigest',cast(? as text),'frameGeneration',cast(? as bigint)),clock_timestamp())
+        """).param(request).param(term.artifactType()).param(term.canonicalUri()).param(scope)
+        .param(discovery.configurationDigest()).param(generation).update();
+    db.sql("""
+        insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,
+            artifact_type,provider_trust,score,normalized_payload,content_bytes,content_hash,media_type,
+            ontology_rdf,ontology_sha256,discovery_labels,expires_at,match_reasons)
+        values(?,?,'ONTOPIA_MIRROR',?,?,?,'HIGH',1,'{}',?,encode(sha256(?),'hex'),?,
+            ?,encode(sha256(?),'hex'),cast(? as jsonb),?,'["ASSERTED_CSV_PATH"]')
+        """).param(candidate).param(request).param(term.canonicalUri()).param(term.sourceLocation())
+        .param(term.artifactType()).param(term.content()).param(term.content()).param(term.mediaType())
+        .param(term.ontologyProvenance()).param(term.ontologyProvenance()).param(json.valueToTree(term.labels()).toString())
+        .param(java.sql.Timestamp.from(expires)).update();
+    return new TableDiscovery.CandidateRef(request,candidate,null);
   }
 
   Map<String,Object> adopt(UUID request,UUID candidate,String jobSubject,String principal) {
