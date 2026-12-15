@@ -21,15 +21,6 @@ import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.TransactionTimedOutException;
 
 class RowModelApiTest {
-  @Test void invalidGatewayCustodyReturnsOnlyTheConfigurationCode() {
-    var failure = new it.comune.trieste.ouf.semantic.adapters.discovery.BoundedGatewayClient.ProviderFailure(
-        "GATEWAY_CREDENTIAL_FILE_INVALID", new IllegalArgumentException("private detail"));
-    var response = new ProblemHandler().provider(failure, new MockHttpServletRequest());
-    assertThat(response.getStatusCode().value()).isEqualTo(503);
-    assertThat(response.getBody().getProperties()).containsEntry("code", "GATEWAY_CREDENTIAL_FILE_INVALID");
-    assertThat(response.getBody().toString()).doesNotContain("private detail");
-    assertThat(response.getHeaders().containsHeader("Retry-After")).isFalse();
-  }
   private final String client = UUID.randomUUID().toString();
   private final String sourceId = UUID.randomUUID().toString();
   private final RowModelRemote remote = mock(RowModelRemote.class);

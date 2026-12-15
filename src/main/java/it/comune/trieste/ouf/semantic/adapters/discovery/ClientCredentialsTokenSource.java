@@ -94,6 +94,10 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
       HttpResponse<byte[]> response;
       try {
         response=BoundedResponseBody.send(http,request,cfg.maxResponseBytes());
+      } catch (ProviderFailure failure) {
+        if ("PROVIDER_RESPONSE_TOO_LARGE".equals(failure.decision().code()))
+          throw new ProviderFailure("GATEWAY_TOKEN_INVALID");
+        throw failure;
       } catch (java.util.concurrent.ExecutionException failure) {
         if (durable && ProviderFailurePolicy.transportLost(failure))
           throw new ProviderFailure("PROVIDER_UNAVAILABLE");
