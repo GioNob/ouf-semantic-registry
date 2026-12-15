@@ -43,6 +43,8 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
     var principal = fixture.verifier().verify(signed.getHeader("X-OUF-Semantic-Discovery-Receipt"),
         signed.getRequestURI(), cap, raw);
     var actor = it.comune.trieste.ouf.semantic.api.SemanticDiscoveryDelegation.jobSubject(principal, json);
+    // This fixture writes a row without frame identity, as the predecessor does.
+    activateLegacy();
     db.sql("""
         insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject,
             preferred_languages,completed_at) values(?,'PROPERTY','term','SUCCEEDED',?,array['it'],now())
