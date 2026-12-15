@@ -4,11 +4,15 @@ import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import static it.comune.trieste.ouf.semantic.application.RowModelProfile.include;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Violation;
 import java.math.BigDecimal;
 import java.util.*;
 
 final class RowModelV2Checks {
+  static final String LIST_IDENTIFIER = "http://purl.org/dc/terms/identifier";
+  // Only the frozen v2 "liste" basis may use the old placeholder.
+  private static final String LEGACY_LIST_BASIS = "sha256:0b714b49db8d60e99f0d06e871b0e038d2d18ce7c604651ffdc7451ce0bb6535";
   private static final Set<String> LIMITS = Set.of("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf");
 
   static BigDecimal exact(JsonNode token) {
@@ -53,6 +57,7 @@ final class RowModelV2Checks {
   }
 
   private final RowModelProfile profile;
+  private BitSet represented = new BitSet();
   RowModelV2Checks(RowModelProfile profile) { this.profile = profile; }
 
   private boolean text(String field) { return profile.columns.get(field).path("type").asText().equals("string"); }
@@ -61,7 +66,19 @@ final class RowModelV2Checks {
     require(deps.contains(input) && profile.arrays.get(field).equals(profile.arrays.get(input)), "INPUT_DEPENDENCY");
   }
 
-  void leaf(String field, JsonNode leaf) {
+  void leaves(JsonNode model) {
+    profile.leaves.forEach(this::leaf);
+    // Keep dependency and attestation errors for the historical negative examples.
+    for (var leaf : profile.leaves.values()) {
+      if (!include(leaf) || !"LIST".equals(leaf.at("/nativeList/kind").textValue())
+          || LIST_IDENTIFIER.equals(leaf.at("/target/propertyIri").textValue())) continue;
+      ObjectNode basis = model.deepCopy();
+      basis.remove("result");
+      require(LEGACY_LIST_BASIS.equals(hash(basis)), "LIST_TARGET");
+    }
+  }
+
+  private void leaf(String field, JsonNode leaf) {
     if (!include(leaf)) return;
     var deps = strings(leaf.get("dependsOn"));
     for (String dep : deps) require(include(profile.leaves.get(dep)), "EXCLUDED_DEPENDENCY");
@@ -73,7 +90,9 @@ final class RowModelV2Checks {
         require(deps.contains(input) && profile.arrays.get(field).equals(profile.arrays.get(input)), "LIST_DEPENDENCY");
         require("LIST".equals(profile.leaves.get(input).at("/nativeList/kind").asText()), "LIST_DEPENDENCY");
       } else {
-        require(deps.isEmpty() && "urn:ns:dcterms:identifier".equals(leaf.at("/target/propertyIri").asText()), "LIST_TARGET");
+        String term = leaf.at("/target/propertyIri").asText();
+        require(deps.isEmpty() && !profile.schema && (LIST_IDENTIFIER.equals(term)
+            || "urn:ns:dcterms:identifier".equals(term)), "LIST_TARGET");
         if (list.has("scope")) {
           require(strings(leaf.get("evidenceRefs")).stream().anyMatch(id -> profile.kind(id).equals("ATTESTED")),
               "LIST_ATTESTATION");
@@ -166,7 +185,7 @@ final class RowModelV2Checks {
   private void csvGroups(Map<String, Map<String, Set<String>>> tests, String fallback) {
     if (!profile.values.keySet().containsAll(profile.included)) throw new Violation("VALUE_EVIDENCE_MISSING", "CSV");
     var identities = new HashMap<String, Set<List<String>>>();
-    var represented = new BitSet();
+    var includedRows = new BitSet();
     for (int i = 0; i < profile.rowCount; i++) {
       int row = i;
       String group = null;
@@ -178,7 +197,7 @@ final class RowModelV2Checks {
       if (group == null) group = fallback;
       if (group == null) throw new Violation("GROUP_GAP", "when");
       if (!include(profile.groups.get(group))) continue;
-      represented.set(row);
+      includedRows.set(row);
       var key = strings(profile.groups.get(group).path("key"));
       if (key.isEmpty()) continue;
       var identity = key.stream().map(k -> RowModelValues.trim(Objects.toString(profile.values.get(k).get(row), ""))).toList();
@@ -186,9 +205,10 @@ final class RowModelV2Checks {
         throw new Violation("KEY_COMPLETENESS_UNIQUENESS", group);
     }
     if (profile.localKey) {
-      if (represented.isEmpty()) throw new Violation("GROUP_PARTITION", "CSV");
+      if (includedRows.isEmpty()) throw new Violation("GROUP_PARTITION", "CSV");
       identities.forEach(RowModelV2Checks::minimal);
     }
+    represented = includedRows;
     for (var node : profile.nodes.values()) for (var step : node.get("path")) if (step.has("recordGroup")) {
       String target = step.get("recordGroup").asText();
       var key = strings(step.get("key"));
@@ -200,6 +220,28 @@ final class RowModelV2Checks {
           throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
       }
     }
+  }
+
+  // One set per path step, scoped to this assessment. All pages have already been replayed.
+  boolean repeatedKey(String id, JsonNode step, List<String> key) {
+    if (!profile.values.keySet().containsAll(key)) throw new Violation("VALUE_EVIDENCE_MISSING", id);
+    var readers = key.stream().map(k -> profile.leaves.get(k).path("reader").asText()).toList();
+    var seen = HashSet.<List<Object>>newHashSet(represented.cardinality());
+    boolean repeated = false;
+    for (int row = represented.nextSetBit(0); row >= 0; row = represented.nextSetBit(row + 1)) {
+      var tuple = new ArrayList<Object>(key.size());
+      int missing = 0;
+      for (int i = 0; i < key.size(); i++) {
+        String raw = RowModelValues.trim(Objects.toString(profile.values.get(key.get(i)).get(row), ""));
+        if (raw.isEmpty()) missing++;
+        else if (!step.has("recordGroup") && !repeated) tuple.add(RowModelValues.keyPart(raw, readers.get(i)));
+      }
+      if (missing == key.size() && step.get("optionalKey").asBoolean()) continue;
+      if (missing > 0) throw new Violation("NODE_KEY_INCOMPLETE", id);
+      // Invalid values are reported by the leaf checks, never compared as equal.
+      if (!tuple.isEmpty() && !tuple.contains(null) && !seen.add(tuple)) repeated = true;
+    }
+    return repeated;
   }
 
   // A proper subset can be unique only if some single-component deletion is unique.

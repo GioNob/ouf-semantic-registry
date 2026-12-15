@@ -10,6 +10,7 @@ final class RowModelProfile {
   final boolean schema, v2, localKey;
   boolean knownDataset;
   final long rowCount;
+  final List<String> header;
   final Set<String> included = new HashSet<>();
   final JsonNode plan;
   final Map<String, String> pointRanges = new HashMap<>();
@@ -26,6 +27,7 @@ final class RowModelProfile {
     v2 = V2.equals(model.path("contract").asText());
     rowCount = source.at("/observed/rowCount").asLong();
     var projection = source.get("projection");
+    header = strings(projection.path("header"));
     schema = source.path("mode").asText().equals("SCHEMA");
     if (v2) require(source.at("/unitProfileRef/unitRef").asText().startsWith(schema ? "collection:" : "table:"),
         "UNIT_MODE");
@@ -58,7 +60,7 @@ final class RowModelProfile {
     leaves.forEach(this::leaf);
     if (v2) {
       columns.values().forEach(RowModelV2Checks::scalar);
-      leaves.forEach(new RowModelV2Checks(this)::leaf);
+      new RowModelV2Checks(this).leaves(model);
     }
     if (plan.has("change")) {
       var change = plan.get("change");
@@ -116,7 +118,7 @@ final class RowModelProfile {
     }
     var stats = observed.get("columns");
     require((!v2 || projection.path("header").size() == columns.size())
-        && columns.keySet().equals(new HashSet<>(strings(projection.get("header"))))
+        && columns.keySet().equals(new HashSet<>(header))
         && stats.size() == columns.size() && columns.keySet().stream().allMatch(stats::has)
         && columns.keySet().containsAll(csvColumns.keySet()), "CSV_HEADER");
     arrays.put("", Set.of());

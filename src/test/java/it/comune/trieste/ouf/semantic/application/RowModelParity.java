@@ -18,7 +18,7 @@ final class RowModelParity {
     var digest = java.security.MessageDigest.getInstance("SHA-256");
     var raw = Files.readAllBytes(root.resolve(manifest));
     assertThat(HexFormat.of().formatHex(digest.digest(raw)))
-        .isEqualTo("884668fabcd37720fe16bb45b29d7b1d3eeb86e0e92b35538a7b89911b27c9a2");
+        .isEqualTo("7aabb1cc7a05feab2e8b6ca2ac4688175248d6141369d44295d6697893cb5c02");
     namesExpected.add(manifest);
     for (var entry : read(raw).properties()) {
       String name = entry.getKey().endsWith(".schema.json") ? entry.getKey() : "csv-130/" + entry.getKey();

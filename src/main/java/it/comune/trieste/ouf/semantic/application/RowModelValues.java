@@ -14,8 +14,17 @@ import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.time.format.*;
 import java.util.*;
+import java.util.regex.Pattern;
 
 final class RowModelValues {
+  private static final Pattern WHOLE = Pattern.compile("[+-]?[0-9]+");
+  private static final Pattern GROUPED = Pattern.compile("[+-]?[0-9]{1,3}(?:\\.[0-9]{3})*+");
+  private static final Pattern DOT = Pattern.compile("[+-]?[0-9]+(?:\\.[0-9]+)?");
+  private static final Map<String, Pattern> DECIMALS = Map.of(
+      "DECIMAL_COMMA_V1", Pattern.compile("[+-]?[0-9]+(?:,[0-9]+)?"),
+      "DECIMAL_GROUP_DOT_COMMA_V1", Pattern.compile(GROUPED + "(?:,[0-9]+)?"),
+      "DECIMAL_GROUP_COMMA_DOT_V1", Pattern.compile("[+-]?[0-9]{1,3}(?:,[0-9]{3})*+(?:\\.[0-9]+)?"));
+
   private final RowModelIndex index;
   private final RowModelProfile profile;
   private final Map<String, Map<String, String>> mappings = new HashMap<>();
@@ -230,43 +239,61 @@ final class RowModelValues {
   }
 
   private static boolean valid(String raw, DataType type, String reader) {
-    if (type == STRING) return true;
-    String value = trim(raw);
+    return type == STRING || scalar(trim(raw), type, reader, false) != null;
+  }
+
+  static Object keyPart(String value, String reader) {
+    return scalar(value, output(reader), reader, true);
+  }
+
+  // Use the same grammar for validation and comparison. Only keys need canonical numeric values.
+  private static Object scalar(String value, DataType type, String reader, boolean key) {
     try {
       return switch (type) {
-        case INTEGER -> value.matches(reader.equals("INTEGER_GROUP_DOT_V1")
-            ? "[+-]?[0-9]{1,3}(?:\\.[0-9]{3})*+" : "[+-]?[0-9]+");
-        case DECIMAL -> value.matches(switch (reader) {
-          case "DECIMAL_COMMA_V1" -> "[+-]?[0-9]+(?:,[0-9]+)?";
-          case "DECIMAL_GROUP_DOT_COMMA_V1" -> "[+-]?[0-9]{1,3}(?:\\.[0-9]{3})*+(?:,[0-9]+)?";
-          case "DECIMAL_GROUP_COMMA_DOT_V1" -> "[+-]?[0-9]{1,3}(?:,[0-9]{3})*+(?:\\.[0-9]+)?";
-          default -> "[+-]?[0-9]+(?:\\.[0-9]+)?";
-        });
-        case BOOLEAN -> Set.of("sì", "si", "s", "vero", "v", "true", "1", "no", "n", "falso", "f", "false", "0")
-            .contains(value.toLowerCase(Locale.ROOT));
+        case STRING -> key && reader.equals("TEXT_NFC_TRIM_V1")
+            ? java.text.Normalizer.normalize(value, java.text.Normalizer.Form.NFC) : value;
+        case INTEGER -> {
+          var pattern = reader.equals("INTEGER_GROUP_DOT_V1") ? GROUPED : WHOLE;
+          if (!pattern.matcher(value).matches()) yield null;
+          yield key ? new java.math.BigInteger(value.replace(".", "")) : value;
+        }
+        case DECIMAL -> {
+          if (!DECIMALS.getOrDefault(reader, DOT).matcher(value).matches()) yield null;
+          if (!key) yield value;
+          String number = switch (reader) {
+            case "DECIMAL_GROUP_DOT_COMMA_V1" -> value.replace(".", "");
+            case "DECIMAL_GROUP_COMMA_DOT_V1" -> value.replace(",", "");
+            default -> value;
+          };
+          yield new java.math.BigDecimal(number.replace(',', '.')).stripTrailingZeros();
+        }
+        case BOOLEAN -> switch (value.toLowerCase(Locale.ROOT)) {
+          case "sì", "si", "s", "vero", "v", "true", "1" -> true;
+          case "no", "n", "falso", "f", "false", "0" -> false;
+          default -> null;
+        };
         case DATE -> {
           var pattern = switch (reader) {
             case "DATE_DMY_V1" -> "dd/MM/uuuu";
             case "DATE_DMY_DASH_V1" -> "dd-MM-uuuu";
             default -> "uuuu-MM-dd";
           };
-          LocalDate.parse(value, DateTimeFormatter.ofPattern(pattern, Locale.ROOT).withResolverStyle(ResolverStyle.STRICT));
-          yield true;
+          yield LocalDate.parse(value, DateTimeFormatter.ofPattern(pattern, Locale.ROOT).withResolverStyle(ResolverStyle.STRICT));
         }
         case DATETIME -> {
           if (reader.equals("DATETIME_LOCAL_ROME_V1")) {
-            if (!value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?")) yield false;
+            if (!value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?")) yield null;
             var local = LocalDateTime.parse(value.replace(' ', 'T'));
-            yield ZoneId.of("Europe/Rome").getRules().getValidOffsets(local).size() == 1;
+            var offsets = ZoneId.of("Europe/Rome").getRules().getValidOffsets(local);
+            yield offsets.size() == 1 ? local.toInstant(offsets.getFirst()) : null;
           }
-          if (!value.matches(".*(?:Z|[+-][0-9]{2}:[0-9]{2})")) yield false;
-          OffsetDateTime.parse(value);
-          yield true;
+          if (!value.matches(".*(?:Z|[+-][0-9]{2}:[0-9]{2})")) yield null;
+          yield OffsetDateTime.parse(value).toInstant();
         }
-        default -> false;
+        default -> null;
       };
     } catch (DateTimeException | IllegalArgumentException invalid) {
-      return false;
+      return null;
     }
   }
 }
