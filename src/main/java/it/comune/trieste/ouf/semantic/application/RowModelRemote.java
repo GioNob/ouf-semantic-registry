@@ -257,7 +257,7 @@ public final class RowModelRemote {
   }
 
   void deliverPending(java.util.function.Function<PrincipalContext, Authority> authorize) {
-    if (!negotiation.v2Enabled() || pins == null) return;
+    if (!negotiation.v2Enabled() || pins == null || catalog.databaseBlocked()) return;
     var pending = csv.due();
     if (pending == null) return;
     csv.attempt(pending.claim(), () -> deliver(pending.claim(), pending.review(), pending.body(),

@@ -12,7 +12,7 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @ConditionalOnProperty(name = {"ouf.semantic.row-model.enabled", "ouf.semantic.row-model.remote-enabled",
     "ouf.semantic.row-model.v2-enabled", "ouf.iam.enabled"}, havingValue = "true")
-public final class RowModelRecoveryApi {
+public final class RowModelRecoveryApi implements RowModelDatabaseErrors {
   static final String PATH = "/trusted-human/v1/semantic/row-model/catalog-changed/retry";
   static final String RETRY = "ouf.semantic.row-model.retry";
   private final RowModelOutbox outbox;

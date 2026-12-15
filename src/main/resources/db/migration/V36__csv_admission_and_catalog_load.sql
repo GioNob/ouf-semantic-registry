@@ -53,3 +53,7 @@ delete from ouf_sem.row_model_csv_checkpoint
    select scope_hash from ouf_sem.row_model_csv_review
     where state = 'ACKED' and receipt is not null and jsonb_typeof(receipt) = 'object'
  );
+
+-- Existing blocks have no proven database diagnosis.
+alter table ouf_sem.row_model_csv_checkpoint
+  add column database_failure boolean not null default false check (not database_failure or state = 'BLOCKED');

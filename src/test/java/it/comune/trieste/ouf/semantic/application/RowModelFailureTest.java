@@ -69,6 +69,8 @@ class RowModelFailureTest {
         arguments("08001", pool(new PSQLException("connect", PSQLState.CONNECTION_UNABLE_TO_CONNECT,
             new SocketTimeoutException()))),
         arguments("08006", read),
+        arguments("08006 EOF", translated(new PSQLException("read", PSQLState.CONNECTION_FAILURE,
+            new java.io.EOFException()))),
         arguments("connect timeout", pool(new PSQLException(GT.tr("Connection attempt timed out."),
             PSQLState.CONNECTION_UNABLE_TO_CONNECT))),
         arguments("closed", translated(new PSQLException(GT.tr("This connection has been closed."),
@@ -130,6 +132,16 @@ class RowModelFailureTest {
     assertThat(RowModelFailure.transientDatabase(failure)).isFalse();
     assertThat(RowModelFailure.retryAfter(failure)).isNull();
     assertThat(RowModelFailure.transientDatabase(new TransactionTimedOutException("deadline", failure))).isFalse();
+  }
+
+  @Test void eofRequiresDriverTransportEvidenceAndDoesNotOverridePermanentDiagnosis() {
+    var eof = new java.io.EOFException();
+    assertThat(RowModelFailure.transientDatabase(eof)).isFalse();
+    assertThat(RowModelFailure.transientDatabase(new SQLException("read", "08006", eof))).isFalse();
+    assertThat(RowModelFailure.transientDatabase(new PSQLException("read", PSQLState.DATA_ERROR, eof))).isFalse();
+    var read = new PSQLException("read", PSQLState.CONNECTION_FAILURE, eof);
+    read.setNextException(new SQLException("denied", "42501"));
+    assertThat(RowModelFailure.transientDatabase(translated(read))).isFalse();
   }
 
   @Test void onlyTheDriverCanDiagnoseACauselessTransportFailure() {

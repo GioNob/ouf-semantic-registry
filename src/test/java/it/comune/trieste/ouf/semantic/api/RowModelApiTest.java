@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.api;
 
 import static it.comune.trieste.ouf.semantic.api.RowModelApi.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -9,8 +10,15 @@ import it.comune.trieste.ouf.authorization.*;
 import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
 import it.comune.trieste.ouf.semantic.application.*;
 import java.util.*;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionTimedOutException;
 
 class RowModelApiTest {
   private final String client = UUID.randomUUID().toString();
@@ -21,7 +29,10 @@ class RowModelApiTest {
   private final RowModelApi api = new RowModelApi(remote, settings, new RowModelNegotiation(true, List.of()), reads);
 
   private MockHttpServletRequest request(String subject, String actor, Set<String> scopes) {
-    var request = new MockHttpServletRequest();
+    return bind(new MockHttpServletRequest(), subject, actor, scopes);
+  }
+
+  private MockHttpServletRequest bind(MockHttpServletRequest request, String subject, String actor, Set<String> scopes) {
     TestAuthorization.bind(request, subject, actor, scopes);
     if (scopes.contains(ASSESS)) request.setAttribute(RowModelApi.SOURCE, sourceId);
     request.setSecure(true);
@@ -30,6 +41,36 @@ class RowModelApiTest {
     when(settings.onboardingClient()).thenReturn(client);
     when(settings.tenant()).thenReturn(ServletAuthorization.principal(request).context().tenantId());
     return request;
+  }
+
+  static Stream<Arguments> databaseFailures() {
+    var timeout = new TransactionTimedOutException("internal");
+    var socket = new java.sql.SQLException("internal", "08006", new java.net.SocketTimeoutException());
+    var pool = new CannotCreateTransactionException("internal", new java.sql.SQLTransientConnectionException());
+    var denied = new java.sql.SQLException("internal", "42501");
+    return Stream.of(
+        arguments(timeout, 503),
+        arguments(new RuntimeException(timeout), 503),
+        arguments(new DataAccessResourceFailureException("internal", socket), 503),
+        arguments(pool, 503),
+        arguments(new RuntimeException(denied), 500),
+        arguments(new TransactionTimedOutException("internal", denied), 500),
+        arguments(new DataAccessResourceFailureException("internal", new javax.net.ssl.SSLHandshakeException("internal")), 500),
+        arguments(new CannotCreateTransactionException("internal", new SecurityException()), 500));
+  }
+
+  @ParameterizedTest
+  @MethodSource("databaseFailures")
+  void databaseFailureBeforeReservationHasNoResponseDetails(RuntimeException failure, int status) throws Exception {
+    when(remote.assess(any(), anyString(), any())).thenThrow(failure);
+    var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(api).build();
+    var response = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post("/api/internal/v1/semantic/row-model/assess").contentType("application/json").content("{}")
+        .with(req -> bind(req, client, "SERVICE", Set.of(ASSESS)))).andReturn().getResponse();
+    verify(remote).assess(any(), anyString(), any());
+    assertThat(response.getStatus()).isEqualTo(status);
+    assertThat(response.getHeader("Retry-After")).isEqualTo(status == 503 ? "5" : null);
+    assertThat(response.getContentAsByteArray()).isEmpty();
   }
 
   @Test void catalogRequiresServiceTenantClientScopeAndFreshPolicy() throws Exception {

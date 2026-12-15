@@ -80,7 +80,14 @@ class DiscoveryFileMigrationContinuityTest {
           } else {
             // Each original body commits independently, without installing obsolete Flyway versions.
             for (var body : reference) sql.execute(body);
+            // The new V36 column is independent of the three frozen bodies and ACK reconciliation.
+            sql.execute("""
+                alter table ouf_sem.row_model_csv_checkpoint add column database_failure boolean
+                  not null default false check (not database_failure or state = 'BLOCKED')
+                """);
           }
+          assertThat(value(db, "select database_failure::text from ouf_sem.row_model_csv_checkpoint where scope_hash='prefix'"))
+              .isEqualTo("false");
           if (checkReplay) verifyReplays(db);
           assertThat(value(db, "select phase||'/'||attempt from ouf_sem.row_model_csv_status where scope_hash='prefix'"))
               .isEqualTo("PAUSED/7");

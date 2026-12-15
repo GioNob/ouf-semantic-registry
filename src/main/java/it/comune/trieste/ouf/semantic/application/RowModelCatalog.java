@@ -35,6 +35,8 @@ public final class RowModelCatalog {
 
   enum Phase { BUILDING, READY, PAUSED, BLOCKED, EXHAUSTED }
   private record State(Phase phase, Release release, Instant next) {}
+  // Only a new service instance can clear a permanent database diagnosis.
+  private static final State DATABASE_BLOCKED = new State(Phase.BLOCKED, null, Instant.EPOCH);
   private final AtomicReference<State> state = new AtomicReference<>(new State(Phase.BUILDING, null, Instant.EPOCH));
   private final Path releaseFile, catalogFile;
   private final OntopiaMirrorProperties mirror;
@@ -60,6 +62,7 @@ public final class RowModelCatalog {
   }
 
   Phase phase() { return state.get().phase; }
+  boolean databaseBlocked() { return state.get() == DATABASE_BLOCKED; }
 
   private static byte[] bounded(Path path, int limit) throws IOException {
     if (!Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class).isRegularFile())
@@ -111,6 +114,7 @@ public final class RowModelCatalog {
   Release snapshot() {
     var seen = state.get();
     if (attempts != null && seen.phase != Phase.READY) {
+      if (seen == DATABASE_BLOCKED) throw new RowModelFailure.DatabaseBlocked();
       if (seen.phase == Phase.BLOCKED) throw new Unavailable();
       throw new Temporary(seen.next);
     }
@@ -128,6 +132,10 @@ public final class RowModelCatalog {
       return cached;
     } catch (IOException | RuntimeException error) {
       var failure = classify(error);
+      if (attempts != null && !(failure instanceof Temporary) && RowModelFailure.database(error)) {
+        state.compareAndSet(seen, DATABASE_BLOCKED);
+        throw new RowModelFailure.DatabaseBlocked();
+      }
       if (attempts != null) state.compareAndSet(seen, new State(Phase.BUILDING, null, Instant.EPOCH));
       throw failure;
     }
@@ -150,9 +158,11 @@ public final class RowModelCatalog {
     if (attempts == null) return snapshot();
     if (phase() == Phase.READY) {
       try { return snapshot(); }
+      catch (RowModelFailure.DatabaseBlocked blocked) { throw new Unavailable(); }
       catch (Unavailable changed) { /* Validate again under a durable reservation. */ }
     }
     var seen = state.get();
+    if (seen == DATABASE_BLOCKED) throw new Unavailable();
     if (seen.phase == Phase.EXHAUSTED) throw new Exhausted();
     if (Instant.now().isBefore(seen.next)) throw new Temporary(seen.next);
     try {
@@ -165,7 +175,7 @@ public final class RowModelCatalog {
       throw paused;
     } catch (RuntimeException error) {
       if (!(classify(error) instanceof Temporary)) {
-        state.set(new State(Phase.BLOCKED, null, Instant.EPOCH));
+        state.set(RowModelFailure.database(error) ? DATABASE_BLOCKED : new State(Phase.BLOCKED, null, Instant.EPOCH));
         throw new Unavailable();
       }
       // If the budget store itself is offline, do not build. Its outstanding lease survives restart.
@@ -212,6 +222,9 @@ public final class RowModelCatalog {
       return next;
     } catch (IOException | RuntimeException error) {
       var failure = classify(error);
+      // Do not reacquire the failed database or reject a valid pin. The existing lease survives restart.
+      if (!(failure instanceof Temporary) && RowModelFailure.database(error))
+        throw new RowModelFailure.DatabaseBlocked();
       var retry = attempts.failed(attempt, failure instanceof Temporary ? null : key);
       if (failure instanceof AdmissionFull full) {
         state.set(new State(Phase.PAUSED, null, retry));

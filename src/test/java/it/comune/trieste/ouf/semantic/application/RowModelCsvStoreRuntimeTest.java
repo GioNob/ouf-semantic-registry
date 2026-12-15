@@ -70,6 +70,22 @@ class RowModelCsvStoreRuntimeTest {
     assertThat(restarted.load(resumed, 0)).isEqualTo(page);
   }
 
+  @Test void permanentPostgresFailureBlocksTheSameReviewAcrossRestart() {
+    var store = restart(0);
+    var review = new RowModelCsvStore.Review(scope, 2, 1, "basis", scope, "pin", "identity");
+    var change = RowModelJson.JSON.missingNode();
+    var claim = store.admit(scope, review, "intent", change).claim();
+    assertThatThrownBy(() -> store.attempt(claim, () -> {
+      db.execute("do $$ begin raise insufficient_privilege using message = 'internal'; end $$");
+      return null;
+    })).isInstanceOf(org.springframework.dao.DataAccessException.class);
+    assertThatThrownBy(() -> restart(60).admit(scope, review, "intent", change))
+        .isInstanceOf(org.springframework.dao.NonTransientDataAccessException.class).hasNoCause();
+    assertThatThrownBy(() -> restart(60).admit(scope, review, "other", change))
+        .isInstanceOf(RowModelRemote.Stale.class);
+    assertThat(state()).isEqualTo("BLOCKED/1/0");
+  }
+
   @Test void failedReviewInsertRollsBackItsCheckpoint() {
     var invalid = new RowModelCsvStore.Review(scope, 2, 1, "basis", scope, "pin", null);
     assertThatThrownBy(() -> restart(0).admit(scope, invalid, "intent", RowModelJson.JSON.missingNode()))

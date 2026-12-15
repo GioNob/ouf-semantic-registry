@@ -55,6 +55,46 @@ class RowModelRecoveryTest {
     verify(db, never()).update(contains("delete"), any(Object[].class));
   }
 
+  @Test void permanentDatabaseFailureStaysInfrastructureFailureOnReentry() throws Exception {
+    var db = mock(JdbcTemplate.class);
+    var tx = new TransactionTemplate(mock(PlatformTransactionManager.class));
+    var initial = store(db, tx);
+    var claim = new RowModelCsvStore.Claim("scope", "intent", UUID.randomUUID(), 1, Instant.MAX,
+        new RowModelCsvStore.Cursor(0, 0, 0));
+    var denied = new org.springframework.dao.PermissionDeniedDataAccessException("internal",
+        new java.sql.SQLException("internal", "42501"));
+    var row = mock(java.sql.ResultSet.class);
+    when(row.getString("scope_hash")).thenReturn("scope");
+    when(row.getString("snapshot_hash")).thenReturn("intent");
+    when(row.getString("state")).thenReturn("BLOCKED");
+    when(row.getTimestamp(anyString())).thenReturn(java.sql.Timestamp.from(Instant.now()));
+    when(db.update(anyString(), any(Object[].class))).thenReturn(1);
+    when(db.update(contains("database_failure=?"), eq("BLOCKED"), anyBoolean(), eq("scope")))
+        .thenAnswer(call -> {
+          boolean blocked = call.getArgument(2);
+          when(row.getBoolean("database_failure")).thenReturn(blocked);
+          return 1;
+        });
+    assertThatThrownBy(() -> initial.attempt(claim, () -> { throw denied; })).isSameAs(denied);
+    when(db.query(contains("row_model_csv_checkpoint"), any(RowMapper.class), eq("scope")))
+        .thenAnswer(call -> List.of(call.getArgument(1, RowMapper.class).mapRow(row, 0)));
+    var restarted = store(db, tx);
+    assertThatThrownBy(() -> restarted.open("scope", "intent"))
+        .isInstanceOf(org.springframework.dao.NonTransientDataAccessException.class)
+        .hasNoCause().hasMessageNotContaining("internal");
+    var remote = mock(RowModelRemote.class);
+    when(remote.assess(any(), anyString(), any())).thenAnswer(call -> restarted.open("scope", "intent"));
+    var http = new RowModelV2Test.AssessmentHttp(UUID.randomUUID().toString());
+    var response = http.post(remote, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    assertThat(response.getStatus()).isEqualTo(500);
+    assertThat(response.getHeader("Retry-After")).isNull();
+    assertThat(response.getContentAsByteArray()).isEmpty();
+    assertThatThrownBy(() -> restarted.open("scope", "other")).isInstanceOf(RowModelRemote.Stale.class);
+    when(row.getBoolean("database_failure")).thenReturn(false);
+    assertThatThrownBy(() -> restarted.open("scope", "intent")).isInstanceOf(RowModelRemote.Stale.class);
+    verify(db, never()).update(contains("attempt=attempt+1"), any(Object[].class));
+  }
+
   @Test void sealedDeliveryAndReceiptStayOnTheirOriginalVersionAfterAdmission() {
     long seed = Long.getLong("csv.seed", 10804L);
     System.out.println("CSV checkpoint seed=" + seed);

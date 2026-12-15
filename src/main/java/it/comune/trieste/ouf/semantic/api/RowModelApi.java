@@ -17,7 +17,7 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/internal/v1/semantic/row-model")
 @ConditionalOnProperty(name = {"ouf.semantic.row-model.enabled", "ouf.semantic.row-model.remote-enabled",
     "ouf.iam.enabled"}, havingValue = "true")
-public final class RowModelApi {
+public final class RowModelApi implements RowModelDatabaseErrors {
   static final String SOURCE = RowModelApi.class.getName() + ".source";
   static final String READ = "ouf.semantic.row-model.read";
   static final String ASSESS = "ouf.semantic.row-model.assess";

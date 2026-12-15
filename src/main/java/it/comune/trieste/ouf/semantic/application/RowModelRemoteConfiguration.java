@@ -60,6 +60,7 @@ public class RowModelRemoteConfiguration {
         super.doHealthCheck(builder);
         var phase = catalog.phase();
         builder.withDetail("catalog", phase);
+        if (catalog.databaseBlocked()) builder.withDetail("cause", "DATABASE_PERMANENT");
         if (phase != RowModelCatalog.Phase.READY) builder.down();
       }
     };
@@ -151,6 +152,7 @@ public class RowModelRemoteConfiguration {
       } catch (RuntimeException unavailable) {
         legacyReady.set(0);
       }
+      if (catalog.databaseBlocked()) return;
       try {
         if (validated != null) outbox.deliver(gateway, validated);
         pending.set(outbox.pending());
