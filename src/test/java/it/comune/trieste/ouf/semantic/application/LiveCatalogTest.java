@@ -129,6 +129,56 @@ class LiveCatalogTest {
     verify(attempts, times(1)).begin(anyString());
   }
 
+  @Test void firstPublicationNeedsNoFailedLoadOrNewInstallation() throws Exception {
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var empty = mock(java.sql.ResultSet.class);
+    doReturn(true).when(empty).next();
+    doAnswer(call -> call.getArgument(1, org.springframework.jdbc.core.ResultSetExtractor.class)
+        .extractData(empty)).when(db).query(anyString(),
+            any(org.springframework.jdbc.core.ResultSetExtractor.class), eq("tenant"));
+    var live = spy(new LiveCatalog(db, "tenant"));
+    var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, live);
+    for (int i = 0; i < 130; i++) assertThatThrownBy(worker::poll).isInstanceOf(Temporary.class);
+    verifyNoInteractions(attempts);
+    doReturn(new LiveCatalog.Head(first, 1, null)).when(live).latest();
+    doNothing().when(live).fence(any());
+    doNothing().when(live).recordRelease(any());
+    assertThat(worker.poll().view().catalog().publicationSetId()).isEqualTo(first);
+  }
+
+  @Test void advancingOutboxIsBoundedAndNeverDropsTheVerifiedIndexes() {
+    var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, source);
+    var before = worker.poll();
+    var manifest = LiveCatalog.derive(before.installed(), before.manifest(), new LiveCatalog.Head(second, 2, null));
+    var number = new java.util.concurrent.atomic.AtomicLong(4);
+    var advancing = new java.util.concurrent.atomic.AtomicBoolean(true);
+    when(outbox.currentRevision()).thenAnswer(call -> {
+      long epoch = advancing.get() ? number.incrementAndGet() : number.get();
+      assertThat(epoch).isLessThan(15);
+      return new Revision(epoch, new View(new Catalog("v4", second, manifest.pins().catalogHash()),
+          before.view().generation()));
+    });
+    when(source.admitted(eq(before.installed()), any())).thenReturn(manifest.bytes());
+    assertThatThrownBy(worker::snapshot).isInstanceOf(Temporary.class);
+    advancing.set(false);
+    assertThat(worker.snapshot().pins().epoch()).isEqualTo(number.get());
+    assertThat(worker.snapshot().evaluator().second()).isSameAs(before.evaluator().second());
+    when(outbox.currentRevision()).thenReturn(before.revision());
+    assertThatThrownBy(worker::snapshot).isExactlyInstanceOf(Unavailable.class);
+  }
+
+  @Test void twoSuccessiveCommitsAreFollowedInOneRead() {
+    var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, source);
+    var before = worker.poll();
+    var middle = LiveCatalog.derive(before.installed(), before.manifest(), new LiveCatalog.Head(second, 2, null));
+    var five = new Revision(5, new View(new Catalog("v4", second, middle.pins().catalogHash()), before.view().generation()));
+    var six = new Revision(6, before.view());
+    when(outbox.currentRevision()).thenReturn(five, six);
+    when(source.admitted(before.installed(), five)).thenReturn(middle.bytes());
+    when(source.admitted(before.installed(), six)).thenReturn(before.manifest());
+    assertThat(worker.snapshot().revision()).isEqualTo(six);
+  }
+
   @Test void explicitNullOnlyInLiveWireShape() {
     var old = new TableDiscovery.RowClass(NS+"Occultazione", null, List.of(), List.of());
     var live = new TableDiscovery.RowClass(old.classRef(), null, List.of(), List.of(), null,
@@ -182,6 +232,36 @@ class LiveCatalogTest {
     assertThat(replay.bytes()).isEqualTo(latest.bytes());
     assertThatThrownBy(() -> LiveCatalog.derive(base, bytes, new LiveCatalog.Head(first, 9, previous)))
         .isInstanceOf(Unavailable.class);
+  }
+
+  @Test void anActiveLinkMustProveExactlyTheAssessedStep() {
+    var ontology = new TableOntology(new OntopiaMirrorProvider(config));
+    var expected = ontology.property(NS+"osservataCon");
+    var codec = new it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec(
+        new it.comune.trieste.ouf.semantic.domain.SafeRdfParser());
+    var definition = JSON.createObjectNode();
+    definition.putArray("domainRefs").add(NS+"Occultazione");
+    for (String range : List.of("Altro", "Strumento")) {
+      definition.putArray("rangeRefs").add(NS+range);
+      for (String kind : List.of("RELATIONSHIP", "PROPERTY")) {
+        var model = codec.nativeView(expected.iri(), kind, null, null, definition);
+        try {
+          var actual = TableOntology.assertedTerm(model, expected.iri(), kind, expected.release());
+          assertThat(DiscoveryAssessmentService.provesLink(expected, actual))
+              .isEqualTo(range.equals("Strumento") && kind.equals("RELATIONSHIP"));
+        } finally { model.close(); }
+      }
+    }
+  }
+
+  @Test void activeDiscoveryRetainsOnlyTheMatchingTermIdentityAndTheActualZeroVersion() {
+    var candidate = new TableDiscovery.CandidateRef(first, second, null);
+    var publication = new DiscoveryAssessmentService.Publication(first, second, NS+"focale", "1.0.0",
+        "PROPERTY", UUID.randomUUID(), "a".repeat(64), "b".repeat(64), 0);
+    assertThat(ProposalCommandService.activeReference(publication, candidate, NS+"focale"))
+        .containsEntry("requestId", first).containsEntry("candidateId", second).containsEntry("expectedRowVersion", 0L);
+    assertThat(ProposalCommandService.activeReference(publication, candidate, NS+"altro"))
+        .containsEntry("requestId", null).containsEntry("candidateId", null);
   }
 
   @Test void publishedTerminalUsesItsOwnProofEvenOutsideTheMirror() {

@@ -14,6 +14,8 @@ Onboarding confronta il callback con il catalogo corrente anche sui replay. Finc
 
 Gli esempi mostrano i campi applicativi degli envelope Gateway firmati, senza credenziali. Identificativi, prove e scadenze sono illustrativi. Le rotte, gli scope, il soggetto HUMAN, i grant per analisi, le verifiche di proprietà e le chiavi di idempotenza esistenti restano obbligatori. Un pin comprende l'intero `catalog` e `generation`. Usare quelli della pratica restituiti da Onboarding. I digest in discovery sono esadecimali senza il prefisso `sha256:`.
 
+Prima della prima pubblicazione il catalogo resta in attesa con 503 e `Retry-After`. Il worker riprende al primo sondaggio utile senza consumare prenotazioni di caricamento durante l'attesa. A installazione invariata cambia soltanto il manifesto in memoria e riusa gli indici verificati. Una replica segue al massimo tre manifesti per lettura. Se la testa continua ad avanzare restituisce 503 con `Retry-After` e conserva gli indici per la riconciliazione.
+
 ### Ricerca di pubblicati
 
 Con il catalogo vivo attivo, per `POST /api/internal/v1/semantic/consultation/search-batch` (`ouf.semantic.search.batch`) MCP aggiunge agli `Arguments` il campo opzionale `publicationSetId` preso dal pin. È un UUID canonico. Semantic seleziona l'appartenenza a quell'insieme prima del ranking, compresi i termini pubblicati in passato e mantenuti attivi. Restano i controlli di visibilità per artefatto. Senza campo vale la ricerca storica sull'ultima pubblicazione. Un UUID malformato o il campo inviato a opzione spenta producono 400. Nessun risultato autorizza un cambio di pin.
@@ -310,17 +312,21 @@ La disponibilità si determina durante la valutazione col pin. La pagina generic
 
 ### Adozione e lotto
 
+Per MCP, `expectedRowVersion` è il valore intero **maggiore o uguale a zero** di `artifact_revision.row_version` sia per DRAFT sia per ACTIVE. Zero è una versione valida anche dopo la pubblicazione. Trasmettere il valore ricevuto senza incrementarlo. Il campo è distinto da `expectedRevision` dell'analisi, che parte da uno.
+
+Per le nuove adozioni OntoPiA la definizione originale resta nello snapshot RDF. Solo gli IRI espliciti del dominio e, per i collegamenti, del codominio alimentano la ricerca. Un'unione anonima non genera domini singoli. V38 distingue i riferimenti esterni dalle dipendenze locali solo per la proiezione originale attestata. Il lotto conserva i legami con le classi locali presenti alla validazione. La scheda THS mostra `adoptionNote`. Restano necessari l'editore documentato e la prova di compatibilità con il CSV. Un collegamento pubblicato discordante produce `INSUFFICIENT_EVIDENCE` con `PUBLISHED_LINK_MISMATCH`, senza ricevute FIT.
+
 1. Unire i `terms` delle colonne scelte per IRI, controllando tipo e pin. Conservare la ricevuta di una colonna che usa realmente il termine. Le voci con `published` valorizzato sono già disponibili. Se non manca nulla, procedere direttamente alla verifica Onboarding.
 2. Per ogni termine mancante usare `POST /api/semantic/v1/proposal-commands/adopt` con una chiave diversa per termine e ricevuta. Riutilizzarla per il replay identico, anche dopo un esito ambiguo. Riconciliare con la lettura del comando. Il grant di sviluppo non autorizza l'adozione né la pubblicazione.
 
 ```json
 {
   "Arguments": {
-    "commandKey": "csv-1-class-41",
+    "commandKey": "11111111-1111-4111-8111-111111111191",
     "analysisId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "assessRef": "11111111-1111-4111-8111-111111111141"
   },
-  "IdempotencyKey": "csv-1-class-41",
+  "IdempotencyKey": "11111111-1111-4111-8111-111111111191",
   "TableContext": {
     "profileDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
     "catalogHash": "8a0ef65cad8bfe105d42c5735dc9509cac02ed71c4e5faaa63e1d114923b93db",
@@ -362,7 +368,7 @@ La ricevuta di bozza mantiene il formato esistente. Per una classe o un collegam
 }
 ```
 
-Un termine attivo si risolve nell'insieme selezionato, anche quando il primo evento di pubblicazione ne indicava un altro. Una revisione estranea all'insieme è respinta. Esempio di risposta per il terminale rivalutato
+Un termine attivo si risolve nell'insieme selezionato, anche quando il primo evento di pubblicazione ne indicava un altro. Una revisione estranea all'insieme è respinta. Il terminale proveniente da discovery conserva `requestId` e `candidateId` anche in ACTIVE e nella rilettura della ricevuta. I due ID restano nulli per un `termRef` pubblicato e per gli altri membri già attivi del percorso. Esempio con `termRef`
 
 ```json
 {

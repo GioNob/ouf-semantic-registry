@@ -30,6 +30,7 @@ public final class RowModelCatalog {
     public long retrySeconds() { return Math.max(5, Duration.between(Instant.now(), next).toSeconds() + 1); }
   }
   static final class Exhausted extends Unavailable {}
+  private static final class Advancing extends Temporary {}
   // Only after load, pin recheck and destination verification. Reads still return 503.
   static final class AdmissionFull extends Temporary {
     final Revision validated;
@@ -149,6 +150,7 @@ public final class RowModelCatalog {
       return cached;
     } catch (IOException | RuntimeException error) {
       var failure = classify(error);
+      if (failure instanceof Advancing) throw failure;
       if (attempts != null && !(failure instanceof Temporary) && RowModelFailure.database(error)) {
         state.compareAndSet(seen, DATABASE_BLOCKED);
         throw new RowModelFailure.DatabaseBlocked();
@@ -164,20 +166,31 @@ public final class RowModelCatalog {
     var cached = seen.release;
     var revision = outbox.currentRevision();
     if (revision.equals(cached.revision())) return cached;
-    if (revision.epoch() <= cached.pins().epoch()) throw new Unavailable();
-    if (!revision.view().generation().equals(cached.view().generation())) throw new Temporary();
-    byte[] bytes = live.admitted(base, revision);
-    var catalog = revision.view().catalog();
-    var data = read(bytes);
-    if (!hash(data).equals(catalog.hash()) || !catalog.version().equals(data.path("version").asText())
-        || !catalog.publicationSetId().toString().equals(data.path("publicationSetId").asText())) throw new Unavailable();
-    var next = new Release(new Pins(revision.epoch(), catalog.hash(), base.mirrorManifestSha256()),
-        revision.view(), bytes, cached.evaluator().rebind(catalog.hash()), base);
-    outbox.requireCurrent(next);
-    if (state.compareAndSet(seen, new State(Phase.READY, next, Instant.EPOCH))) return next;
-    var actual = state.get();
-    if (actual.phase == Phase.READY && actual.release.revision().equals(revision)) return actual.release;
-    throw new Temporary();
+    long floor = cached.pins().epoch();
+    // At most three local manifest reads. Never retry a regression or a same-epoch mutation.
+    for (int i = 0; i < 3; i++) {
+      if (revision.epoch() <= floor) throw new Unavailable();
+      if (!revision.view().generation().equals(cached.view().generation())) throw new Temporary();
+      byte[] bytes = live.admitted(base, revision);
+      var catalog = revision.view().catalog();
+      var data = read(bytes);
+      if (!hash(data).equals(catalog.hash()) || !catalog.version().equals(data.path("version").asText())
+          || !catalog.publicationSetId().toString().equals(data.path("publicationSetId").asText())) throw new Unavailable();
+      var head = outbox.currentRevision();
+      if (!head.equals(revision)) {
+        floor = revision.epoch();
+        if (head.epoch() <= floor) throw new Unavailable();
+        revision = head;
+        continue;
+      }
+      var next = new Release(new Pins(revision.epoch(), catalog.hash(), base.mirrorManifestSha256()),
+          revision.view(), bytes, cached.evaluator().rebind(catalog.hash()), base);
+      if (state.compareAndSet(seen, new State(Phase.READY, next, Instant.EPOCH))) return next;
+      var actual = state.get();
+      if (actual.phase == Phase.READY && actual.release.revision().equals(revision)) return actual.release;
+      throw new Advancing();
+    }
+    throw new Advancing();
   }
 
   // Only legacy callers retain lazy loading. V2 has a single writer, the existing notification worker.
@@ -198,6 +211,7 @@ public final class RowModelCatalog {
     Release ready = null;
     if (phase() == Phase.READY) {
       try { ready = snapshot(); }
+      catch (Advancing advanced) { throw advanced; }
       catch (RowModelFailure.DatabaseBlocked blocked) { throw new Unavailable(); }
       catch (Unavailable changed) { /* Validate again under a durable reservation. */ }
     }
@@ -206,9 +220,11 @@ public final class RowModelCatalog {
     if (seen.phase == Phase.EXHAUSTED) throw new Exhausted();
     if (Instant.now().isBefore(seen.next)) throw new Temporary(seen.next);
     try {
-      if (ready != null && (live == null || live.latest().target().equals(ready.view().catalog().publicationSetId())))
+      // An empty registry is waiting for its first human publication, not a failed build.
+      var head = live == null ? null : live.latest();
+      if (ready != null && (head == null || head.target().equals(ready.view().catalog().publicationSetId())))
         return ready;
-      return build();
+      return build(head);
     } catch (Exhausted exhausted) {
       state.set(new State(Phase.EXHAUSTED, null, Instant.EPOCH));
       throw exhausted;
@@ -235,7 +251,7 @@ public final class RowModelCatalog {
     }
   }
 
-  private Release build() {
+  private Release build(LiveCatalog.Head head) {
     Pins pins = null;
     Exception missing = null;
     try { pins = readPins(); }
@@ -253,11 +269,19 @@ public final class RowModelCatalog {
         throw new Unavailable();
       var bytes = manifest(pins);
       var installed = pins;
-      var head = live == null ? null : live.latest();
       var derived = head == null ? new LiveCatalog.Manifest(pins, bytes) : LiveCatalog.derive(pins, bytes, head);
       var reuse = serving ? prior.release : current;
-      var next = reuse != null && reuse.pins().equals(derived.pins()) && installed.equals(reuse.installed())
-          ? reuse : load(derived.pins(), derived.bytes(), installed, live == null ? null : reuse);
+      Release next;
+      if (reuse != null && reuse.pins().equals(derived.pins()) && installed.equals(reuse.installed())) {
+        next = reuse;
+      } else if (serving) {
+        // Only the set changed. This exact installation already owns the verified, immutable indexes.
+        var hash = derived.pins().catalogHash();
+        var view = new View(new Catalog(reuse.view().catalog().version(), head.target(), hash), reuse.view().generation());
+        next = new Release(derived.pins(), view, derived.bytes(), reuse.evaluator().rebind(hash), installed);
+      } else {
+        next = load(derived.pins(), derived.bytes(), installed, live == null ? null : reuse);
+      }
       if (Thread.currentThread().isInterrupted() || !pins.equals(readPins())) throw new Temporary();
       manifest(pins);
       attempts.publish(attempt, () -> {

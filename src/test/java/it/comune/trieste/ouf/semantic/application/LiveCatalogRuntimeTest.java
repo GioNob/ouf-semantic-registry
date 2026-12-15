@@ -70,6 +70,42 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
         new Review(null, null, null, action, ANALYSIS, batch, item), ANALYSIS).get("reviewBatchId"));
   }
 
+  @Test void ordinaryCollectionNeedsNoAnalysisAndOnlyAdoptedAssertionsCanBeExternal() throws Exception {
+    String turtle = (LiveCatalogTest.TURTLE + """
+        x:relazione a owl:ObjectProperty ; rdfs:label "Relazione"@it ; rdfs:isDefinedBy x: ;
+          rdfs:domain [ a owl:Class ; owl:unionOf (x:Occultazione x:Strumento) ] ;
+          rdfs:range <https://example.test/External> .
+        """).replace("/Orbite/", "/Lotto/");
+    var dir = temp.resolve("ordinary");
+    RowModelMirror.load(dir, turtle);
+    var mirror = new OntopiaMirrorProvider(RowModelMirror.settings(dir));
+    var scope = SemanticDiscoveryDelegation.jobSubject(HUMAN, json);
+    UUID batch = null;
+    for (var term : MirrorTerms.all(mirror).filter(c -> c.canonicalUri().endsWith("/Strumento")
+        || c.canonicalUri().endsWith("/focale") || c.canonicalUri().endsWith("/relazione")
+        && c.artifactType().equals("RELATIONSHIP")).toList()) {
+      var candidate = tx.execute(status -> adoption.capture(term, scope, Instant.now().plusSeconds(600)));
+      var receipt = commands.adopt(HUMAN, key(), candidate.requestId(), candidate.candidateId());
+      var revision = id(receipt.get("revisionId"));
+      var validation = commands.validate(TENANT, ACTOR, key(), revision, 0);
+      assertThat(validation).containsEntry("status", "PASS");
+      var collected = review("ADD", null, new Item(revision, 0L, id(validation.get("validation_run_id"))));
+      if (batch == null) batch = collected;
+      assertThat(collected).isEqualTo(batch);
+    }
+    review("SUBMIT", batch, null);
+    var items = json.valueToTree(ths.card(batch)).path("items");
+    assertThat(items.size()).isEqualTo(3);
+    for (var item : items) if (!item.path("artifact_type").asText().equals("CLASS"))
+      assertThat(item.path("adoptionNote").asText()).contains("definizione nazionale originale");
+    var nativeTerm = new CreateArtifact(NS+"Locale", "RELATIONSHIP", NS, "Locale", "owner", "authority",
+        "1.0.0", Map.of("it", "Locale"), Map.of("rangeRefs", List.of("https://example.test/External"),
+        "adoptionProvenance", Map.of("providerId", "ONTOPIA_MIRROR")));
+    var revision = id(commands.create(TENANT, ACTOR, "HUMAN", key(), nativeTerm, ANALYSIS).get("revisionId"));
+    assertThat(commands.validate(TENANT, ACTOR, key(), revision, 0).get("issues").toString())
+        .contains("VAL-002", "VAL-003");
+  }
+
   @Test void oneHumanDecisionThenRestartConcurrentPublicationsAndLateReplica() throws Exception {
     var initial = publishClass("Corpo");
     var dir = temp.resolve("mirror");
@@ -179,11 +215,15 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     var renewed = new AssessContext(profile, digest, context.rowClassRef(), context.targetContextDigest(), target, null, null);
     var rechecked = discovery.assess(HUMAN, AUTH, () -> AUTH, request, renewed);
     assertThat(rechecked.terms()).hasSize(4).allMatch(t -> t.published().publicationSetId().equals(latest));
-    var active = commands.adoptAssessed(HUMAN, key(), ANALYSIS, rechecked.assessRef(),
+    String activeKey = key();
+    var active = commands.adoptAssessed(HUMAN, activeKey, ANALYSIS, rechecked.assessRef(),
         new CurrentContext(profile.profileDigest(), digest, context.rowClassRef()), AUTH, () -> AUTH);
     assertThat(active).containsEntry("status", "ACTIVE").containsEntry("publicationSetId", latest.toString())
         .containsEntry("revisionId", confirmed.get(NS+"focale").revisionId().toString());
-    var filter = new PublishedBatchSearch.Filter(PublishedBatchSearch.ArtifactType.PROPERTY, NS, null, null);
+    assertThat(active).containsEntry("requestId", candidate.requestId().toString())
+        .containsEntry("candidateId", candidate.candidateId().toString());
+    assertThat(commands.receipt(TENANT, ACTOR, activeKey).get("result")).isEqualTo(active);
+    var filter = new PublishedBatchSearch.Filter(PublishedBatchSearch.ArtifactType.PROPERTY, null, NS+"Strumento", null);
     var intents = List.of(new PublishedBatchSearch.Intent("csv", "focale", List.of("it"), filter));
     assertThat(search.search(intents, 5, ignored -> true, set).results().getFirst().hits().getFirst().publicationSetId())
         .isEqualTo(set);

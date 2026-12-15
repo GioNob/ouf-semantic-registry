@@ -82,16 +82,7 @@ public class ProposalCommandService {
           var csv = binding.csv();
           var publication = csv == null ? binding.published() : csv.publication();
           if(publication!=null) {
-            result=new LinkedHashMap<>();
-            result.put("requestId",null);
-            result.put("candidateId",null);
-            result.put("artifactId",publication.artifactId());
-            result.put("semanticId",publication.semanticId());
-            result.put("semanticVersion",publication.semanticVersion());
-            result.put("revisionId",publication.revisionId());
-            result.put("publicationSetId",publication.publicationSetId());
-            result.put("expectedRowVersion",publication.rowVersion());
-            result.put("status","ACTIVE");
+            result = activeReference(publication, candidate, binding.discovered() == null ? null : binding.discovered().iri());
           } else {
             try {
               if (csv != null && (binding.discovered() == null ||
@@ -136,6 +127,22 @@ public class ProposalCommandService {
           return stored;
         },false));
     return adoptionResult(response, selected != null);
+  }
+
+  static Map<String,Object> activeReference(DiscoveryAssessmentService.Publication publication,
+      TableDiscovery.CandidateRef candidate, String discoveredIri) {
+    boolean terminal = publication.semanticId().equals(discoveredIri);
+    var result = new LinkedHashMap<String,Object>();
+    result.put("requestId", terminal ? candidate.requestId() : null);
+    result.put("candidateId", terminal ? candidate.candidateId() : null);
+    result.put("artifactId", publication.artifactId());
+    result.put("semanticId", publication.semanticId());
+    result.put("semanticVersion", publication.semanticVersion());
+    result.put("revisionId", publication.revisionId());
+    result.put("publicationSetId", publication.publicationSetId());
+    result.put("expectedRowVersion", publication.rowVersion());
+    result.put("status", "ACTIVE");
+    return result;
   }
 
   private static Map<String,Object> adoptionResult(Map<String,Object> response, boolean dynamic) {

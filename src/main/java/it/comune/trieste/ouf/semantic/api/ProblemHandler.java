@@ -50,7 +50,14 @@ public class ProblemHandler {
   }
   @ExceptionHandler(Forbidden.class) ResponseEntity<ProblemDetail> forbidden(Forbidden e,HttpServletRequest r){return problem(HttpStatus.FORBIDDEN,e.getMessage(),r);}
   @ExceptionHandler(UnsafeRdf.class) ResponseEntity<ProblemDetail> unsafeRdf(UnsafeRdf e,HttpServletRequest r){return problem(HttpStatus.UNPROCESSABLE_ENTITY,e.getMessage(),r);}
-  @ExceptionHandler(ProviderFailure.class) ResponseEntity<ProblemDetail> provider(ProviderFailure e,HttpServletRequest r){return problem(HttpStatus.BAD_GATEWAY,e.getMessage(),r);}
+  @ExceptionHandler(ProviderFailure.class) ResponseEntity<ProblemDetail> provider(ProviderFailure e,HttpServletRequest r){
+    var code=e.decision().code();
+    var status=switch(code) {
+      case "GATEWAY_CREDENTIAL_FILE_INVALID", "GATEWAY_AUTH_CONFIGURATION_INVALID" -> HttpStatus.SERVICE_UNAVAILABLE;
+      default -> HttpStatus.BAD_GATEWAY;
+    };
+    return problem(status,code,r);
+  }
   @ExceptionHandler(IllegalArgumentException.class) ResponseEntity<ProblemDetail> bad(IllegalArgumentException e,HttpServletRequest r){return problem(HttpStatus.BAD_REQUEST,e.getMessage(),r);}
   @ExceptionHandler(NoSuchElementException.class) ResponseEntity<ProblemDetail> missing(NoSuchElementException e,HttpServletRequest r){return problem(HttpStatus.NOT_FOUND,e.getMessage(),r);}
   @ExceptionHandler(BindException.class) ResponseEntity<ProblemDetail> invalid(BindException e,HttpServletRequest r){var response=problem(HttpStatus.BAD_REQUEST,"SEM_REQUEST_INVALID",r);response.getBody().setProperty("violations",e.getBindingResult().getFieldErrors().stream().map(x->java.util.Map.of("field",x.getField(),"message",String.valueOf(x.getDefaultMessage()))).toList());return response;}

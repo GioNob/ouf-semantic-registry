@@ -137,6 +137,10 @@ public class GovernanceService {
         "select exists(select 1 from ouf_sem.revision_adoption where revision_id=:r)")
         .param("r",row.get("revision_id")).query(Boolean.class).single()) {
       out.put("adoptionProvenance",definition.get("adoptionProvenance"));
+      if (definition.get("adoptionProvenance") instanceof Map<?,?> source) {
+        var note = CandidateAdoptionService.adoptionNote(row.get("artifact_type"), source.get("providerId"));
+        if (note != null) out.put("adoptionNote", note);
+      }
     }
     boolean valueMap="VALUE_MAP".equals(row.get("artifact_type"));
     if (valueMap && !includeValueMapDetails) out.remove("definition_json");

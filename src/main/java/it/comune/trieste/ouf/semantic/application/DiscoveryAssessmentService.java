@@ -168,6 +168,11 @@ public class DiscoveryAssessmentService {
           published == null ? null : term);
       if (terms.isEmpty()) result = new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, result.evidence(),
           List.of("CSV_PATH_UNRESOLVED"), List.of("CSV_PATH_UNRESOLVED"));
+      else if (!publishedLinksHold(selected, request.target().path())) {
+        terms = List.of();
+        result = new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, List.of(),
+            List.of("PUBLISHED_LINK_MISMATCH"), List.of("PUBLISHED_LINK_MISMATCH"));
+      }
     }
     String evidenceHash = hash(encode(ref.termRef() == null ? discovered : published));
     var binding = new Binding(AssessmentRules.VERSION, scope, mirrorGeneration, generation, request, context,
@@ -201,6 +206,24 @@ public class DiscoveryAssessmentService {
         where publication_set_id=:set and semantic_id=:iri
         """).param("set", set).param("iri", iri).query(UUID.class).optional();
     return revision.map(id -> publication(id, true, set)).orElse(null);
+  }
+
+  // Read the revision's own assertions (including native views), under the same shared locks
+  // as the receipts. A matching IRI alone does not establish a step in the path.
+  private boolean publishedLinksHold(RowModelPins.Selection selection, List<String> path) {
+    for (String iri : new LinkedHashSet<>(path.subList(0, path.size() - 1))) {
+      var link = member(iri, selection.view().catalog().publicationSetId());
+      if (link != null && !provesLink(selection.ontology().property(iri), publishedTerm(link))) return false;
+    }
+    return true;
+  }
+
+  static boolean provesLink(Term expected, Term actual) {
+    return expected != null && expected.iri().equals(actual.iri()) && expected.objectProperty()
+        && actual.objectProperty() && !actual.rdfTypes().contains(org.apache.jena.vocabulary.OWL.DatatypeProperty.getURI())
+        && !actual.unsupportedDomain() && !actual.unsupportedRange()
+        && !expected.domains().isEmpty() && expected.domains().equals(actual.domains())
+        && !expected.ranges().isEmpty() && expected.ranges().equals(actual.ranges());
   }
 
   private static PublicationRef reference(Publication member) {
@@ -353,7 +376,7 @@ public class DiscoveryAssessmentService {
     if (!binding.candidateEvidenceHash().equals(currentEvidenceHash)) throw stale();
     if (selected != null && pins.live() != (binding.csv() != null)) throw stale();
     if (binding.csv() != null) {
-      if (selected == null) throw stale();
+      if (selected == null || !publishedLinksHold(selected, binding.request().target().path())) throw stale();
       var resolved = binding.csv().publication();
       if (resolved != null) {
         try {

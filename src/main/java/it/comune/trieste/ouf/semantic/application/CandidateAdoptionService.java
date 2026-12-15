@@ -53,7 +53,7 @@ class CandidateAdoptionService {
 
   Map<String,Object> adopt(UUID request,UUID candidate,String jobSubject,String principal) {
     var row=db.sql("""
-        select c.canonical_uri,c.artifact_type,c.media_type,c.content_hash,c.content_bytes,c.ontology_rdf,c.ontology_sha256,c.adopted_artifact_id,
+        select c.canonical_uri,c.artifact_type,c.provider_id,c.media_type,c.content_hash,c.content_bytes,c.ontology_rdf,c.ontology_sha256,c.adopted_artifact_id,
                c.expires_at<=clock_timestamp() expired
           from ouf_sem.discovery_request j join ouf_sem.discovery_candidate c using(request_id)
          where j.request_id=:r and c.candidate_id=:c and j.created_by_subject=:actor and j.state='SUCCEEDED'
@@ -69,10 +69,12 @@ class CandidateAdoptionService {
     UUID artifact;
     try {
       Resource resource=model.getResource(uri);
+      // Only the subject snapshot supplies assertions. The companion supplies publisher/licence metadata.
+      String definition=referenceDefinition(resource,(String)row.get("artifact_type"),
+          (String)row.get("provider_id")).toString();
       var metadata=metadata(resource,(byte[])row.get("ontology_rdf"),(String)row.get("ontology_sha256"));
       String publisher=metadata.publisher();
       if(publisher==null)throw new GovernanceService.Conflict("CANDIDATE_PUBLISHER_MISSING");
-      String definition=referenceDefinition(resource,(String)row.get("artifact_type")).toString();
       artifact=db.sql("select ouf_sem.adopt_or_find_candidate(:c,:uri,:ns,:name,:actor,:publisher,:license,cast(:definition as jsonb),cast(:description as jsonb))")
           .param("c",candidate).param("uri",uri).param("ns",resource.getNameSpace()).param("name",resource.getLocalName())
           .param("actor",principal)
@@ -186,9 +188,22 @@ class CandidateAdoptionService {
     return source;
   }
 
-  private JsonNode referenceDefinition(Resource subject,String type) {
+  static String adoptionNote(Object type,Object provider) {
+    if (!it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.ID.equals(provider)
+        || !("PROPERTY".equals(type) || "RELATIONSHIP".equals(type))) return null;
+    return "Si adotta la definizione nazionale originale. Può riferirsi a più tipi di oggetti o a tipi esterni "
+        + "al catalogo. L'approvazione non aggiunge vincoli e l'uso nel CSV va verificato.";
+  }
+
+  JsonNode referenceDefinition(Resource subject,String type,String provider) {
     var definition=json.createObjectNode();
-    if("RELATIONSHIP".equals(type)) {
+    if(it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.ID.equals(provider)
+        && ("PROPERTY".equals(type) || "RELATIONSHIP".equals(type))) {
+      definition.set("domainRefs",json.valueToTree(assertedNames(subject,RDFS.domain)));
+      // A literal datatype is not a class dependency. Keep the complete range in the RDF snapshot.
+      if(subject.hasProperty(org.apache.jena.vocabulary.RDF.type,org.apache.jena.vocabulary.OWL.ObjectProperty))
+        definition.set("rangeRefs",json.valueToTree(assertedNames(subject,RDFS.range)));
+    } else if("RELATIONSHIP".equals(type)) {
       definition.set("domainRefs",json.valueToTree(references(subject,RDFS.domain)));
       definition.set("rangeRefs",json.valueToTree(references(subject,RDFS.range)));
     } else if("CONCEPT".equals(type)) {
@@ -197,6 +212,20 @@ class CandidateAdoptionService {
       definition.put("vocabularyRef",schemes.first());
     }
     return definition;
+  }
+
+  private static SortedSet<String> assertedNames(Resource subject,Property predicate) {
+    var result=new TreeSet<String>();
+    var statements=subject.listProperties(predicate);
+    try {
+      while(statements.hasNext()) {
+        var target=statements.next().getObject();
+        if(target.isURIResource())result.add(target.asResource().getURI());
+        else if(!target.isAnon())throw new GovernanceService.Conflict("CANDIDATE_REFERENCE_UNRESOLVED");
+        // A blank node can denote a union or restriction. Its operands are not separate assertions.
+      }
+    } finally {statements.close();}
+    return result;
   }
 
   private SortedSet<String> references(Resource subject,Property predicate) {

@@ -114,6 +114,11 @@ public final class RowModelGatewayClient implements RowModelGateway {
       throw new Rejected();
     } catch (Exception e) {
       var decision = ProviderFailurePolicy.exception(e);
+      if ("GATEWAY_CREDENTIAL_FILE_INVALID".equals(decision.code()) ||
+          "GATEWAY_AUTH_CONFIGURATION_INVALID".equals(decision.code())) {
+        org.slf4j.LoggerFactory.getLogger(RowModelGatewayClient.class).error("{}", decision.code());
+        throw new BoundedGatewayClient.ProviderFailure(decision.code());
+      }
       if (v2 && tokens == evidence && "PROVIDER_RESPONSE_TOO_LARGE".equals(decision.code()))
         throw new RowModelRemote.TooLarge();
       if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT) throw new Unavailable(decision.retryAfter());

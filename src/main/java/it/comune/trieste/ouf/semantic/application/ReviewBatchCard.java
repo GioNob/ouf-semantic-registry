@@ -112,6 +112,9 @@ public class ReviewBatchCard {
               if (rs.getString("intent") != null) row.put("discoveryIntent", rs.getString("intent"));
               if (rs.getObject("snapshot_id") != null) {
                 row.set("adoptionProvenance", row.path("definition_json").get("adoptionProvenance"));
+                var note = CandidateAdoptionService.adoptionNote(row.path("artifact_type").asText(),
+                    row.at("/adoptionProvenance/providerId").asText());
+                if (note != null) row.put("adoptionNote", note);
                 row.putNull("replacesActiveRevision");
               }
               if (rs.getString("csv_use") != null) {

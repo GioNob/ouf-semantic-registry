@@ -12,6 +12,17 @@ import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.Test;
 
 class RowModelGatewayClientTest {
+  @Test void invalidCustodyKeepsTheInstallationCodeWithoutCallingTheGateway(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) {
+    var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", temp.resolve("absent"));
+    var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+    assertThatThrownBy(() -> gateway.pin(java.util.UUID.randomUUID(), 1))
+        .isInstanceOf(BoundedGatewayClient.ProviderFailure.class).hasMessage("GATEWAY_CREDENTIAL_FILE_INVALID");
+  }
+
   @Test void renewalAfterExpiryClassifiesOnlyProvenBudgetedTransportLoss(
       @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
     var file = java.nio.file.Files.writeString(temp.resolve("fixture"), "synthetic");
