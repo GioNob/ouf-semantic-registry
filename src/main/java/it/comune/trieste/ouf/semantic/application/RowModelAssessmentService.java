@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
 import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
+import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -25,7 +26,14 @@ public final class RowModelAssessmentService {
   public record Result(Status status, Binding binding, List<Rule> rules) {}
   public record Receipt(String generation, String catalogHash, Result result) {}
 
+  private final OntopiaMirrorProvider mirror;
   private final RowModelIndex index;
+  private TableOntology table;
+
+  synchronized TableOntology table() {
+    if (table == null) table = new TableOntology(mirror);
+    return table;
+  }
   private final String catalogHash;
   private final RowModelIndex second;
 
@@ -35,6 +43,7 @@ public final class RowModelAssessmentService {
       @Value("${ouf.semantic.row-model.catalog-hash:}") String catalogHash) {
     require(catalogHash.matches("sha256:[0-9a-f]{64}"), "CATALOG_PIN_REQUIRED");
     this.catalogHash = catalogHash;
+    this.mirror = mirror;
     this.index = new RowModelIndex(mirror);
     this.second = index.forV2();
   }

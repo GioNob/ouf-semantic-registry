@@ -94,14 +94,14 @@ usa le rotte private di catalogo e verifica del § precedente. Per entrambe le v
 `ouf.next-step.v1` DONE, ROW_MODEL_RECORDED, SUCCEEDED e il messaggio, poi restituisce
 solo i primi tre campi. Un errore di trasporto richiede riconciliazione in Onboarding.
 
-Per v2 il grant specifico riguarda `sourceId`, come `resourceId` o attributo
+Per SCHEMA v2 il token deve contenere `source_id`. Il grant riguarda `sourceId`, come `resourceId` o attributo
 `sourceRef`. Semantic risolve la regola di installazione nel tenant del client
 Onboarding usando fonte e `profileHash=H(source)`. Su `/assess` confronta anche
 l'intero `unitProfileRef`. Il pin di schema dell'unità può differire da H della
 proiezione. Un grant generico o per il solo UUID del profilo non basta.
 
 `POST /api/internal/v1/semantic/row-model/codelist` richiede il medesimo SERVICE, scope
-`ouf.semantic.row-model.assess` e grant di fonte di `/assess`. Il comando contiene
+`ouf.semantic.row-model.assess` e la stessa politica di `/assess`. Il comando contiene
 `analysisId,sourceId,profileHash,catalog,generation,field,propertyIri,criterion,values,period`.
 I distinti autorizzati hanno `code`, eventuale `description` e, per file o lotto,
 `count` positivo per ogni voce. La risposta contiene `assessmentRef,matched,unmatched,ambiguous,rejected,candidate`.
@@ -148,7 +148,210 @@ Onboarding compila i riferimenti, Semantic controlla forma, ambito e prova, MCP
 confronta il piano completo. Includere l'oggetto in H(plan) e nelle impronte dipendenti.
 La sola verifica dello schema lascia i valori come obbligo al lotto.
 
-## Prova di appartenenza al catalogo
+## CSV con row-model v2 remoto e IAM attivi
+
+La richiesta row-classes usa la forma descritta sopra. La risposta aggiunge
+`catalogHash` e per ciascuna classe pubblicata nella release corrente
+`publicationRef={semanticId,semanticVersion,revisionId,publicationSetId}`.
+Il confronto `EXACT` richiede tutti i token originali dell'etichetta o del
+nome locale della classe o proprietà, contigui e nello stesso ordine.
+Si normalizzano maiuscole, accenti e separatori. Una frase letterale contenuta
+in un'intestazione più lunga pesa meno dell'uguaglianza completa. La stessa
+regola vale per i suggerimenti di classe. Solo le prove letterali concorrono
+a punteggio, specificità, spareggi e raccomandazione. Alias, flessioni,
+omissioni e proiezioni storiche sono prove `WEAK` utili solo per proporre.
+
+La lista conserva tutte le classi restituite dal percorso storico e aggiunge
+nuove classi solo nei posti liberi, fino a cinque. Se la classe vincente non
+trova posto, la risposta omette la raccomandazione.
+Con la negoziazione dinamica disabilitata il percorso storico conserva
+ordinamento, segnali e lacune precedenti.
+
+Il Gateway firma l'intera busta. Per assessment e adozione invia
+`TableContext` accanto ad `Arguments`. Il digest degli argomenti esclude il contesto.
+Sono ammessi al massimo otto suggerimenti e otto passi di percorso.
+Il campo `rowClass` della ricerca ammette 512 caratteri. Usare il valore esatto
+di `dataType` e conteggi con `0 <= invalidCount <= nonNullCount`.
+
+Onboarding interpreta il CSV UTF-8 con separatore virgola o punto e virgola,
+doppi apici, record LF o CRLF e BOM iniziale escluso dalla sola lettura.
+L'impronta del file copre i byte originali. Semantic usa tutte le pagine JSON
+delle colonne incluse, conserva i valori testuali anche su più righe e riceve
+`null` per una cella vuota. Verifica gli offset e le frequenze del profilo.
+
+Per la THS Onboarding invia `POST /api/internal/v1/semantic/row-model/terms`
+con `{catalog,generation,terms}` e da 1 a 512 IRI distinti in ordine UTF-16.
+La risposta ripete catalogo e generazione e restituisce nello stesso ordine
+`{semanticId,semanticVersion,revisionId,publicationSetId,artifactType}` per ciascun
+membro pubblicato attivo. Un termine assente invalida l'intera richiesta con
+422 `SEM_TERM_NOT_IN_RELEASE`. Una release superata dà 409.
+
+Per discovery e adozione `catalogHash` è il digest esadecimale minuscolo del
+manifesto. Nel modello e nel pin lo stesso digest ha prefisso `sha256:`.
+Omettere `catalogMembership`. Semantic verifica internamente l’appartenenza
+della revisione alla pubblicazione. Calcolare `targetContextDigest` sul JSON
+canonico di `targetProfile` senza prefisso. V34 riconcilia l’assessment per
+soggetto verificato, `analysisId`, `expectedRevision`, ordinale e candidato.
+Ripetere lo stesso comando senza cambiare contesto. Una differenza invalida
+il riuso della ricevuta. L’adozione per `assessRef` richiede la delega HUMAN.
+
+Per una pubblicazione v2 la risposta diretta e il campo `result` della
+riconciliazione usano la stessa proiezione B4 di 13 campi. La chiave logica
+dell'assessment identifica v2 anche dopo un cambio di configurazione. Il registro
+interno conserva i tre metadati aggiuntivi. La busta di lettura mantiene
+`historicalSnapshot` e `ownerStateMustBeRechecked`. Le adozioni storiche
+conservano la propria forma.
+
+### Pratiche CSV in bozza (D-147)
+
+Il Gateway lega il certificato del chiamante al workload. Semantic verifica il
+peer TLS, l'identità SERVICE di Onboarding, il tenant, l'audience IAM e il solo
+scope `ouf.semantic.row-model.assess`. Per `assess` e `codelist` dinamici
+il token è privo di `source_id`. La THS deve concedere al workload nel tenant
+la regola `csv-draft-v2`. Semantic riconosce il membro `assess` del tenant
+generato da `CsvDraftRule` su `semantic.row-model`, con attributi
+`sourceMode=CSV` e `sourceState=DRAFT`. Il controllo della singola fonte usa
+`resourceId` e `sourceRef` del pin. Prevale ogni DENY applicabile. Una regola
+generica, un grant API o una politica assente, scaduta o cambiata impediscono
+il trattamento. Nessuna concessione automatica.
+
+Onboarding verifica lo stato DRAFT della versione nativa prima di servire
+il pin. La fase della verifica è distinta. Per una nuova pratica la discovery
+iniziale (`row-classes`) risolve il profilo e registra in V34 il selettore
+per tenant, fonte e H(source). La codelist può così precedere `VERIFYING`.
+Senza selettore univoco Semantic nega la richiesta. Rilegge il pin tecnico
+prima del salvataggio della prova e richiede una classificazione governata.
+Non legge il documento `source`. Il proprietario verifica l'apertura della
+revisione per le evidenze e il callback. Le pagine non contengono `basisHash`.
+
+### Macchina a stati della verifica CSV e della consegna
+
+Onboarding autorizza il passaggio a `VERIFYING`. Il comando `assess` autenticato
+del servizio titolare contiene la testa (`practiceRef`, `expectedVersion`,
+`basis.revision`). Onboarding costruisce la base dalla precedente e ricontrolla
+la testa prima di inviare (`RowDraft.first`, `RowCsvPractice.assess`). Il pin
+attivo lega pratica, profilo, asset, file e release. Il suo campo `version`
+conta gli avanzamenti per `STALE` a partire da 1 e da solo non identifica la
+revisione. L'analisi e l'identità della fonte devono rimanere le stesse.
+
+La ripetizione HTTP deve coincidere con la testa locale. Una richiesta superata viene respinta prima di prendere il lease della consegna storica. Per una nuova ammissione
+crescono sia versione sia revisione. Solo `CHANGES_REQUESTED` porta
+`plan.change`, con numero e impronta della base immediatamente precedente
+verificati contro la testa. Dopo `BLOCKED` o `STALE` il titolare lo omette.
+Una verifica mai ammessa qui può essere superata solo per invalidazione.
+Per scavalcare N revisioni mancanti servono quindi il comando del titolare
+senza rettifica, almeno N avanzamenti del pin e almeno due transizioni di
+pratica per ogni revisione in più (uscita da `VERIFYING` e nuovo ingresso).
+V36 conserva `pin_version` sulla verifica anche se il selettore avanza.
+Per le righe precedenti recupera il numero solo se il digest coincide ancora.
+Un numero sconosciuto impedisce il salto. Nessuna riga sintetica per le
+revisioni mancanti. Un esito del modello
+`BLOCKED` con ricevuta è una consegna riuscita.
+
+`RowModelCsvStore` governa tutte le transizioni. La verifica V34 contiene
+l'attestazione in uscita, il checkpoint V32 conserva l'unico lease e il budget.
+La vista `ouf_sem.row_model_csv_status` espone la loro fase congiunta.
+V36 include anche i checkpoint storici o di profili installati senza verifica,
+identificati dallo scope con pratica e revisione nulle. Un prefisso storico
+può riprendere solo con lo stesso intento e budget.
+V36 libera anche le prenotazioni residue di riletture già concluse. La verifica
+deve essere `ACKED` con una ricevuta JSON di tipo oggetto e lo stesso `scope_hash`
+univoco del checkpoint. La ricevuta resta nella verifica. La cancellazione
+del checkpoint elimina per cascata solo le pagine di quello scope. Il campo
+`snapshot_hash` identifica l'intento della lettura e può differire da `pin_hash`.
+
+Catalogo, checkpoint CSV e outbox usano la stessa regola in `RowModelFailure`.
+Si esaminano cause e successive eccezioni JDBC fino a 16 oggetti distinti.
+Le credenziali errate, la configurazione incompatibile, i difetti di schema,
+protocollo, TLS o integrità e l'annullamento prevalgono su ogni indizio di
+indisponibilità. Cicli, catene incomplete e guasti senza prova restano bloccanti.
+Sono transitori i guasti di connessione (classe 08 eccetto 08P01), la carenza
+di risorse (53), 57P01–57P03, 40001, 40P01, 55P03 e i timeout comprovati
+di istruzione, socket o pool. Per 57014 serve la diagnosi primaria di
+`statement_timeout`. Spring traduce anche la cancellazione dell'utente in
+`QueryTimeoutException`. Il solo tipo Spring in quel caso non basta.
+La sospensione conserva prefisso e budget.
+Per la consegna si conserva anche il corpo cifrato da riconciliare.
+Il pin remoto e il controllo della fonte precedono l'ammissione. Nella stessa
+transazione si blocca il selettore del tenant e si verifica il digest, si confronta
+la testa completa e si riconosce l'eventuale ricevuta prima di contare i posti.
+Un pin superato non crea né testa né checkpoint. Solo le righe storiche possono
+avere un numero del pin sconosciuto. La verifica e il checkpoint sono visibili
+insieme prima del controllo successivo del catalogo. Un guasto prima
+dell'ammissione rimane a carico della ripresa di Onboarding. READING, PAUSED, SENDING e RETRY occupano
+ciascuna **un posto** dei 32 per database, anche durante l'attesa.
+
+#### Matrice del checkpoint per pratica e versione attesa
+
+Le due parti hanno le stesse righe. «Resta» conserva lo stato della versione
+osservata. «Nuova» apre un altro scope in `READING` se ammesso. «No» indica
+un evento impossibile o respinto, seguito dal motivo. Ogni scrittura richiede
+il lease corrente. Una risposta tardiva di una replica superata non ha effetto.
+In attesa, il controllo dei guasti avviene alla ripresa autorizzata. Se la
+richiesta fallisce prima di acquisire il lease, il checkpoint resta invariato.
+
+| Stato | Ammissione o ripetizione | Pagina | Attestazione sigillata | Ricevuta valida | Ricevuta persa | Revisione successiva ammessa |
+|---|---|---|---|---|---|---|
+| Assente | READING con pin corrente e posto libero, verifica e checkpoint atomici, altrimenti resta assente | No, manca lease | No, manca verifica | No, nessun invio | No, nessun invio | Nuova, resta assente |
+| READING | Resta, solo dopo scadenza lease riprende il prefisso | Resta, cifra e avanza il cursore per le pagine non finali | SENDING, solo la testa salva corpo e attore cifrati | No, manca sigillo | No, nessun invio | Nuova, vecchia esclusa dal sigillo |
+| PAUSED | READING da next_at su comando riautorizzato | No, attesa | No, attesa | No, manca sigillo | No, nessun invio | Nuova, vecchia esclusa dal sigillo |
+| SENDING | Resta, lease esclusivo sul corpo originale | No, corpo definitivo | No, già sigillata | ACKED, salva ricevuta e rilascia posto | RETRY, conserva byte e identità | Nuova, resta consegnabile il solo corpo storico |
+| RETRY | SENDING da next_at, una replica o ripetizione della testa | No, corpo definitivo | No, già sigillata | No, serve lease di invio | No, attesa | Nuova, resta il recupero autonomo |
+| ACKED | Resta, testa autorizzata prima del controllo dei posti, restituisce ricevuta senza checkpoint | No, conclusa | No, conclusa | Resta, duplicato senza effetto | Resta, ricevuta già locale | Nuova, conserva ricevuta storica |
+| BLOCKED | No, blocco permanente | No, fermo | No, fermo | No, manca sigillo | No, nessun invio | Nuova, resta il blocco |
+| EXHAUSTED | No, budget finito | No, fermo | No, fermo | No, manca sigillo | No, nessun invio | Nuova, resta esaurito |
+| RECONCILE | No, serve intervento | No, corpo definitivo | No, già sigillata | No, lease decaduto | No, invii fermi | Nuova, conserva prove e causa |
+
+| Stato | Revisione intermedia mai ammessa | Catalogo avanzato | Revoca | Perdita di trasporto comprovata | Budget esaurito | Riavvio |
+|---|---|---|---|---|---|---|
+| Assente | Resta assente, controlla il salto all'ammissione | Richiede nuova base corrente | Nega ingresso | 503 sul pin, resta assente e riprende Onboarding | No, nessun budget locale | Resta assente |
+| READING | Resta, verifica il salto sulla nuova | BLOCKED al controllo | BLOCKED al controllo | PAUSED anche con zero pagine, conserva il prefisso | EXHAUSTED | Resta, ripresa dopo lease su comando |
+| PAUSED | Resta, verifica il salto sulla nuova | Nega vecchia base | Nega ripresa | 503 sul pin prima del lease, resta con budget e prefisso invariati | EXHAUSTED | Resta fino a next_at |
+| SENDING | Resta, nessun nuovo calcolo | RECONCILE, release diversa | RECONCILE, vieta invio | RETRY con stessi byte | RECONCILE per esaurimento | Resta, worker dopo lease |
+| RETRY | Resta, nessun nuovo calcolo | RECONCILE alla ripresa | RECONCILE alla ripresa | Resta fino alla ripresa | RECONCILE per esaurimento | Resta fino a next_at |
+| ACKED | Resta, verifica il salto sulla nuova | Conserva storico, nega vecchia base | Nega rilettura | Resta, nessun reinvio | No, budget chiuso | Resta con ricevuta senza budget |
+| BLOCKED | Resta, nessuna ammissione implicita | Resta | Resta | No, fermo | No, già fermo | Resta |
+| EXHAUSTED | Resta, nessuna ammissione implicita | Resta | Resta | No, fermo | Resta | Resta |
+| RECONCILE | Resta, nessuna ammissione implicita | Resta | Resta | No, fermo | Resta, conserva causa | Resta con prove |
+
+L'ACK elimina corpo, attore, pagine e checkpoint nella stessa transazione.
+In RECONCILE restano corpo, pagine, sessione, tentativi e causa del fermo
+(`BLOCKED` o `EXHAUSTED`), senza prenotazione di capacità. Il budget prevale
+sulle transizioni di attesa. La perdita di trasporto include il rinnovo del
+token anche nella lettura del pin di assessment. Prima del lease riprova
+Onboarding con il suo budget persistente, dopo il lease riprova Semantic
+per la consegna o attende la ripetizione del comando per le pagine. TLS, credenziali respinte
+e risposte malformate fermano il tentativo come errori permanenti.
+
+Con v2 remoto e IAM attivi, ogni replica cerca una consegna ogni cinque secondi.
+Il lease dura 30 secondi. Dopo un arresto la stessa fase attiva è riacquisibile
+alla scadenza del lease, consumando un tentativo. Per invio e ACK il lease
+lega sessione e tentativo alla precisa verifica sigillata, anche storica.
+La sola ammissione successiva non invalida il pin. Nessuna transazione
+rimane aperta durante le chiamate. Onboarding deve restituire la stessa ricevuta
+alla ripetizione identica anche se la pratica è avanzata.
+
+Il limite è di 128 tentativi e 24 ore dalla prima ammissione, incluse le
+chiamate. Le attese sono di 5, 15, 60, 300 e poi 900 secondi più jitter fino al
+20%, rispettando `Retry-After` se maggiore. Un'attesa incompatibile con il
+budget porta subito allo stato di intervento. Anche il controllo periodico
+della scadenza può chiudere il budget. Un riavvio non lo rinnova.
+
+La temporanea assenza del file di release o catalogo, un timeout o la
+saturazione dell'outbox sospendono il lavoro. Una release diversa, una
+violazione d'integrità, una revoca o una configurazione invalida fermano
+la verifica. Prima della riconsegna si controllano la regola CSV attiva,
+gli eventuali DENY sulla fonte risolta, la release, il pin e il lease.
+Il worker usa le credenziali correnti del servizio. V35 conserva l'identità
+originaria cifrata senza token. Per le consegne anteriori a V35 senza tale
+identità serve una nuova richiesta autenticata entro il budget residuo.
+
+Per `POST /api/internal/v1/semantic/consultation/get` con scope
+`ouf.semantic.consultation.read` fornire `semanticId`, `revisionId` e
+`publicationSetId`. La risposta contiene questi tre campi più
+`semanticVersion`, `artifactType` e `status`.
+
+## Prova di appartenenza al catalogo nel percorso storico
 
 Per `termRef` inviare `TableContext.catalogMembership = {version:1,siblings:[...]}`. `catalogHash` è la radice Merkle dello snapshot delle coppie ammesse `(revisionId, publicationSetId)`. Usare lo stesso digest per le classi e per gli assess dello stesso snapshot. All’adozione inviare il digest corrente. La ricerca dei pubblicati fornisce i pin da verificare prima di includerli nello snapshot. Semantic ricostruisce la foglia dalla revisione `ACTIVE` e dalla sua prova di pubblicazione. Se manca la prova di appartenenza o la radice differisce, la risposta è 404 `SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND`.
 

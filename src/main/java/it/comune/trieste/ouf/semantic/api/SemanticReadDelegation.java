@@ -19,6 +19,11 @@ public class SemanticReadDelegation {
   private final ObjectMapper json;
   private final String issuer,audience,workload;
   private final byte[] key;
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  private it.comune.trieste.ouf.semantic.application.RowModelPins pins;
+
+  it.comune.trieste.ouf.semantic.application.RowModelPins pins() { return pins; }
+
   static final String SEARCH = "ouf.semantic.search";
   static final String BATCH = "ouf.semantic.search.batch";
   public record Receipt(int v,String purpose,String method,String path,String bodyHash,String capability,
@@ -75,7 +80,7 @@ public class SemanticReadDelegation {
       var scopes=new HashSet<>(Arrays.asList(r.scope().split(" +")));
       String scope=switch(capability) {
         case BATCH -> SEARCH;
-        case "ouf.semantic.consultation.read" -> "ouf.semantic.read";
+        case "ouf.semantic.consultation.read" -> pins == null ? "ouf.semantic.read" : capability;
         default -> capability;
       };
       if(!scopes.contains(scope))throw new SecurityException();

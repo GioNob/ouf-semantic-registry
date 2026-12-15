@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.api;
 
 import static it.comune.trieste.ouf.semantic.api.RowModelApi.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -9,25 +10,67 @@ import it.comune.trieste.ouf.authorization.*;
 import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
 import it.comune.trieste.ouf.semantic.application.*;
 import java.util.*;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionTimedOutException;
 
 class RowModelApiTest {
   private final String client = UUID.randomUUID().toString();
-  private final String sourceId = "prisma-gestione";
+  private final String sourceId = UUID.randomUUID().toString();
   private final RowModelRemote remote = mock(RowModelRemote.class);
   private final RowModelRemoteProperties settings = mock(RowModelRemoteProperties.class);
-  private final RowModelApi api = new RowModelApi(remote, settings, new RowModelNegotiation(true, List.of()));
+  private final SemanticReadService reads = mock(SemanticReadService.class);
+  private final RowModelApi api = new RowModelApi(remote, settings, new RowModelNegotiation(true, List.of()), reads);
 
   private MockHttpServletRequest request(String subject, String actor, Set<String> scopes) {
-    var request = new MockHttpServletRequest();
+    return bind(new MockHttpServletRequest(), subject, actor, scopes);
+  }
+
+  private MockHttpServletRequest bind(MockHttpServletRequest request, String subject, String actor, Set<String> scopes) {
     TestAuthorization.bind(request, subject, actor, scopes);
+    if (scopes.contains(ASSESS)) request.setAttribute(RowModelApi.SOURCE, sourceId);
     request.setSecure(true);
     request.setAttribute("jakarta.servlet.request.X509Certificate",
         new java.security.cert.X509Certificate[]{mock(java.security.cert.X509Certificate.class)});
     when(settings.onboardingClient()).thenReturn(client);
     when(settings.tenant()).thenReturn(ServletAuthorization.principal(request).context().tenantId());
     return request;
+  }
+
+  static Stream<Arguments> databaseFailures() {
+    var timeout = new TransactionTimedOutException("internal");
+    var socket = new java.sql.SQLException("internal", "08006", new java.net.SocketTimeoutException());
+    var pool = new CannotCreateTransactionException("internal", new java.sql.SQLTransientConnectionException());
+    var denied = new java.sql.SQLException("internal", "42501");
+    return Stream.of(
+        arguments(timeout, 503),
+        arguments(new RuntimeException(timeout), 503),
+        arguments(new DataAccessResourceFailureException("internal", socket), 503),
+        arguments(pool, 503),
+        arguments(new RuntimeException(denied), 500),
+        arguments(new TransactionTimedOutException("internal", denied), 500),
+        arguments(new DataAccessResourceFailureException("internal", new javax.net.ssl.SSLHandshakeException("internal")), 500),
+        arguments(new CannotCreateTransactionException("internal", new SecurityException()), 500));
+  }
+
+  @ParameterizedTest
+  @MethodSource("databaseFailures")
+  void databaseFailureBeforeReservationHasNoResponseDetails(RuntimeException failure, int status) throws Exception {
+    when(remote.assess(any(), anyString(), any())).thenThrow(failure);
+    var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(api).build();
+    var response = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post("/api/internal/v1/semantic/row-model/assess").contentType("application/json").content("{}")
+        .with(req -> bind(req, client, "SERVICE", Set.of(ASSESS)))).andReturn().getResponse();
+    verify(remote).assess(any(), anyString(), any());
+    assertThat(response.getStatus()).isEqualTo(status);
+    assertThat(response.getHeader("Retry-After")).isEqualTo(status == 503 ? "5" : null);
+    assertThat(response.getContentAsByteArray()).isEmpty();
   }
 
   @Test void catalogRequiresServiceTenantClientScopeAndFreshPolicy() throws Exception {
@@ -66,10 +109,119 @@ class RowModelApiTest {
     });
     assertThatThrownBy(() -> api.assess(request(client, "SERVICE", Set.of(ASSESS)))).isInstanceOf(SecurityException.class);
     api.assess(scoped(sourceId, false));
+    var otherToken = scoped(sourceId, false);
+    otherToken.setAttribute(RowModelApi.SOURCE, "other");
+    assertThatThrownBy(() -> api.assess(otherToken)).isInstanceOf(SecurityException.class);
+    otherToken.removeAttribute(RowModelApi.SOURCE);
+    assertThatThrownBy(() -> api.assess(otherToken)).isInstanceOf(SecurityException.class);
     assertThatThrownBy(() -> api.assess(request("other", "SERVICE", Set.of(ASSESS)))).isInstanceOf(SecurityException.class);
     assertThatThrownBy(() -> api.assess(request(client, "SERVICE", Set.of(READ)))).isInstanceOf(SecurityException.class);
     assertThatThrownBy(() -> api.assess(scoped("other", false))).isInstanceOf(SecurityException.class);
     assertThatThrownBy(() -> api.assess(scoped(sourceId, true))).isInstanceOf(SecurityException.class);
+  }
+
+  private MockHttpServletRequest draft(String denied, Map<String,String> attrs) throws Exception {
+    var req = request(client, "SERVICE", Set.of(ASSESS));
+    req.removeAttribute(SOURCE);
+    var runtime = (LocalAuthorization) req.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+    var base = runtime.currentSnapshot().bundle();
+    var grant = base.grants().getFirst();
+    var grants = new ArrayList<Grant>();
+    String id = "csv-draft-v2:" + UUID.nameUUIDFromBytes(grant.tenantId().getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        + ":assess";
+    grants.add(new Grant(id, ASSESS, grant.tenantId(), null, client, null, grant.validFrom(), grant.validUntil(),
+        new GrantConstraints("ALLOW", null, "semantic.row-model", null, attrs, Set.of(), Set.of(), null, Set.of(), null)));
+    if (denied != null) grants.add(new Grant("deny", ASSESS, grant.tenantId(), null, client, null,
+        grant.validFrom(), grant.validUntil(), new GrantConstraints("DENY", null, "semantic.row-model",
+            null, Map.of("sourceRef", denied), Set.of(), Set.of(), null, Set.of(), null)));
+    TestAuthorization.install(runtime, new PolicyBundle(base.bundleId(), base.version() + 1,
+        base.publishedAt(), base.capabilities(), grants));
+    return req;
+  }
+
+  private static final Map<String,String> DRAFT = Map.of("sourceMode", "CSV", "sourceState", "DRAFT");
+
+  @Test void singleDraftRuleAllowsTwoSourcesButHonoursDenialAndRevocation() throws Exception {
+    var other = UUID.randomUUID().toString();
+    var captured = new java.util.concurrent.atomic.AtomicReference<RowModelRemote.Authority>();
+    when(remote.assess(any(), anyString(), any())).thenAnswer(call -> {
+      var authority = call.getArgument(2, RowModelRemote.Authority.class);
+      authority.requireDraft(sourceId);
+      captured.set(authority);
+      return null;
+    });
+    when(remote.codelist(any(), anyString(), any())).thenAnswer(call -> {
+      call.getArgument(2, RowModelRemote.Authority.class).requireDraft(other);
+      return null;
+    });
+    var req = draft(null, DRAFT);
+    api.assess(req);
+    var current = captured.get();
+    current.requireDraft(other);
+    assertThatThrownBy(() -> current.require(sourceId)).isInstanceOf(SecurityException.class);
+    var runtime = (LocalAuthorization) req.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+    var worker = deliveryAuthority(runtime, settings, current.actor());
+    worker.requireDraft(sourceId);
+    var base = runtime.currentSnapshot().bundle();
+    TestAuthorization.install(runtime, new PolicyBundle(base.bundleId(), base.version() + 1,
+        base.publishedAt(), base.capabilities(), List.of()));
+    assertThatThrownBy(() -> current.requireDraft(sourceId)).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> worker.requireDraft(sourceId)).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> api.assess(req)).isInstanceOf(SecurityException.class);
+    var generic = request(client, "SERVICE", Set.of(ASSESS));
+    generic.removeAttribute(SOURCE);
+    assertThatThrownBy(() -> api.assess(generic)).isInstanceOf(SecurityException.class);
+    var noPolicy = draft(null, DRAFT);
+    noPolicy.getServletContext().removeAttribute(ServletAuthorization.RUNTIME);
+    assertThatThrownBy(() -> api.assess(noPolicy)).isInstanceOf(SecurityException.class);
+    api.codelist(draft(sourceId, DRAFT));
+    assertThatThrownBy(() -> api.assess(draft(sourceId, DRAFT))).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> api.codelist(draft(other, DRAFT))).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> api.assess(draft(null, Map.of("sourceMode", "CSV")))).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> api.assess(draft(null, Map.of("sourceState", "DRAFT")))).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> api.assess(scoped(sourceId, false))).isInstanceOf(SecurityException.class);
+    var scopedOnly = scoped(sourceId, false);
+    scopedOnly.removeAttribute(SOURCE);
+    assertThatThrownBy(() -> api.assess(scopedOnly)).isInstanceOf(SecurityException.class);
+    var wrong = draft(null, DRAFT);
+    wrong.setAttribute(SOURCE, other);
+    assertThatThrownBy(() -> api.assess(wrong)).isInstanceOf(SecurityException.class);
+  }
+
+  @Test void identicalAttributesOutsideTheThsRuleCannotEnableDrafts() throws Exception {
+    var req = draft(null, DRAFT);
+    var runtime = (LocalAuthorization) req.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+    var base = runtime.currentSnapshot().bundle();
+    var grant = base.grants().getFirst();
+    var unrelated = new Grant(UUID.randomUUID().toString(), ASSESS, grant.tenantId(), null, client, null,
+        grant.validFrom(), grant.validUntil(), grant.constraints());
+    TestAuthorization.install(runtime, new PolicyBundle(base.bundleId(), base.version() + 1,
+        base.publishedAt(), base.capabilities(), List.of(unrelated)));
+    var worker = deliveryAuthority(runtime, settings, ServletAuthorization.principal(req).context());
+    assertThatThrownBy(() -> worker.requireDraft(sourceId)).isInstanceOf(SecurityException.class);
+  }
+
+  @Test void invalidPeerOrScopeCannotStartDraftResolution() throws Exception {
+    var req = draft(null, DRAFT);
+    var chain = (java.security.cert.X509Certificate[]) req.getAttribute("jakarta.servlet.request.X509Certificate");
+    doThrow(new java.security.cert.CertificateExpiredException()).when(chain[0]).checkValidity();
+    assertThatThrownBy(() -> api.assess(req)).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> api.codelist(request(client, "SERVICE", Set.of(READ, ASSESS)))).isInstanceOf(SecurityException.class);
+    verifyNoInteractions(remote);
+  }
+
+  @Test void autonomousDeliveryRechecksCurrentServiceAndSourceGrantIncludingDenials() throws Exception {
+    for (boolean deny : List.of(false, true)) {
+      var req = scoped(sourceId, deny);
+      var actor = ServletAuthorization.principal(req).context();
+      var runtime = (LocalAuthorization) req.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
+      var authority = deliveryAuthority(runtime, settings, actor);
+      if (deny) assertThatThrownBy(() -> authority.require(sourceId)).isInstanceOf(SecurityException.class);
+      else authority.require(sourceId);
+      assertThatThrownBy(() -> authority.require("other")).isInstanceOf(SecurityException.class);
+      when(settings.onboardingClient()).thenReturn("different");
+      assertThatThrownBy(() -> deliveryAuthority(runtime, settings, actor)).isInstanceOf(SecurityException.class);
+    }
   }
 
   @Test void codelistRequiresOwnerScopeAndSpecificSource() throws Exception {
@@ -179,5 +331,41 @@ class RowModelApiTest {
     TestAuthorization.install(runtime, new PolicyBundle(base.bundleId(), base.version() + 1,
         base.publishedAt(), base.capabilities(), grants));
     return request;
+  }
+  @Test void termsRequiresTheCatalogScopeAndV2() throws Exception {
+    var http = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(api).build();
+    http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post("/api/internal/v1/semantic/row-model/terms").contentType("application/json").content("{}"))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isForbidden());
+    var off = new RowModelApi(remote, settings, new RowModelNegotiation(false, List.of()), reads);
+    assertThatThrownBy(() -> off.terms(request(client, "SERVICE", Set.of(READ)))).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> api.terms(request(client, "SERVICE", Set.of(ASSESS)))).isInstanceOf(SecurityException.class);
+    verifyNoInteractions(remote);
+    when(remote.terms(any(), any(), eq(reads))).thenAnswer(call -> {
+      call.getArgument(1, RowModelRemote.Authority.class).require(null);
+      throw new RowModelRemote.TermNotInRelease();
+    });
+    var req = request(client, "SERVICE", Set.of(READ));
+    assertThatThrownBy(() -> api.terms(req)).isInstanceOf(RowModelRemote.TermNotInRelease.class);
+    assertThat(api.missingTerm().getStatusCode().value()).isEqualTo(422);
+    assertThat(api.missingTerm().getBody()).containsExactly(entry("code", "SEM_TERM_NOT_IN_RELEASE"));
+  }
+
+  @Test void catalogRejectsIdempotencyHeaderInV2() throws Exception {
+    var req = request(client, "SERVICE", Set.of(READ));
+    req.addHeader("Idempotency-Key", UUID.randomUUID().toString());
+    assertThatIllegalArgumentException().isThrownBy(() -> api.catalog(req));
+    verifyNoInteractions(remote);
+  }
+  @Test void remoteV2ContextWiresTheTermsReader() {
+    new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+        .withPropertyValues("ouf.semantic.row-model.enabled=true", "ouf.semantic.row-model.remote-enabled=true",
+            "ouf.iam.enabled=true", "ouf.semantic.row-model.v2-enabled=true")
+        .withBean(RowModelRemote.class, () -> remote)
+        .withBean(RowModelRemoteProperties.class, () -> settings)
+        .withBean(RowModelNegotiation.class, () -> new RowModelNegotiation(true, List.of()))
+        .withBean(SemanticReadService.class, () -> reads)
+        .withUserConfiguration(RowModelApi.class)
+        .run(ctx -> assertThat(ctx).hasSingleBean(RowModelApi.class));
   }
 }

@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.*;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
-/** Installation authority. The request cannot supply branch, level, temporal validity or reader support. */
+/** Validate the negotiated reader tuple and unit. Only legacy collections use installed sources. */
 @ConfigurationProperties("ouf.semantic.row-model")
 public record RowModelNegotiation(boolean v2Enabled, List<Source> sources) {
   public record Source(String sourceId, UUID profileId, int profileVersion, String unitRef,
@@ -18,6 +18,11 @@ public record RowModelNegotiation(boolean v2Enabled, List<Source> sources) {
       String descriptionField, String evidenceRef, List<String> sentinels, PairRelation relation) {}
   public record PairRelation(String pairsHash, String evidenceHash, List<Pair> values) {}
   public record Pair(String code, String description) {}
+
+  boolean collection(String id, String hash) {
+    return sources != null && sources.stream().anyMatch(s -> "collection:0".equals(s.unitRef())
+        && id.equals(s.sourceId()) && hash.equals(s.profileHash()));
+  }
 
   Source source(String sourceId, String profileHash) {
     if (!v2Enabled || sources == null || sourceId == null || sourceId.isBlank()

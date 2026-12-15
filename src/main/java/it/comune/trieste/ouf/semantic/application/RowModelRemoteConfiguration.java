@@ -11,6 +11,9 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.crypto.spec.SecretKeySpec;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.availability.ApplicationAvailability;
+import org.springframework.boot.health.application.ReadinessStateHealthIndicator;
+import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.*;
@@ -39,16 +42,36 @@ public class RowModelRemoteConfiguration {
   }
 
   @Bean RowModelCatalog rowModelCatalog(RowModelRemoteProperties properties, OntopiaMirrorProperties mirror,
-      RowModelOutbox outbox) {
-    return new RowModelCatalog(properties.releaseFile(), properties.catalogFile(), mirror, outbox);
+      RowModelOutbox outbox, RowModelNegotiation negotiation, java.util.Optional<OntopiaMirrorProvider> discovery,
+      JdbcTemplate db, PlatformTransactionManager manager) {
+    if (!negotiation.v2Enabled())
+      return new RowModelCatalog(properties.releaseFile(), properties.catalogFile(), mirror, outbox);
+    var attempts = new RowModelCatalogAttempts(db, new TransactionTemplate(manager), properties.tenant(), Clock.systemUTC());
+    return new RowModelCatalog(properties.releaseFile(), properties.catalogFile(), mirror, outbox,
+        discovery.orElse(null), attempts);
+  }
+
+  @Bean
+  @ConditionalOnProperty(name = "ouf.semantic.row-model.v2-enabled", havingValue = "true")
+  ReadinessStateHealthIndicator readinessStateHealthIndicator(RowModelCatalog catalog,
+      ApplicationAvailability availability) {
+    return new ReadinessStateHealthIndicator(availability) {
+      @Override protected void doHealthCheck(Health.Builder builder) throws Exception {
+        super.doHealthCheck(builder);
+        var phase = catalog.phase();
+        builder.withDetail("catalog", phase);
+        if (catalog.databaseBlocked()) builder.withDetail("cause", "DATABASE_PERMANENT");
+        if (phase != RowModelCatalog.Phase.READY) builder.down();
+      }
+    };
   }
 
   @Bean RowModelCsvStore rowModelCsvStore(JdbcTemplate db, PlatformTransactionManager manager,
-      RowModelNegotiation negotiation, @Value("${ouf.semantic.row-model.csv-key-file:}") String file)
+      RowModelNegotiation negotiation, @Value("${ouf.semantic.row-model.csv-key-file:}") String file,
+      RowModelRemoteProperties settings)
       throws java.io.IOException {
     SecretKeySpec key = null;
-    if (negotiation.v2Enabled() && negotiation.sources() != null
-        && negotiation.sources().stream().anyMatch(source -> "table:0".equals(source.unitRef()))) {
+    if (negotiation.v2Enabled()) {
       var path = Path.of(file);
       if (!path.isAbsolute() || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
         throw new IllegalArgumentException("CSV_KEY_FILE");
@@ -62,19 +85,57 @@ public class RowModelRemoteConfiguration {
         }
       }
     }
-    return new RowModelCsvStore(db, new TransactionTemplate(manager), key, Clock.systemUTC());
+    String destination = SemanticReadService.definitionSha256(String.join("\n", settings.tenant(),
+        settings.onboardingClient(), settings.clientId(), settings.attestUri().toASCIIString(),
+        settings.tokenEndpoint().toASCIIString()));
+    return new RowModelCsvStore(db, new TransactionTemplate(manager), key, Clock.systemUTC(), destination);
+  }
+
+  @Bean
+  @ConditionalOnProperty(name = "ouf.semantic.row-model.v2-enabled", havingValue = "true")
+  RowModelPins rowModelPins(RowModelRemoteProperties settings, RowModelCatalog catalog, RowModelGateway gateway,
+      JdbcTemplate db, @Value("${ouf.semantic.row-model.csv.max-rows:10000}") int rows,
+      @Value("${ouf.semantic.row-model.csv.max-columns:512}") int columns,
+      @Value("${ouf.semantic.row-model.csv.max-cells:2000000}") int cells,
+      @Value("${ouf.semantic.row-model.csv.page-rows:512}") int pageRows) {
+    return new RowModelPins(settings.tenant(), catalog, gateway, db, Clock.systemUTC(),
+        new RowModelLimits(rows, columns, cells, pageRows));
   }
 
   @Bean RowModelRemote rowModelRemote(RowModelCatalog catalog, RowModelGateway gateway,
-      RowModelNegotiation negotiation, JdbcTemplate db, RowModelCsvStore csv) {
-    return new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db), csv);
+      RowModelNegotiation negotiation, JdbcTemplate db, RowModelCsvStore csv, java.util.Optional<RowModelPins> pins) {
+    return new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db), csv,
+        negotiation.v2Enabled() ? pins.orElseThrow() : null);
+  }
+
+  @Bean(destroyMethod = "close")
+  @ConditionalOnProperty(name = "ouf.semantic.row-model.v2-enabled", havingValue = "true")
+  AutoCloseable rowModelDelivery(RowModelRemote remote, RowModelRemoteProperties settings,
+      it.comune.trieste.ouf.authorization.LocalAuthorization runtime, MeterRegistry metrics) {
+    var worker = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("row-model-delivery").factory());
+    var failures = metrics.counter("ouf.semantic.row.model.csv.delivery.errors");
+    worker.scheduleWithFixedDelay(() -> {
+      try {
+        remote.deliverPending(actor -> it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime, settings, actor));
+      } catch (RuntimeException unavailable) {
+        failures.increment();
+      }
+    }, 0, 5, TimeUnit.SECONDS);
+    return worker::shutdownNow;
   }
 
   @Bean(destroyMethod = "close")
   AutoCloseable rowModelNotifications(RowModelCatalog catalog, RowModelOutbox outbox,
       RowModelGateway gateway, MeterRegistry metrics, RowModelCsvStore csv, RowModelNegotiation negotiation) {
     var worker = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("row-model-catalog").factory());
-    var ready = metrics.gauge("ouf.semantic.row.model.catalog.ready", new AtomicInteger());
+    var legacyReady = new AtomicInteger();
+    metrics.gauge("ouf.semantic.row.model.catalog.ready", catalog,
+        value -> negotiation.v2Enabled() ? (value.phase() == RowModelCatalog.Phase.READY ? 1 : 0) : legacyReady.get());
+    if (negotiation.v2Enabled()) {
+      for (var phase : RowModelCatalog.Phase.values())
+        metrics.gauge("ouf.semantic.row.model.catalog.phase", io.micrometer.core.instrument.Tags.of("state", phase.name()),
+            catalog, value -> value.phase() == phase ? 1 : 0);
+    }
     var pending = metrics.gauge("ouf.semantic.row.model.notifications.pending", new AtomicInteger());
     var stopped = metrics.gauge("ouf.semantic.row.model.notifications.stopped", new AtomicInteger());
     var csvPaused = metrics.gauge("ouf.semantic.row.model.csv.paused", new AtomicInteger());
@@ -83,14 +144,15 @@ public class RowModelRemoteConfiguration {
     worker.scheduleWithFixedDelay(() -> {
       RowModelCatalog.Revision validated = null;
       try {
-        validated = catalog.snapshot().revision();
-        ready.set(1);
+        validated = catalog.poll().revision();
+        legacyReady.set(1);
       } catch (RowModelCatalog.AdmissionFull full) {
         validated = full.validated;
-        ready.set(0);
+        legacyReady.set(0);
       } catch (RuntimeException unavailable) {
-        ready.set(0);
+        legacyReady.set(0);
       }
+      if (catalog.databaseBlocked()) return;
       try {
         if (validated != null) outbox.deliver(gateway, validated);
         pending.set(outbox.pending());

@@ -57,7 +57,14 @@ public class ProposalCommandService {
           return projection;
         });
   }
-  @Transactional(timeout=10)
+  private org.springframework.transaction.support.TransactionTemplate assessmentTx;
+
+  @org.springframework.beans.factory.annotation.Autowired
+  public void assessmentTransactions(org.springframework.transaction.PlatformTransactionManager manager) {
+    assessmentTx = new org.springframework.transaction.support.TransactionTemplate(manager);
+    assessmentTx.setTimeout(10);
+  }
+
   public Map<String,Object> adoptAssessed(PrincipalContext principal,String key,String analysis,UUID ref,
       TableDiscovery.CurrentContext context,DiscoveryAssessmentService.AuthorityGeneration generation,
       Supplier<DiscoveryAssessmentService.AuthorityGeneration> active) {
@@ -65,9 +72,10 @@ public class ProposalCommandService {
       throw new GovernanceService.Forbidden("SEM_HUMAN_REQUIRED");
     assessments.requireEnabled();
     String scope=SemanticDiscoveryDelegation.jobSubject(principal,json);
-    return execute(principal.tenantId(),principal.subjectId(),key,"ADOPT",
+    var selected = assessments.adoptionPin(ref, analysis, scope, principal.tenantId());
+    var response = assessmentTx.execute(status -> execute(principal.tenantId(),principal.subjectId(),key,"ADOPT",
         Map.of("analysisId",analysis,"assessRef",ref,"jobSubject",scope),()->{
-          var receipt=assessments.requireFit(ref,analysis,scope,context,generation,active);
+          var receipt=assessments.requireFit(ref,analysis,scope,context,principal.tenantId(),selected,generation,active);
           var binding=receipt.binding();
           var candidate=binding.request().candidate();
           Map<String,Object> result;
@@ -94,6 +102,9 @@ public class ProposalCommandService {
             result.put("semanticVersion",db.sql("select semantic_version from ouf_sem.artifact_revision where revision_id=:id")
                 .param("id",result.get("revisionId")).query(String.class).single());
           }
+          if (selected != null && "ACTIVE".equals(result.get("status")) &&
+              !selected.view().catalog().publicationSetId().equals(receiptRevision(result.get("publicationSetId"))))
+            throw new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE");
           result.put("origin","ACTIVE".equals(result.get("status"))?"PUBLISHED":"DISCOVERY");
           result.put("assessRef",receipt.ref());
           result.put("targetOrdinal",binding.request().target().ordinal());
@@ -101,13 +112,24 @@ public class ProposalCommandService {
           assessments.fenceAtCommit(generation,active,receipt.expiresAt());
           return result;
         },stored->{
-          var receipt=assessments.requireFit(ref,analysis,scope,context,generation,active);
+          var receipt=assessments.requireFit(ref,analysis,scope,context,principal.tenantId(),selected,generation,active);
           if(receipt.binding().published()==null && "PUBLISHED".equals(stored.get("origin")))
             assessments.requireCurrentPublication(receiptRevision(stored.get("revisionId")),
                 receiptRevision(stored.get("publicationSetId")));
           assessments.fenceAtCommit(generation,active,receipt.expiresAt());
           return stored;
-        },false);
+        },false));
+    return adoptionResult(response, selected != null);
+  }
+
+  private static Map<String,Object> adoptionResult(Map<String,Object> response, boolean dynamic) {
+    if (!dynamic || response.get("requestId") != null || !"PUBLISHED".equals(response.get("origin"))) return response;
+    // Keep the full durable command receipt internally. Expose only the B4 publication fields.
+    var published = new LinkedHashMap<String,Object>();
+    for (String field : List.of("requestId", "candidateId", "artifactId", "semanticId", "semanticVersion",
+        "revisionId", "publicationSetId", "expectedRowVersion", "status", "origin", "assessRef", "targetOrdinal",
+        "bindingHash")) published.put(field, response.get(field));
+    return published;
   }
   private Map<String,Object> resolveAdoptionChallenge(Map<String,Object> result) {
     if(result.get("challengeId") instanceof UUID member &&
@@ -193,11 +215,20 @@ public class ProposalCommandService {
   }
   public Map<String,Object> receipt(String tenant,String principal,String key) {
     validKey(key);
-    var rows=db.sql("select operation,result_json::text result from ouf_sem.proposal_command_receipt "
-        +"where tenant_id=:t and principal_id=:p and idempotency_key=:k and result_json is not null")
+    var rows=db.sql("""
+        select operation,result_json::text result,exists(
+          select 1 from ouf_sem.discovery_assessment a
+          where a.assess_ref=cast(result_json->>'assessRef' as uuid) and a.logical_key is not null
+        ) as dynamic
+        from ouf_sem.proposal_command_receipt
+        where tenant_id=:t and principal_id=:p and idempotency_key=:k and result_json is not null
+        """)
         .param("t",tenant).param("p",principal).param("k",key).query().listOfRows();
     if(rows.size()!=1)throw new NoSuchElementException("PROPOSAL_RECEIPT_NOT_FOUND");
-    return Map.of("operation",rows.get(0).get("operation"),"result",decode(rows.get(0).get("result")),"historicalSnapshot",true,"ownerStateMustBeRechecked",true);
+    var row = rows.getFirst();
+    var result = decode(row.get("result"));
+    if ("ADOPT".equals(row.get("operation"))) result = adoptionResult(result, Boolean.TRUE.equals(row.get("dynamic")));
+    return Map.of("operation",row.get("operation"),"result",result,"historicalSnapshot",true,"ownerStateMustBeRechecked",true);
   }
   @Transactional(timeout=10)
   public Map<String,Object> reviewBatch(String tenant,String actor,String type,String key,

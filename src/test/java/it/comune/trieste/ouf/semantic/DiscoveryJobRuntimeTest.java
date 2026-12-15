@@ -30,6 +30,39 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
   @Autowired MockMvc http;
   @Autowired TransactionTemplate transactions;
   @Autowired ArtifactService artifacts;
+  @Test
+  void postgresEvidenceThroughMcpController(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp,
+      @Autowired DiscoveryJobService jobs) throws Exception {
+    var fixture = new SemanticDiscoveryMcpTest();
+    fixture.tmp = temp;
+    var expected = json.readTree(java.nio.file.Path.of("contracts/discovery-candidates-page-v1.json").toFile());
+    var id = UUID.fromString(expected.required("requestId").textValue());
+    String cap = "ouf.semantic.discovery.candidates";
+    var raw = fixture.body(cap, "READ", Map.of("requestId", id));
+    var signed = fixture.request(raw, cap, "candidates", Set.of(cap));
+    var principal = fixture.verifier().verify(signed.getHeader("X-OUF-Semantic-Discovery-Receipt"),
+        signed.getRequestURI(), cap, raw);
+    var actor = it.comune.trieste.ouf.semantic.api.SemanticDiscoveryDelegation.jobSubject(principal, json);
+    // This fixture writes a row without frame identity, as the predecessor does.
+    activateLegacy();
+    db.sql("""
+        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject,
+            preferred_languages,completed_at) values(?,'PROPERTY','term','SUCCEEDED',?,array['it'],now())
+        """).param(id).param(actor).update();
+    db.sql("""
+        insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,
+            artifact_type,provider_trust,score,match_reasons,gaps,normalized_payload,content_hash,media_type,
+            content_bytes,expires_at)
+        values(?,?,'ONTOPIA_MIRROR','https://example.org/terms/p','https://example.org/terms',
+            'PROPERTY','HIGH',0.85,'["TOKEN_MATCH","LABEL_MATCH"]','["DOMAIN_EVIDENCE_MISSING"]','{}',
+            encode(sha256(convert_to('fixture','UTF8')),'hex'),'text/turtle',convert_to('fixture','UTF8'),
+            '2099-01-01T00:00:00Z')
+        """).param(UUID.fromString(expected.at("/candidates/0/candidate_id").textValue())).param(id).update();
+    assertThat(fixture.candidatesPage(jobs, json, Map.of("requestId", id, "limit", 4))).isEqualTo(expected);
+    assertThat(fixture.candidatesPage(jobs, json, Map.of("requestId", id))).isEqualTo(expected.get("candidates"));
+    assertThat(fixture.candidatesPage(jobs, json, Map.of("requestId", id, "includeState", true)).get("candidates"))
+        .isEqualTo(expected.get("candidates"));
+  }
   private DiscoveryJobService service(boolean enabled){
     var providers=List.of(adapter("JOBS_TEST",enabled));
     return new DiscoveryJobService(db,new DiscoveryService(db,providers,parser,json,transactions),providers,json);

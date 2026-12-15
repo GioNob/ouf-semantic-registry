@@ -22,6 +22,22 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   private final boolean missing;
   private final String rejection;
 
+  /** Reuse only an identical, verified projection. The row-model has independent release pins. */
+  public static OntopiaMirrorProvider forCatalog(OntopiaMirrorProperties config, OntopiaMirrorProvider discovery)
+      throws IOException {
+    var directory = config.snapshotDirectory();
+    if (directory == null || directory.toString().isBlank()) throw new IllegalArgumentException();
+    for (String file : List.of(OntopiaSnapshot.MANIFEST, OntopiaSnapshot.ARTIFACT)) {
+      if (!Files.readAttributes(directory.resolve(file), java.nio.file.attribute.BasicFileAttributes.class)
+          .isRegularFile()) throw new IOException("Invalid snapshot file");
+    }
+    if (discovery != null && discovery.index != null && config.equals(discovery.config)) {
+      OntopiaSnapshot.verifyFiles(directory, discovery.snapshot);
+      return discovery;
+    }
+    return new OntopiaMirrorProvider(config);
+  }
+
   public OntopiaMirrorProvider(OntopiaMirrorProperties config) {
     this.config = config;
     OntopiaSnapshot.Verified verified = null;

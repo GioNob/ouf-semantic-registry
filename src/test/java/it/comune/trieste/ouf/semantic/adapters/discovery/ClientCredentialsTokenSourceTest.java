@@ -41,6 +41,13 @@ class ClientCredentialsTokenSourceTest {
   @AfterEach void stop(){server.stop(0);}
   GatewayOAuthProperties config(boolean enabled,URI endpoint,int limit,Duration timeout){return new GatewayOAuthProperties(enabled,endpoint,"custom-client",secret,"gateway.invoke",timeout,Duration.ofSeconds(10),limit);}
   ClientCredentialsTokenSource source(){return new ClientCredentialsTokenSource(config(true,base.resolve("/oauth/token"),32768,Duration.ofSeconds(2)),new ObjectMapper(),clock,true);}
+  @Test void tokenReuseIsLimitedToOneVerifiedSelector() {
+    var tokens = source();
+    for (String selector : List.of("one", "one", "two", "one"))
+      tokens.get(System.nanoTime() + Duration.ofSeconds(2).toNanos(), true, selector);
+    assertThat(tokenCalls).hasValue(3);
+  }
+
   @Test void authenticatesGetAndPostAndCachesToken() {
     var source=source();var client=new BoundedGatewayClient(Duration.ofSeconds(1),source);
     client.get(base,base.resolve("/gateway/search"),Duration.ofSeconds(1),100,Set.of("application/json"));

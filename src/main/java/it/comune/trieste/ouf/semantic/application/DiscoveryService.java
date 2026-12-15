@@ -141,11 +141,24 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     }
   }
   public List<Map<String,Object>> candidates(UUID request){return candidates(request,false);}
-  List<Map<String,Object>> candidates(UUID request,boolean includeAdoption){return db.sql("""
+  List<Map<String,Object>> candidates(UUID request,boolean includeAdoption) {
+    var rows = JsonbRows.decode(json, db.sql("""
       select candidate_id,provider_id,canonical_uri,artifact_type,provider_trust,score,match_reasons,gaps,expires_at%s
       from ouf_sem.discovery_candidate where request_id=:r and expires_at>transaction_timestamp()
       order by score desc,canonical_uri collate "C"
-      """.formatted(includeAdoption?",adopted_artifact_id":"")).param("r",request).query().listOfRows();}
+      """.formatted(includeAdoption?",adopted_artifact_id":"")).param("r",request).query().listOfRows());
+    return candidateEvidence(rows);
+  }
+
+  private List<Map<String,Object>> candidateEvidence(List<Map<String,Object>> rows) {
+    for (var row : rows) {
+      for (String field : List.of("match_reasons", "gaps")) {
+        if (!(row.get(field) instanceof List<?> values) || !values.stream().allMatch(String.class::isInstance))
+          throw new IllegalStateException("SEM_DISCOVERY_EVIDENCE_INVALID");
+      }
+    }
+    return rows;
+  }
 
   public record CandidatePosition(long evidenceVersion, UUID candidateId, Instant expiresAt) {}
   public record CandidatePage(long evidenceVersion, long candidateCount, Instant evidenceExpiresAt,
@@ -240,8 +253,8 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
           .optional().orElseThrow(()->new ArtifactService.Conflict("SEM_DISCOVERY_CURSOR_STALE"));
       query.param("rank",anchor.rank()).param("uri",anchor.uri()).param("candidate",after.candidateId());
     }
-    var rows=query.query().listOfRows();
-    return compact?rows.stream().map(row->compactCandidate(row,languages)).toList():rows;
+    var rows=JsonbRows.decode(json,query.query().listOfRows());
+    return compact?rows.stream().map(row->compactCandidate(row,languages)).toList():candidateEvidence(rows);
   }
 
   private record CandidateKey(java.math.BigDecimal rank,String uri) {}

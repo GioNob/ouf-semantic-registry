@@ -31,6 +31,118 @@ class SemanticDiscoveryMcpTest {
   final ObjectMapper json=new ObjectMapper();
   final String key="ab".repeat(32),prefix="/api/internal/v1/semantic/discovery/";
   @TempDir Path tmp;
+  JsonNode candidatesPage(DiscoveryJobService jobs, ObjectMapper mapper, Map<String,Object> args) throws Exception {
+    String cap = "ouf.semantic.discovery.candidates";
+    var raw = body(cap, "READ", args);
+    var signed = request(raw, cap, "candidates", Set.of(cap));
+    var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders
+        .standaloneSetup(new SemanticDiscoveryMcpApi(verifier(), jobs, mapper))
+        .setMessageConverters(new org.springframework.http.converter.ByteArrayHttpMessageConverter(),
+            new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(mapper)).build();
+    mvc.getDispatcherServlet().getServletContext().setAttribute(ServletAuthorization.RUNTIME,
+        signed.getServletContext().getAttribute(ServletAuthorization.RUNTIME));
+    var result = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post(prefix + "candidates").contentType("application/json").content(raw)
+        .header("X-OUF-Semantic-Discovery-Receipt", signed.getHeader("X-OUF-Semantic-Discovery-Receipt")))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn();
+    return mapper.readTree(result.getResponse().getContentAsByteArray());
+  }
+
+  @Test void driverValuesBecomeListsBeforeSerialization() throws Exception {
+    var db = mock(org.springframework.jdbc.core.simple.JdbcClient.class, RETURNS_DEEP_STUBS);
+    var id = UUID.randomUUID();
+    var reasons = new org.postgresql.util.PGobject();
+    reasons.setType("jsonb");
+    reasons.setValue("[\"A\",\"B\"]");
+    var gaps = new org.postgresql.util.PGobject();
+    gaps.setType("jsonb");
+    gaps.setValue("[]");
+    when(db.sql(anyString()).param("r", id).query().listOfRows())
+        .thenReturn(List.of(new LinkedHashMap<>(Map.of("match_reasons", reasons, "gaps", gaps))));
+    var service = new it.comune.trieste.ouf.semantic.application.DiscoveryService(db, List.of(), null, json, null);
+    assertThat(service.candidates(id).getFirst()).containsEntry("match_reasons", List.of("A", "B"))
+        .containsEntry("gaps", List.of());
+  }
+
+  @Test void proposalAndArtifactExportPreserveNestedJsonOverHttp() throws Exception {
+    var db = mock(org.springframework.jdbc.core.simple.JdbcClient.class, RETURNS_DEEP_STUBS);
+    var id = UUID.randomUUID();
+    var refs = new org.postgresql.util.PGobject();
+    refs.setType("jsonb");
+    refs.setValue("""
+        [{"semanticId":"sample","target":{"versions":[1,2],"active":true}}]
+        """);
+    var payload = new org.postgresql.util.PGobject();
+    payload.setType("jsonb");
+    payload.setValue("{\"items\":" + refs.getValue() + "}");
+    when(db.sql(contains("semantic_migration_proposal")).param("i", id).query().singleRow())
+        .thenReturn(new LinkedHashMap<>(Map.of("replacement_refs", refs)));
+    when(db.sql(contains("semantic_publication_member")).param("p", id).param("a", id).query().singleRow())
+        .thenReturn(new LinkedHashMap<>(Map.of("artifact_type", "CONCEPT", "label_json", payload,
+            "description_json", payload, "definition_json", payload)));
+    var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+        new ChangeGovernanceApi(new it.comune.trieste.ouf.semantic.application.ChangeGovernanceService(db, json), null),
+        new InterchangeApi(new it.comune.trieste.ouf.semantic.application.InterchangeService(db, null, null, json), null))
+        .setMessageConverters(new org.springframework.http.converter.ByteArrayHttpMessageConverter(),
+            new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(json)).build();
+    var proposal = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .get("/api/semantic/v1/migration-proposals/{id}", id))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn();
+    var export = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .get("/api/semantic/v1/publication-sets/{id}/artifacts/{artifact}", id, id).accept("application/json"))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn();
+    var row = json.readTree(export.getResponse().getContentAsByteArray());
+    var soft = new org.assertj.core.api.SoftAssertions();
+    soft.assertThat(json.readTree(proposal.getResponse().getContentAsByteArray()).get("replacement_refs"))
+        .isEqualTo(json.readTree(refs.getValue()));
+    for (String key : List.of("label_json", "description_json", "definition_json"))
+      soft.assertThat(row.get(key)).as(key).isEqualTo(json.readTree(payload.getValue()));
+    soft.assertAll();
+  }
+
+  @Test void validationAndImpactKeepNestedJsonTypes() throws Exception {
+    var db = mock(org.springframework.jdbc.core.simple.JdbcClient.class, RETURNS_DEEP_STUBS);
+    var id = UUID.randomUUID();
+    var details = new org.postgresql.util.PGobject();
+    details.setType("jsonb");
+    details.setValue("{\"nested\":[true,3]}");
+    var issues = new org.postgresql.util.PGobject();
+    issues.setType("jsonb");
+    issues.setValue("[\"BLOCKED\"]");
+    when(db.sql(contains("validation_run where")).param("i", id).query().singleRow()).thenReturn(Map.of());
+    when(db.sql(contains("validation_issue")).param("i", id).query().listOfRows())
+        .thenReturn(List.of(new LinkedHashMap<>(Map.of("details_json", details))));
+    when(db.sql(contains("impact_report")).param("i", id).query().singleRow())
+        .thenReturn(new LinkedHashMap<>(Map.of("impacts", details, "blocking_issues", issues)));
+    var service = new it.comune.trieste.ouf.semantic.application.ValidationService(db, null, json);
+    assertThat(json.valueToTree(service.validation(id)).at("/issues/0/details_json")).isEqualTo(json.readTree(details.getValue()));
+    assertThat(service.impact(id)).containsEntry("impacts", Map.of("nested",List.of(true,3)))
+        .containsEntry("blocking_issues",List.of("BLOCKED"));
+  }
+
+  @Test void mcpControllerSerializesTheSharedPage() throws Exception {
+    var page = json.readTree(Files.readString(Path.of("contracts/discovery-candidates-page-v1.json")));
+    var jobs = mock(DiscoveryJobService.class);
+    var id = UUID.fromString(page.path("requestId").textValue());
+    Map<String,Object> row = json.convertValue(page.at("/candidates/0"), new com.fasterxml.jackson.core.type.TypeReference<>() {});
+    row.put("candidate_id", UUID.fromString((String)row.get("candidate_id")));
+    row.put("expires_at", java.sql.Timestamp.from(Instant.parse((String)row.get("expires_at"))));
+    for (String field : List.of("match_reasons", "gaps")) {
+      var pg = new org.postgresql.util.PGobject();
+      pg.setType("jsonb");
+      pg.setValue(json.writeValueAsString(row.get(field)));
+      row.put(field, pg);
+    }
+    var db = mock(org.springframework.jdbc.core.simple.JdbcClient.class, RETURNS_DEEP_STUBS);
+    when(db.sql(anyString()).param("r", id).query().listOfRows()).thenReturn(List.of(row));
+    var discovery = new it.comune.trieste.ouf.semantic.application.DiscoveryService(db, List.of(), null, json, null);
+    var candidates = discovery.candidates(id);
+    when(jobs.candidatePage(eq(id), anyString(), eq(4), eq(false), isNull())).thenReturn(
+        new CandidatePage(1, 1, Instant.now().plusSeconds(60), DiscoveryJobService.State.SUCCEEDED,
+            DiscoveryJobService.RecoveryState.ACTIVE, 5, candidates));
+    var mapper = json.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    assertThat(candidatesPage(jobs, mapper, Map.of("requestId", id, "limit", 4))).isEqualTo(page);
+  }
   SemanticDiscoveryDelegation verifier() throws Exception {
     Path file=tmp.resolve("discovery-key");Files.writeString(file,key);
     return new SemanticDiscoveryDelegation(json,file.toString(),"fixture-issuer","fixture-audience","workload");
@@ -73,26 +185,42 @@ class SemanticDiscoveryMcpTest {
   @Test void tableBridgeBindsTheTypedContextAndTheActiveBundle() throws Exception {
     var service=mock(DiscoveryAssessmentService.class);
     var api=new TableDiscoveryApi(verifier(),service,json);
-    String cap="ouf.semantic.discovery.assess",row="https://w3id.org/italia/onto/School/Sede";
-    var target=Map.of("ordinal",13,"subjectRef","school","path",List.of("urn:property"),
+    String cap="ouf.semantic.discovery.assess",row="urn:fixture:prisma:Modulo";
+    var target=Map.of("ordinal",0,"subjectRef",row,"path",List.of("urn:fixture:prisma:sigla"),
         "transform",Map.of("id","IDENTITY","version",1,"args",Map.of()));
-    var envelope=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(body(cap,"COMMAND",
-        Map.of("analysisId","school-table","expectedRevision",3,"candidate",Map.of("termRef",UUID.randomUUID()),"target",target)));
+    var args=Map.<String,Object>of("analysisId","a".repeat(64),"expectedRevision",1,
+        "candidate",Map.of("termRef",UUID.randomUUID().toString()),"target",target);
+    var envelope=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(body(cap,"COMMAND",args));
     var context=envelope.putObject("TableContext").put("catalogHash","b".repeat(64)).put("rowClassRef",row)
-        .put("targetContextDigest","c".repeat(64));
-    context.putObject("profile").put("profileId","schools").put("profileVersion",1).put("unitRef","table:0")
+        .put("targetContextDigest","ebca2a9212d10f971761256b6d3cdce3d5993db352e900e71bb2125b53badc32");
+    context.putObject("profile").put("profileId",UUID.randomUUID().toString()).put("profileVersion",1).put("unitRef","table:0")
         .put("schemaHash","d".repeat(64)).put("profileDigest","e".repeat(64));
-    context.putObject("targetProfile").put("ordinal",13).put("subjectRef","school").put("dataType","STRING")
+    context.putObject("targetProfile").put("ordinal",0).put("subjectRef",row).put("dataType","STRING")
         .put("nonNullCount",2).put("invalidCount",0);
-    byte[] raw=json.writeValueAsBytes(envelope);
+    var canonical=json.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
+    envelope.put("RequestHash",HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+        .digest(canonical.writeValueAsBytes(args))));
+    envelope.put("AuthorizationDecisionRef","fixture").put("MaxResultBytes",65536);
+    for (String key:List.of("CorrelationID","IdempotencyKey","AttemptID")) envelope.put(key,UUID.randomUUID().toString());
+    envelope.putObject("Identity").put("PrincipalID","reader").put("TenantID","tenant-a").put("ActorType","HUMAN")
+        .put("AuthenticationContextRef","fixture-authentication").put("ServicePrincipalID","workload");
+    byte[] raw=canonical.writeValueAsBytes(json.treeToValue(envelope,Object.class));
     var signed=request(raw,cap,"assess",Set.of(cap));
     api.assess(raw,signed);
     verify(service).assess(argThat(p->p.subjectId().equals("reader")&&p.tenantId().equals("tenant-a")),
         argThat(g->g.bundleId().equals("discovery-fixture")&&g.version()==1),any(),
-        argThat(a->a.target().ordinal()==13),argThat(c->c.rowClassRef().equals(row)&&c.targetProfile().nonNullCount()==2));
+        argThat(a->a.target().ordinal()==0),argThat(c->c.rowClassRef().equals(row)&&c.targetProfile().nonNullCount()==2));
+    var ambiguous=envelope.deepCopy();
+    ambiguous.set("tableContext",context);
+    byte[] mixed=json.writeValueAsBytes(ambiguous);
+    assertThatIllegalArgumentException().isThrownBy(()->api.assess(mixed,request(mixed,cap,"assess",Set.of(cap))));
+    var nested=envelope.deepCopy();
+    ((com.fasterxml.jackson.databind.node.ObjectNode)nested.get("Arguments")).set("TableContext",nested.remove("TableContext"));
+    byte[] flattened=json.writeValueAsBytes(nested);
+    assertThatIllegalArgumentException().isThrownBy(()->api.assess(flattened,request(flattened,cap,"assess",Set.of(cap))));
     context.put("catalogHash","f".repeat(64));
     var tampered=request(raw,cap,"assess",Set.of(cap));
-    byte[] changed=json.writeValueAsBytes(envelope);
+    byte[] changed=canonical.writeValueAsBytes(json.treeToValue(envelope,Object.class));
     assertThatThrownBy(()->api.assess(changed,tampered)).isInstanceOf(SecurityException.class);
     assertThatThrownBy(()->api.assess(raw,request(raw,cap,"assess",Set.of()))).isInstanceOf(SecurityException.class);
   }

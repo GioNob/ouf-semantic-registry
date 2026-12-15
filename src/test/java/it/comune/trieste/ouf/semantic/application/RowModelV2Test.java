@@ -7,6 +7,8 @@ import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
+import it.comune.trieste.ouf.authorization.*;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.nio.file.*;
@@ -14,6 +16,7 @@ import java.util.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 
 class RowModelV2Test {
   private static final Path ROOT = Path.of("contracts/ouf.row-model.v2");
@@ -22,6 +25,12 @@ class RowModelV2Test {
   private static String generation;
   private final RowModelCatalog catalog = mock(RowModelCatalog.class);
   private final RowModelGateway owner = mock(RowModelGateway.class);
+
+  @BeforeEach void checkBeforeDispatch() {
+    doCallRealMethod().when(owner).pin(any(), anyInt(), any(), anyBoolean());
+    doCallRealMethod().when(owner).csvEvidence(any(), any());
+    doCallRealMethod().when(owner).attest(any(), any());
+  }
   private final RowModelProofs store = mock(RowModelProofs.class);
   private final RowModelCsvStore csv = mock(RowModelCsvStore.class);
   private final Set<String> persisted = new HashSet<>();
@@ -69,6 +78,7 @@ class RowModelV2Test {
         basis.at("/source/unitProfileRef/unitRef").asText(), basis.at("/source/unitProfileRef/schemaHash").asText(),
         hash(basis.get("source")), List.of(V2, "ouf.mapping-bundle.v1", "ouf.lot-outcome.v1"), List.of(policy), List.of(shared), List.of());
     remote = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of(source)), store, csv);
+    doCallRealMethod().when(csv).attempt(any(), any());
     when(csv.open(any(), any())).thenReturn(new RowModelCsvStore.Claim("scope", "pin", UUID.randomUUID(), 1,
         java.time.Instant.MAX, new RowModelCsvStore.Cursor(0, 0, 0)));
     when(store.save(eq(tenant), any())).thenAnswer(call -> {
@@ -83,6 +93,8 @@ class RowModelV2Test {
     });
     when(owner.attest(any())).thenAnswer(call -> {
       sent = read(call.getArgument(0, byte[].class));
+      assertThat(sent.properties()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder(
+          "practiceRef", "analysisId", "expectedVersion", "model", "manifest", "generation");
       assertThat(sent.get("manifest")).isEqualTo(manifest);
       assertThat(sent.get("generation").asText()).isEqualTo(generation);
       assertThat(sent.at("/model/result").has("approval")).isFalse();
@@ -90,25 +102,53 @@ class RowModelV2Test {
       return bytes(ack());
     });
     if (input.at("/input/csv").isTextual()) {
-      var lines = input.at("/input/csv").asText().lines().toList();
-      when(owner.csvEvidence(any())).thenAnswer(call -> {
-        var request = read(call.getArgument(0, byte[].class));
-        assertThat(request.size()).isEqualTo(6);
-        assertThat(request.path("profileHash").asText()).isEqualTo(hash(basis.get("source")));
-        assertThat(request.get("offset").asInt()).isEqualTo(pages);
-        var page = JSON.createObjectNode().put("offset", pages).put("profileHash", hash(basis.get("source")));
-        var columns = page.putObject("columns");
-        var names = List.of(lines.getFirst().split(";"));
-        String[] row = lines.get(++pages).split(";", -1);
-        for (var leaf : basis.at("/plan/leaves")) if (RowModelProfile.include(leaf)) {
-          String field = leaf.get("field").asText();
-          columns.putArray(field).add(row[names.indexOf(field)]);
-        }
-        if (pages == lines.size() - 1) page.putNull("nextOffset");
-        else page.put("nextOffset", pages);
-        return bytes(page);
-      });
+      evidenceFrom(input.at("/input/csv").asText());
     }
+  }
+
+  static List<org.apache.commons.csv.CSVRecord> evidenceRows(String raw, JsonNode source) throws Exception {
+    assertThat("sha256:" + SemanticReadService.definitionSha256(raw)).isEqualTo(source.at("/observed/fileHash").asText());
+    String text = raw.startsWith("\ufeff") ? raw.substring(1) : raw;
+    var format = org.apache.commons.csv.CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true)
+        .setIgnoreEmptyLines(false).setQuote('"').setDelimiter(source.at("/projection/delimiter").asText()).get();
+    try (var parser = format.parse(new java.io.StringReader(text))) {
+      assertThat(parser.getHeaderNames()).isEqualTo(strings(source.at("/projection/header")));
+      var records = parser.getRecords();
+      assertThat(records).hasSize(source.at("/observed/rowCount").asInt())
+          .allMatch(org.apache.commons.csv.CSVRecord::isConsistent);
+      return records;
+    }
+  }
+
+  static ObjectNode evidencePage(JsonNode basis, List<org.apache.commons.csv.CSVRecord> records, ObjectNode request) {
+    assertThat(request.properties()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder(
+        "practiceRef", "analysisId", "expectedVersion", "profileHash", "offset", "limit");
+    assertThat(request.get("analysisId")).isEqualTo(basis.get("analysisId"));
+    assertThat(request.get("practiceRef").asText()).isEqualTo(UUID.fromString(request.get("practiceRef").asText()).toString());
+    assertThat(request.get("expectedVersion").isIntegralNumber()).isTrue();
+    assertThat(request.get("limit").asInt()).isBetween(1, 512);
+    assertThat(request.get("profileHash").textValue()).isEqualTo(hash(basis.get("source")));
+    int offset = request.get("offset").asInt();
+    var page = JSON.createObjectNode().put("offset", offset).put("profileHash", hash(basis.get("source")));
+    var columns = page.putObject("columns");
+    var row = records.get(offset).toMap();
+    for (var leaf : basis.at("/plan/leaves")) if (RowModelProfile.include(leaf)) {
+      String field = leaf.get("field").asText();
+      String value = row.get(field);
+      columns.putArray(field).add(value.isEmpty() ? null : value);
+    }
+    if (offset + 1 == records.size()) page.putNull("nextOffset");
+    else page.put("nextOffset", offset + 1);
+    return page;
+  }
+
+  private void evidenceFrom(String text) throws Exception {
+    var rows = evidenceRows(text, basis.get("source"));
+    doAnswer(call -> {
+      var request = read(call.getArgument(0, byte[].class));
+      assertThat(request.get("offset").asInt()).isEqualTo(pages++);
+      return bytes(evidencePage(basis, rows, request));
+    }).when(owner).csvEvidence(any());
   }
 
   private ObjectNode ack() {
@@ -140,6 +180,115 @@ class RowModelV2Test {
   }
 
   private ObjectNode assess() { return remote.assess(command(), tenant, id -> {}); }
+
+  @Test void missingDraftAuthorityCannotStartPinOrCodelistResolution() throws Exception {
+    prepare("casi-riferimento/esclusione");
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var pins = new RowModelPins(tenant, catalog, owner, db, java.time.Clock.systemUTC());
+    var dynamic = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), store, csv, pins);
+    RowModelRemote.Authority denied = id -> { throw new SecurityException(); };
+    var command = command();
+    var lookup = JSON.createObjectNode().put("sourceId", source.sourceId()).put("profileHash", source.profileHash());
+    assertThatThrownBy(() -> dynamic.codelist(bytes(lookup), tenant, denied)).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> dynamic.assess(command, tenant, denied)).isInstanceOf(SecurityException.class);
+    verifyNoInteractions(owner, db, store, csv);
+  }
+
+  @Test void firstDiscoverySeedsCodelistOnlyFromCurrentPinBeforeReview() throws Exception {
+    prepare("casi-riferimento/esclusione");
+    var pin = technicalPin(read(command()));
+    var profile = new TableDiscovery.Profile(source.profileId().toString(), source.profileVersion(), source.unitRef(),
+        source.schemaHash().substring(7), source.profileHash().substring(7));
+    String catalogHash = release.view().catalog().hash().substring(7);
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var pins = new RowModelPins(tenant, catalog, owner, db, java.time.Clock.systemUTC());
+    var dynamic = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), store, csv, pins);
+    var policy = source.classifications().getFirst();
+    var request = JSON.createObjectNode().put("sourceId", source.sourceId()).put("profileHash", source.profileHash())
+        .put("generation", generation).put("field", policy.field()).put("criterion", "NOTATION")
+        .put("propertyIri", policy.propertyIri()).put("period", policy.period());
+    for (String key : List.of("analysisId", "catalog")) request.set(key, basis.get(key));
+    request.putArray("values").addObject().put("code", UUID.randomUUID().toString()).put("count", 1);
+    RowModelRemote.Authority grant = id -> assertThat(id).isEqualTo(source.sourceId());
+    assertThatThrownBy(() -> dynamic.codelist(bytes(request), tenant, grant)).isInstanceOf(SecurityException.class);
+    verifyNoInteractions(owner, store, csv);
+
+    var row = mock(java.sql.ResultSet.class);
+    when(row.getObject(1, UUID.class)).thenReturn(source.profileId());
+    when(row.getInt(2)).thenReturn(source.profileVersion());
+    when(row.getObject(3, UUID.class)).thenReturn(UUID.fromString(pin.get("practiceRef").asText()));
+    var seeded = new java.util.concurrent.atomic.AtomicBoolean();
+    when(db.update(anyString(), any(Object[].class))).thenAnswer(call -> {
+      assertThat(call.getArguments()).containsSequence(tenant, source.sourceId(), source.profileHash(),
+          source.profileId(), source.profileVersion(), UUID.fromString(pin.get("practiceRef").asText()));
+      seeded.set(true);
+      return 1;
+    });
+    when(db.query(anyString(), any(org.springframework.jdbc.core.RowMapper.class), eq(tenant), eq(source.sourceId()),
+        eq(source.profileHash()))).thenAnswer(call -> seeded.get()
+            ? List.of(call.getArgument(1, org.springframework.jdbc.core.RowMapper.class).mapRow(row, 0)) : List.of());
+    when(db.queryForList(anyString(), eq(String.class), eq(tenant), eq(hash(pin)))).thenReturn(List.of(hash(pin)));
+    when(owner.pin(source.profileId(), source.profileVersion())).thenReturn(
+        bytes(pin.deepCopy().put("generation", UUID.randomUUID().toString())), bytes(pin));
+    assertThatThrownBy(() -> pins.discovery(tenant, profile, catalogHash)).isInstanceOf(RowModelRemote.Stale.class);
+    assertThat(seeded).isFalse();
+    pins.discovery(tenant, profile, catalogHash);
+    assertThat(seeded).isTrue();
+    var calls = new java.util.concurrent.atomic.AtomicInteger();
+    doAnswer(call -> {
+      calls.incrementAndGet();
+      return bytes(pin);
+    }).when(owner).pin(source.profileId(), source.profileVersion());
+    assertThatThrownBy(() -> dynamic.codelist(bytes(request), tenant, id -> {
+      if (calls.get() == 2) throw new SecurityException();
+    })).isInstanceOf(SecurityException.class);
+    verifyNoInteractions(store);
+    var result = dynamic.codelist(bytes(request), tenant, grant);
+    assertThat(result.hasNonNull("assessmentRef")).isTrue();
+    verify(owner, times(6)).pin(source.profileId(), source.profileVersion());
+    verifyNoInteractions(csv);
+    verify(owner, never()).csvEvidence(any());
+    verify(owner, never()).attest(any());
+  }
+
+  private ObjectNode technicalPin(ObjectNode request) {
+    var pin = JSON.createObjectNode().put("tenant", tenant).put("sourceId", source.sourceId())
+        .put("practiceRef", request.path("practiceRef").asText()).put("assetId", UUID.randomUUID().toString())
+        .put("profileHash", source.profileHash()).put("fileHash", basis.at("/source/observed/fileHash").asText())
+        .put("generation", generation).put("version", 1).put("state", "ACTIVE")
+        .put("eligibleFrom", java.time.Instant.EPOCH.toString());
+    pin.set("unitProfileRef", basis.at("/source/unitProfileRef"));
+    pin.set("catalog", basis.get("catalog"));
+    pin.set("contracts", JSON.valueToTree(source.contracts()));
+    pin.set("classifications", JSON.valueToTree(source.classifications()));
+    pin.putArray("sharedLists");
+    pin.putArray("points");
+    return pin;
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void swappedSourceOrRevocationDuringPinLeavesNoLocatorOrCheckpoint(boolean swap) throws Exception {
+    prepare("casi-riferimento/esclusione");
+    var request = read(command());
+    var pin = technicalPin(request);
+    if (swap) pin.put("sourceId", UUID.randomUUID().toString());
+    var resolved = new java.util.concurrent.atomic.AtomicBoolean();
+    when(owner.pin(source.profileId(), source.profileVersion())).thenAnswer(call -> {
+      resolved.set(true);
+      return bytes(pin);
+    });
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var pins = new RowModelPins(tenant, catalog, owner, db, java.time.Clock.systemUTC());
+    var dynamic = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), store, csv, pins);
+    assertThatThrownBy(() -> dynamic.assess(bytes(request), tenant, id -> {
+      if (!swap && resolved.get()) throw new SecurityException();
+    })).isInstanceOf(SecurityException.class);
+    assertThat(resolved).isTrue();
+    verifyNoInteractions(db, csv, store);
+    verify(owner, never()).csvEvidence(any());
+    verify(owner, never()).attest(any());
+  }
 
   @ParameterizedTest
   @ValueSource(strings = {"casi-riferimento/array", "casi-riferimento/array-errore", "casi-riferimento/prima",
@@ -180,6 +329,56 @@ class RowModelV2Test {
     if (name.equals("ambigui") || name.equals("residui"))
       assertThat(failure.getMessage()).isEqualTo("$.plan.leaves[1].codelist."
           + (name.equals("ambigui") ? "ambiguous" : "unmatched") + ":const");
+    verify(owner, never()).attest(any());
+  }
+
+  @Test void invalidDependentNodeOrMissingColumnCannotBeApproved() throws Exception {
+    prepare("casi-riferimento/csv");
+    var leaves = (ArrayNode) basis.at("/plan/leaves");
+    leaves.remove(1);
+    assertThatIllegalArgumentException().isThrownBy(this::assess).withMessage("LEAF_COVERAGE");
+    reset(owner, store);
+    prepare("casi-riferimento/prima");
+    var node = basis.at("/plan/nodes/0/path/0");
+    var key = basis.at("/plan/leaves/2/field").asText();
+    ((ObjectNode) node).putArray("key").add(key);
+    var changed = new RowModelProfile(basis, Map.of()).leaves.get(key);
+    ((ObjectNode) changed).put("action", "EXCLUDE");
+    assertThatIllegalArgumentException().isThrownBy(() -> new RowModelProfile(basis, Map.of()))
+        .withMessage("NODE_KEY");
+    verify(owner, never()).attest(any());
+  }
+
+  @Test void groupOverlapDuplicateMissingKeysAndUnmotivatedExclusionFail() throws Exception {
+    prepare("casi-riferimento/csv");
+    var groups = (ArrayNode) basis.at("/plan/groups");
+    var first = (ObjectNode) groups.get(0);
+    var id = first.at("/key/0").asText();
+    var other = basis.at("/plan/leaves/1/field").asText();
+    var profile = new RowModelProfile(basis, Map.of());
+    profile.values.put(other, List.of("x", "y"));
+    for (String value : List.of("x", " ")) {
+      profile.values.put(id, List.of("x", value));
+      assertThatThrownBy(new RowModelV2Checks(profile)::groups)
+          .isInstanceOfSatisfying(RowModelIndex.Violation.class,
+              e -> assertThat(e.code).isEqualTo("KEY_COMPLETENESS_UNIQUENESS"));
+    }
+    var specific = first.deepCopy().put("id", "first");
+    specific.putArray("when").addObject().put("field", other).putArray("in").add("x");
+    groups.add(specific);
+    groups.add(specific.deepCopy().put("id", "second"));
+    var overlap = new RowModelProfile(basis, Map.of());
+    overlap.values.put(other, List.of("x", "y"));
+    overlap.values.put(id, List.of("a", "b"));
+    assertThatThrownBy(new RowModelV2Checks(overlap)::groups).isInstanceOfSatisfying(RowModelIndex.Violation.class,
+        e -> assertThat(e.code).isEqualTo("GROUP_OVERLAP"));
+    groups.remove(2);
+    var excluded = (ObjectNode) groups.get(1);
+    excluded.put("action", "EXCLUDE");
+    excluded.remove(List.of("key", "scope", "classIri"));
+    validate(basis);
+    excluded.remove("reason");
+    assertThatIllegalArgumentException().isThrownBy(() -> validate(basis));
     verify(owner, never()).attest(any());
   }
 
@@ -416,6 +615,246 @@ class RowModelV2Test {
     verifyNoInteractions(owner);
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void lostReceiptIsRedeliveredBySemanticAloneUnlessRevoked(boolean revoked) throws Exception {
+    prepare("casi-riferimento/esclusione");
+    var request = command();
+    var pins = mock(RowModelPins.class);
+    var pin = new RowModelPins.Pin(source, "pin", UUID.fromString(read(request).get("practiceRef").asText()),
+        UUID.randomUUID(), basis.at("/source/observed/fileHash").asText());
+    when(pins.pageSize(anyLong(), anyInt())).thenReturn(512);
+    when(pins.model(any(), any(), any())).thenReturn(pin);
+    when(csv.admit(any(), any(), any(), any())).thenAnswer(call -> {
+      var claim = new RowModelCsvStore.Claim(call.getArgument(1, RowModelCsvStore.Review.class).scope(),
+          call.getArgument(2), UUID.randomUUID(), 1, java.time.Instant.MAX, new RowModelCsvStore.Cursor(0, 0, 0));
+      return new RowModelCsvStore.Progress(RowModelCsvStore.Phase.READING, claim, null, null);
+    });
+    var pending = new java.util.concurrent.atomic.AtomicReference<RowModelCsvStore.Delivery>();
+    doAnswer(call -> {
+      pending.set(new RowModelCsvStore.Delivery(call.getArgument(0), call.getArgument(1), call.getArgument(2), call.getArgument(3)));
+      return null;
+    }).when(csv).sending(any(), any(), any(), any());
+    var delay = java.time.Duration.ofHours(5);
+    when(csv.pause(any(), eq(delay))).thenReturn(delay);
+    var receipts = new HashMap<String,byte[]>();
+    doAnswer(call -> {
+      var body = call.getArgument(0, byte[].class);
+      assertThat(body).isEqualTo(pending.get().body());
+      sent = read(body);
+      assertThat(sent.properties()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder(
+          "practiceRef", "analysisId", "expectedVersion", "model", "manifest", "generation");
+      var previous = receipts.putIfAbsent(hash(sent), bytes(ack()));
+      if (previous == null) throw new RowModelGateway.Unavailable(delay);
+      return previous;
+    }).when(owner).attest(any());
+    var rules = new RowModelNegotiation(true, List.of());
+    var first = new RowModelRemote(catalog, owner, rules, store, csv, pins);
+    assertThatThrownBy(() -> first.assess(request, tenant, id -> {})).isInstanceOf(RowModelGateway.Unavailable.class);
+    var saved = pending.get();
+    verify(csv).pause(saved.claim(), delay);
+    var restart = new RowModelRemote(catalog, owner, rules, store, csv, pins);
+    when(csv.due()).thenReturn(saved);
+    if (revoked) {
+      assertThatThrownBy(() -> restart.deliverPending(actor -> id -> { throw new SecurityException(); }))
+          .isInstanceOf(SecurityException.class);
+      verify(owner).attest(any());
+      verify(csv, never()).acknowledge(any(), any(), any());
+    } else {
+      restart.deliverPending(actor -> id -> assertThat(id).isEqualTo(source.sourceId()));
+      verify(owner, times(2)).attest(any());
+      var response = read(receipts.values().iterator().next());
+      response.remove("next");
+      verify(csv).acknowledge(saved.claim(), saved.review(), canonical(response));
+    }
+    assertThat(receipts).hasSize(1);
+    verify(owner, times(2)).csvEvidence(any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"page", "dispatch", "receipt"})
+  void draftRevocationStopsTheNextEffect(String stage) throws Exception {
+    prepare("casi-riferimento/esclusione");
+    var request = command();
+    var pins = mock(RowModelPins.class);
+    var pin = new RowModelPins.Pin(source, "pin", UUID.fromString(read(request).get("practiceRef").asText()),
+        UUID.randomUUID(), basis.at("/source/observed/fileHash").asText());
+    when(pins.pageSize(anyLong(), anyInt())).thenReturn(512);
+    when(pins.model(any(), any(), any())).thenReturn(pin);
+    when(csv.admit(any(), any(), any(), any())).thenAnswer(call -> {
+      var claim = new RowModelCsvStore.Claim(call.getArgument(1, RowModelCsvStore.Review.class).scope(),
+          call.getArgument(2), UUID.randomUUID(), 1, java.time.Instant.MAX, new RowModelCsvStore.Cursor(0, 0, 0));
+      return new RowModelCsvStore.Progress(RowModelCsvStore.Phase.READING, claim, null, null);
+    });
+    var dispatch = new java.util.concurrent.atomic.AtomicBoolean();
+    doAnswer(call -> { dispatch.set(true); return null; }).when(csv).beforeSend(any(), any());
+    var dynamic = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), store, csv, pins);
+    assertThatThrownBy(() -> dynamic.assess(request, tenant, id -> {
+      assertThat(id).isEqualTo(source.sourceId());
+      if (stage.equals("page") && pages > 0 || stage.equals("dispatch") && dispatch.get()
+          || stage.equals("receipt") && sent != null) throw new SecurityException();
+    })).isInstanceOf(SecurityException.class);
+    verify(owner, times(stage.equals("page") ? 1 : 2)).csvEvidence(any());
+    verify(owner, times(stage.equals("receipt") ? 1 : 0)).attest(any());
+    verify(csv, never()).acknowledge(any(), any(), any());
+  }
+
+  static final class AssessmentHttp {
+    private final LocalAuthorization runtime;
+    private final TrustedPrincipal principal;
+    private final RowModelRemoteProperties settings;
+
+    AssessmentHttp(String tenant) throws Exception {
+      var scopeName = "ouf.semantic.row-model.assess";
+      runtime = TestAuthorization.runtime("owner", "SERVICE", Set.of(scopeName));
+      var base = runtime.currentSnapshot().bundle();
+      var grant = base.grants().getFirst();
+      var draft = new Grant("csv-draft-v2:" + UUID.nameUUIDFromBytes(tenant.getBytes(UTF_8)) + ":assess",
+          scopeName, tenant, null, "owner", null, grant.validFrom(), grant.validUntil(),
+          new GrantConstraints("ALLOW", null, "semantic.row-model", null,
+              Map.of("sourceMode", "CSV", "sourceState", "DRAFT"), null, null, null, null, null));
+      TestAuthorization.install(runtime, new PolicyBundle(base.bundleId(), base.version() + 1,
+          base.publishedAt(), base.capabilities(), List.of(draft)));
+      principal = new TrustedPrincipal(new PrincipalContext("owner", tenant, PrincipalContext.ActorType.SERVICE,
+          "owner", "acr", "issuer", "audience", Set.of(scopeName)));
+      settings = mock(RowModelRemoteProperties.class);
+      when(settings.tenant()).thenReturn(tenant);
+      when(settings.onboardingClient()).thenReturn("owner");
+    }
+
+    org.springframework.mock.web.MockHttpServletResponse post(RowModelRemote remote, byte[] command) throws Exception {
+      var api = new it.comune.trieste.ouf.semantic.api.RowModelApi(remote, settings,
+          new RowModelNegotiation(true, List.of()), null);
+      var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(api)
+          .setMessageConverters(new MappingJackson2HttpMessageConverter()).build();
+      return post(mvc, command);
+    }
+
+    org.springframework.mock.web.MockHttpServletResponse post(
+        org.springframework.test.web.servlet.MockMvc mvc, byte[] command) throws Exception {
+      mvc.getDispatcherServlet().getServletContext().setAttribute(ServletAuthorization.RUNTIME, runtime);
+      return mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+          .post("/api/internal/v1/semantic/row-model/assess").secure(true).principal(principal)
+          .requestAttr("jakarta.servlet.request.X509Certificate",
+              new java.security.cert.X509Certificate[]{mock(java.security.cert.X509Certificate.class)})
+          .contentType("application/json").content(command)).andReturn().getResponse();
+    }
+  }
+
+  @Test void assessmentPinRefreshUsesTheOwnersDurableBudgetBeforeTakingTheLease() throws Exception {
+    prepare("casi-riferimento/esclusione");
+    var pins = new RowModelPins(tenant, catalog, owner, mock(org.springframework.jdbc.core.JdbcTemplate.class),
+        java.time.Clock.systemUTC());
+    var dynamic = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), store, csv, pins);
+    doThrow(new RowModelGateway.Rejected()).when(owner).pin(any(), anyInt(), any(), eq(false));
+    doThrow(new RowModelGateway.Unavailable(java.time.Duration.ZERO)).when(owner).pin(any(), anyInt(), any(), eq(true));
+    var request = command();
+    var http = new AssessmentHttp(tenant);
+    var paused = http.post(dynamic, request);
+    assertThat(paused.getStatus()).isEqualTo(503);
+    assertThat(paused.getHeader("Retry-After")).isEqualTo("0");
+    doThrow(new RowModelGateway.Rejected()).when(owner).pin(any(), anyInt(), any(), eq(true));
+    assertThat(http.post(dynamic, request).getStatus()).isEqualTo(409);
+    verifyNoInteractions(csv);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"full", "crash", "advanced", "catalog"})
+  void admissionNeverCommitsAnUnpairedReservation(String event) throws Exception {
+    prepare("casi-riferimento/esclusione");
+    var request = command();
+    var pins = mock(RowModelPins.class);
+    var pin = new RowModelPins.Pin(source, "pin", UUID.fromString(read(request).get("practiceRef").asText()),
+        UUID.randomUUID(), basis.at("/source/observed/fileHash").asText());
+    when(pins.pageSize(anyLong(), anyInt())).thenReturn(512);
+    when(pins.model(any(), any(), any())).thenReturn(pin);
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var manager = mock(org.springframework.transaction.PlatformTransactionManager.class);
+    var durable = new RowModelCsvStore(db, new org.springframework.transaction.support.TransactionTemplate(manager),
+        new javax.crypto.spec.SecretKeySpec(new byte[32], "AES"), java.time.Clock.systemUTC());
+    var dynamic = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), store, durable, pins);
+    var writes = new ArrayList<String>();
+    when(db.update(anyString(), any(Object[].class))).thenAnswer(call -> {
+      String sql = call.getArgument(0);
+      if (sql.contains("insert into ouf_sem.row_model_csv_checkpoint")) writes.add("checkpoint");
+      if (sql.contains("insert into ouf_sem.row_model_csv_review")) writes.add("review");
+      return 1;
+    });
+    when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+    if (!event.equals("advanced"))
+      when(db.queryForList(contains("for share"), eq(Long.class), eq(tenant), eq("pin"))).thenReturn(List.of(1L));
+    if (event.equals("catalog")) {
+      doAnswer(call -> {
+        if (writes.contains("checkpoint")) {
+          assertThat(writes).containsExactlyInAnyOrder("review", "checkpoint");
+          throw new RowModelCatalog.AdmissionFull(null);
+        }
+        return release;
+      }).when(catalog).snapshot();
+      assertThatThrownBy(() -> dynamic.assess(request, tenant, id -> {})).isInstanceOf(RowModelGateway.Unavailable.class);
+      verify(db).update(contains("state='PAUSED'"), any(Object[].class));
+    } else if (event.equals("advanced")) {
+      doNothing().doThrow(new RowModelRemote.Stale()).when(pins).requireHead("pin");
+      assertThatThrownBy(() -> dynamic.assess(request, tenant, id -> {})).isInstanceOf(RowModelRemote.Stale.class);
+      assertThat(writes).isEmpty();
+    } else {
+      var cmd = read(request);
+      var practice = hash(JSON.createArrayNode().add(tenant).add(cmd.get("practiceRef")));
+      var scope = hash(JSON.createArrayNode().add(practice).add(cmd.get("expectedVersion")));
+      var head = new RowModelCsvStore.Review(practice, cmd.get("expectedVersion").asLong(), basis.get("revision").asLong(),
+          hash(basis), scope, pin.digest(), hash(JSON.createArrayNode().add(source.profileHash()).add(cmd.get("analysisId"))
+              .add(pin.asset().toString()).add(pin.fileHash())));
+      when(db.query(contains("order by expected_version"), any(org.springframework.jdbc.core.RowMapper.class),
+          eq(practice))).thenReturn(List.of(head));
+      var receipt = JSON.createObjectNode().put("version", 4).put("state", "PASS")
+          .put("receiptRef", UUID.randomUUID().toString());
+      var readReceipt = new java.util.concurrent.atomic.AtomicBoolean();
+      when(db.queryForList(contains("receipt::text"), eq(String.class), eq(scope))).thenAnswer(call -> {
+        readReceipt.set(true);
+        return List.of(canonical(receipt));
+      });
+      when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(32);
+      if (event.equals("crash")) {
+        when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+        doAnswer(call -> {
+          if (readReceipt.get() || !writes.isEmpty()) throw new AssertionError("replica stopped");
+          return release;
+        }).when(catalog).snapshot();
+        assertThatThrownBy(() -> dynamic.assess(request, tenant, id -> {})).isInstanceOf(AssertionError.class)
+            .hasMessage("replica stopped");
+      } else assertThat(dynamic.assess(request, tenant, id -> {})).isEqualTo(receipt);
+      assertThat(writes).isEmpty();
+      verify(db, never()).queryForObject(contains("count(*)"), eq(Integer.class));
+    }
+    verify(owner, never()).csvEvidence(any());
+    verify(owner, never()).attest(any());
+  }
+
+  @Test void transientCatalogFailureAfterFirstPagePausesTheDynamicReview() throws Exception {
+    prepare("casi-riferimento/esclusione");
+    var request = command();
+    var pins = mock(RowModelPins.class);
+    var pin = new RowModelPins.Pin(source, "pin", UUID.fromString(read(request).get("practiceRef").asText()),
+        UUID.randomUUID(), basis.at("/source/observed/fileHash").asText());
+    when(pins.pageSize(anyLong(), anyInt())).thenReturn(512);
+    when(pins.model(any(), any(), any())).thenReturn(pin);
+    var claim = new RowModelCsvStore.Claim("scope", "intent", UUID.randomUUID(), 1,
+        java.time.Instant.MAX, new RowModelCsvStore.Cursor(0, 0, 0));
+    when(csv.admit(any(), any(), any(), any())).thenReturn(
+        new RowModelCsvStore.Progress(RowModelCsvStore.Phase.READING, claim, null, null));
+    var delay = java.time.Duration.ofSeconds(6);
+    when(csv.pause(eq(claim), any())).thenReturn(delay);
+    doAnswer(call -> {
+      doThrow(new RowModelCatalog.AdmissionFull(null)).when(catalog).snapshot();
+      return null;
+    }).when(csv).append(any(), any(), anyLong(), any());
+    var dynamic = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), store, csv, pins);
+    assertThatThrownBy(() -> dynamic.assess(request, tenant, id -> {}))
+        .isInstanceOfSatisfying(RowModelGateway.Unavailable.class, failure -> assertThat(failure.retryAfter).isEqualTo(delay));
+    verify(csv).pause(eq(claim), any());
+    verify(owner, never()).attest(any());
+  }
+
   @Test void interruptedShortPageResumesAtPersistedOffsetAfterFreshGrant() throws Exception {
     prepare("casi-riferimento/csv");
     var command = command();
@@ -618,5 +1057,87 @@ class RowModelV2Test {
       }
     }
     verifyNoInteractions(owner);
+  }
+  @Test void csvEvidenceRequiresTheOwnerDialect() throws Exception {
+    prepare("casi-riferimento/csv");
+    var projection = (ObjectNode) basis.at("/source/projection");
+    for (var field : List.of("encoding", "delimiter", "quote")) {
+      var original = projection.get(field);
+      projection.put(field, field.equals("encoding") ? "ISO-8859-1" : "|");
+      assertThatIllegalArgumentException().isThrownBy(() -> new RowModelProfile(basis, Map.of()))
+          .withMessage("CSV_DIALECT");
+      projection.set(field, original);
+    }
+  }
+  @ParameterizedTest
+  @ValueSource(strings = {",", ";"})
+  void originalBytesAndQuotedEvidence(String separator) throws Exception {
+    prepare("casi-riferimento/csv");
+    var projection = (ObjectNode) basis.at("/source/projection");
+    projection.put("delimiter", separator);
+    var observed = (ObjectNode) basis.at("/source/observed");
+    String cell = "Città è" + separator + "𝄞\nseconda";
+    ((ObjectNode) observed.at("/columns/titolo")).put("nullCount", 1).put("distinctCount", 1)
+        .put("frequenciesHash", hash(JSON.createObjectNode().put(cell, 1)));
+    ((ObjectNode) projection.at("/columns/titolo")).put("nullable", true);
+    var hashes = new HashSet<String>();
+    for (String bom : List.of("\ufeff", "")) for (String eol : List.of("\r\n", "\n")) {
+      String raw = bom + "sigla" + separator + "titolo" + eol + "M01" + separator + "\"" + cell + "\"" + eol
+          + "M02" + separator + eol;
+      String digest = "sha256:" + SemanticReadService.definitionSha256(raw);
+      observed.put("fileHash", digest);
+      hashes.add(digest);
+      pages = 0;
+      evidenceFrom(raw);
+      var draft = new RowModelProfile(basis, Map.of());
+      var claim = csv.open("scope", "pin");
+      var values = RowModelCsv.evidence(owner, read(command()), hash(basis.get("source")), draft,
+          () -> {}, csv, claim, 512);
+      var verified = new RowModelProfile(basis, values);
+      assertThat(verified.values.get("sigla")).containsExactly("M01", "M02");
+      assertThat(verified.values.get("titolo")).containsExactly(cell, null);
+    }
+    assertThat(hashes).hasSize(4);
+  }
+  @Test void termsResolveOnlyTheCurrentReleaseInRequestOrder() throws Exception {
+    prepare("casi-riferimento/csv");
+    var reads = mock(SemanticReadService.class);
+    var request = JSON.<ObjectNode>valueToTree(release.view());
+    var terms = request.putArray("terms");
+    var set = release.view().catalog().publicationSetId();
+    var rows = new TreeMap<String, SemanticReadService.ReleaseTerm>(Comparator.reverseOrder());
+    for (int i = 0; i < 512; i++) {
+      String iri = "urn:test:" + (1000 + i);
+      terms.add(iri);
+      rows.put(iri, new SemanticReadService.ReleaseTerm(iri, "1.0.0", UUID.randomUUID(), set, "PROPERTY"));
+    }
+    when(reads.releaseTerms(set, strings(terms))).thenReturn(rows);
+    var calls = new ArrayList<String>();
+    var result = remote.terms(bytes(request), calls::add, reads);
+    assertThat(calls).containsExactly(null, null);
+    assertThat(result.properties()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder("catalog", "generation", "terms");
+    assertThat(result.get("catalog")).isEqualTo(request.get("catalog"));
+    assertThat(result.get("generation")).isEqualTo(request.get("generation"));
+    assertThat(result.get("terms").findValuesAsText("semanticId")).isEqualTo(strings(terms));
+    assertThat(result.at("/terms/0").properties()).extracting(Map.Entry::getKey)
+        .containsExactlyInAnyOrder("semanticId", "semanticVersion", "revisionId", "publicationSetId", "artifactType");
+    rows.remove("urn:test:1023");
+    assertThatThrownBy(() -> remote.terms(bytes(request), id -> {}, reads)).isInstanceOf(RowModelRemote.TermNotInRelease.class);
+    terms.add("urn:test:1512");
+    assertThatIllegalArgumentException().isThrownBy(() -> remote.terms(bytes(request), id -> {}, reads));
+    for (var invalid : List.of(List.of("urn:b", "urn:a"), List.of("urn:a", "urn:a"), List.of("relative"))) {
+      request.set("terms", JSON.valueToTree(invalid));
+      assertThatIllegalArgumentException().isThrownBy(() -> remote.terms(bytes(request), id -> {}, reads));
+    }
+    request.putArray("terms").add("urn:test:a");
+    assertThatIllegalArgumentException().isThrownBy(() -> remote.terms(bytes(request.deepCopy().put("extra", true)), id -> {}, reads));
+    assertThatThrownBy(() -> remote.terms(bytes(request.deepCopy().put("generation", "other")), id -> {}, reads))
+        .isInstanceOf(RowModelRemote.Stale.class);
+    verify(reads, times(2)).releaseTerms(eq(set), any());
+    var row = rows.firstEntry().getValue();
+    request.putArray("terms").add(row.semanticId());
+    when(reads.releaseTerms(set, List.of(row.semanticId()))).thenReturn(rows);
+    when(catalog.snapshot()).thenReturn(release, mock(RowModelCatalog.Release.class));
+    assertThatThrownBy(() -> remote.terms(bytes(request), id -> {}, reads)).isInstanceOf(RowModelRemote.Stale.class);
   }
 }

@@ -2,6 +2,25 @@
 
 Base locale `88a5efb490be72939306010c759d4c85fc31c31e`, #84 sopra #83. Prove esclusivamente sintetiche. Restano spenti ENABLED, REMOTE_ENABLED e V2_ENABLED. Nessun accesso al banco D-134. La qualifica sul sito e il ritorno D-080 restano aperti.
 
+## Verifica della migrazione CSV e del caricamento del catalogo
+
+V36 riunisce in ordine le istruzioni per la versione del pin, il budget di caricamento e l'ammissione CSV. Le tre bozze precedenti sono state usate solo su database usa e getta. Ricreare le fixture che le contengono. La base di aggiornamento più recente è V35.
+
+La prova offline `migrationInventoryIncludesTheCsvAdmissionGuard` confronta l'inventario nel classpath con i sorgenti. Verifica inoltre le impronte SHA-256 dei tre blocchi SQL originari, in ordine, con terminatori LF e senza righe vuote o di commento. La pulizia dei checkpoint ACKED è un'istruzione aggiuntiva della sola V36, esclusa dai tre blocchi di riferimento. Le impronte del file completo includono la pulizia. Ricompilare da una directory di classi vuota dopo l'accorpamento.
+
+`RowModelFailureTest` usa le traduzioni di Spring JDBC, il gestore delle transazioni e un pool HikariCP con una sorgente di connessioni simulata. I casi pgJDBC 08001, 08006 e 57014 attraversano anche la pubblicazione del catalogo e la sospensione CSV. Il controllo su 57014 distingue la diagnosi primaria dal dettaglio e dalla cancellazione esplicita.
+
+Sul PostgreSQL 17 isolato del coordinatore, con facoltà di creare database usa e getta, eseguire dalla radice
+
+```bash
+mvn -o -B -ntp -Dcsv.seed=10808 \
+  -Dtest=DiscoveryFileMigrationContinuityTest,RowModelOutboxRuntimeTest,RowModelCsvStoreRuntimeTest,RowModelReplicaTest,RowModelSwitchRuntimeTest test
+```
+
+`consolidatedUpgradeMatchesTheReferencePostgresCatalog` applica separatamente i blocchi verificati su una base V35. Confronta le definizioni PostgreSQL di tabelle e viste `row_model_*`, colonne e default, vincoli, indici, trigger e funzione del pin con gli aggiornamenti Flyway da V33, V34 e V35. La storia Flyway è controllata separatamente perché cambia il numero di transazioni.
+
+Nel passaggio Flyway da V35 la prova occupa i 32 posti prima della migrazione. Subito dopo devono esserci 30 posti disponibili, 30 ricevute invariate, un prefisso sospeso senza verifica e una consegna SENDING di una versione successiva con la sua pagina. `postgresStatementTimeoutResumesTheSameSessionAfterRollback` richiede la diagnostica PostgreSQL standard inglese (`lc_messages=C`). Fa scadere un'istruzione in una transazione isolata e controlla la ripresa della stessa sessione, con pagina e scadenza originali. Completare il [ritorno al predecessore](PREDECESSOR_RETURN.md) sullo schema aggiornato.
+
 ## Evidenza locale e riproduzione
 
 Eseguito il riscontro offline con gli export del giro 25 `f286425`. I 26 JSON v1 e 52 v2 sono byte per byte identici alle copie di coordinamento. Ricalcolate le 51 H v2 prima di adattare identificatori, poi manifest, schema, binding, file, frequenze, intento e collegamento della rettifica. Verificata la conservazione dei valori grezzi nei due lotti di riferimento. Questi risultati riguardano il materiale di confronto. Non è stato eseguito il prototipo. Il runtime Python disponibile non include il validatore Draft 2020-12.

@@ -22,7 +22,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
   private final HttpClient http;
   private final boolean loopbackFixture;
   private final boolean exactScope;
-  private String cached;
+  private String cached, cachedSelector;
   private Instant refreshAt;
   private byte[] credentialDigest;
   private final java.util.concurrent.locks.ReentrantLock refreshLock=new java.util.concurrent.locks.ReentrantLock();
@@ -53,15 +53,28 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
   }
   // Only callers with a persisted delivery budget opt in to transient issuer classifications.
   String get(long deadline, boolean classifyIssuerFailures) {
+    return get(deadline, classifyIssuerFailures, "");
+  }
+
+  String get(long deadline, boolean classifyIssuerFailures, String selector) {
+    return get(deadline, classifyIssuerFailures, selector, classifyIssuerFailures);
+  }
+
+  String get(long deadline, boolean classifyIssuerFailures, String selector, boolean durable) {
     try {
       if(!refreshLock.tryLock(BoundedGatewayClient.remaining(deadline).toNanos(),java.util.concurrent.TimeUnit.NANOSECONDS))
         throw new ProviderFailure("PROVIDER_TIMEOUT");
     } catch(InterruptedException e){
       Thread.currentThread().interrupt();throw new ProviderFailure("PROVIDER_INTERRUPTED",e);
     }
-    try{return refresh(deadline,classifyIssuerFailures);}finally{refreshLock.unlock();}
+    try {
+      if (!selector.equals(cachedSelector)) clear();
+      var token = refresh(deadline, classifyIssuerFailures, durable);
+      cachedSelector = selector;
+      return token;
+    } finally { refreshLock.unlock(); }
   }
-  private String refresh(long deadline,boolean classifyIssuerFailures){
+  private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable){
     validate();
     try {
       // Custody changes and local rotation must also invalidate a cached token.
@@ -78,7 +91,18 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
           .header("Accept","application/json")
           .header("Content-Type","application/x-www-form-urlencoded; charset=UTF-8")
           .POST(HttpRequest.BodyPublishers.ofString(form)).build();
-      var response=BoundedResponseBody.send(http,request,cfg.maxResponseBytes());
+      HttpResponse<byte[]> response;
+      try {
+        response=BoundedResponseBody.send(http,request,cfg.maxResponseBytes());
+      } catch (ProviderFailure failure) {
+        if ("PROVIDER_RESPONSE_TOO_LARGE".equals(failure.decision().code()))
+          throw new ProviderFailure("GATEWAY_TOKEN_INVALID");
+        throw failure;
+      } catch (java.util.concurrent.ExecutionException failure) {
+        if (durable && ProviderFailurePolicy.transportLost(failure))
+          throw new ProviderFailure("PROVIDER_UNAVAILABLE");
+        throw failure;
+      }
       if(response.statusCode()!=200){
         if(classifyIssuerFailures){
           var decision=ProviderFailurePolicy.http(response.statusCode(),response.headers().firstValue("Retry-After").orElse(null),clock);
@@ -113,7 +137,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
       throw new ProviderFailure("GATEWAY_TOKEN_UNAVAILABLE");
     }
   }
-  private void clear(){cached=null;refreshAt=null;credentialDigest=null;}
+  private void clear(){cachedSelector=null;cached=null;refreshAt=null;credentialDigest=null;}
   private void validate() {
     if(cfg==null || !cfg.enabled())throw new ProviderFailure("GATEWAY_AUTH_REQUIRED");
     URI u=cfg.tokenEndpoint();

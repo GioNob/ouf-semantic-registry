@@ -45,6 +45,27 @@ class RowModelOutboxRuntimeTest {
     assertThatThrownBy(() -> queue.observe(release(1))).isInstanceOf(Unavailable.class);
   }
 
+  @Test void catalogLoadReservationSurvivesRestartAndFencesLatePublication() {
+    var first = new RowModelCatalogAttempts(db, tx, tenant, Clock.fixed(start, ZoneOffset.UTC));
+    var ticket = first.begin("pins");
+    var afterCrash = new RowModelCatalogAttempts(db, tx, tenant, Clock.fixed(start.plusSeconds(301), ZoneOffset.UTC));
+    assertThatThrownBy(() -> first.begin("pins")).isInstanceOf(Temporary.class);
+    var next = afterCrash.begin("pins");
+    assertThat(next.number()).isEqualTo(2);
+    assertThat(next.deadline()).isEqualTo(ticket.deadline());
+    assertThatThrownBy(() -> first.publish(ticket, () -> fail("expired builder"))).isInstanceOf(Temporary.class);
+    var retry = afterCrash.failed(next, null);
+    assertThatThrownBy(() -> afterCrash.begin("pins")).isInstanceOf(Temporary.class);
+    var recovered = new RowModelCatalogAttempts(db, tx, tenant, Clock.fixed(retry.plusSeconds(1), ZoneOffset.UTC));
+    var last = recovered.begin("pins");
+    assertThat(last.number()).isEqualTo(3);
+    var queue = restart(400);
+    recovered.publish(last, () -> queue.observe(release(3)));
+    queue.requireCurrent(release(3));
+    assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_catalog_load where tenant_id=?",
+        Integer.class, tenant)).isZero();
+  }
+
   private String state() {
     return db.queryForObject("""
         select state || '/' || attempts from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2
@@ -64,6 +85,18 @@ class RowModelOutboxRuntimeTest {
     queue.deliver(gateway, current.revision());
     verify(gateway).catalogChanged(any());
     assertThat(state()).isEqualTo("ACKED/1");
+  }
+
+  @Test void wrappedDatabaseTimeoutRetainsTheSameOutboxEvent() {
+    doThrow(new org.springframework.jdbc.CannotGetJdbcConnectionException("acquire",
+        new java.sql.SQLTransientConnectionException())).doNothing().when(gateway).catalogChanged(any());
+    restart(0).deliver(gateway, release(2).revision());
+    assertThat(state()).isEqualTo("READY/1");
+    restart(6).deliver(gateway, release(2).revision());
+    assertThat(state()).isEqualTo("ACKED/2");
+    var bodies = org.mockito.ArgumentCaptor.forClass(byte[].class);
+    verify(gateway, times(2)).catalogChanged(bodies.capture());
+    assertThat(bodies.getAllValues().getFirst()).isEqualTo(bodies.getAllValues().getLast());
   }
 
   @Test void ownerDeduplicatesAfterLongOutageAndRestart() {

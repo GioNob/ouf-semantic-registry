@@ -20,7 +20,9 @@ import java.util.function.Supplier;
 import org.apache.jena.rdf.model.Model;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -33,6 +35,16 @@ public class DiscoveryAssessmentService {
   private final ReviewBatchProperties batch;
   private final TableOntology ontology;
   private final RdfInterchangeCodec rdf;
+
+  private RowModelPins pins;
+  private TransactionTemplate transactions;
+
+  @Autowired
+  public void configure(PlatformTransactionManager manager, Optional<RowModelPins> selections) {
+    pins = selections.orElse(null);
+    transactions = new TransactionTemplate(manager);
+    transactions.setTimeout(10);
+  }
 
   public DiscoveryAssessmentService(JdbcClient db, ObjectMapper json, ReviewBatchProperties batch,
       TableOntology ontology, RdfInterchangeCodec rdf) {
@@ -50,7 +62,9 @@ public class DiscoveryAssessmentService {
                      String artifactType, UUID publicationSetId, String contentHash, String rdfHash, long rowVersion) {}
   record Binding(String rules, String scope, String mirrorGeneration, AuthorityGeneration authority,
                  AssessRequest request, AssessContext context, CandidateEvidence discovered, Publication published,
-                 String candidateEvidenceHash, AssessmentRules.Result result, String expiresAt) {}
+                 String candidateEvidenceHash, AssessmentRules.Result result, String expiresAt,
+                 @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                 String pinHash) {}
   record Receipt(Binding binding, UUID ref, String hash, Instant expiresAt) {}
   record CandidateRow(CandidateEvidence evidence, Instant expiresAt) {}
 
@@ -60,16 +74,63 @@ public class DiscoveryAssessmentService {
 
   public RowClasses rowClasses(RowClassesRequest request) {
     requireEnabled();
-    return ontology.rowClasses(request);
+    if (pins != null) throw new SecurityException();
+    return ontology.historicalRowClasses(request);
   }
 
-  @Transactional(timeout = 10)
+  public RowClasses rowClasses(PrincipalContext principal, RowClassesRequest request) {
+    requireEnabled();
+    if (pins == null) return rowClasses(request);
+    var summary = request.profileSummary();
+    pins.pageSize(summary.rowCount(), summary.columns().size());
+    if (!request.analysisId().matches("[0-9a-f]{64}")
+        || summary.columns().stream().anyMatch(c -> c.ordinal() >= summary.columns().size()))
+      throw new IllegalArgumentException("SEM_DISCOVERY_ARGUMENTS_INVALID");
+    var selected = pins.discovery(principal.tenantId(), request.profile(), request.catalogHash());
+    var result = selected.ontology().rowClasses(request);
+    var set = selected.view().catalog().publicationSetId();
+    var classes = result.candidates().stream().map(candidate -> new RowClass(candidate.classRef(),
+        candidate.definition(), candidate.evidence(), candidate.gaps(), publishedClass(candidate.classRef(), set))).toList();
+    if (!selected.view().equals(pins.current(principal.tenantId()))) throw stale();
+    return new RowClasses(classes, result.recommendedRef(), request.catalogHash());
+  }
+
+  private PublicationRef publishedClass(String iri, UUID set) {
+    var rows = db.sql("""
+        select r.semantic_version,r.revision_id
+        from ouf_sem.semantic_publication_member m join ouf_sem.semantic_publication_set p using(publication_set_id)
+        join ouf_sem.artifact_revision r on r.revision_id=m.revision_id
+        join ouf_sem.semantic_artifact a on a.artifact_id=r.artifact_id and a.semantic_id=m.semantic_id
+        join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id and ar.revision_id=r.revision_id
+        where m.publication_set_id=:set and m.semantic_id=:iri and p.status='PUBLISHED' and a.retired_at is null
+          and a.artifact_type='CLASS' and r.lifecycle_status='ACTIVE'
+        """).param("set", set).param("iri", iri).query((rs, i) ->
+            new PublicationRef(iri, rs.getString(1), rs.getObject(2, UUID.class), set)).list();
+    return rows.size() == 1 ? rows.getFirst() : null;
+  }
+
   public Assessment assess(PrincipalContext principal, AuthorityGeneration generation, Supplier<AuthorityGeneration> active,
       AssessRequest request, AssessContext context) {
     requireEnabled();
     if (!request.target().ordinal().equals(context.targetProfile().ordinal()) ||
         !request.target().subjectRef().equals(context.targetProfile().subjectRef()))
       throw new IllegalArgumentException("SEM_ASSESS_TARGET_CONTEXT_MISMATCH");
+    if (pins != null) {
+      var target = RowModelJson.JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(context.targetProfile());
+      if (context.targetProfile().valueClassRef() == null) target.remove("valueClassRef");
+      pins.pageSize(context.targetProfile().nonNullCount(), request.target().ordinal() + 1);
+      if (!request.analysisId().matches("[0-9a-f]{64}") ||
+          context.catalogMembership() != null ||
+          !RowModelJson.hash(target).equals("sha256:" + context.targetContextDigest()))
+        throw new IllegalArgumentException("SEM_ASSESS_TARGET_CONTEXT_MISMATCH");
+    }
+    var selected = pins == null ? null : pins.discovery(principal.tenantId(), context.profile(), context.catalogHash());
+    return transactions.execute(status -> evaluate(principal, generation, active, request, context, selected));
+  }
+
+  private Assessment evaluate(PrincipalContext principal, AuthorityGeneration generation, Supplier<AuthorityGeneration> active,
+      AssessRequest request, AssessContext context, RowModelPins.Selection selected) {
+    var ontology = selected == null ? this.ontology : selected.ontology();
     String scope = SemanticDiscoveryDelegation.jobSubject(principal, json);
     String mirrorGeneration = ontology.generation();
     Instant now = now();
@@ -89,15 +150,19 @@ public class DiscoveryAssessmentService {
       if (!admitted) term = new Term(discovered.iri(), discovered.type(), Set.of(), Set.of(), Set.of(), false,
           false, new Release(discovered.provider(), discovered.sourceRef(), discovered.contentHash(), discovered.companionHash()));
     } else {
-      published = publication(ref.termRef(), false);
-      if (!inCatalog(published, context)) throw new NoSuchElementException("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
+      published = publication(ref.termRef(), selected != null, selected == null ? null : selected.view().catalog().publicationSetId());
+      if (selected == null && !inCatalog(published, context)) throw new NoSuchElementException("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
       term = publishedTerm(published);
     }
 
     var result = AssessmentRules.evaluate(ontology, request, context, term, admitted);
     String evidenceHash = hash(encode(ref.termRef() == null ? discovered : published));
     var binding = new Binding(AssessmentRules.VERSION, scope, mirrorGeneration, generation, request, context,
-        discovered, published, evidenceHash, result, expiresAt.toString());
+        discovered, published, evidenceHash, result, expiresAt.toString(), selected == null ? null : selected.pinHash());
+    if (selected != null) {
+      fenceRelease(principal.tenantId(), selected);
+      return reconcile(binding, generation, active);
+    }
     UUID id = UUID.randomUUID();
     fenceAtCommit(generation, active, expiresAt);
     String hash = db.sql("""
@@ -110,6 +175,55 @@ public class DiscoveryAssessmentService {
     return new Assessment(result.verdict(), id, hash, expiresAt, result.evidence(), result.gaps(), result.reasons());
   }
 
+  private Assessment reconcile(Binding binding, AuthorityGeneration generation, Supplier<AuthorityGeneration> active) {
+    var request = binding.request();
+    var result = binding.result();
+    String key = RowModelJson.hash(RowModelJson.JSON.valueToTree(List.of(binding.scope(), request.analysisId(),
+        request.expectedRevision(), request.target().ordinal(), request.candidate())));
+    String payload = encode(binding);
+    db.sql("""
+        insert into ouf_sem.discovery_assessment
+          (assess_ref,scope_ref,analysis_id,verdict,binding,binding_hash,expires_at,logical_key)
+        select :id,:scope,:analysis,:verdict,b,encode(public.digest(convert_to(b::text,'UTF8'),'sha256'),'hex'),:expires,:key
+        from (select cast(:payload as jsonb) b) src where true
+        on conflict (logical_key) do nothing
+        """).param("id", UUID.randomUUID()).param("scope", binding.scope()).param("analysis", request.analysisId())
+        .param("verdict", result.verdict().name()).param("payload", payload).param("key", key)
+        .param("expires", OffsetDateTime.parse(binding.expiresAt())).update();
+    // A competing insert is visible in the next READ COMMITTED statement. Never renew the TTL.
+    var receipt = db.sql("""
+        select assess_ref,binding_hash,expires_at from ouf_sem.discovery_assessment
+        where logical_key=:key and scope_ref=:scope and analysis_id=:analysis
+          and (binding-'expiresAt')=(cast(:payload as jsonb)-'expiresAt')
+        """).param("key", key).param("scope", binding.scope()).param("analysis", request.analysisId())
+        .param("payload", payload).query((rs, i) -> new Assessment(result.verdict(), rs.getObject(1, UUID.class),
+            rs.getString(2), rs.getObject(3, OffsetDateTime.class).toInstant(), result.evidence(), result.gaps(), result.reasons()))
+        .optional().orElseThrow(() -> new GovernanceService.Conflict("IDEMPOTENCY_KEY_REUSE"));
+    fenceAtCommit(generation, active, receipt.expiresAt());
+    return receipt;
+  }
+
+  private void fenceRelease(String tenant, RowModelPins.Selection selected) {
+    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+      @Override public void beforeCommit(boolean readOnly) {
+        if (!selected.view().equals(pins.current(tenant))) throw stale();
+        pins.requireHead(selected.pinHash());
+      }
+    });
+  }
+
+  RowModelPins.Selection adoptionPin(UUID ref, String analysis, String scope, String tenant) {
+    if (pins == null) return null;
+    var binding = db.sql("""
+        select binding::text from ouf_sem.discovery_assessment where assess_ref=:ref and scope_ref=:scope and analysis_id=:analysis
+        """).param("ref", ref).param("scope", scope).param("analysis", analysis).query(String.class).optional()
+        .map(this::decode).orElseThrow(() -> new NoSuchElementException("SEM_ASSESS_RECEIPT_NOT_FOUND"));
+    if (binding.pinHash() == null) throw stale();
+    var selected = pins.discovery(tenant, binding.context().profile(), binding.context().catalogHash());
+    if (!binding.pinHash().equals(selected.pinHash())) throw stale();
+    return selected;
+  }
+
   String receiptAnalysis(UUID ref, String scope) {
     return db.sql("select analysis_id from ouf_sem.discovery_assessment where assess_ref=:ref and scope_ref=:scope")
         .param("ref", ref).param("scope", scope).query(String.class).optional()
@@ -118,13 +232,14 @@ public class DiscoveryAssessmentService {
 
   void requireCurrentPublication(UUID revision, UUID publicationSet) {
     try {
-      if (!publication(revision, true).publicationSetId().equals(publicationSet)) throw stale();
+      if (!publication(revision, true, publicationSet).publicationSetId().equals(publicationSet)) throw stale();
     } catch (NoSuchElementException unavailable) {
       throw stale();
     }
   }
 
   Receipt requireFit(UUID ref, String analysisId, String scope, CurrentContext current,
+      String tenant, RowModelPins.Selection selected,
       AuthorityGeneration generation, Supplier<AuthorityGeneration> active) {
     var receipt = db.sql("""
         select binding::text, binding_hash, expires_at
@@ -141,8 +256,10 @@ public class DiscoveryAssessmentService {
         !binding.authority().equals(generation) || !context.profile().profileDigest().equals(current.profileDigest()) ||
         !context.catalogHash().equals(current.catalogHash()) || !context.rowClassRef().equals(current.rowClassRef()) ||
         !AssessmentRules.VERSION.equals(binding.rules())) throw stale();
+    if (!Objects.equals(binding.pinHash(), selected == null ? null : selected.pinHash())) throw stale();
+    if (selected != null) fenceRelease(tenant, selected);
     String mirrorGeneration;
-    try { mirrorGeneration = ontology.generation(); }
+    try { mirrorGeneration = (selected == null ? ontology : selected.ontology()).generation(); }
     catch (GovernanceService.Conflict unavailable) { throw stale(); }
     if (!binding.mirrorGeneration().equals(mirrorGeneration)) throw stale();
     if (binding.result().verdict() != Verdict.FIT) throw new GovernanceService.Conflict("SEM_ASSESS_FIT_REQUIRED");
@@ -155,7 +272,8 @@ public class DiscoveryAssessmentService {
         if (!currentCandidate.expiresAt().isAfter(now())) throw stale();
         currentEvidenceHash = hash(encode(currentCandidate.evidence()));
       } else {
-        currentEvidenceHash = hash(encode(publication(candidate.termRef(), true)));
+        currentEvidenceHash = hash(encode(publication(candidate.termRef(), true,
+            selected == null ? null : selected.view().catalog().publicationSetId())));
       }
     } catch (NoSuchElementException e) {
       throw stale();
@@ -202,7 +320,7 @@ public class DiscoveryAssessmentService {
         term.release().companionHash().equals(candidate.companionHash());
   }
 
-  private Publication publication(UUID revision, boolean lock) {
+  private Publication publication(UUID revision, boolean lock, UUID publicationSet) {
     String sql = """
         select a.artifact_id,r.revision_id,a.semantic_id,r.semantic_version,a.artifact_type,r.content_hash,
                m.publication_set_id,s.content_hash rdf_hash,r.row_version
@@ -212,12 +330,19 @@ public class DiscoveryAssessmentService {
         join ouf_sem.semantic_publication_member m on m.revision_id=r.revision_id and m.semantic_id=a.semantic_id
         join ouf_sem.semantic_publication_set p using (publication_set_id)
         left join ouf_sem.revision_rdf_snapshot s on s.revision_id=r.revision_id
-        where r.revision_id=:revision and r.lifecycle_status='ACTIVE' and p.status='PUBLISHED' and a.retired_at is null
+        where (cast(:publicationSet as uuid) is null or m.publication_set_id=cast(:publicationSet as uuid))
+          and r.revision_id=:revision and r.lifecycle_status='ACTIVE' and p.status='PUBLISHED' and a.retired_at is null
           and exists(select 1 from ouf_sem.audit_event e where e.event_type='SEMANTIC_PUBLISHED'
             and e.resource_type='REVISION' and e.resource_id=r.revision_id::text
-            and e.detail_json->>'publicationSetId'=m.publication_set_id::text)
+            and (e.detail_json->>'publicationSetId'=m.publication_set_id::text
+              or (cast(:publicationSet as uuid) is not null and exists (
+                select 1 from ouf_sem.semantic_publication_member original
+                join ouf_sem.semantic_publication_set source using(publication_set_id)
+                where original.revision_id=r.revision_id and original.semantic_id=a.semantic_id
+                  and source.status='PUBLISHED' and source.publication_no<=p.publication_no
+                  and original.publication_set_id::text=e.detail_json->>'publicationSetId'))))
         """ + (lock ? " for share of r,ar" : "");
-    var rows = db.sql(sql).param("revision", revision).query((rs, n) -> new Publication(rs.getObject(1, UUID.class),
+    var rows = db.sql(sql).param("revision", revision).param("publicationSet", publicationSet).query((rs, n) -> new Publication(rs.getObject(1, UUID.class),
         rs.getObject(2, UUID.class), rs.getString(3), rs.getString(4), rs.getString(5),
         rs.getObject(7, UUID.class), rs.getString(6), rs.getString("rdf_hash"), rs.getLong(9))).list();
     if (rows.size() != 1) throw new NoSuchElementException("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");

@@ -17,52 +17,123 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/internal/v1/semantic/row-model")
 @ConditionalOnProperty(name = {"ouf.semantic.row-model.enabled", "ouf.semantic.row-model.remote-enabled",
     "ouf.iam.enabled"}, havingValue = "true")
-public final class RowModelApi {
+public final class RowModelApi implements RowModelDatabaseErrors {
+  static final String SOURCE = RowModelApi.class.getName() + ".source";
   static final String READ = "ouf.semantic.row-model.read";
   static final String ASSESS = "ouf.semantic.row-model.assess";
+  // Onboarding CsvDraftRule.compile publishes one member per capability.
+  private static final AuthorizationPolicy.GrantConstraints DRAFT = new AuthorizationPolicy.GrantConstraints(
+      "ALLOW", null, "semantic.row-model", null, Map.of("sourceMode", "CSV", "sourceState", "DRAFT"),
+      null, null, null, null, null);
   private final RowModelRemote remote;
+  private final SemanticReadService reads;
   private final RowModelRemoteProperties settings;
   private final boolean v2;
   private final Semaphore assessments = new Semaphore(2);
 
-  public RowModelApi(RowModelRemote remote, RowModelRemoteProperties settings, RowModelNegotiation negotiation) {
+  public RowModelApi(RowModelRemote remote, RowModelRemoteProperties settings, RowModelNegotiation negotiation,
+      SemanticReadService reads) {
+    this.reads = reads;
     this.v2 = negotiation.v2Enabled();
     this.remote = remote;
     this.settings = settings;
   }
 
   private RowModelRemote.Authority authorize(HttpServletRequest request, String capability) {
+    if (v2 && request.getHeader("Idempotency-Key") != null) throw new IllegalArgumentException();
     var owner = OwnerAuthorization.bind(request);
     var actor = owner.principal();
     if (actor.actorType() != PrincipalContext.ActorType.SERVICE
         || !settings.onboardingClient().equals(actor.servicePrincipalId())
         || !settings.tenant().equals(actor.tenantId()) || !actor.scopes().contains(capability))
       throw new SecurityException();
-    if (v2 && (!actor.scopes().equals(java.util.Set.of(capability)) || !request.isSecure()
-        || !(request.getAttribute("jakarta.servlet.request.X509Certificate")
-            instanceof java.security.cert.X509Certificate[] chain) || chain.length == 0 || chain[0] == null))
-      throw new SecurityException();
+    if (v2) {
+      if (!actor.scopes().equals(java.util.Set.of(capability))) throw new SecurityException();
+      requirePeer(request);
+    }
     var pinned = TableDiscoveryDelegation.pinned(request);
     return new RowModelRemote.Authority() {
       @Override public String policyPin() { return pinned.sha256(); }
+      @Override public PrincipalContext actor() { return actor; }
+
+      @Override public void requireDraft(String sourceRef) {
+        if (!v2 || !ASSESS.equals(capability) || request.getAttribute(SOURCE) != null)
+          throw new SecurityException();
+        requirePeer(request);
+        if (!pinned.equals(TableDiscoveryDelegation.active(request))) throw new SecurityException();
+        var resource = draftResource(actor, sourceRef);
+        owner.require(ASSESS, resource);
+        requireSourceGrant(ServletAuthorization.resolve(request).snapshot().bundle(), actor, resource, true);
+      }
 
       @Override public void require(String sourceRef) {
+        if (v2 && ASSESS.equals(capability) && (sourceRef == null || !sourceRef.equals(request.getAttribute(SOURCE))))
+          throw new SecurityException();
         if (!pinned.equals(TableDiscoveryDelegation.active(request))) throw new SecurityException();
         var resource = new ResourceContext("semantic.row-model", sourceRef, actor.tenantId(), null,
             sourceRef == null ? Map.of("module", "SEMANTIC") : Map.of("module", "SEMANTIC", "sourceRef", sourceRef));
         owner.require(capability, resource);
-        if (ASSESS.equals(capability)) requireSourceGrant(request, actor, resource);
+        if (ASSESS.equals(capability)) requireSourceGrant(ServletAuthorization.resolve(request).snapshot().bundle(), actor, resource, false);
       }
     };
   }
 
-  // As for table adoption, a generic grant cannot replace a source decision. Preserve all DENYs.
-  private static void requireSourceGrant(HttpServletRequest request, PrincipalContext actor, ResourceContext source) {
-    var bundle = ServletAuthorization.resolve(request).snapshot().bundle();
-    var grants = bundle.grants().stream().filter(g -> ASSESS.equals(g.capabilityId()))
-        .filter(g -> g.constraints() != null && ("DENY".equals(g.constraints().effect())
-            || source.resourceId().equals(g.constraints().resourceId())
-            || source.resourceId().equals(g.constraints().resourceAttributes().get("sourceRef")))).toList();
+  // Gateway binds the workload to its client certificate. This peer is the TLS hop to Semantic.
+  private static void requirePeer(HttpServletRequest request) {
+    if (!request.isSecure() || !(request.getAttribute("jakarta.servlet.request.X509Certificate")
+        instanceof java.security.cert.X509Certificate[] chain) || chain.length == 0 || chain[0] == null)
+      throw new SecurityException();
+    try {
+      chain[0].checkValidity();
+    } catch (java.security.cert.CertificateException invalid) {
+      throw new SecurityException();
+    }
+  }
+
+  private static ResourceContext draftResource(PrincipalContext actor, String sourceRef) {
+    if (sourceRef == null || sourceRef.isBlank()) throw new SecurityException();
+    return new ResourceContext("semantic.row-model", sourceRef, actor.tenantId(), null,
+        Map.of("module", "SEMANTIC", "sourceRef", sourceRef, "sourceMode", "CSV", "sourceState", "DRAFT"));
+  }
+
+  // Only for the encrypted, already admitted callback. Never authorize a new assessment here.
+  public static RowModelRemote.Authority deliveryAuthority(LocalAuthorization runtime,
+      RowModelRemoteProperties settings, PrincipalContext actor) {
+    if (actor == null || actor.actorType() != PrincipalContext.ActorType.SERVICE
+        || !settings.onboardingClient().equals(actor.servicePrincipalId())
+        || !settings.tenant().equals(actor.tenantId()) || !actor.scopes().equals(java.util.Set.of(ASSESS)))
+      throw new SecurityException();
+    var policy = runtime.currentSnapshot().sha256();
+    return new RowModelRemote.Authority() {
+      @Override public String policyPin() { return policy; }
+      @Override public void requireDraft(String sourceRef) {
+        var snapshot = runtime.currentSnapshot();
+        if (!policy.equals(snapshot.sha256())) throw new SecurityException();
+        requireSourceGrant(snapshot.bundle(), actor, draftResource(actor, sourceRef), true);
+      }
+      @Override public void require(String sourceRef) {
+        var snapshot = runtime.currentSnapshot();
+        if (!policy.equals(snapshot.sha256())) throw new SecurityException();
+        requireSourceGrant(snapshot.bundle(), actor, new ResourceContext("semantic.row-model", sourceRef,
+            actor.tenantId(), null, Map.of("module", "SEMANTIC", "sourceRef", sourceRef)), false);
+      }
+    };
+  }
+
+  // Keep all DENYs. Only the resolved draft path may use the workload-wide THS rule.
+  private static void requireSourceGrant(AuthorizationPolicy.PolicyBundle bundle, PrincipalContext actor,
+      ResourceContext source, boolean draft) {
+    String draftId = draft ? "csv-draft-v2:" + java.util.UUID.nameUUIDFromBytes(
+        actor.tenantId().getBytes(java.nio.charset.StandardCharsets.UTF_8)) + ":assess" : null;
+    var grants = bundle.grants().stream().filter(g -> ASSESS.equals(g.capabilityId())).filter(g -> {
+      var constraint = g.constraints();
+      if (constraint == null) return false;
+      if ("DENY".equals(constraint.effect())) return true;
+      if (draft) return draftId.equals(g.grantId()) && actor.servicePrincipalId().equals(g.servicePrincipalId())
+          && g.subjectId() == null && g.organizationId() == null && DRAFT.equals(constraint);
+      return source.resourceId().equals(constraint.resourceId())
+          || source.resourceId().equals(constraint.resourceAttributes().get("sourceRef"));
+    }).toList();
     var scoped = new AuthorizationPolicy.PolicyBundle(bundle.bundleId(), bundle.version(), bundle.publishedAt(),
         bundle.capabilities(), grants);
     String operation = bundle.capabilities().stream().filter(c -> ASSESS.equals(c.capabilityId()))
@@ -77,6 +148,19 @@ public final class RowModelApi {
     var authority = authorize(request, READ);
     if (request.getInputStream().read() != -1) throw new IllegalArgumentException();
     return remote.catalog(authority);
+  }
+
+  @PostMapping(value = "/terms", consumes = "application/json")
+  @SemanticCapability(READ)
+  public ObjectNode terms(HttpServletRequest request) throws IOException {
+    if (!v2) throw new SecurityException();
+    var authority = authorize(request, READ);
+    return remote.terms(request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1), authority, reads);
+  }
+
+  @ExceptionHandler(RowModelRemote.TermNotInRelease.class)
+  ResponseEntity<Map<String, String>> missingTerm() {
+    return ResponseEntity.status(422).body(Map.of("code", "SEM_TERM_NOT_IN_RELEASE"));
   }
 
   @PostMapping(value = "/assess", consumes = "application/json")
@@ -123,5 +207,10 @@ public final class RowModelApi {
     return ResponseEntity.status(503).header("Retry-After", Long.toString(seconds)).build();
   }
   @ExceptionHandler(RowModelCatalog.Unavailable.class)
-  ResponseEntity<Void> unavailable() { return ResponseEntity.status(503).build(); }
+  ResponseEntity<Void> unavailable(RowModelCatalog.Unavailable failure) {
+    var response = ResponseEntity.status(503);
+    if (failure instanceof RowModelCatalog.Temporary paused)
+      response.header("Retry-After", Long.toString(paused.retrySeconds()));
+    return response.build();
+  }
 }

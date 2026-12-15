@@ -48,7 +48,7 @@ public class RowModelCandidate {
     require(read(resumed.load(retry, 0)).equals(page) && retry.cursor().offset() == 1, "RESUME");
     resumed.complete(retry); // Drain the only readable prefix before losing the ephemeral key.
     var denied = store.open("denied", binding.basisHash());
-    store.discard(denied, "BLOCKED");
+    store.block(denied);
     try {
       resumed.open("denied", binding.basisHash());
       throw new AssertionError("Reopened a blocked assessment");

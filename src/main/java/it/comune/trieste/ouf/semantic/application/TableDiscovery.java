@@ -11,7 +11,12 @@ import java.util.*;
 public final class TableDiscovery {
   private TableDiscovery() {}
 
-  public enum DataType { STRING, INTEGER, DECIMAL, BOOLEAN, DATE, DATETIME, TIME, URI, IRI, UNKNOWN }
+  public enum DataType {
+    STRING, INTEGER, DECIMAL, BOOLEAN, DATE, DATETIME, TIME, URI, IRI, UNKNOWN;
+
+    @com.fasterxml.jackson.annotation.JsonCreator
+    public static DataType parse(String value) { return DataType.valueOf(value); }
+  }
   public enum Verdict { FIT, INSUFFICIENT_EVIDENCE, INCOMPATIBLE }
 
   public record Profile(String profileId, Integer profileVersion, String unitRef, String schemaHash,
@@ -120,9 +125,20 @@ public final class TableDiscovery {
   @JsonInclude(JsonInclude.Include.NON_NULL)
   public record Evidence(String code, Integer ordinal, Map<String, ?> details) {}
   public record Definition(String text, String predicate, String sourceRef, String release, String fileSha256) {}
-  public record RowClass(String classRef, Definition definition, List<Evidence> evidence, List<String> gaps) {}
+  public record PublicationRef(String semanticId, String semanticVersion, UUID revisionId, UUID publicationSetId) {}
   @JsonInclude(JsonInclude.Include.NON_NULL)
-  public record RowClasses(List<RowClass> candidates, String recommendedRef) {}
+  public record RowClass(String classRef, Definition definition, List<Evidence> evidence, List<String> gaps,
+                         PublicationRef publicationRef) {
+    public RowClass(String classRef, Definition definition, List<Evidence> evidence, List<String> gaps) {
+      this(classRef, definition, evidence, gaps, null);
+    }
+  }
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  public record RowClasses(List<RowClass> candidates, String recommendedRef, String catalogHash) {
+    public RowClasses(List<RowClass> candidates, String recommendedRef) {
+      this(candidates, recommendedRef, null);
+    }
+  }
   public record Assessment(Verdict verdict, UUID assessRef, String bindingHash,
                            @JsonFormat(shape = JsonFormat.Shape.STRING) Instant expiresAt,
                            List<Evidence> evidence, List<String> gaps, List<String> reasonCodes) {}

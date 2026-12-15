@@ -25,8 +25,8 @@ public class SemanticReadService {
   static final String REFERENCE_DETAIL = "a.semantic_id,a.artifact_type,"+REVISION_FIELDS;
   private static final String DETAIL = """
       a.semantic_id,a.artifact_id,a.artifact_type,a.namespace,a.local_name,
-      a.owner_ref,a.authority_ref,a.origin_kind,%s,r.label_json::text label,
-      r.description_json::text description,r.definition_json::text definition
+      a.owner_ref,a.authority_ref,a.origin_kind,%s,r.label_json label,
+      r.description_json description,r.definition_json definition
       """.formatted(REVISION_FIELDS);
   static final String PUBLICATION_FIELDS = "m.publication_set_id,s.checksum publication_checksum";
   static final String PUBLICATION_JOINS = """
@@ -143,8 +143,46 @@ public class SemanticReadService {
     }
     sql+=" order by score desc,a.semantic_id,r.revision_no desc limit :n";
     var rows=db.sql(sql).params(params).query().listOfRows();
-    rows.forEach(this::decode);
-    return boundedResult(rows);
+    return boundedResult(JsonbRows.decode(json, rows));
+  }
+
+  public record ReleaseTerm(String semanticId, String semanticVersion, UUID revisionId,
+                            UUID publicationSetId, String artifactType) {}
+
+  // One snapshot of the requested publication, including members carried over from prior sets.
+  Map<String, ReleaseTerm> releaseTerms(UUID publicationSet, List<String> ids) {
+    var rows = db.sql("""
+        select a.semantic_id,r.semantic_version,r.revision_id,m.publication_set_id,a.artifact_type
+        """ + PUBLICATION_JOINS + """
+        join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id and ar.revision_id=r.revision_id
+        where a.semantic_id=m.semantic_id and s.status='PUBLISHED' and r.lifecycle_status='ACTIVE'
+          and a.retired_at is null and m.publication_set_id=:set and m.semantic_id in (:ids)
+        """).param("set", publicationSet).param("ids", ids)
+        .query((rs, i) -> new ReleaseTerm(rs.getString(1), rs.getString(2), rs.getObject(3, UUID.class),
+            rs.getObject(4, UUID.class), rs.getString(5))).list();
+    var terms = new HashMap<String, ReleaseTerm>();
+    for (var term : rows)
+      if (terms.putIfAbsent(term.semanticId(), term) != null) throw new RowModelRemote.TermNotInRelease();
+    return terms;
+  }
+
+  public record ExactPublication(String semanticId, String semanticVersion, UUID revisionId,
+                                 UUID publicationSetId, String artifactType, String status) {}
+
+  public ExactPublication exact(String semanticId, UUID revision, UUID publicationSet) {
+    bounded(semanticId, "semanticId", 2048, true);
+    if (revision == null || publicationSet == null) throw new IllegalArgumentException("SEM_REFERENCE_INVALID");
+    var rows = db.sql("""
+        select a.semantic_id,r.semantic_version,r.revision_id,m.publication_set_id,a.artifact_type,r.lifecycle_status
+        """ + PUBLICATION_JOINS + """
+        join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id and ar.revision_id=r.revision_id
+        where a.semantic_id=m.semantic_id and s.status='PUBLISHED' and r.lifecycle_status='ACTIVE'
+          and a.retired_at is null and m.semantic_id=:id and m.revision_id=:revision and m.publication_set_id=:set
+        """).param("id", semanticId).param("revision", revision).param("set", publicationSet)
+        .query((rs, i) -> new ExactPublication(rs.getString(1), rs.getString(2), rs.getObject(3, UUID.class),
+            rs.getObject(4, UUID.class), rs.getString(5), rs.getString(6))).list();
+    if (rows.size() != 1) throw new NoSuchElementException("SEMANTIC_REFERENCE_NOT_FOUND");
+    return boundedResult(rows.getFirst());
   }
 
   public Map<String,Object> resolve(String semanticId,UUID revision,UUID publicationSet) {
@@ -160,8 +198,7 @@ public class SemanticReadService {
           and
         """+VISIBLE_REFERENCE).param("p",publicationSet).param("r",revision).param("s",semanticId).query().listOfRows();
     if(rows.size()!=1)throw new NoSuchElementException("SEMANTIC_REFERENCE_NOT_FOUND");
-    var row=rows.get(0);
-    decode(row);
+    var row=JsonbRows.decode(json, rows.getFirst());
     boolean valueMap="VALUE_MAP".equals(row.get("artifact_type"));
     if (valueMap || "DATATYPE".equals(row.get("artifact_type"))) {
       try {
@@ -235,12 +272,6 @@ public class SemanticReadService {
     if((required && (value==null || value.isBlank())) ||
         (value!=null && (value.isBlank() || value.length()>max)))
       throw new IllegalArgumentException("SEM_READ_INPUT_INVALID:"+name);
-  }
-  private void decode(Map<String,Object> row) {
-    for(String key:List.of("label","description","definition")) {
-      try {row.put(key,json.readValue((String)row.get(key),Object.class));}
-      catch(JsonProcessingException e){throw new IllegalStateException("SEM_READ_JSON_INVALID",e);}
-    }
   }
   private int encodedSize(Object result) {
     try {return json.writeValueAsBytes(result).length;}

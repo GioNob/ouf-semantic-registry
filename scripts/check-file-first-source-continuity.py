@@ -10,6 +10,7 @@ for path, digest in baseline['migrationSha256'].items():
     if hashlib.sha256((root / path).read_bytes()).hexdigest() != digest:
         raise SystemExit('retained migration changed: ' + path)
 expected = set(baseline['migrationSha256']) | {baseline['addedMigration']}
+retained = len(expected)
 composition = json.loads((root / 'evidence/m2-discovery-source-composition-20261029.json').read_text())
 assert composition['baseSourceCommit'] == 'eccef11a97367f20e278db40b9ed6f45dd980c37'
 assert composition['reusedDiscoverySourceCommit'] == '3ec99277b8383e496913b9fd3bb05c877825abf5'
@@ -45,11 +46,15 @@ expected.add('src/main/resources/db/migration/V30__row_model_catalog_outbox.sql'
 expected.add('src/main/resources/db/migration/V31__row_model_proofs_and_recovery.sql')
 expected.add('src/main/resources/db/migration/V32__row_model_csv_checkpoint.sql')
 expected.add('src/main/resources/db/migration/V33__discovery_frame.sql')
+expected.add('src/main/resources/db/migration/V34__dynamic_row_model.sql')
+expected.add('src/main/resources/db/migration/V35__csv_delivery.sql')
+expected.add('src/main/resources/db/migration/V36__csv_admission_and_catalog_load.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
-if actual != expected:
+versions = sorted(int(Path(p).name[1:].split('__', 1)[0]) for p in actual)
+if actual != expected or versions != list(range(1, len(expected) + 1)):
     raise SystemExit('file-first migration set changed; target compatibility review required')
 for name in ('SemanticIamSecurityConfiguration', 'SemanticConsultationApi', 'SemanticReadDelegation', 'ProposalCommandApi'):
     if not (root / ('src/main/java/it/comune/trieste/ouf/semantic/api/' + name + '.java')).is_file():
         raise SystemExit('required owner adapter missing: ' + name)
-print('FILE_FIRST_SOURCE_CONTINUITY=PASS RETAINED_MIGRATIONS=10 APPENDED_DISCOVERY_MIGRATIONS=4 ADOPTION_MIGRATIONS=1 REPEATABILITY_MIGRATIONS=1 ONTOLOGY_PROVENANCE_MIGRATIONS=1 FETCH_EXCLUSION_MIGRATIONS=1 ADOPTION_DESCRIPTION_MIGRATIONS=1 REVIEW_BATCH_MIGRATIONS=1 PROVIDER_SLOT_MIGRATIONS=1 GOVERNED_RECOVERY_MIGRATIONS=1 TARGET_ACCEPTANCE=false')
-
+print(f'FILE_FIRST_SOURCE_CONTINUITY=PASS MIGRATIONS={len(actual)} RETAINED_MIGRATIONS={retained} '
+      f'APPENDED_MIGRATIONS={len(actual) - retained} TARGET_ACCEPTANCE=false')

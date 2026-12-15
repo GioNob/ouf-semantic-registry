@@ -1,0 +1,18 @@
+{
+  "requestId": "c98292bf-40ee-4cc7-80ef-f276e2651410",
+  "state": "SUCCEEDED",
+  "candidateCount": 1,
+  "candidates": [
+    {
+      "candidate_id": "bd359bfb-02f5-4fde-99c0-95ad68859af3",
+      "provider_id": "ONTOPIA_MIRROR",
+      "canonical_uri": "https://example.org/terms/p",
+      "artifact_type": "PROPERTY",
+      "provider_trust": "HIGH",
+      "score": 0.85,
+      "match_reasons": ["TOKEN_MATCH", "LABEL_MATCH"],
+      "gaps": ["DOMAIN_EVIDENCE_MISSING"],
+      "expires_at": "2099-01-01T00:00:00.000+00:00"
+    }
+  ]
+}
