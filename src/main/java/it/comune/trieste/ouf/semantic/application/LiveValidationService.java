@@ -15,8 +15,8 @@ import org.springframework.transaction.annotation.Transactional;
 class LiveValidationService extends ValidationService {
   private final JdbcClient db;
 
-  LiveValidationService(JdbcClient db, SemanticReadService reads) {
-    super(db, reads);
+  LiveValidationService(JdbcClient db, SemanticReadService reads, com.fasterxml.jackson.databind.ObjectMapper json) {
+    super(db, reads, json);
     this.db = db;
   }
 

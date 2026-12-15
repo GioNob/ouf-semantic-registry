@@ -168,7 +168,7 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
             row_version=row_version+1 where revision_id=? and lifecycle_status='DRAFT'
           """, term.canonicalUri().replace("/modificata","/Strumento"), revision);
       if (relation) {
-        var off = new ValidationService(org.springframework.jdbc.core.simple.JdbcClient.create(db), reads);
+        var off = new ValidationService(org.springframework.jdbc.core.simple.JdbcClient.create(db), reads, new com.fasterxml.jackson.databind.ObjectMapper());
         var ordinary = tx.execute(status -> off.validate(revision, ACTOR));
         assertThat(ordinary.get("issues").toString()).contains("VAL-002", "VAL-003");
       }
