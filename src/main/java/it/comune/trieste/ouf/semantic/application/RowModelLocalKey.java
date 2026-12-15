@@ -9,7 +9,7 @@ import java.util.*;
 /** Cross-field checks for the closed CSV key grammar. No inference of a missing property. */
 final class RowModelLocalKey {
   static final String POLICY = "urn:ouf:csv:access:v1";
-  static final String DATASET = "http://www.w3.org/ns/dcat#Dataset";
+  private static final String DATASET = "http://www.w3.org/ns/dcat#Dataset";
   private static final String INVALID = "CSV_LOCAL_KEY_INVALID";
   private static final String USAGE = "CSV_LOCAL_KEY_USAGE";
 
@@ -39,12 +39,14 @@ final class RowModelLocalKey {
     return false;
   }
 
-  static void dataset(JsonNode model) {
-    require(DATASET.equals(model.at("/plan/roots/dataset").textValue()), "ROW_EXECUTION_PINS");
+  static boolean knownDataset(JsonNode model, boolean dynamic) {
+    return dynamic && V2.equals(model.path("contract").textValue())
+        && "CSV".equals(model.at("/source/mode").textValue())
+        && DATASET.equals(model.at("/plan/roots/dataset").textValue());
   }
 
   static void check(JsonNode model) {
-    dataset(model);
+    require(knownDataset(model, true), "ROW_EXECUTION_PINS");
     var plan = model.path("plan");
     var projection = model.at("/source/projection");
     var leaves = index(plan.path("leaves"), "field");

@@ -277,6 +277,8 @@ final class RowModelCodelist {
   }
 
   void verify(JsonNode model, RowModelProfile profile) {
+    // Only dynamic reviews carry the owner's execution pin. Installed sources have no pin.
+    profile.knownDataset = RowModelLocalKey.knownDataset(model, pinHash != null);
     attestations(profile);
     profile.leaves.forEach((field, leaf) -> {
       if (!leaf.has("codelist") || !profile.schema && !profile.values.keySet().containsAll(profile.included)) return;

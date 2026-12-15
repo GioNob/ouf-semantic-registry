@@ -57,7 +57,7 @@ final class RowModelRules {
         .anyMatch(node -> node.get("parent").asText().equals("dataset"))) {
       String dataset = roots.get("dataset").asText();
       check("DATASET_CLASS", "MODEL", List.of(), proofs, () -> {
-        if (profile.schema || !profile.v2 || !RowModelLocalKey.DATASET.equals(dataset)) index.checkClass(dataset);
+        if (!profile.knownDataset) index.checkClass(dataset);
         owners.put("dataset", Set.of(dataset));
       });
     }

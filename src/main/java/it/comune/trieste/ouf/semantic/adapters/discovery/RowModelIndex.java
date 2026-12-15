@@ -86,12 +86,21 @@ public final class RowModelIndex {
   }
 
   private void expressions(Set<String> types, List<Set<String>> groups, String code) {
-    consistent(types);
+    expressions(types, groups, code, false);
+  }
+
+  private void expressions(Set<String> types, List<Set<String>> groups, String code, boolean constantDomain) {
+    if (!constantDomain) consistent(types);
     for (var alternatives : groups) {
       boolean compatible = false;
       for (String constraint : alternatives) {
+        if (constantDomain && types.contains(constraint)) {
+          compatible = true;
+          continue;
+        }
         if (!OWL.Thing.getURI().equals(constraint) && !SKOS.Concept.getURI().equals(constraint)) checkClass(constraint);
-        if (types.stream().anyMatch(type -> subtype(type, constraint))) compatible = true;
+        if (constantDomain ? OWL.Thing.getURI().equals(constraint)
+            : types.stream().anyMatch(type -> subtype(type, constraint))) compatible = true;
       }
       if (!compatible) throw new Violation(code, alternatives.iterator().next());
     }
@@ -141,29 +150,32 @@ public final class RowModelIndex {
     return property;
   }
 
-  private void link(String iri, String owner, Set<String> target, boolean inverse) {
+  public record Subject(String iri, boolean constant) {}
+
+  private void link(String iri, Subject owner, Set<String> target, boolean inverse) {
     var property = property(iri, true);
+    var subject = Set.of(owner.iri());
     if (ontology != null) {
       var facts = ontology.facts(property);
-      expressions(inverse ? target : Set.of(owner), facts.domains(), "DOMAIN_NOT_ESTABLISHED");
-      expressions(inverse ? Set.of(owner) : target, facts.ranges(), "RANGE_NOT_ESTABLISHED");
+      expressions(inverse ? target : subject, facts.domains(), "DOMAIN_NOT_ESTABLISHED", !inverse && owner.constant());
+      expressions(inverse ? subject : target, facts.ranges(), "RANGE_NOT_ESTABLISHED");
       return;
     }
-    fits(inverse ? target : Set.of(owner), property.domains(), "DOMAIN_NOT_ESTABLISHED");
-    fits(inverse ? Set.of(owner) : target, property.term().ranges(), "RANGE_NOT_ESTABLISHED");
+    fits(inverse ? target : subject, property.domains(), "DOMAIN_NOT_ESTABLISHED");
+    fits(inverse ? subject : target, property.term().ranges(), "RANGE_NOT_ESTABLISHED");
   }
 
   public void step(String iri, String owner, String target, boolean inverse) {
     checkClass(target);
-    link(iri, owner, Set.of(target), inverse);
+    link(iri, new Subject(owner, false), Set.of(target), inverse);
   }
 
-  public Set<String> literal(String iri, String owner, boolean inverse) {
+  public Set<String> literal(String iri, Subject owner, boolean inverse) {
     if (inverse) throw new Violation("INVERSE_LITERAL", iri);
     var property = property(iri, false);
     if (ontology != null) {
       var facts = ontology.facts(property);
-      expressions(Set.of(owner), facts.domains(), "DOMAIN_NOT_ESTABLISHED");
+      expressions(Set.of(owner.iri()), facts.domains(), "DOMAIN_NOT_ESTABLISHED", owner.constant());
       var ranges = new TreeSet<String>();
       for (var group : facts.ranges()) {
         if (group.size() != 1) throw new Violation("RANGE_UNRESOLVED", iri);
@@ -171,11 +183,11 @@ public final class RowModelIndex {
       }
       return ranges;
     }
-    fits(Set.of(owner), property.domains(), "DOMAIN_NOT_ESTABLISHED");
+    fits(Set.of(owner.iri()), property.domains(), "DOMAIN_NOT_ESTABLISHED");
     return property.term().ranges();
   }
 
-  public void nativeConcept(String iri, String owner) {
+  public void nativeConcept(String iri, Subject owner) {
     var facts = ontology.facts(property(iri, true));
     if (!facts.vocabularies().isEmpty() || facts.ranges().stream().noneMatch(r -> r.contains(SKOS.Concept.getURI())))
       throw new Violation("NATIVE_LIST_RANGE", iri);
@@ -220,7 +232,7 @@ public final class RowModelIndex {
     return false;
   }
 
-  public void concept(String iri, String owner, boolean inverse, String scheme, String concept) {
+  public void concept(String iri, Subject owner, boolean inverse, String scheme, String concept) {
     active("VOCABULARY", scheme);
     var entry = active("CONCEPT", concept);
     if (!entry.schemes().contains(scheme)) throw new Violation("CONCEPT_SCHEME", concept);

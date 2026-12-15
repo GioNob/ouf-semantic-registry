@@ -7,6 +7,7 @@ import static it.comune.trieste.ouf.semantic.application.TableDiscovery.DataType
 import com.fasterxml.jackson.databind.JsonNode;
 import com.ibm.icu.lang.UCharacter;
 import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Subject;
 import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Violation;
 import it.comune.trieste.ouf.semantic.application.TableDiscovery.DataType;
 import java.nio.charset.StandardCharsets;
@@ -52,12 +53,14 @@ final class RowModelValues {
     return codes;
   }
 
-  void verify(String field, JsonNode leaf, Set<String> subjects) {
+  void verify(String field, JsonNode leaf, Set<String> types) {
     if (profile.localKey && RowModelLocalKey.technical(leaf)) return;
     var column = profile.columns.get(field);
     var target = leaf.get("target");
     String property = target.get("propertyIri").asText();
     String role = target.get("role").asText();
+    boolean constant = profile.knownDataset && role.equals("METADATA");
+    var subjects = types.stream().map(typeIri -> new Subject(typeIri, constant)).toList();
     String reader = leaf.get("reader").asText();
     String type = column.get("type").asText();
     String format = column.path("format").asText();
@@ -69,7 +72,7 @@ final class RowModelValues {
     }
     if (leaf.has("nativeList")) {
       if (leaf.get("nativeList").has("listField")) {
-        for (String owner : subjects) index.nativeConcept(property, owner);
+        for (var owner : subjects) index.nativeConcept(property, owner);
         if (!profile.schema) {
           var lists = profile.values.get(leaf.at("/nativeList/listField").asText());
           for (int i = 0; i < profile.rowCount; i++) if (present(profile.values.get(field).get(i), "CODE")
@@ -85,7 +88,7 @@ final class RowModelValues {
     if (role.equals("CONCEPT") || role.equals("RELATIONSHIP"))
       throw new Violation("OBJECT_RESOLUTION_REQUIRED", field);
     var ranges = new TreeSet<String>();
-    for (String owner : subjects) ranges.addAll(index.literal(property, owner, inverse(target)));
+    for (var owner : subjects) ranges.addAll(index.literal(property, owner, inverse(target)));
     if (leaf.has("constructor")) {
       construct(field, leaf, ranges);
       return;
@@ -172,13 +175,13 @@ final class RowModelValues {
         .compareTo(java.math.BigDecimal.valueOf(bound)) > 0) throw new Violation("POINT_COORDINATE", field);
   }
 
-  private void vocabulary(String field, String pin, String property, Set<String> subjects, boolean inverse) {
+  private void vocabulary(String field, String pin, String property, List<Subject> subjects, boolean inverse) {
     var map = profile.maps.get(pin);
     String target = map.get("targetVocabulary").asText();
     String scheme = target.substring(0, target.lastIndexOf('@'));
     var entries = mappings.get(pin);
     for (String concept : new LinkedHashSet<>(entries.values()))
-      for (String owner : subjects) index.concept(property, owner, inverse, scheme, concept);
+      for (var owner : subjects) index.concept(property, owner, inverse, scheme, concept);
     for (var value : profile.columns.get(field).path("enum"))
       if (!value.isNull() && !entries.containsKey(profile.leaves.get(field).has("codelist") ? trim(value.asText()) : value.asText())) throw new Violation("ENUM_COVERAGE", field);
     if (!profile.schema) for (String cell : profile.values.get(field))

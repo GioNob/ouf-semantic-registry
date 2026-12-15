@@ -188,8 +188,8 @@ public final class RowModelRemote {
           || !reason.isTextual() || reason.textValue().isBlank()
           || restricted && RowModelValues.trim(reason.textValue()).isEmpty()) throw new SecurityException();
     }
-    if (dynamic && (negotiation.csvLocalKeyEnabled() || RowModelLocalKey.governed(basis)))
-      RowModelLocalKey.dataset(basis);
+    if (dynamic && RowModelLocalKey.governed(basis))
+      require(RowModelLocalKey.knownDataset(basis, dynamic), "ROW_EXECUTION_PINS");
   }
 
   private byte[] callback(ObjectNode request, ObjectNode basis, RowModelCatalog.Release release,

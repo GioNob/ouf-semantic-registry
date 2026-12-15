@@ -15,6 +15,7 @@ import java.nio.file.*;
 import java.util.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 
@@ -615,11 +616,7 @@ class RowModelV2Test {
     verifyNoInteractions(owner);
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void lostReceiptIsRedeliveredBySemanticAloneUnlessRevoked(boolean revoked) throws Exception {
-    prepare("casi-riferimento/esclusione");
-    var request = command();
+  private RowModelPins dynamicPins(byte[] request) {
     var pins = mock(RowModelPins.class);
     var pin = new RowModelPins.Pin(source, "pin", UUID.fromString(read(request).get("practiceRef").asText()),
         UUID.randomUUID(), basis.at("/source/observed/fileHash").asText());
@@ -630,6 +627,79 @@ class RowModelV2Test {
           call.getArgument(2), UUID.randomUUID(), 1, java.time.Instant.MAX, new RowModelCsvStore.Cursor(0, 0, 0));
       return new RowModelCsvStore.Progress(RowModelCsvStore.Phase.READING, claim, null, null);
     });
+    return pins;
+  }
+
+  private RowModelRemote dynamic(RowModelPins pins, boolean enabled) {
+    return new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of(), enabled), store, csv, pins);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      "installed,false,anyTitle,CLASS_UNRESOLVED",
+      "dynamic,false,anyTitle,PASS",
+      "dynamic,false,fileTitle,PASS",
+      "dynamic,true,fileTitle,PASS",
+      "dynamic,true,titolo,DOMAIN_NOT_ESTABLISHED",
+      "dynamic,false,fileNumber,RANGE_TYPE_INCOMPATIBLE",
+      "dynamic,true,missing,PROPERTY_UNRESOLVED"
+  })
+  void datasetMetadata(String route, boolean enabled, String property, String outcome) throws Exception {
+    prepare("casi-riferimento/csv");
+    var extended = manifest.deepCopy().put("turtle", manifest.get("turtle").asText() + """
+        :anyTitle a owl:DatatypeProperty ; rdfs:domain owl:Thing ; rdfs:range xsd:string .
+        :fileTitle a owl:DatatypeProperty ; rdfs:domain <http://www.w3.org/ns/dcat#Dataset> ; rdfs:range xsd:string .
+        :fileNumber a owl:DatatypeProperty ; rdfs:domain <http://www.w3.org/ns/dcat#Dataset> ; rdfs:range xsd:integer .
+        """);
+    var mirror = RowModelMirror.synthetic(extended.get("turtle").asText(), generation);
+    var original = release.view().catalog();
+    var pin = new RowModelCatalog.Catalog(original.version(), original.publicationSetId(), hash(extended));
+    var evaluator = new RowModelAssessmentService(mirror, pin.hash());
+    when(catalog.snapshot()).thenReturn(new RowModelCatalog.Release(null, new RowModelCatalog.View(pin, generation),
+        bytes(extended), evaluator));
+    basis.set("catalog", JSON.valueToTree(pin));
+    ((ObjectNode) basis.at("/plan/roots")).put("dataset", "http://www.w3.org/ns/dcat#Dataset");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("node", "dataset").put("role", "METADATA")
+        .put("propertyIri", "urn:fixture:prisma:" + property);
+    var request = command();
+    var service = route.equals("installed") ? remote : dynamic(dynamicPins(request), enabled);
+    doAnswer(call -> {
+      sent = read(call.getArgument(0, byte[].class));
+      assertThat(sent.get("manifest")).isEqualTo(extended);
+      return bytes(ack());
+    }).when(owner).attest(any());
+    var response = service.assess(request, tenant, id -> {});
+    assertThat(sent.at("/model/result/binding")).isEqualTo(JSON.valueToTree(RowModelAssessmentService.binding(basis)));
+    var codes = sent.at("/model/result/rules").findValuesAsText("code");
+    if (outcome.equals("PASS")) {
+      assertThat(response.path("state").asText()).isEqualTo("PASS");
+      assertThat(codes).contains("DATASET_CLASS", "TERMINAL_RANGE");
+    } else {
+      assertThat(response.path("state").asText()).isEqualTo("BLOCKED");
+      assertThat(codes).contains(outcome);
+      if (!outcome.equals("CLASS_UNRESOLVED")) assertThat(codes).doesNotContain("CLASS_UNRESOLVED");
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      "csv,false", "csv,true", "csv-errore,false", "csv-errore,true", "decimali,false", "decimali,true",
+      "esclusione,false", "esclusione,true", "liste,false", "liste,true"
+  })
+  void historicalCsvSurvivesOptionChange(String name, boolean enabled) throws Exception {
+    lostReceipt(name, enabled, !enabled, false);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void lostReceiptIsRedeliveredBySemanticAloneUnlessRevoked(boolean revoked) throws Exception {
+    lostReceipt("esclusione", false, false, revoked);
+  }
+
+  private void lostReceipt(String name, boolean enabled, boolean resumed, boolean revoked) throws Exception {
+    prepare("casi-riferimento/" + name);
+    var request = command();
+    var pins = dynamicPins(request);
     var pending = new java.util.concurrent.atomic.AtomicReference<RowModelCsvStore.Delivery>();
     doAnswer(call -> {
       pending.set(new RowModelCsvStore.Delivery(call.getArgument(0), call.getArgument(1), call.getArgument(2), call.getArgument(3)));
@@ -648,12 +718,12 @@ class RowModelV2Test {
       if (previous == null) throw new RowModelGateway.Unavailable(delay);
       return previous;
     }).when(owner).attest(any());
-    var rules = new RowModelNegotiation(true, List.of());
-    var first = new RowModelRemote(catalog, owner, rules, store, csv, pins);
+    var first = dynamic(pins, enabled);
     assertThatThrownBy(() -> first.assess(request, tenant, id -> {})).isInstanceOf(RowModelGateway.Unavailable.class);
+    RowModelParity.compare("v2", name, vector("casi-riferimento/" + name), sent.at("/model/result"));
     var saved = pending.get();
     verify(csv).pause(saved.claim(), delay);
-    var restart = new RowModelRemote(catalog, owner, rules, store, csv, pins);
+    var restart = dynamic(pins, resumed);
     when(csv.due()).thenReturn(saved);
     if (revoked) {
       assertThatThrownBy(() -> restart.deliverPending(actor -> id -> { throw new SecurityException(); }))

@@ -8,6 +8,7 @@ import java.util.*;
 /** Cross-field invariants. A malformed document is distinct from a well-formed rejected plan. */
 final class RowModelProfile {
   final boolean schema, v2, localKey;
+  boolean knownDataset;
   final long rowCount;
   final Set<String> included = new HashSet<>();
   final JsonNode plan;
