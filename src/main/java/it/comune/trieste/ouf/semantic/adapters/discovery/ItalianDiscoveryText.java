@@ -85,7 +85,7 @@ final class ItalianDiscoveryText {
       .sorted(Comparator.comparingInt((Alias alias)->alias.words().size()).reversed().thenComparing(Alias::concept))
       .toList();
 
-  private static List<String> contentRoots(String text){
+  static List<String> contentRoots(String text){
     return tokens(text).stream().filter(word->!ignored(word) && !GRAMMAR.contains(word))
         .map(word->stem(word)).toList();
   }

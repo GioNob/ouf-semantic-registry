@@ -12,39 +12,63 @@ import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.Test;
 
 class RowModelGatewayClientTest {
-  @org.springframework.web.bind.annotation.RestController
-  static class PinController {
-    final RowModelGateway gateway;
-    PinController(RowModelGateway gateway) { this.gateway = gateway; }
-    @org.springframework.web.bind.annotation.GetMapping("/pin")
-    byte[] read() { return gateway.pin(java.util.UUID.randomUUID(), 1); }
+  @Test void componentScanStartsWithRemoteModuleOff() {
+    try (var context = new org.springframework.context.annotation.AnnotationConfigApplicationContext()) {
+      context.register(it.comune.trieste.ouf.semantic.application.RowModelRemoteConfiguration.class);
+      var scanner = new org.springframework.context.annotation.ClassPathBeanDefinitionScanner(context, false);
+      scanner.addIncludeFilter(new org.springframework.core.type.filter.AnnotationTypeFilter(
+          org.springframework.web.bind.annotation.RestController.class));
+      scanner.scan(getClass().getPackageName());
+      context.refresh();
+      assertThat(context.getBeansOfType(RowModelGateway.class)).isEmpty();
+    }
   }
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(strings = {"GATEWAY_CREDENTIAL_FILE_INVALID", "GATEWAY_TOKEN_INVALID",
-      "GATEWAY_TOKEN_REJECTED", "GATEWAY_TOKEN_UNAVAILABLE"})
-  void invalidCredentialsGiveOnlyTheSafeCode(String code, @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp)
+      "GATEWAY_TOKEN_REJECTED", "GATEWAY_TOKEN_UNAVAILABLE", "OVERSIZED_ISSUER_BODY"})
+  void invalidCredentialsGiveOnlyTheSafeCode(String scenario, @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp)
       throws Exception {
+    boolean oversized = scenario.equals("OVERSIZED_ISSUER_BODY");
+    String code = oversized ? "GATEWAY_TOKEN_INVALID" : scenario;
+    var file = temp.resolve("fixture");
+    if (oversized) {
+      java.nio.file.Files.writeString(file, "synthetic");
+      if (java.nio.file.Files.getFileStore(file).supportsFileAttributeView("posix"))
+        java.nio.file.Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    }
     var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
     var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
         "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
-        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", temp.resolve("absent"));
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", file);
     var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(
         it.comune.trieste.ouf.semantic.api.ProblemHandler.class);
     var logs = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
     logs.start();
     logger.addAppender(logs);
-    try (var tokens = code.equals("GATEWAY_CREDENTIAL_FILE_INVALID") ? null :
+    var failure = oversized ? oversizedResponse() : null;
+    try (var tokens = oversized || code.equals("GATEWAY_CREDENTIAL_FILE_INVALID") ? null :
         mockConstruction(ClientCredentialsTokenSource.class, (source, context) ->
             when(source.get(anyLong(), anyBoolean(), anyString(), anyBoolean()))
-                .thenThrow(new BoundedGatewayClient.ProviderFailure(code, new Exception("sensitive"))))) {
+                .thenThrow(new BoundedGatewayClient.ProviderFailure(code, new Exception("sensitive"))));
+         var issuer = oversized ? mockStatic(BoundedResponseBody.class) : null) {
+      if (oversized) issuer.when(() -> BoundedResponseBody.send(any(), any(), eq(32768))).thenThrow(failure);
       var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
-      var http = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new PinController(gateway))
+      @org.springframework.web.bind.annotation.RestController
+      class PinController {
+        @org.springframework.web.bind.annotation.GetMapping("/pin")
+        byte[] read() { return gateway.pin(java.util.UUID.randomUUID(), 1); }
+      }
+      var http = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new PinController())
           .setControllerAdvice(new it.comune.trieste.ouf.semantic.api.ProblemHandler())
           .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter()).build();
       var response = http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/pin"))
           .andReturn().getResponse();
       assertThat(response.getStatus()).isEqualTo(503);
+      if (oversized)
+        assertThatThrownBy(() -> gateway.csvEvidence("{\"practiceRef\":\"fixture\"}".getBytes(),
+            () -> fail("no dispatch without bearer")))
+            .isInstanceOf(RowModelGatewayClient.CredentialFailure.class).hasMessage(code);
       assertThat(response.getHeader("Retry-After")).isNull();
       assertThat(new com.fasterxml.jackson.databind.ObjectMapper().readTree(response.getContentAsByteArray())
           .path("code").asText()).isEqualTo(code);
@@ -54,6 +78,34 @@ class RowModelGatewayClientTest {
       });
     } finally {
       logger.detachAppender(logs);
+    }
+  }
+
+  private static Throwable oversizedResponse() {
+    var body = BoundedResponseBody.handler(32768).apply(null);
+    var subscription = mock(java.util.concurrent.Flow.Subscription.class);
+    body.onSubscribe(subscription);
+    var json = "{\"token_type\":\"Bearer\",\"access_token\":\"" + "a".repeat(33000) + "\"}";
+    body.onNext(java.util.List.of(java.nio.ByteBuffer.wrap(json.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+    verify(subscription).cancel();
+    var failure = catchThrowable(() -> body.getBody().toCompletableFuture().join()).getCause();
+    assertThat(failure).hasMessage("PROVIDER_RESPONSE_TOO_LARGE");
+    return failure;
+  }
+
+  @Test void oversizedApplicationResponseStillMeansEvidenceTooLarge(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) {
+    var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", temp.resolve("unused"));
+    var failure = oversizedResponse();
+    try (var tokens = mockConstruction(ClientCredentialsTokenSource.class, (source, context) ->
+            when(source.get(anyLong(), anyBoolean(), anyString(), anyBoolean())).thenReturn("synthetic"));
+         var http = mockStatic(BoundedResponseBody.class)) {
+      http.when(() -> BoundedResponseBody.send(any(), any(), anyInt())).thenThrow(failure);
+      var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+      assertThatThrownBy(() -> gateway.csvEvidence("{\"practiceRef\":\"fixture\"}".getBytes()))
+          .isInstanceOf(it.comune.trieste.ouf.semantic.application.RowModelRemote.TooLarge.class);
     }
   }
 

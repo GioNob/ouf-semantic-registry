@@ -64,6 +64,42 @@ class SemanticDiscoveryMcpTest {
         .containsEntry("gaps", List.of());
   }
 
+  @Test void proposalAndArtifactExportPreserveNestedJsonOverHttp() throws Exception {
+    var db = mock(org.springframework.jdbc.core.simple.JdbcClient.class, RETURNS_DEEP_STUBS);
+    var id = UUID.randomUUID();
+    var refs = new org.postgresql.util.PGobject();
+    refs.setType("jsonb");
+    refs.setValue("""
+        [{"semanticId":"sample","target":{"versions":[1,2],"active":true}}]
+        """);
+    var payload = new org.postgresql.util.PGobject();
+    payload.setType("jsonb");
+    payload.setValue("{\"items\":" + refs.getValue() + "}");
+    when(db.sql(contains("semantic_migration_proposal")).param("i", id).query().singleRow())
+        .thenReturn(new LinkedHashMap<>(Map.of("replacement_refs", refs)));
+    when(db.sql(contains("semantic_publication_member")).param("p", id).param("a", id).query().singleRow())
+        .thenReturn(new LinkedHashMap<>(Map.of("artifact_type", "CONCEPT", "label_json", payload,
+            "description_json", payload, "definition_json", payload)));
+    var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+        new ChangeGovernanceApi(new it.comune.trieste.ouf.semantic.application.ChangeGovernanceService(db, json), null),
+        new InterchangeApi(new it.comune.trieste.ouf.semantic.application.InterchangeService(db, null, null, json), null))
+        .setMessageConverters(new org.springframework.http.converter.ByteArrayHttpMessageConverter(),
+            new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(json)).build();
+    var proposal = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .get("/api/semantic/v1/migration-proposals/{id}", id))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn();
+    var export = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .get("/api/semantic/v1/publication-sets/{id}/artifacts/{artifact}", id, id).accept("application/json"))
+        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk()).andReturn();
+    var row = json.readTree(export.getResponse().getContentAsByteArray());
+    var soft = new org.assertj.core.api.SoftAssertions();
+    soft.assertThat(json.readTree(proposal.getResponse().getContentAsByteArray()).get("replacement_refs"))
+        .isEqualTo(json.readTree(refs.getValue()));
+    for (String key : List.of("label_json", "description_json", "definition_json"))
+      soft.assertThat(row.get(key)).as(key).isEqualTo(json.readTree(payload.getValue()));
+    soft.assertAll();
+  }
+
   @Test void validationAndImpactKeepNestedJsonTypes() throws Exception {
     var db = mock(org.springframework.jdbc.core.simple.JdbcClient.class, RETURNS_DEEP_STUBS);
     var id = UUID.randomUUID();

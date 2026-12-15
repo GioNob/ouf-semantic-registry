@@ -18,12 +18,12 @@ public class ValidationService {
           validated_content_hash,validator_version,created_by_subject,created_at
         from ouf_sem.validation_run where validation_run_id=:i
         """).param("i",run).query().singleRow();
-    var issues=db.sql("""
+    var issues=JsonbRows.decode(json,db.sql("""
         select level,rule_id,severity,path,message,details_json from ouf_sem.validation_issue
         where validation_run_id=:i order by severity,rule_id,path
-        """).param("i",run).query().listOfRows();
+        """).param("i",run).query().listOfRows());
     var out=new LinkedHashMap<>(header);
-    out.put("issues",JsonbRows.decode(json,issues));
+    out.put("issues",issues);
     return out;
   }
   @Transactional public Map<String,Object> impact(UUID from,UUID to,String actor){UUID id=db.sql("select ouf_sem.compute_impact(:f,:t,:a)").param("f",from).param("t",to).param("a",actor).query(UUID.class).single();return impact(id);}

@@ -25,7 +25,7 @@ public class TableOntology {
     this.relationships = entries("RELATIONSHIP");
     for (var entry : entries("CLASS").values()) {
       for (var label : entry.term().labels()) {
-        var words = ItalianDiscoveryText.tokens(label.text());
+        var words = OntopiaKeywords.words(label.text(), italian(label.language()));
         if (words.isEmpty()) continue;
         var forms = words.stream().map(word -> forms(word, label.language())).toList();
         var phrase = new ClassLabel(entry.uri(), forms);
@@ -45,19 +45,19 @@ public class TableOntology {
     }
   }
 
-  private static Set<String> forms(String word, String language) {
+  private static boolean italian(String language) {
+    return language.equals("it") || language.equals("und");
+  }
+
+  private static Set<String> forms(String spelling, String language) {
+    String word = ItalianDiscoveryText.stripAccents(spelling);
     var forms = new HashSet<String>();
     forms.add(word);
     if (word.length() < 3) return forms;
     String root = word.substring(0, word.length() - 1);
-    if (language.equals("it") || language.equals("und")) {
-      switch (word.charAt(word.length() - 1)) {
-        case 'a' -> forms.add(root + "e");
-        case 'o' -> forms.add(root + "i");
-        case 'e' -> { forms.add(root + "a"); forms.add(root + "i"); }
-        case 'i' -> { forms.add(root + "e"); forms.add(root + "o"); }
-      }
-    }
+    // Keep literal matching accent-insensitive, but a stressed final vowel is invariable.
+    if (italian(language) && spelling.charAt(spelling.length() - 1) == word.charAt(word.length() - 1))
+      italianForms(word, root, forms);
     if (language.equals("en") || language.equals("und")) {
       if (word.endsWith("ies")) forms.add(word.substring(0, word.length() - 3) + "y");
       if (word.endsWith("y")) forms.add(root + "ies");
@@ -66,6 +66,37 @@ public class TableOntology {
       forms.add(word + (word.matches(".*(s|ch|sh|x|z)") ? "es" : "s"));
     }
     return forms;
+  }
+
+  // One step only. Without stress or a lexicon both hard and soft -co/-go plurals
+  // are possible, and a plural in -i can have several singulars.
+  private static void italianForms(String word, String root, Set<String> forms) {
+    switch (word.charAt(word.length() - 1)) {
+      case 'a' -> forms.add(root + (root.endsWith("c") || root.endsWith("g") ? "he" : "e"));
+      case 'o' -> {
+        if (root.endsWith("c") || root.endsWith("g")) forms.add(root + "hi");
+        // Includes -cio/-ci and -gio/-gi. Never double the unstressed i.
+        forms.add(root.endsWith("i") ? root : root + "i");
+      }
+      case 'e' -> {
+        if (word.endsWith("che") || word.endsWith("ghe"))
+          forms.add(root.substring(0, root.length() - 1) + "a");
+        else {
+          if (!root.endsWith("c") && !root.endsWith("g")) forms.add(root + "a");
+          forms.add(root + "i");
+        }
+      }
+      case 'i' -> {
+        if (word.endsWith("ii")) return;
+        forms.add(word + "o");
+        if (word.endsWith("chi") || word.endsWith("ghi"))
+          forms.add(root.substring(0, root.length() - 1) + "o");
+        else {
+          forms.add(root + "o");
+          forms.add(root + "e");
+        }
+      }
+    }
   }
 
   private Map<String, OntopiaIndex.Entry> entries(String kind) {
@@ -173,9 +204,17 @@ public class TableOntology {
         }
       }
     }
-    // Concept folding can drop words. It must not upgrade a proper subphrase to equality.
-    for (var hit : exact(corpus, name))
-      if (mirror.admits(hit.uri())) codes.putIfAbsent(hit.uri(), "COLUMN_CLASS_LABEL");
+    // Keep aliases and local names. After a failed Italian spelling match, the
+    // looser search stem alone cannot establish equality (even after stop words).
+    for (var hit : exact(corpus, name)) {
+      if (!mirror.admits(hit.uri()) || codes.containsKey(hit.uri())) continue;
+      if (!historical && !ItalianDiscoveryText.tokens(hit.localName()).equals(ItalianDiscoveryText.tokens(name))) {
+        var roots = ItalianDiscoveryText.contentRoots(name);
+        if (hit.term().labels().stream().anyMatch(label -> italian(label.language())
+            && ItalianDiscoveryText.contentRoots(label.text()).equals(roots))) continue;
+      }
+      codes.put(hit.uri(), "COLUMN_CLASS_LABEL");
+    }
     return codes;
   }
 
@@ -186,7 +225,7 @@ public class TableOntology {
     var columns = request.profileSummary().columns().stream().sorted(Comparator.comparing(Column::ordinal)).toList();
     var matches = new HashMap<String, List<Evidence>>();
     for (var column : columns) {
-      if (column.nonNullCount() == 0) continue;
+      if (historical && column.nonNullCount() == 0) continue;
       classMatches(corpus, column.name(), historical).forEach((iri, code) ->
           matches.computeIfAbsent(iri, ignored -> new ArrayList<>()).add(observation(code, column)));
     }

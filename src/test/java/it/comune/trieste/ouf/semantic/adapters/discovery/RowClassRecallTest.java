@@ -11,10 +11,75 @@ import org.junit.jupiter.api.io.TempDir;
 
 class RowClassRecallTest {
   private static RowClassesRequest request(String... names) {
+    return request(2L, names);
+  }
+
+  private static RowClassesRequest request(long firstCount, String... names) {
     var columns = new ArrayList<Column>();
-    for (String name : names) columns.add(new Column(columns.size(), name, DataType.STRING, 2L));
+    for (String name : names)
+      columns.add(new Column(columns.size(), name, DataType.STRING, columns.isEmpty() ? firstCount : 2L));
     return new RowClassesRequest("a".repeat(64), new Profile(UUID.randomUUID().toString(), 1, "table:0",
         "b".repeat(64), "c".repeat(64)), "d".repeat(64), new ProfileSummary(2L, columns), List.of());
+  }
+
+  @Test void emptyColumnsStillNameClassesButContributeNoPropertySignal(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), """
+        @prefix : <https://w3id.org/italia/onto/Fixture/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :A a owl:Class ; rdfs:label "Modulo"@it .
+        :B a owl:Class .
+        :p a owl:DatatypeProperty ; rdfs:domain :B ; rdfs:label "id_modulo"@it .
+        """));
+    var input = request(0, "id_modulo", "unrelated");
+    assertThat(table.historicalRowClasses(input).candidates()).isEmpty();
+    assertThat(table.rowClasses(request(1, "id_modulo", "unrelated")).candidates()).hasSize(2);
+    assertThat(table.rowClasses(input).candidates()).singleElement().satisfies(c -> {
+      assertThat(c.classRef()).endsWith("/A");
+      assertThat(c.evidence()).extracting(Evidence::code).containsExactly("COLUMN_CLASS_LABEL_CONTAINED");
+    });
+  }
+
+  @Test void italianNumberIsBidirectionalAndLanguageSpecific(@TempDir Path temp) throws Exception {
+    record Pair(String singular, String plural, String invalid) {}
+    var cases = List.of(
+        new Pair("biblioteca", "biblioteche", "bibliotece"), new Pair("diga", "dighe", "dige"),
+        new Pair("parco", "parchi", "parche"), new Pair("medico", "medici", "medice"),
+        new Pair("lago", "laghi", "laghe"), new Pair("biologo", "biologi", "biologe"),
+        new Pair("ufficio", "uffici", "ufficii"), new Pair("viaggio", "viaggi", "viaggii"),
+        new Pair("orario", "orari", "orarii"), new Pair("porto", "porti", "porte"),
+        new Pair("valvola", "valvole", "valvoli"), new Pair("motore", "motori", "motorii"),
+        new Pair("città", "città", "citte"), new Pair("caffè", "caffè", "caffi"),
+        new Pair("sport", "sport", "sports"), new Pair("codice", "codici", "codica"));
+    var ttl = new StringBuilder("""
+        @prefix : <https://w3id.org/italia/onto/Fixture/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :Other a owl:Class ; rdfs:label "biblioteca"@es .
+        """);
+    int i = 0;
+    for (var pair : cases) {
+      ttl.append(":S%d a owl:Class ; rdfs:label \"%s\"@it .\n".formatted(i, pair.singular()));
+      ttl.append(":P%d a owl:Class ; rdfs:label \"%s\"@it .\n".formatted(i, pair.plural()));
+      i++;
+    }
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), ttl.toString()));
+    var soft = new org.assertj.core.api.SoftAssertions();
+    String base = OntopiaSnapshot.ONTO + "Fixture/";
+    i = 0;
+    for (var pair : cases) {
+      for (String word : List.of(pair.singular(), pair.plural())) {
+        var matches = table.rowClasses(request("id_" + word)).candidates().stream().map(RowClass::classRef).toList();
+        soft.assertThat(matches).as(word).contains(base + "S" + i, base + "P" + i);
+        if (!word.equals(pair.singular())) soft.assertThat(matches).doesNotContain(base + "Other");
+      }
+      // Check the given singular. A plural label in -e could itself be a singular in -e.
+      for (String invalid : List.of("id_" + pair.invalid(), pair.invalid(), "elenco_" + pair.invalid()))
+        soft.assertThat(table.rowClasses(request(invalid)).candidates().stream().map(RowClass::classRef).toList())
+            .as(invalid).doesNotContain(base + "S" + i);
+      i++;
+    }
+    soft.assertAll();
   }
 
   @Test void contiguousLabelsInAnyLanguageAreWeakerThanEquality(@TempDir Path temp) throws Exception {
@@ -84,19 +149,65 @@ class RowClassRecallTest {
     for (var entry : index.corpus("CLASS").terms().stream().sorted(Comparator.comparing(OntopiaIndex.Entry::uri)).toList())
       if (mirror.admits(entry.uri()) && entry.definition().ontology() != null && label(entry).isPresent())
         sample.putIfAbsent(entry.definition().ontology(), entry);
+    System.out.println("mirror=" + mirror.tableRelease());
+    measure(table, sample.values(), noise, "original", e -> "id_" + label(e).orElseThrow());
+    measure(table, sample.values(), noise, "plural", e -> "id_" + originalPlural(e));
+    measure(table, sample.values(), noise, "plural-it", e -> "id_" + italianPlural(e.term().labels().stream()
+        .filter(l -> l.language().equals("it")).map(DiscoveryLexicalRanking.Label::text).sorted().findFirst().orElseThrow()));
+    measure(table, sample.values(), noise, "embedded", e -> "codice " + label(e).orElseThrow() + " di riferimento");
+    measure(table, sample.values(), noise, "embedded-iri", e ->
+        "codice " + ItalianDiscoveryText.localName(e.uri()) + " di riferimento");
+    assertThat(sample.size()).isGreaterThanOrEqualTo(20);
+  }
+
+  private static void measure(TableOntology table, Collection<OntopiaIndex.Entry> sample, List<String> noise,
+                              String variant, java.util.function.Function<OntopiaIndex.Entry, String> heading) {
     int found = 0, right = 0, wrong = 0;
-    for (var target : sample.values()) {
+    for (var target : sample) {
       var names = new ArrayList<>(noise);
-      names.addFirst("id_" + label(target).orElseThrow());
+      names.addFirst(heading.apply(target));
       var result = table.rowClasses(request(names.toArray(String[]::new)));
-      if (result.candidates().stream().anyMatch(c -> c.classRef().equals(target.uri()))) found++;
+      boolean hit = result.candidates().stream().anyMatch(c -> c.classRef().equals(target.uri()));
+      System.out.printf("%s %s [%s] hit=%b recommended=%s%n", variant, target.uri(), names.getFirst(), hit, result.recommendedRef());
+      if (hit) found++;
       if (target.uri().equals(result.recommendedRef())) right++;
       else if (result.recommendedRef() != null) wrong++;
     }
-    System.out.printf("mirror=%s noise=%s total=%d found=%d right=%d wrong=%d%n",
-        mirror.tableRelease(), noise, sample.size(), found, right, wrong);
-    assertThat(sample.size()).isGreaterThanOrEqualTo(20);
-    assertThat(found).isEqualTo(sample.size());
+    System.out.printf("%s noise=%s total=%d found=%d right=%d wrong=%d%n",
+        variant, noise, sample.size(), found, right, wrong);
+    if (!variant.equals("embedded-iri")) assertThat(found).isEqualTo(sample.size());
+  }
+
+  // Keep the original label, including its language. Prefer Italian if tagged both ways.
+  private static String originalPlural(OntopiaIndex.Entry entry) {
+    String label = label(entry).orElseThrow();
+    var languages = entry.term().labels().stream().filter(l -> l.text().equals(label))
+        .map(DiscoveryLexicalRanking.Label::language).toList();
+    if (languages.contains("it")) return italianPlural(label);
+    assertThat(languages).contains("en");
+    String[] words = label.toLowerCase(Locale.ENGLISH).split("\\s+");
+    int head = words.length - 1;
+    for (int i = 1; i < words.length; i++) {
+      if (words[i].matches("of|for|in")) { head = i - 1; break; }
+    }
+    String word = words[head];
+    words[head] = word.matches(".*[^aeiou]y") ? word.replaceFirst("y$", "ies")
+        : word + (word.matches(".*(s|x|z|ch|sh)") ? "es" : "s");
+    return String.join(" ", words);
+  }
+
+  // Independent of the matcher. Inflect the initial nominal group, preserving complements.
+  private static String italianPlural(String label) {
+    String[] words = label.toLowerCase(Locale.ITALIAN).split("\\s+");
+    for (int i = 0; i < words.length; i++) {
+      String word = words[i];
+      if (word.matches("di|d'.*|del.*|in|nel.*|a|al.*|da|per|con|su|.*i")) break;
+      if (word.endsWith("ca") || word.endsWith("ga")) words[i] = word.replaceFirst("a$", "he");
+      else if (word.endsWith("io")) words[i] = word.substring(0, word.length() - 1);
+      else if (word.endsWith("a")) words[i] = word.replaceFirst("a$", "e");
+      else words[i] = word.replaceFirst("[oe]$", "i");
+    }
+    return String.join(" ", words);
   }
 
   private static Optional<String> label(OntopiaIndex.Entry entry) {
