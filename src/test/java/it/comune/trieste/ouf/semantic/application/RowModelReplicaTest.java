@@ -437,6 +437,29 @@ class RowModelReplicaTest {
     verify(owner, never()).attest(any());
   }
 
+  @Test void pinMayDeclareOnlyTheGovernedColumnAccessPolicy() {
+    var pins = new RowModelPins(tenant, null, owner, db, Clock.fixed(START, ZoneOffset.UTC));
+    var governed = pin().put("accessPolicyRef", RowModelLocalKey.POLICY);
+    doReturn(canonical(governed).getBytes(UTF_8)).when(owner).pin(source.profileId(), 1);
+    var accepted = pins.model(read(command), RowModelV2Test.release, this::grant);
+    assertThat(accepted.source().sourceId()).isEqualTo(source.sourceId());
+    assertThat(accepted.digest()).isEqualTo(hash(governed));
+
+    var foreign = governed.deepCopy().put("accessPolicyRef", "urn:ouf:csv:access:v2");
+    var nullable = governed.deepCopy().putNull("accessPolicyRef");
+    var numeric = governed.deepCopy().put("accessPolicyRef", 1);
+    var extra = governed.deepCopy().put("unknown", "different");
+    var missing = governed.deepCopy();
+    missing.remove("assetId");
+    var replaced = pin().put("accessPolicyRef", RowModelLocalKey.POLICY);
+    replaced.remove("catalog");
+    for (var invalid : List.of(foreign, nullable, numeric, extra, missing, replaced)) {
+      doReturn(canonical(invalid).getBytes(UTF_8)).when(owner).pin(source.profileId(), 1);
+      assertThatThrownBy(() -> pins.model(read(command), RowModelV2Test.release, this::grant)).as(canonical(invalid))
+          .isInstanceOf(IllegalArgumentException.class).hasMessage("ROW_MODEL_PIN");
+    }
+  }
+
   @Test void discoveryAloneMakesTheInitialSelectorAvailableToAnotherReplica() {
     var current = pin();
     var catalog = mock(RowModelCatalog.class);

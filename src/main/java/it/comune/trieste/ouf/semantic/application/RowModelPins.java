@@ -117,7 +117,10 @@ public final class RowModelPins {
     tenant(pin.path("tenant").textValue());
     var ref = pin.path("unitProfileRef");
     var serial = pin.path("version");
-    require(pin.size() == 16 && ref.isObject() && ref.size() == 4
+    // Onboarding adds the frozen column-access policy only to practices created with it.
+    boolean governed = pin.has("accessPolicyRef");
+    require(pin.size() == (governed ? 17 : 16)
+        && (!governed || RowModelLocalKey.POLICY.equals(pin.get("accessPolicyRef").textValue())) && ref.isObject() && ref.size() == 4
         && profile.toString().equals(ref.path("profileId").textValue())
         && ref.path("profileVersion").isIntegralNumber() && ref.get("profileVersion").longValue() == version
         && "table:0".equals(ref.path("unitRef").textValue())

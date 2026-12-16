@@ -7,8 +7,10 @@ import java.util.*;
 
 /** Cross-field invariants. A malformed document is distinct from a well-formed rejected plan. */
 final class RowModelProfile {
-  final boolean schema, v2;
+  final boolean schema, v2, localKey;
+  boolean knownDataset;
   final long rowCount;
+  final List<String> header;
   final Set<String> included = new HashSet<>();
   final JsonNode plan;
   final Map<String, String> pointRanges = new HashMap<>();
@@ -25,6 +27,7 @@ final class RowModelProfile {
     v2 = V2.equals(model.path("contract").asText());
     rowCount = source.at("/observed/rowCount").asLong();
     var projection = source.get("projection");
+    header = strings(projection.path("header"));
     schema = source.path("mode").asText().equals("SCHEMA");
     if (v2) require(source.at("/unitProfileRef/unitRef").asText().startsWith(schema ? "collection:" : "table:"),
         "UNIT_MODE");
@@ -36,6 +39,7 @@ final class RowModelProfile {
       csv(projection, source.get("observed"), csvColumns);
     }
     plan = model.get("plan");
+    localKey = v2 && RowModelLocalKey.present(plan);
     evidence = index(model.get("evidence"), "id");
     nodes = index(plan.get("nodes"), "id");
     groups = index(plan.get("groups"), "id");
@@ -48,12 +52,15 @@ final class RowModelProfile {
       if (leaf.has("valueMapRef")) used.add(leaf.get("valueMapRef").asText());
     });
     require(used.equals(maps.keySet()), "MAP_REFERENCE");
+    if (v2 && !schema && !localKey && RowModelLocalKey.governed(model))
+      for (var group : groups.values()) if (include(group))
+        require(included.containsAll(strings(group.path("key"))), "CSV_LOCAL_KEY_USAGE");
     groups(projection.path("key"), included);
     nodes(included);
     leaves.forEach(this::leaf);
     if (v2) {
       columns.values().forEach(RowModelV2Checks::scalar);
-      leaves.forEach(new RowModelV2Checks(this)::leaf);
+      new RowModelV2Checks(this).leaves(model);
     }
     if (plan.has("change")) {
       var change = plan.get("change");
@@ -111,7 +118,7 @@ final class RowModelProfile {
     }
     var stats = observed.get("columns");
     require((!v2 || projection.path("header").size() == columns.size())
-        && columns.keySet().equals(new HashSet<>(strings(projection.get("header"))))
+        && columns.keySet().equals(new HashSet<>(header))
         && stats.size() == columns.size() && columns.keySet().stream().allMatch(stats::has)
         && columns.keySet().containsAll(csvColumns.keySet()), "CSV_HEADER");
     arrays.put("", Set.of());
@@ -155,7 +162,7 @@ final class RowModelProfile {
       if (v2 && !include(group)) require(!group.path("reason").asText().isBlank(), "EXCLUSION_REASON");
       var key = strings(group.path("key"));
       require(mandatory.containsAll(key) && included.containsAll(key), "RECORD_KEY");
-      if (v2 && include(group) && key.size() > 1)
+      if (v2 && !localKey && include(group) && key.size() > 1)
         for (String field : key) require(columns.get(field).path("enum").size() != 1, "KEY_NOT_MINIMAL");
       if (schema && include(group) && !declared.isEmpty()) require(declared.equals(group.get("key")), "DECLARED_KEY_ORDER");
       keys.addAll(key);

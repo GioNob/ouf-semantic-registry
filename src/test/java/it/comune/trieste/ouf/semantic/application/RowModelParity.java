@@ -13,11 +13,24 @@ final class RowModelParity {
     var root = Path.of("contracts/ouf.row-model.v2");
     var inventory = read(Files.readAllBytes(root.resolve("impronte.json")));
     assertThat(inventory.size()).isEqualTo(51);
+    var namesExpected = new HashSet<>(inventory.properties().stream().map(Map.Entry::getKey).toList());
+    var manifest = "csv-130/impronte.json";
+    var digest = java.security.MessageDigest.getInstance("SHA-256");
+    var raw = Files.readAllBytes(root.resolve(manifest));
+    assertThat(HexFormat.of().formatHex(digest.digest(raw)))
+        .isEqualTo("7aabb1cc7a05feab2e8b6ca2ac4688175248d6141369d44295d6697893cb5c02");
+    namesExpected.add(manifest);
+    for (var entry : read(raw).properties()) {
+      String name = entry.getKey().endsWith(".schema.json") ? entry.getKey() : "csv-130/" + entry.getKey();
+      namesExpected.add(name);
+      assertThat("sha256:" + HexFormat.of().formatHex(digest.digest(Files.readAllBytes(root.resolve(name)))))
+          .as(name).isEqualTo(entry.getValue().asText());
+    }
     try (var files = Files.walk(root)) {
       var names = files.filter(p -> p.toString().endsWith(".json")).map(root::relativize)
           .map(p -> p.toString().replace(java.io.File.separatorChar, '/'))
           .filter(n -> !n.equals("impronte.json")).toList();
-      assertThat(names).containsExactlyInAnyOrderElementsOf(inventory.properties().stream().map(Map.Entry::getKey).toList());
+      assertThat(names).containsExactlyInAnyOrderElementsOf(namesExpected);
     }
     for (var entry : inventory.properties())
       assertThat(hash(read(Files.readAllBytes(root.resolve(entry.getKey()))))).as(entry.getKey())

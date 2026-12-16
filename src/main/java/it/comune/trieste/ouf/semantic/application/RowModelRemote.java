@@ -146,12 +146,8 @@ public final class RowModelRemote {
     // Admission on the selector can only reject. Pins reauthorizes the verified source before writing.
     if (dynamic) authority.requireDraft(sourceRef);
     else authority.require(sourceRef);
-    if (second) validate(basis);
-    for (var leaf : basis.at("/plan/leaves")) {
-      if (!Set.of("OPEN", "ANONYMOUS").contains(leaf.path("dataAccessLabel").asText())
-          || !leaf.path("accessReason").isTextual() || leaf.get("accessReason").textValue().isBlank())
-        throw new SecurityException();
-    }
+    if (second) validate(basis, dynamic && negotiation.csvLocalKeyEnabled());
+    access(basis, dynamic);
     var release = catalog.snapshot();
     if (!JSON.valueToTree(release.view().catalog()).equals(basis.get("catalog"))) throw new Stale();
     if (dynamic) return review(command, basis, release, authority);
@@ -180,13 +176,29 @@ public final class RowModelRemote {
     return acknowledge(response, version.longValue(), receipt.result().status().name(), false);
   }
 
-  private static byte[] callback(ObjectNode request, ObjectNode basis, RowModelCatalog.Release release,
+  private void access(ObjectNode basis, boolean dynamic) {
+    boolean local = dynamic && RowModelLocalKey.present(basis.path("plan"));
+    for (var leaf : basis.at("/plan/leaves")) {
+      boolean policy = dynamic && RowModelLocalKey.POLICY.equals(leaf.path("policyRef").textValue());
+      if (local && !policy) throw new SecurityException();
+      String label = leaf.path("dataAccessLabel").asText();
+      var reason = leaf.path("accessReason");
+      boolean restricted = policy && "RESTRICTED".equals(label);
+      if (!(Set.of("OPEN", "ANONYMOUS").contains(label) || restricted)
+          || !reason.isTextual() || reason.textValue().isBlank()
+          || restricted && RowModelValues.trim(reason.textValue()).isEmpty()) throw new SecurityException();
+    }
+    if (dynamic && RowModelLocalKey.governed(basis))
+      require(RowModelLocalKey.knownDataset(basis, dynamic), "ROW_EXECUTION_PINS");
+  }
+
+  private byte[] callback(ObjectNode request, ObjectNode basis, RowModelCatalog.Release release,
       RowModelAssessmentService.Receipt receipt) {
     if (!receipt.generation().equals(release.view().generation())
         || !receipt.catalogHash().equals(release.view().catalog().hash())) throw new Stale();
     var model = basis.deepCopy();
     model.set("result", JSON.valueToTree(receipt.result()));
-    validate(model);
+    validate(model, pins != null && negotiation.csvLocalKeyEnabled());
     var command = request.deepCopy();
     command.remove("basis");
     command.set("model", model);
@@ -247,7 +259,9 @@ public final class RowModelRemote {
         codes.attestations(draft);
         var columns = RowModelCsv.evidence(gateway, command, binding.profileHash(), draft, fence, csv, claim, pageSize);
         fence.run();
-        var evaluation = release.evaluator().assess(canonical(basis).getBytes(UTF_8), release.manifest(), columns, codes);
+        var evaluation = draft.localKey
+            ? RowModelCsv.assessLocal(basis, release, columns, codes)
+            : release.evaluator().assess(canonical(basis).getBytes(UTF_8), release.manifest(), columns, codes);
         body = callback(command, basis, release, evaluation);
         fence.run();
         csv.sending(claim, review, body, authority.actor());
@@ -268,12 +282,14 @@ public final class RowModelRemote {
       Authority authority, RowModelCatalog.Release release) {
     var command = read(body);
     var basis = (ObjectNode) command.remove("model");
+    if (RowModelLocalKey.present(basis.path("plan"))) validate(basis, negotiation.csvLocalKeyEnabled());
     var result = basis.remove("result");
     command.set("basis", basis);
     command.remove("manifest");
     var generation = command.remove("generation").asText();
     var source = basis.at("/source/sourceId").asText();
     authority.requireDraft(source);
+    access(basis, true);
     var draft = new RowModelProfile(basis, Map.of());
     var pageSize = pins.pageSize(draft.rowCount, draft.columns.size());
     if (!generation.equals(release.view().generation()) || !JSON.valueToTree(release.view().catalog()).equals(basis.get("catalog"))

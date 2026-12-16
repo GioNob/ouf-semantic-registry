@@ -256,6 +256,9 @@ final class RowModelCodelist {
 
   void attestations(RowModelProfile profile) {
     profile.leaves.forEach((field, leaf) -> {
+      if (RowModelProfile.include(leaf) && "LIST".equals(leaf.at("/nativeList/kind").textValue())
+          && RowModelV2Checks.LIST_IDENTIFIER.equals(leaf.at("/target/propertyIri").textValue()))
+        require(pinHash != null, "LIST_TARGET");
       var scope = leaf.at("/nativeList/scope");
       boolean point = "POINT_FROM_LAT_LON_V1".equals(leaf.at("/constructor/constructorId").textValue());
       if (!point && scope.isMissingNode()) return;
@@ -277,6 +280,8 @@ final class RowModelCodelist {
   }
 
   void verify(JsonNode model, RowModelProfile profile) {
+    // Only dynamic reviews carry the owner's execution pin. Installed sources have no pin.
+    profile.knownDataset = RowModelLocalKey.knownDataset(model, pinHash != null);
     attestations(profile);
     profile.leaves.forEach((field, leaf) -> {
       if (!leaf.has("codelist") || !profile.schema && !profile.values.keySet().containsAll(profile.included)) return;

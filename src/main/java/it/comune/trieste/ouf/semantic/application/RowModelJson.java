@@ -9,7 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.regex.Pattern;
 
-/** Only the two frozen local schemas are interpreted. No schema or reference comes from the caller. */
+/** Only frozen local schemas are interpreted. No schema or reference comes from the caller. */
 final class RowModelJson {
   private static final long MAX_INTEGER = (1L << 53) - 1;
   static final ObjectMapper JSON = new ObjectMapper(JsonFactory.builder()
@@ -24,6 +24,12 @@ final class RowModelJson {
 
   private static class Second {
     static final JsonNode ROOT = schema(V2);
+    static final JsonNode MODEL = ROOT.at("/oneOf/1");
+    static final JsonNode BASIS = basis(MODEL);
+  }
+
+  private static class CsvKey {
+    static final JsonNode ROOT = schema(V2 + ".csv-key-128");
     static final JsonNode MODEL = ROOT.at("/oneOf/1");
     static final JsonNode BASIS = basis(MODEL);
   }
@@ -98,6 +104,27 @@ final class RowModelJson {
     var root = Second.ROOT;
     String error = violation(root, value, root.path("$defs").get(definition), "$");
     if (error != null) throw new IllegalArgumentException(error);
+  }
+
+  static void validateCsvShape(JsonNode root, JsonNode value, JsonNode shape) {
+    require(violation(root, value, shape, "$") == null, "CSV_LOCAL_KEY_INVALID");
+  }
+
+  static void validate(ObjectNode model, boolean localKeyEnabled) {
+    if (!localKeyEnabled || !V2.equals(model.path("contract").textValue()) || !RowModelLocalKey.requested(model)) {
+      validate(model);
+      return;
+    }
+    // A malformed technical leaf takes precedence over a conflicting use elsewhere in the plan.
+    require("CSV".equals(model.at("/source/mode").textValue())
+        && "table:0".equals(model.at("/source/unitProfileRef/unitRef").textValue()), "CSV_LOCAL_KEY_INVALID");
+    for (var leaf : model.at("/plan/leaves")) if (RowModelLocalKey.technical(leaf))
+      validateCsvShape(CsvKey.ROOT, leaf, CsvKey.ROOT.at("/$defs/leaf"));
+    if (RowModelLocalKey.present(model.path("plan"))) RowModelLocalKey.check(model);
+    validateCsvShape(CsvKey.ROOT, model, model.has("result") ? CsvKey.MODEL : CsvKey.BASIS);
+    if (model.has("result"))
+      require(model.at("/result/binding").equals(JSON.valueToTree(RowModelAssessmentService.binding(model))),
+          "ROW_EXECUTION_PINS");
   }
 
   static void validate(ObjectNode model) {

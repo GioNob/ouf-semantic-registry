@@ -15,6 +15,7 @@ import java.nio.file.*;
 import java.util.*;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 
@@ -349,6 +350,352 @@ class RowModelV2Test {
     verify(owner, never()).attest(any());
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void listIdentifierIsConstantOnlyForDynamicCsv(boolean enabled) throws Exception {
+    prepare("casi-riferimento/liste");
+    var target = (ObjectNode) basis.at("/plan/leaves/1/target");
+    ((ObjectNode) basis.at("/plan/roots")).put("dataset", "http://www.w3.org/ns/dcat#Dataset");
+    target.put("propertyIri", "http://purl.org/dc/terms/identifier");
+    expected.set("binding", JSON.valueToTree(RowModelAssessmentService.binding(basis)));
+    var request = command();
+    assertThatIllegalArgumentException().isThrownBy(this::assess).withMessage("LIST_TARGET");
+    assertThat(dynamic(dynamicPins(request), enabled).assess(request, tenant, id -> {}).path("state").asText())
+        .isEqualTo("PASS");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"urn:ns:dcterms:identifier", "http://purl.org/dc/terms/title"})
+  void changedListCannotUseFixtureOrOtherTerm(String property) throws Exception {
+    prepare("casi-riferimento/liste");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("propertyIri", property);
+    ((ObjectNode) basis.at("/plan")).put("grain", "Una riga per modulo.");
+    expected.set("binding", JSON.valueToTree(RowModelAssessmentService.binding(basis)));
+    var request = command();
+    assertThatIllegalArgumentException().isThrownBy(() ->
+        dynamic(dynamicPins(request), false).assess(request, tenant, id -> {})).withMessage("LIST_TARGET");
+    verify(owner, never()).csvEvidence(any());
+  }
+
+  private ObjectNode linked(String reader, String... key) throws Exception {
+    prepare("casi-riferimento/decimali");
+    ((ObjectNode) basis.at("/plan/leaves/1")).put("reader", reader);
+    ((ObjectNode) basis.at("/plan/leaves/2")).remove("transformations");
+    ((ObjectNode) basis.at("/plan/leaves/2/target")).put("node", "linked");
+    var node = ((ArrayNode) basis.at("/plan/nodes")).addObject().put("id", "linked")
+        .put("parent", "record").put("portion", "").put("reason", "Modulo collegato.");
+    node.putArray("evidenceRefs").add("file");
+    var step = node.putArray("path").addObject().put("classIri", "urn:fixture:prisma:Modulo")
+        .put("direction", "FORWARD").put("propertyIri", "urn:fixture:prisma:correlato").put("optionalKey", false);
+    step.set("key", JSON.valueToTree(key));
+    return step;
+  }
+
+  private RowModelProfile population(List<String> codes, List<String> titles) {
+    ((ObjectNode) basis.at("/source/observed")).put("rowCount", codes.size());
+    var profile = new RowModelProfile(basis, Map.of());
+    profile.values.put("sigla", java.util.stream.IntStream.range(0, codes.size()).mapToObj(i -> "M" + i).toList());
+    profile.values.put("peso", codes);
+    profile.values.put("titolo", titles);
+    return profile;
+  }
+
+  private RowModelAssessmentService.Result evaluate(RowModelProfile profile) {
+    return new RowModelRules(release.evaluator().second(), profile, manifest)
+        .evaluate(RowModelAssessmentService.binding(basis));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"007,7,Uno,Uno", "7,007,Uno,Uno", "007,7,Uno,Due", "7,007,Due,Uno"})
+  void repeatedNodeRegardlessOfOrderOrDescription(String a, String b, String first, String second) throws Exception {
+    linked("INTEGER_V1", "peso");
+    var result = evaluate(population(List.of(a, b), List.of(first, second)));
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
+    assertThat(result.rules()).filteredOn(r -> r.status().equals("FAIL")).singleElement().satisfies(rule -> {
+      assertThat(rule.code()).isEqualTo("NODE_KEY_REPEATED");
+      assertThat(rule.counterexample()).isEqualTo("NODE_1_STEP_1 COLUMNS [2]");
+      assertThat(rule.fields()).isEmpty();
+    });
+  }
+
+  @Test void keyComparisonUsesTheLeafReader() {
+    assertThat(RowModelValues.keyPart("007", "IDENTITY")).isNotEqualTo(RowModelValues.keyPart("7", "IDENTITY"));
+    assertThat(RowModelValues.keyPart("bad", "INTEGER_V1")).isNull();
+    assertThat(RowModelValues.keyPart("000.007", "INTEGER_GROUP_DOT_V1")).isEqualTo(java.math.BigInteger.valueOf(7));
+    assertThat(RowModelValues.keyPart("A\u0300", "TEXT_NFC_TRIM_V1")).isEqualTo("\u00c0");
+    assertThat(RowModelValues.keyPart("Vero", "BOOLEAN_IT_V1")).isEqualTo(RowModelValues.keyPart("1", "BOOLEAN_IT_V1"));
+    assertThat(RowModelValues.keyPart("1.234,00", "DECIMAL_GROUP_DOT_COMMA_V1"))
+        .isEqualTo(RowModelValues.keyPart("1,234.0", "DECIMAL_GROUP_COMMA_DOT_V1"));
+    assertThat(RowModelValues.keyPart("2026-01-02T00:00Z", "DATETIME_ISO_OFFSET_V1"))
+        .isEqualTo(RowModelValues.keyPart("2026-01-02T01:00+01:00", "DATETIME_ISO_OFFSET_V1"));
+  }
+
+  @Test void compositeKeyUsesEveryComponentAndOnlyIncludedRows() throws Exception {
+    var step = linked("DECIMAL_COMMA_V1", "titolo", "peso");
+    var codes = List.of("1,0", "1", "2", "01,00");
+    var result = evaluate(population(codes, List.of("A", "B", "A", "B")));
+    assertThat(result.rules()).filteredOn(r -> r.code().equals("NODE_KEY_REPEATED")).singleElement()
+        .extracting(RowModelAssessmentService.Rule::counterexample).isEqualTo("NODE_1_STEP_1 COLUMNS [3, 2]");
+    assertThat(evaluate(population(codes, List.of("A", "B", "A", "C"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+    var exclude = ((ArrayNode) basis.at("/plan/groups")).addObject().put("id", "skip")
+        .put("action", "EXCLUDE").put("reason", "Fuori perimetro.");
+    exclude.putArray("when").addObject().put("field", "titolo").putArray("in").add("B");
+    step.putArray("key").add("peso");
+    assertThat(evaluate(population(Arrays.asList("1", "1", "2", null), List.of("A", "B", "A", "B"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @Test void absentOptionalKeysAndResolvedGroupReferencesAreNotDuplicates() throws Exception {
+    var step = linked("INTEGER_V1", "peso", "titolo").put("optionalKey", true);
+    var codes = Arrays.asList("1", null, " ");
+    assertThat(evaluate(population(codes, Arrays.asList("A", null, null))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(evaluate(population(codes, Arrays.asList("A", "B", null))).rules())
+        .extracting(RowModelAssessmentService.Rule::code).contains("NODE_KEY_INCOMPLETE");
+    step.putArray("key").add("titolo");
+    step.put("recordGroup", "all").put("optionalKey", false);
+    assertThat(evaluate(population(List.of("1", "2"), List.of("M0", "M0"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(evaluate(population(List.of("1", "2"), List.of("M3", "M3"))).rules())
+        .extracting(RowModelAssessmentService.Rule::code).contains("RECORD_REFERENCE_UNRESOLVED")
+        .doesNotContain("NODE_KEY_REPEATED");
+    step.remove("recordGroup");
+    step.putArray("key");
+    step.put("optionalKey", false);
+    assertThat(evaluate(population(List.of("1", "1"), List.of("A", "A"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"M3,xyz", "M3,0.0000000000000000001", "M0,xyz"})
+  void conversionIsReportedOnceRegardlessOfReference(String reference, String bad) throws Exception {
+    linked("IDENTITY", "peso").put("recordGroup", "all");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("propertyIri", "urn:fixture:prisma:titolo");
+    ((ObjectNode) basis.at("/plan/leaves/2")).put("reader", "DECIMAL_DOT_V1");
+    var result = evaluate(population(List.of(reference, "M1"), List.of("1", bad)));
+    var failures = result.rules().stream().filter(r -> r.status().equals("FAIL")).toList();
+    if (reference.equals("M3")) assertThat(failures).extracting(RowModelAssessmentService.Rule::code)
+        .containsExactlyInAnyOrder("RECORD_REFERENCE_UNRESOLVED", "OWNER_UNPROVEN", "TARGET_VALUES_INVALID");
+    else assertThat(failures).hasSize(1);
+    assertThat(failures).filteredOn(r -> r.code().equals("TARGET_VALUES_INVALID")).singleElement()
+        .satisfies(r -> assertThat(r.counterexample()).startsWith("titolo [2]:"));
+  }
+
+  @Test void propertyFailureDoesNotHideInvalidValues() throws Exception {
+    linked("INTEGER_V1");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("propertyIri", "urn:fixture:prisma:unknown");
+    var result = evaluate(population(List.of("1", "xyz"), List.of("A", "B")));
+    assertThat(result.rules()).filteredOn(r -> r.status().equals("FAIL")).extracting(RowModelAssessmentService.Rule::code)
+        .containsExactlyInAnyOrder("PROPERTY_UNRESOLVED", "TARGET_VALUES_INVALID");
+  }
+
+  @Test void repeatedKeySurvivesALaterIncompleteKey() throws Exception {
+    linked("INTEGER_V1", "peso");
+    var result = evaluate(population(List.of("1", "01", "1", " "), List.of("A", "B", "C", "D")));
+    assertThat(result.rules()).extracting(RowModelAssessmentService.Rule::code)
+        .containsOnlyOnce("NODE_KEY_REPEATED", "NODE_KEY_INCOMPLETE");
+  }
+
+  @Test void referenceRequiresExactlyOneConvertedDestination() throws Exception {
+    linked("INTEGER_V1", "titolo").put("recordGroup", "all");
+    for (int i : List.of(0, 2)) ((ObjectNode) basis.at("/plan/leaves/" + i)).put("reader", "TEXT_NFC_TRIM_V1");
+    var profile = population(List.of("1", "2", "3"), List.of("C", "C", "A\u0300"));
+    profile.values.put("sigla", List.of("A\u0300", "À", "C"));
+    var ambiguous = evaluate(profile);
+    assertThat(ambiguous.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
+    assertThat(ambiguous.rules()).extracting(RowModelAssessmentService.Rule::code)
+        .containsOnlyOnce("MULTIPLE_MATCHES").doesNotContain("KEY_COMPLETENESS_UNIQUENESS", "NODE_KEY_REPEATED");
+
+    // The collision is harmless when neither spelling is referenced.
+    profile = population(List.of("1", "2", "3", "4"), List.of("C", "C", "D", "C"));
+    profile.values.put("sigla", List.of("A\u0300", "À", "C", "D"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put("sigla", List.of("À", " À ", "C", "D"));
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code)
+        .contains("KEY_COMPLETENESS_UNIQUENESS");
+  }
+
+  @Test void referenceResolvesEvenWhenOnlyTheConvertedSpellingMatches() throws Exception {
+    linked("INTEGER_V1", "titolo").put("recordGroup", "all");
+    for (int i : List.of(0, 2)) ((ObjectNode) basis.at("/plan/leaves/" + i)).put("reader", "TEXT_NFC_TRIM_V1");
+    var profile = population(List.of("1", "2"), List.of("C", " A\u0300\u00a0"));
+    profile.values.put("sigla", List.of("À", "C"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"DECIMAL_DOT_V1", "DECIMAL_COMMA_V1", "DECIMAL_GROUP_DOT_COMMA_V1",
+      "DECIMAL_GROUP_COMMA_DOT_V1"})
+  void invalidValuesAreReportedBeforeKeyComparison(String reader) throws Exception {
+    var step = linked(reader, "peso");
+    String fraction = reader.endsWith("COMMA_V1") ? "," : ".";
+    String bad = "0" + fraction + "0".repeat(18) + "1";
+    var profile = population(List.of(bad, "1", bad + "0"), List.of("A", "B", "C"));
+    invalidCells(evaluate(profile), "peso", "[1, 3]");
+    profile.values.put("peso", List.of("2", "1", bad));
+    invalidCells(evaluate(profile), "peso", "[3]");
+    step.putArray("key");
+    invalidCells(evaluate(profile), "peso", "[3]");
+  }
+
+  private static void invalidCells(RowModelAssessmentService.Result result, String field, String rows) {
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
+    assertThat(result.rules()).filteredOn(r -> r.status().equals("FAIL")).singleElement().satisfies(rule -> {
+      assertThat(rule.code()).isEqualTo("TARGET_VALUES_INVALID");
+      assertThat(rule.fields()).containsExactly(field);
+      assertThat(rule.counterexample()).isEqualTo(field + " " + rows + ": Valore non convertibile.");
+    });
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"GEOJSON_V1", "WKT_V1"})
+  void geometryReadersAreNotExecutableLotLeaves(String reader) throws Exception {
+    linked(reader);
+    assertThat(evaluate(population(List.of("{}", "POINT (0 0)"), List.of("A", "B"))).rules())
+        .extracting(RowModelAssessmentService.Rule::code).contains("TRANSFORM_UNSUPPORTED");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"VALUE_MAP_V1", "VALUE_MAP_V2"})
+  void publishedCodesAreTrimmedButNeverGuessed(String reader) throws Exception {
+    linked("INTEGER_V1");
+    var sample = vector("casi-riferimento/prima").at("/model/plan");
+    ((ArrayNode) basis.at("/plan/valueMaps")).add(sample.at("/valueMaps/0"));
+    var leaf = (ObjectNode) basis.at("/plan/leaves/2");
+    leaf.put("reader", reader).set("valueMapRef", sample.at("/leaves/1/valueMapRef"));
+    ((ObjectNode) leaf.get("target")).put("role", "CONCEPT").put("propertyIri", "urn:fixture:prisma:tono");
+    if (reader.equals("VALUE_MAP_V2")) {
+      var list = (ObjectNode) sample.at("/leaves/1/codelist");
+      leaf.set("codelist", list.put("evidenceRef", "file"));
+    }
+    var profile = population(List.of("1", "2"), List.of("\u00a0B ", "R"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put("titolo", List.of("b", "R"));
+    assertThat(evaluate(profile).rules()).filteredOn(r -> r.status().equals("FAIL")).singleElement().satisfies(rule -> {
+      assertThat(rule.code()).isEqualTo("VALUE_COVERAGE");
+      assertThat(rule.fields()).containsExactly("titolo");
+      assertThat(rule.counterexample()).contains("[1]");
+    });
+  }
+
+  @Test void invalidDestinationOrReferenceIsNotAMissingMatch() throws Exception {
+    linked("INTEGER_V1", "titolo").put("recordGroup", "all");
+    for (int i : List.of(0, 2)) {
+      ((ObjectNode) basis.at("/plan/leaves/" + i)).put("reader", "DECIMAL_DOT_V1");
+      ((ObjectNode) basis.at("/plan/leaves/" + i + "/target")).put("propertyIri", "urn:fixture:prisma:peso");
+    }
+    var profile = population(List.of("1", "2"), List.of("2", "1"));
+    profile.values.put("sigla", List.of("invalid", "2"));
+    invalidCells(evaluate(profile), "sigla", "[1]");
+    profile.values.put("sigla", List.of("1", "2"));
+    profile.values.put("titolo", List.of("2", "invalid"));
+    invalidCells(evaluate(profile), "titolo", "[2]");
+    profile.values.put("titolo", List.of("2", "1"));
+    profile.values.put("sigla", List.of("invalid", "invalid"));
+    invalidCells(evaluate(profile), "sigla", "[1, 2]");
+  }
+
+  private void pointPlan() throws Exception {
+    linked("IDENTITY");
+    var point = (ObjectNode) basis.at("/plan/leaves/1");
+    point.putArray("dependsOn").add("titolo");
+    var constructor = point.putObject("constructor").put("constructorId", "POINT_FROM_LAT_LON_V1");
+    constructor.putObject("params");
+    var inputs = constructor.putArray("inputs");
+    inputs.addObject().put("role", "lat").put("fieldName", "peso").put("reader", "DECIMAL_DOT_V1");
+    inputs.addObject().put("role", "lon").put("fieldName", "titolo").put("reader", "DECIMAL_COMMA_V1");
+  }
+
+  @Test void pointRequiresBothCoordinatesOnlyOnIncludedRows() throws Exception {
+    pointPlan();
+    var lat = List.of("45", " ");
+    var lon = List.of("13", " ");
+    var profile = population(lat, lon);
+    profile.pointRanges.put("peso", "http://www.w3.org/2001/XMLSchema#decimal");
+    var result = evaluate(profile);
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
+    assertThat(result.rules()).extracting(RowModelAssessmentService.Rule::code).containsOnlyOnce("POINT_INCOMPLETE");
+    var exclude = ((ArrayNode) basis.at("/plan/groups")).addObject().put("id", "skip")
+        .put("action", "EXCLUDE").put("reason", "Fuori perimetro.");
+    exclude.putArray("when").addObject().put("field", "titolo").putArray("in").add(" ");
+    profile = population(lat, lon);
+    profile.pointRanges.put("peso", "http://www.w3.org/2001/XMLSchema#decimal");
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @Test void pointErrorsSurviveInvalidInputAndUnprovenRange() throws Exception {
+    pointPlan();
+    var profile = population(List.of("91", "bad", "92"), List.of("13", " ", "13"));
+    assertThat(evaluate(profile).rules()).filteredOn(r -> r.status().equals("FAIL"))
+        .extracting(RowModelAssessmentService.Rule::code)
+        .containsExactlyInAnyOrder("POINT_COORDINATE", "POINT_INCOMPLETE", "TARGET_VALUES_INVALID");
+  }
+
+  @Test void constructorInputsUseTheirOwnReaderAndReportTheInputColumn() throws Exception {
+    pointPlan();
+    var profile = population(List.of("90", "-90"), List.of("-180,0", "180"));
+    profile.pointRanges.put("peso", "http://www.w3.org/2001/XMLSchema#decimal");
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put("titolo", List.of("0,0000000000000000001", "0.1"));
+    invalidCells(evaluate(profile), "titolo", "[1, 2]");
+  }
+
+  @Test void duplicateAcrossSavedAndFreshPagesBlocksAfterRestart() throws Exception {
+    linked("INTEGER_V1", "peso");
+    String raw = "sigla;peso;titolo\nM01;007;Uno\nM02;7;Due\n";
+    String file = "sha256:" + SemanticReadService.definitionSha256(raw);
+    ((ObjectNode) basis.at("/source/observed")).put("fileHash", file);
+    ((ObjectNode) basis.at("/evidence/0")).put("detail", file);
+    var rows = evidenceRows(raw, basis.get("source"));
+    for (String field : strings(basis.at("/source/projection/header"))) {
+      var counts = JSON.createObjectNode();
+      for (var row : rows) counts.put(row.get(field), 1);
+      ((ObjectNode) basis.at("/source/observed/columns").get(field)).put("frequenciesHash", hash(counts));
+    }
+    expected.set("binding", JSON.valueToTree(RowModelAssessmentService.binding(basis)));
+    var request = command();
+    var pins = dynamicPins(request);
+    var saved = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+    doAnswer(call -> {
+      saved.set(call.getArgument(3));
+      return null;
+    }).when(csv).append(any(), any(), eq(1L), any());
+    var delay = java.time.Duration.ofHours(2);
+    when(csv.pause(any(), eq(delay))).thenReturn(delay);
+    var offsets = new ArrayList<Integer>();
+    doAnswer(call -> {
+      var page = read(call.getArgument(0, byte[].class));
+      offsets.add(page.get("offset").asInt());
+      if (offsets.size() == 2) throw new RowModelGateway.Unavailable(delay);
+      return bytes(evidencePage(basis, rows, page));
+    }).when(owner).csvEvidence(any());
+    assertThatThrownBy(() -> dynamic(pins, false).assess(request, tenant, id -> {}))
+        .isInstanceOf(RowModelGateway.Unavailable.class);
+    verify(owner, never()).attest(any());
+    var cursor = new RowModelCsvStore.Cursor(1, 1, saved.get().length);
+    doAnswer(call -> new RowModelCsvStore.Progress(RowModelCsvStore.Phase.READING,
+        new RowModelCsvStore.Claim(call.getArgument(1, RowModelCsvStore.Review.class).scope(),
+            call.getArgument(2), UUID.randomUUID(), 2, java.time.Instant.MAX, cursor), null, null))
+        .when(csv).admit(any(), any(), any(), any());
+    when(csv.load(any(), eq(0))).thenReturn(saved.get());
+    var response = dynamic(pins, true).assess(request, tenant, id -> {});
+    assertThat(offsets).containsExactly(0, 1, 1);
+    assertThat(response.path("state").asText()).isEqualTo("BLOCKED");
+    assertThat(sent.at("/model/result/rules").findValuesAsText("code")).containsOnlyOnce("NODE_KEY_REPEATED");
+  }
+
+  @Test void tenThousandRowsIncludeTheLastKey() throws Exception {
+    linked("INTEGER_V1", "peso");
+    var codes = java.util.stream.IntStream.range(0, 10_000).mapToObj(Integer::toString)
+        .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+    var profile = population(codes, Collections.nCopies(codes.size(), "A"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    codes.set(9999, "000");
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code)
+        .containsOnlyOnce("NODE_KEY_REPEATED");
+  }
+
   @Test void groupOverlapDuplicateMissingKeysAndUnmotivatedExclusionFail() throws Exception {
     prepare("casi-riferimento/csv");
     var groups = (ArrayNode) basis.at("/plan/groups");
@@ -615,11 +962,7 @@ class RowModelV2Test {
     verifyNoInteractions(owner);
   }
 
-  @ParameterizedTest
-  @ValueSource(booleans = {false, true})
-  void lostReceiptIsRedeliveredBySemanticAloneUnlessRevoked(boolean revoked) throws Exception {
-    prepare("casi-riferimento/esclusione");
-    var request = command();
+  private RowModelPins dynamicPins(byte[] request) {
     var pins = mock(RowModelPins.class);
     var pin = new RowModelPins.Pin(source, "pin", UUID.fromString(read(request).get("practiceRef").asText()),
         UUID.randomUUID(), basis.at("/source/observed/fileHash").asText());
@@ -630,6 +973,79 @@ class RowModelV2Test {
           call.getArgument(2), UUID.randomUUID(), 1, java.time.Instant.MAX, new RowModelCsvStore.Cursor(0, 0, 0));
       return new RowModelCsvStore.Progress(RowModelCsvStore.Phase.READING, claim, null, null);
     });
+    return pins;
+  }
+
+  private RowModelRemote dynamic(RowModelPins pins, boolean enabled) {
+    return new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of(), enabled), store, csv, pins);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      "installed,false,anyTitle,CLASS_UNRESOLVED",
+      "dynamic,false,anyTitle,PASS",
+      "dynamic,false,fileTitle,PASS",
+      "dynamic,true,fileTitle,PASS",
+      "dynamic,true,titolo,DOMAIN_NOT_ESTABLISHED",
+      "dynamic,false,fileNumber,RANGE_TYPE_INCOMPATIBLE",
+      "dynamic,true,missing,PROPERTY_UNRESOLVED"
+  })
+  void datasetMetadata(String route, boolean enabled, String property, String outcome) throws Exception {
+    prepare("casi-riferimento/csv");
+    var extended = manifest.deepCopy().put("turtle", manifest.get("turtle").asText() + """
+        :anyTitle a owl:DatatypeProperty ; rdfs:domain owl:Thing ; rdfs:range xsd:string .
+        :fileTitle a owl:DatatypeProperty ; rdfs:domain <http://www.w3.org/ns/dcat#Dataset> ; rdfs:range xsd:string .
+        :fileNumber a owl:DatatypeProperty ; rdfs:domain <http://www.w3.org/ns/dcat#Dataset> ; rdfs:range xsd:integer .
+        """);
+    var mirror = RowModelMirror.synthetic(extended.get("turtle").asText(), generation);
+    var original = release.view().catalog();
+    var pin = new RowModelCatalog.Catalog(original.version(), original.publicationSetId(), hash(extended));
+    var evaluator = new RowModelAssessmentService(mirror, pin.hash());
+    when(catalog.snapshot()).thenReturn(new RowModelCatalog.Release(null, new RowModelCatalog.View(pin, generation),
+        bytes(extended), evaluator));
+    basis.set("catalog", JSON.valueToTree(pin));
+    ((ObjectNode) basis.at("/plan/roots")).put("dataset", "http://www.w3.org/ns/dcat#Dataset");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("node", "dataset").put("role", "METADATA")
+        .put("propertyIri", "urn:fixture:prisma:" + property);
+    var request = command();
+    var service = route.equals("installed") ? remote : dynamic(dynamicPins(request), enabled);
+    doAnswer(call -> {
+      sent = read(call.getArgument(0, byte[].class));
+      assertThat(sent.get("manifest")).isEqualTo(extended);
+      return bytes(ack());
+    }).when(owner).attest(any());
+    var response = service.assess(request, tenant, id -> {});
+    assertThat(sent.at("/model/result/binding")).isEqualTo(JSON.valueToTree(RowModelAssessmentService.binding(basis)));
+    var codes = sent.at("/model/result/rules").findValuesAsText("code");
+    if (outcome.equals("PASS")) {
+      assertThat(response.path("state").asText()).isEqualTo("PASS");
+      assertThat(codes).contains("DATASET_CLASS", "TERMINAL_RANGE");
+    } else {
+      assertThat(response.path("state").asText()).isEqualTo("BLOCKED");
+      assertThat(codes).contains(outcome);
+      if (!outcome.equals("CLASS_UNRESOLVED")) assertThat(codes).doesNotContain("CLASS_UNRESOLVED");
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      "csv,false", "csv,true", "csv-errore,false", "csv-errore,true", "decimali,false", "decimali,true",
+      "esclusione,false", "esclusione,true", "liste,false", "liste,true"
+  })
+  void historicalCsvSurvivesOptionChange(String name, boolean enabled) throws Exception {
+    lostReceipt(name, enabled, !enabled, false);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void lostReceiptIsRedeliveredBySemanticAloneUnlessRevoked(boolean revoked) throws Exception {
+    lostReceipt("esclusione", false, false, revoked);
+  }
+
+  private void lostReceipt(String name, boolean enabled, boolean resumed, boolean revoked) throws Exception {
+    prepare("casi-riferimento/" + name);
+    var request = command();
+    var pins = dynamicPins(request);
     var pending = new java.util.concurrent.atomic.AtomicReference<RowModelCsvStore.Delivery>();
     doAnswer(call -> {
       pending.set(new RowModelCsvStore.Delivery(call.getArgument(0), call.getArgument(1), call.getArgument(2), call.getArgument(3)));
@@ -648,12 +1064,12 @@ class RowModelV2Test {
       if (previous == null) throw new RowModelGateway.Unavailable(delay);
       return previous;
     }).when(owner).attest(any());
-    var rules = new RowModelNegotiation(true, List.of());
-    var first = new RowModelRemote(catalog, owner, rules, store, csv, pins);
+    var first = dynamic(pins, enabled);
     assertThatThrownBy(() -> first.assess(request, tenant, id -> {})).isInstanceOf(RowModelGateway.Unavailable.class);
+    RowModelParity.compare("v2", name, vector("casi-riferimento/" + name), sent.at("/model/result"));
     var saved = pending.get();
     verify(csv).pause(saved.claim(), delay);
-    var restart = new RowModelRemote(catalog, owner, rules, store, csv, pins);
+    var restart = dynamic(pins, resumed);
     when(csv.due()).thenReturn(saved);
     if (revoked) {
       assertThatThrownBy(() -> restart.deliverPending(actor -> id -> { throw new SecurityException(); }))
