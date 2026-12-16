@@ -4,11 +4,11 @@
 
 La proprietà `ouf.semantic.row-model.live-catalog` vale `false` per impostazione predefinita (`OUF_SEM_ROW_MODEL_LIVE_CATALOG`). Il percorso vivo richiede il modello remoto v2 con IAM e la migrazione V37. Per valutare e raccogliere termini serve anche `ouf.semantic.review-batch.enabled`. L'attivazione resta una decisione umana. A opzione spenta il worker usa il rilascio su file e le risposte storiche di discovery restano invariate.
 
-Il file di rilascio autentica la base e il mirror. Il worker esistente legge l'ultimo insieme `PUBLISHED` per `publication_no`, sostituisce soltanto `publicationSetId` nel manifesto installato e conserva `version`, `valueMaps` e gli altri campi. Calcola SHA-256 del JSON canonico UTF-8 con `RowModelJson`. L'epoca interna cresce almeno di uno rispetto all'ultima ammessa e rispetta l'epoca minima dell'installazione. Una nuova pubblicazione di norma cambia hash e insieme, mentre la generazione del mirror resta uguale.
+Il file di rilascio autentica la base e il mirror. Il manifesto di catalogo contiene sempre `version`, `publicationSetId`, `turtle` (anche vuoto) e `valueMaps`: se `turtle` manca il caricamento v2 si ferma subito, perché il contratto dell'attestazione lo pretende. Il worker esistente legge l'ultimo insieme `PUBLISHED` per `publication_no`, sostituisce soltanto `publicationSetId` nel manifesto installato e conserva `version`, `valueMaps` e gli altri campi. Calcola SHA-256 del JSON canonico UTF-8 con `RowModelJson`. L'epoca interna cresce almeno di uno rispetto all'ultima ammessa e rispetta l'epoca minima dell'installazione. Una nuova pubblicazione di norma cambia hash e insieme, mentre la generazione del mirror resta uguale.
 
 Il worker verifica il mirror fuori dalla transazione e riusa gli indici a parità di configurazione e impronta. Sotto la prenotazione di `RowModelCatalogAttempts` ricontrolla la testa con il lock di pubblicazione V26. Registra insieme la riga immutabile `row_model_live_catalog`, l'evento `RowModelOutbox` e il completamento della prenotazione. Un arresto dopo la pubblicazione THS lascia intatto l'insieme da cui ripartire. Più pubblicazioni tra due letture confluiscono nell'ultima vista completa. Una replica in ritardo può seguire un'epoca già ammessa con la stessa base e generazione. Durante la preparazione si legge ancora la vista ammessa.
 
-Onboarding confronta il callback con il catalogo corrente anche sui replay. Finché l'evento attende conferma, il worker conserva quella vista, anche al riavvio. Dopo l'ACK prende l'ultimo insieme disponibile. Un blocco o esaurimento della coda richiede intervento e impedisce di superare l'evento. Prima di cambiare modalità o mirror, completare le notifiche. Cambiare la base richiede un'epoca installata maggiore. Per tornare ai file occorre un rilascio autorizzato che rispetti anche l'epoca raggiunta dall'outbox.
+Onboarding confronta il callback con il catalogo corrente anche sui replay. Finché l'evento attende conferma, il worker conserva quella vista, anche al riavvio. Dopo l'ACK prende l'ultimo insieme disponibile. Un blocco o esaurimento della coda richiede intervento e impedisce di superare l'evento. Prima di cambiare modalità o mirror, completare le notifiche. Un'istanza la cui installazione è già superata, per esempio ancora a opzione spenta dopo l'attivazione, smette di servire il modello e attende una nuova installazione. Non consuma i tentativi di caricamento condivisi e non blocca le altre. Cambiare la base richiede un'epoca installata maggiore. Per tornare ai file occorre un rilascio autorizzato che rispetti anche l'epoca raggiunta dall'outbox.
 
 ## Contratto MCP
 
@@ -16,7 +16,22 @@ Gli esempi mostrano i campi applicativi degli envelope Gateway firmati, senza cr
 
 Prima della prima pubblicazione il catalogo resta in attesa con 503 e `Retry-After`. Il worker riprende al primo sondaggio utile senza consumare prenotazioni di caricamento durante l'attesa. A installazione invariata cambia soltanto il manifesto in memoria e riusa gli indici verificati. Una replica segue al massimo tre manifesti per lettura. Se la testa continua ad avanzare restituisce 503 con `Retry-After` e conserva gli indici per la riconciliazione.
 
+### Consultazione ordinaria e verifica CSV B5
+
+MCP sceglie la rotta privata per B5 tramite `CSVPublication`, che resta nel client. Entrambe le rotte Gateway inoltrano la richiesta a `POST /api/internal/v1/semantic/consultation/get`. Semantic distingue le due letture dal campo `purpose` della ricevuta firmata. Restano invariati i campi, la chiave e il dominio HMAC `ouf-semantic-read-owner-v1.`. HTTP, HTTPS e gli header del proxy non influiscono sulla scelta. Semantic rifiuta un purpose sconosciuto o incompatibile con la rotta e la capability firmate.
+
+- **Consultazione ordinaria** (`mcp-semantic-get`, `semantic-read-owner`). Semantic restituisce il dettaglio storico anche per l'insieme corrente e con entrambi gli scope. Il resolver ammette la revisione omessa per DATATYPE e VALUE_MAP. Gli schemi di ingresso MCP e Gateway continuano a richiederla. A v2 spento resta obbligatorio `ouf.semantic.read`. Con v2 attivo basta questo scope oppure `ouf.semantic.consultation.read`.
+- **Verifica CSV B5** (`row-model-get`, `semantic-row-model-read-owner`). Solo il firmatario privato del Gateway deve emettere questo purpose. Servono v2 attivo (`RowModelPins` presente), scope firmato `ouf.semantic.consultation.read`, revisione esplicita, insieme corrente e membro attivo. Semantic legge la release del tenant prima e dopo la verifica. Se cambia, anche solo nella generazione, la verifica fallisce. In caso di errore non viene mai restituito il dettaglio ordinario. La risposta contiene esattamente `semanticId`, `semanticVersion`, `revisionId`, `publicationSetId`, `artifactType` e `status`. MCP rifiuta campi mancanti o aggiuntivi.
+
+Entrambe le letture richiedono il grant HUMAN sulla capability `ouf.semantic.consultation.read`. L'equivalenza dei due scope nella policy vale solo per questa operazione READ a v2 attivo. Authorization valuta il principale firmato con i suoi scope originali e conserva i dinieghi espliciti. Il limite di risposta di `semantic.get` resta 262144 byte. Coordinare l'aggiornamento del firmatario Gateway con Semantic perché una ricevuta ordinaria sulla rotta privata produce il dettaglio, che MCP rifiuta come prova CSV.
+
+### Valori letterali generici
+
+Una proprietà dati con codominio `rdfs:Literal` ammette ogni valore letterale di tipo noto, mai un IRI. `rdf:PlainLiteral` ammette soltanto testo. Nella classifica viene prima il tipo XSD esatto, poi l'estensione da intero a decimale, infine il letterale generico. Il tipo pubblicato resta quello del lettore. La ricerca e la ricevuta applicano la regola a catalogo vivo acceso, la verifica finale al contratto `ouf.row-model.v2`. A catalogo spento e nel contratto v1 nulla cambia. Altri tipi XSD, come `xsd:int` e `xsd:gYear`, restano fuori perché richiedono il controllo dei limiti.
+
 ### Ricerca di pubblicati
+
+Con il catalogo vivo attivo, i filtri di dominio di `search` e `search-batch` includono anche i domini storici del mirror (`mirror_domain_projection`). Possono quindi trovare termini in più anche senza pin.
 
 Con il catalogo vivo attivo, per `POST /api/internal/v1/semantic/consultation/search-batch` (`ouf.semantic.search.batch`) MCP aggiunge agli `Arguments` il campo opzionale `publicationSetId` preso dal pin. È un UUID canonico. Semantic seleziona l'appartenenza a quell'insieme prima del ranking, compresi i termini pubblicati in passato e mantenuti attivi. Restano i controlli di visibilità per artefatto. Senza campo vale la ricerca storica sull'ultima pubblicazione. Un UUID malformato o il campo inviato a opzione spenta producono 400. Nessun risultato autorizza un cambio di pin.
 
@@ -308,13 +323,13 @@ Dopo il cambio pin, un elemento di `terms` già disponibile ha questa forma
 
 Per esempio, dalla riga Occultazione il percorso `[osservataCon, focale]` (IRI completi) produce nell'ordine Occultazione (`ROW_CLASS`), osservataCon (`LINK`), Strumento (`RANGE_CLASS`) e focale (`COLUMN`). Semantic verifica domini, tipi e intervalli, deduplica per IRI e usa la proiezione **PROPERTY** anche per le 835 relazioni presenti sotto entrambi i tipi. Il tipo RDF `owl:ObjectProperty` resta nella fonte. Onboarding ammette PROPERTY anche sui passaggi intermedi e lo richiede ai terminali. Una RELATIONSHIP già pubblicata può essere riutilizzata come collegamento.
 
-La disponibilità si determina durante la valutazione col pin. La pagina generica di discovery non ha contesto di pratica e resta invariata. Un verdetto diverso da FIT restituisce `terms: []`. Un percorso incompleto richiede chiarimento o esclusione motivata e visibile. Un FIT con `published: null` va raccolto anche se serve come chiave. Non trasformarlo in EXCLUDE.
+La disponibilità si determina durante la valutazione col pin. La pagina generica di discovery non ha contesto di pratica e resta invariata. Un verdetto diverso da FIT restituisce `terms: []`. La deprecazione di un termine a pin invariato produce una ricevuta distinta con `PUBLISHED_TERM_NOT_ACTIVE`, anche dopo un esito negativo già salvato. Un percorso incompleto richiede chiarimento o esclusione motivata e visibile. Un FIT con `published: null` va raccolto anche se serve come chiave. Non trasformarlo in EXCLUDE.
 
 ### Adozione e lotto
 
 Per MCP, `expectedRowVersion` è il valore intero **maggiore o uguale a zero** di `artifact_revision.row_version` sia per DRAFT sia per ACTIVE. Zero è una versione valida anche dopo la pubblicazione. Trasmettere il valore ricevuto senza incrementarlo. Il campo è distinto da `expectedRevision` dell'analisi, che parte da uno.
 
-Per le nuove adozioni OntoPiA la definizione originale resta nello snapshot RDF. Solo gli IRI espliciti del dominio e, per i collegamenti, del codominio alimentano la ricerca. Un'unione anonima non genera domini singoli. V38 distingue i riferimenti esterni dalle dipendenze locali solo per la proiezione originale attestata. Il lotto conserva i legami con le classi locali presenti alla validazione. La scheda THS mostra `adoptionNote`. Restano necessari l'editore documentato e la prova di compatibilità con il CSV. Un collegamento pubblicato discordante produce `INSUFFICIENT_EVIDENCE` con `PUBLISHED_LINK_MISMATCH`, senza ricevute FIT.
+Per le nuove adozioni OntoPiA la definizione originale resta nello snapshot RDF. Solo gli IRI espliciti del dominio e, per i collegamenti, del codominio alimentano la ricerca. Un'unione anonima non genera domini singoli: la ricerca la rilegge dallo snapshot, secondo le [regole sulle unioni](ONTOPIA_MIRROR.md#domini-dichiarati-come-unione-di-classi). V38 distingue i riferimenti esterni dalle dipendenze locali solo per la proiezione originale attestata. Il lotto conserva i legami con le classi locali presenti alla validazione. La scheda THS mostra `adoptionNote`. Restano necessari l'editore documentato e la prova di compatibilità con il CSV. Un collegamento pubblicato discordante produce `INSUFFICIENT_EVIDENCE` con `PUBLISHED_LINK_MISMATCH`, senza ricevute FIT.
 
 1. Unire i `terms` delle colonne scelte per IRI, controllando tipo e pin. Conservare la ricevuta di una colonna che usa realmente il termine. Le voci con `published` valorizzato sono già disponibili. Se non manca nulla, procedere direttamente alla verifica Onboarding.
 2. Per ogni termine mancante usare `POST /api/semantic/v1/proposal-commands/adopt` con una chiave diversa per termine e ricevuta. Riutilizzarla per il replay identico, anche dopo un esito ambiguo. Riconciliare con la lettura del comando. Il grant di sviluppo non autorizza l'adozione né la pubblicazione.
@@ -501,7 +516,7 @@ Se manca un solo IRI, l'intera richiesta restituisce 422
 }
 ```
 
-Su 409 per vista superata o `SEM_ASSESS_BINDING_STALE`, rileggere il pin e rivalutare. Su indisponibilità temporanea, 503 con `Retry-After`, sospendere il lavoro dipendente conservando intento, budget e checkpoint. Errori infrastrutturali permanenti richiedono intervento. Per la ricerca con pin una risposta temporanea può avere il corpo
+Su 409 per vista superata o `SEM_ASSESS_BINDING_STALE`, rileggere il pin e rivalutare. Se il 409 riporta `reason` `PUBLISHED_DEFINITION_DIFFERS`, la definizione adottata e pubblicata è diversa da quella del mirror. Ripetere lo stesso candidato dà sempre lo stesso esito, quindi va valutata la revisione pubblicata con `termRef`. Un termine pubblicato senza snapshot RDF viene invece valutato sulla sua definizione pubblicata, anche quando il candidato arriva dal mirror. Su indisponibilità temporanea, 503 con `Retry-After`, sospendere il lavoro dipendente conservando intento, budget e checkpoint. Errori infrastrutturali permanenti richiedono intervento. Per la ricerca con pin una risposta temporanea può avere il corpo
 
 ```json
 {
@@ -510,5 +525,7 @@ Su 409 per vista superata o `SEM_ASSESS_BINDING_STALE`, rileggere il pin e rival
 ```
 
 ## Verifiche
+
+`SemanticConsultationV2Test` usa ricevute firmate di prova e richieste servlet HTTP e HTTPS simulate. Verifica la distinzione tra i due purpose, il principale usato da Authorization, i vincoli B5 e il rifiuto delle ricevute su rotte incompatibili. La presenza dei domini storici nelle ricerche è verificata da `PublishedCompatibilityTest` e `PublishedHierarchyRuntimeTest`. La firma prodotta dal Gateway sulla rotta privata va verificata nell'integrazione con MCP.
 
 `LiveCatalogTest` usa il costruttore reale dello snapshot su un dominio astronomico sintetico. `LivePublishedBatchTest` verifica il trasporto firmato con MockMvc. `LiveCatalogRuntimeTest` richiede il PostgreSQL isolato della suite e simula il pin di Onboarding e il callback. La conferma effettiva di una pratica e l'interoperabilità fra i tre servizi richiedono una prova integrata separata.

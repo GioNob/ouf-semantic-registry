@@ -29,9 +29,11 @@ public final class RowModelAssessmentService {
   private final OntopiaMirrorProvider mirror;
   private final RowModelIndex index;
   private static final class TableIndex {
+    private final boolean live;
+    TableIndex(boolean live) { this.live = live; }
     private TableOntology value;
     synchronized TableOntology get(OntopiaMirrorProvider mirror) {
-      if (value == null) value = new TableOntology(mirror);
+      if (value == null) value = new TableOntology(mirror, live);
       return value;
     }
   }
@@ -42,13 +44,18 @@ public final class RowModelAssessmentService {
 
   RowModelIndex second() { return second; }
 
+  public RowModelAssessmentService(OntopiaMirrorProvider mirror, String catalogHash) {
+    this(mirror, catalogHash, false);
+  }
+
   @org.springframework.beans.factory.annotation.Autowired
   public RowModelAssessmentService(OntopiaMirrorProvider mirror,
-      @Value("${ouf.semantic.row-model.catalog-hash:}") String catalogHash) {
+      @Value("${ouf.semantic.row-model.catalog-hash:}") String catalogHash,
+      @Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
     require(catalogHash.matches("sha256:[0-9a-f]{64}"), "CATALOG_PIN_REQUIRED");
     this.catalogHash = catalogHash;
     this.mirror = mirror;
-    this.table = new TableIndex();
+    this.table = new TableIndex(live);
     this.index = new RowModelIndex(mirror);
     this.second = index.forV2();
   }

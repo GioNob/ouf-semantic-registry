@@ -988,6 +988,8 @@ class RowModelV2Test {
       "dynamic,true,fileTitle,PASS",
       "dynamic,true,titolo,DOMAIN_NOT_ESTABLISHED",
       "dynamic,false,fileNumber,RANGE_TYPE_INCOMPATIBLE",
+      "dynamic,false,fileLiteral,PASS",
+      "dynamic,false,filePlain,PASS",
       "dynamic,true,missing,PROPERTY_UNRESOLVED"
   })
   void datasetMetadata(String route, boolean enabled, String property, String outcome) throws Exception {
@@ -996,6 +998,8 @@ class RowModelV2Test {
         :anyTitle a owl:DatatypeProperty ; rdfs:domain owl:Thing ; rdfs:range xsd:string .
         :fileTitle a owl:DatatypeProperty ; rdfs:domain <http://www.w3.org/ns/dcat#Dataset> ; rdfs:range xsd:string .
         :fileNumber a owl:DatatypeProperty ; rdfs:domain <http://www.w3.org/ns/dcat#Dataset> ; rdfs:range xsd:integer .
+        :fileLiteral a owl:DatatypeProperty ; rdfs:domain <http://www.w3.org/ns/dcat#Dataset> ; rdfs:range rdfs:Literal .
+        :filePlain a owl:DatatypeProperty ; rdfs:domain <http://www.w3.org/ns/dcat#Dataset> ; rdfs:range <http://www.w3.org/1999/02/22-rdf-syntax-ns#PlainLiteral> .
         """);
     var mirror = RowModelMirror.synthetic(extended.get("turtle").asText(), generation);
     var original = release.view().catalog();

@@ -197,9 +197,9 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   @ExceptionHandler(RowModelRemote.TooLarge.class)
   ResponseEntity<Void> tooLarge() { return ResponseEntity.status(413).build(); }
   @ExceptionHandler(RowModelRemote.Stale.class)
-  ResponseEntity<Void> stale() { return ResponseEntity.status(409).build(); }
+  ResponseEntity<Void> stale(RowModelRemote.Stale failure) { return ProblemHandler.rowConflict(failure); }
   @ExceptionHandler(RowModelGateway.Rejected.class)
-  ResponseEntity<Void> rejected() { return ResponseEntity.status(409).build(); }
+  ResponseEntity<Void> rejected(RowModelGateway.Rejected failure) { return ProblemHandler.rowConflict(failure); }
   @ExceptionHandler(RowModelGateway.Unavailable.class)
   ResponseEntity<Void> paused(RowModelGateway.Unavailable failure) {
     long seconds = failure.retryAfter.getSeconds();

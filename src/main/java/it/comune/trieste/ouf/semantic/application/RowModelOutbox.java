@@ -63,6 +63,13 @@ public final class RowModelOutbox {
     return new Revision(entry.epoch, new View(entry.event.catalog, entry.event.generation));
   }
 
+  /** An installation read from its file cannot produce the admitted release any more. */
+  boolean supersedes(Pins installed) {
+    var entry = latest();
+    return entry != null && (entry.epoch > installed.epoch()
+        || entry.epoch == installed.epoch() && !entry.event.catalog.hash().equals(installed.catalogHash()));
+  }
+
   void requireCurrent(Release release) {
     if (!currentRevision().equals(release.revision())) throw new Unavailable();
   }

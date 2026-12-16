@@ -58,10 +58,34 @@ class LiveCatalogTest {
     RowModelMirror.load(dir, turtle);
     config = RowModelMirror.settings(dir);
     var data = JSON.createObjectNode().put("version", "v4").put("publicationSetId", first.toString());
-    data.putArray("valueMaps").add("map");
+    data.put("turtle", "").putArray("valueMaps").add("map");
     Files.writeString(catalog, canonical(data));
     Files.writeString(pins, JSON.createObjectNode().put("epoch", epoch).put("catalogHash", hash(data))
         .put("mirrorManifestSha256", config.manifestSha256()).toString());
+  }
+
+  @Test void catalogModeReachesTheLazyCsvEvaluatorAndSurvivesRebinding() throws Exception {
+    install(5, PublishedHierarchyTest.TREE);
+    for (boolean live : List.of(false,true)) {
+      var worker = new RowModelCatalog(pins,catalog,config,outbox,null,attempts,live ? source : null);
+      var evaluator = worker.poll().evaluator();
+      var table = evaluator.table();
+      assertThat(evaluator.rebind("sha256:"+"b".repeat(64)).table()).isSameAs(table);
+      var proof = table.subclassProof(NS+"Child",NS+"Absent");
+      if (live) assertThat(proof).isNull();
+      else assertThat(proof).extracting(TableOntology.Triple::object).containsExactly(NS+"Absent");
+    }
+  }
+
+  @Test void manifestWithoutAContractFieldIsRefusedBeforeAnyAttestation() throws Exception {
+    var data = read(Files.readAllBytes(catalog));
+    data.remove("turtle");
+    Files.writeString(catalog, canonical(data));
+    Files.writeString(pins, JSON.createObjectNode().put("epoch", 5).put("catalogHash", hash(data))
+        .put("mirrorManifestSha256", config.manifestSha256()).toString());
+    var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, source);
+    assertThatThrownBy(worker::poll).isExactlyInstanceOf(Unavailable.class);
+    verify(outbox, never()).observe(any());
   }
 
   @Test void onlyPublicationChangesWhileServingOldPinAndReusingBothIndexes() throws Exception {
@@ -325,7 +349,7 @@ class LiveCatalogTest {
     var ontology = new TableOntology(new OntopiaMirrorProvider(config));
     String row = NS+"Occultazione", iri = "https://example.test/numero";
     var active = new TableOntology.Term(iri, "PROPERTY", Set.of("http://www.w3.org/2002/07/owl#DatatypeProperty"),
-        Set.of(row), Set.of("http://www.w3.org/2001/XMLSchema#integer"), false, false,
+        ClassExpressions.named(Set.of(row)), ClassExpressions.named(Set.of("http://www.w3.org/2001/XMLSchema#integer")),
         new TableOntology.Release(first.toString(), second.toString(), "f".repeat(64), null));
     assertThat(ontology.csvTerms(row, List.of(iri), null, active))
         .extracting(TableDiscovery.CsvTerm::iri).containsExactly(row, iri);

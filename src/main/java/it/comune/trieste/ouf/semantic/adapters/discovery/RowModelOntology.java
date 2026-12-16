@@ -32,7 +32,7 @@ final class RowModelOntology {
           vocabularies.add(statement.getResource().getURI());
         }
       });
-      return new Facts(expressions(term, RDFS.domain), expressions(term, RDFS.range),
+      return new Facts(declarations(entry.domain(), entry.uri()), declarations(entry.range(), entry.uri()),
           values(term, OWL.disjointWith, false), values(term, SKOS.notation, true), Set.copyOf(labels),
           values(term, SKOS.broader, false), Set.copyOf(vocabularies));
     } finally {
@@ -50,39 +50,8 @@ final class RowModelOntology {
     return Set.copyOf(result);
   }
 
-  private static Resource one(Resource node, Property predicate, String iri) {
-    var values = node.listProperties(predicate).toList();
-    if (values.size() != 1 || !values.getFirst().getObject().isResource())
-      throw new Violation("UNION_UNRESOLVED", iri);
-    return values.getFirst().getResource();
-  }
-
-  private static List<Set<String>> expressions(Resource term, Property predicate) {
-    var result = new ArrayList<Set<String>>();
-    for (var statement : term.listProperties(predicate).toList()) {
-      if (statement.getObject().isURIResource()) {
-        result.add(Set.of(statement.getResource().getURI()));
-        continue;
-      }
-      String iri = term.getURI();
-      if (!statement.getObject().isAnon()) throw new Violation("UNION_UNRESOLVED", iri);
-      var expression = statement.getResource();
-      if (expression.listProperties().toList().stream().anyMatch(s ->
-          !s.getPredicate().equals(OWL.unionOf) && !s.getPredicate().equals(RDF.type)))
-        throw new Violation("UNION_UNRESOLVED", iri);
-      var list = one(expression, OWL.unionOf, iri);
-      var seen = new HashSet<Resource>();
-      var alternatives = new TreeSet<String>();
-      while (!list.equals(RDF.nil)) {
-        if (!seen.add(list)) throw new Violation("UNION_CYCLE", iri);
-        var member = one(list, RDF.first, iri);
-        if (!member.isURIResource()) throw new Violation("UNION_UNRESOLVED", iri);
-        alternatives.add(member.getURI());
-        list = one(list, RDF.rest, iri);
-      }
-      if (alternatives.isEmpty()) throw new Violation("UNION_UNRESOLVED", iri);
-      result.add(Collections.unmodifiableSet(alternatives));
-    }
-    return List.copyOf(result);
+  private static List<Set<String>> declarations(ClassExpressions role, String iri) {
+    if (role.problem() != null) throw new Violation(role.problem(), iri);
+    return role.declarations();
   }
 }

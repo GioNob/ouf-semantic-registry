@@ -210,8 +210,7 @@ final class RowModelValues {
           field + " " + bad + ": Classe, percorso o valori incompatibili nelle righe indicate.");
     }
     for (String range : ranges) {
-      var expected = AssessmentRules.literalType(range);
-      if (actual != expected && !(actual == INTEGER && expected == DECIMAL))
+      if (!AssessmentRules.acceptsLiteral(actual, AssessmentRules.expectedLiteral(actual, range, profile.v2)))
         throw new Violation("RANGE_TYPE_INCOMPATIBLE", field + " " + range);
     }
     if (invalid(field)) return;
@@ -248,7 +247,7 @@ final class RowModelValues {
     var constructor = leaf.get("constructor");
     boolean point = constructor.get("constructorId").asText().equals("POINT_FROM_LAT_LON_V1");
     if (!point) {
-      for (String range : ranges) if (AssessmentRules.literalType(range) != STRING)
+      for (String range : ranges) if (AssessmentRules.expectedLiteral(STRING, range, profile.v2) != STRING)
         throw new Violation("RANGE_TYPE_INCOMPATIBLE", field);
       return;
     }

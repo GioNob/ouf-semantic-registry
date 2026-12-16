@@ -52,9 +52,26 @@ Per impostazione predefinita la posizione sorgente è una URN `urn:ouf:ontopia:c
 
 Il mirror deriva l'indice dalle definizioni RDF dello snapshot e conserva sottoclassi, domini, range, appartenenza a codelist e versioni dichiarate. L'impronta SHA-256 lega la versione della proiezione all'artefatto verificato tramite il pin. I token completi sono confrontati dopo la normalizzazione morfologica e l'applicazione dei sinonimi curati. L'IDF è calcolato per tipo di risorsa. La copertura dell'intestazione e la precisione della corrispondenza determinano il segnale primario. Commenti, descrizione, esempi e dominio possono rafforzarlo. Un conflitto di tipo lo riduce.
 
-Una classe di riga risolta limita le proprietà ai domini della classe, alle superclassi e ai domini raggiungibili tramite una proprietà oggetto. I domini mancanti generano `DOMAIN_EVIDENCE_MISSING`. Le espressioni di dominio anonime generano `DOMAIN_EXPRESSION_UNRESOLVED`. Nelle ricerche circoscritte alla classe, questi casi sono indicati nella diagnostica. Quando nessun candidato supera la soglia, la diagnostica riporta `NO_CREDIBLE_CANDIDATE` e la lista rimane vuota. Il banco sintetico locale si esegue con `mvn -o -Dtest=OntopiaSchoolsIndexTest test`.
+Una classe di riga risolta limita le proprietà ai domini della classe, alle superclassi e ai domini raggiungibili tramite una proprietà oggetto. I domini mancanti generano `DOMAIN_EVIDENCE_MISSING`. Le espressioni di dominio che il registro non sa leggere generano `DOMAIN_EXPRESSION_UNRESOLVED`. Nelle ricerche circoscritte alla classe, questi casi sono indicati nella diagnostica. Quando nessun candidato supera la soglia, la diagnostica riporta `NO_CREDIBLE_CANDIDATE` e la lista rimane vuota. Il banco sintetico locale si esegue con `mvn -o -Dtest=OntopiaSchoolsIndexTest test`.
 
 I risultati espongono il provider per candidato. Lo stato di una ricerca conclusa registra `sourceProviderIds` anche in caso di risultato vuoto. La posizione del file nel commit e il suo SHA-256, il commit e gli hash dello snapshot sono conservati nel candidato, insieme all'RDF e al relativo hash. La provenienza usa le proprietà `providerId`, `commit`, `fileSha256`, `snapshotSha256`, `manifestSha256` e `indexSha256` sotto `https://w3id.org/ouf/semantic/provenance#` nel companion RDF.
+
+### Domini dichiarati come unione di classi
+
+Con `ouf.semantic.row-model.live-catalog=true` ricerca nel mirror, ricerca fra i pubblicati, valutazione e verifica finale leggono domini e codomini con lo stesso lettore, `ClassExpressions`. A opzione spenta un'unione resta `DOMAIN_EXPRESSION_UNRESOLVED` e le uscite storiche non cambiano.
+
+* Una dichiarazione `owl:unionOf` di sole classi con nome è soddisfatta se la classe della riga è uno dei membri o una sua sottoclasse provata.
+* Più dichiarazioni `rdfs:domain` restano tutte obbligatorie, anche quando una è un'unione.
+* Unioni annidate, vuote o cicliche, intersezioni, complementi, restrizioni e nodi anonimi incompleti non sono supportati. Una sola espressione non letta rende non risolto l'intero ruolo.
+* Nella ricerca della classe della riga un'unione non è un indizio per nessuno dei suoi membri.
+* Il codominio a unione di una relazione è ammesso solo sul termine finale, quando il valore ha una propria classe provata che appartiene a un membro. Non prova la classe del passo successivo di un percorso. Il codominio a unione di una proprietà dati resta non supportato.
+* Un dominio assente resta `DOMAIN_EVIDENCE_MISSING`.
+
+L'unione non viene mai copiata in `domainRefs`, che vale come elenco di domini tutti obbligatori. Resta nell'RDF immutabile della revisione adottata (`revision_rdf_snapshot`), da cui la ricerca e la valutazione la rileggono. I termini già adottati dal mirror non richiedono migrazioni né una nuova adozione. Un termine proposto a mano non può esprimere un'unione. La ricevuta riporta l'unione intera in `ASSERTED_DOMAIN_UNION` e il membro che la soddisfa in `DOMAIN_UNION_MEMBER`.
+
+Le ricevute il cui esito può dipendere da un'unione dichiarano le regole `d129-assess-v3`, incluse nella loro chiave logica. Una ricevuta negativa emessa con la regola precedente non blocca quindi la nuova valutazione. Le altre ricevute conservano `d129-assess-v2` e la stessa chiave.
+
+La prova su tutte le unioni di uno snapshot si esegue con `mvn -o -Dtest=ClassUnionTest -Dmirror.dir=<snapshot> test`.
 
 ## Retry e cambio di sorgenti (D-141)
 

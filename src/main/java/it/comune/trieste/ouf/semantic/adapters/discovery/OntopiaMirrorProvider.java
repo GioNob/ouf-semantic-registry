@@ -21,6 +21,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   private final OntopiaIndex index;
   private final boolean missing;
   private final String rejection;
+  private final boolean unions;
 
   /** Reuse only an identical, verified projection. The row-model has independent release pins. */
   public static OntopiaMirrorProvider forCatalog(OntopiaMirrorProperties config, OntopiaMirrorProvider discovery)
@@ -35,11 +36,17 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
       OntopiaSnapshot.verifyFiles(directory, discovery.snapshot);
       return discovery;
     }
-    return new OntopiaMirrorProvider(config);
+    return new OntopiaMirrorProvider(config, discovery != null && discovery.unions);
   }
 
-  public OntopiaMirrorProvider(OntopiaMirrorProperties config) {
+  public OntopiaMirrorProvider(OntopiaMirrorProperties config) { this(config, false); }
+
+  /** Class unions are read only with the live catalog. The historical search stays unchanged. */
+  @org.springframework.beans.factory.annotation.Autowired
+  public OntopiaMirrorProvider(OntopiaMirrorProperties config,
+      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
     this.config = config;
+    this.unions = live;
     OntopiaSnapshot.Verified verified = null;
     OntopiaIndex loaded = null;
     String rejected = null;
@@ -100,7 +107,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
           ? index.resolve(query.context().rowClass(), config::admits)
           : index.resolve(query.context().rowClassUri().toString(), config::admits);
       if (row == null) return empty(DiscoveryLexicalRanking.NO_CANDIDATE, "Classe della riga assente o ambigua nella release locale.");
-      profile = index.profile(row, config::admits);
+      profile = index.profile(row, config::admits, unions);
     }
     record Ranked(OntopiaIndex.Entry entry, DiscoveryLexicalRanking.Match match) {}
     var matches = new ArrayList<Ranked>();
@@ -109,7 +116,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
       checkDeadline(query);
       int hop = profile == null ? 0 : profile.hop(entry);
       boolean inScope = config.admits(entry.uri());
-      boolean domainGap = entry.domainGap() != null;
+      boolean domainGap = entry.domainGap(unions) != null;
       if (profile != null && hop == 0 && !domainGap) continue;
       var match = DiscoveryLexicalRanking.score(evidence, entry.term(), corpus.weights(), config.ranking(), hop,
           index.sampleCoverage(entry, evidence.samples()));
@@ -157,7 +164,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     definition.labels().forEach((language, values) -> {
       if (!values.isEmpty()) labels.put(language, values.getFirst());
     });
-    var gap = entry.domainGap();
+    var gap = entry.domainGap(unions);
     var gaps = gap == null ? List.<String>of() : List.of(gap);
     return new Candidate(definition.uri(), source, definition.type().name(), "HIGH",
         score, reasons, gaps,

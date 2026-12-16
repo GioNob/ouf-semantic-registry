@@ -182,7 +182,7 @@ class RowModelCatalogStartupTest {
     assertThatThrownBy(catalog::poll).isInstanceOf(RowModelCatalog.Temporary.class);
     assertThat(catalog.phase()).isEqualTo(RowModelCatalog.Phase.PAUSED);
     verify(attempts).failed(ticket, null);
-    verifyNoInteractions(outbox);
+    verify(outbox, never()).observe(any());
     var release = catalog.poll();
     verify(attempts, times(2)).begin(release.pins().toString());
     verify(outbox).observe(release);
@@ -204,7 +204,7 @@ class RowModelCatalogStartupTest {
     assertThatThrownBy(catalog::poll).isInstanceOf(RowModelCatalog.Temporary.class);
     assertThat(catalog.phase()).isEqualTo(RowModelCatalog.Phase.PAUSED);
     verify(db).update(contains("rejected_pin=?"), eq("PAUSED"), any(), isNull(), eq("tenant-a"), any(), any());
-    verifyNoInteractions(outbox);
+    verify(outbox, never()).observe(any());
     await().atMost(Duration.ofSeconds(12)).ignoreException(RowModelCatalog.Temporary.class)
         .until(() -> catalog.poll() != null);
     var release = catalog.snapshot();
@@ -227,7 +227,7 @@ class RowModelCatalogStartupTest {
           wait -> assertThat(wait.next).isAfter(Instant.now()));
     assertThat(catalog.phase()).isEqualTo(RowModelCatalog.Phase.PAUSED);
     verify(attempts).begin(anyString());
-    verifyNoInteractions(outbox);
+    verify(outbox, never()).observe(any());
   }
 
   @Test void permanentPoolFailureStopsAcquisitionUntilRestartAndExplainsReadiness() throws Exception {
@@ -330,7 +330,7 @@ class RowModelCatalogStartupTest {
     assertThatThrownBy(catalog::poll).isInstanceOf(RowModelCatalog.Temporary.class);
     verify(attempts).begin(anyString());
     verify(attempts).failed(ticket, null);
-    verifyNoInteractions(outbox);
+    verify(outbox, never()).observe(any());
   }
 
   @Test void pinChangedDuringAdmissionCannotPublishTheLateResult() {

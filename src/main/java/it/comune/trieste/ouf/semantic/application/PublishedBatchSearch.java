@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ibm.icu.lang.UCharacter;
 import com.ibm.icu.text.Normalizer2;
+import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import java.nio.charset.StandardCharsets;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -59,8 +60,12 @@ public class PublishedBatchSearch {
   }
 
   static final String SQL = sql(false, false);
-  private final String current, pinned;
+  private static final String PINNED = sql(true, false);
+  private static final String LIVE = sql(false, true);
+  private static final String LIVE_PINNED = sql(true, true);
   private static String sql(boolean pinned, boolean live) {
+    String joins = SemanticReadService.searchJoins(pinned);
+    if (live) joins += PublishedReferences.JOIN;
     return """
       select f.idx, pin.*, evidence.score, evidence.preference
       from jsonb_array_elements(cast(? as jsonb)) with ordinality f(data,idx)
@@ -81,30 +86,37 @@ public class PublishedBatchSearch {
         order by t.revision_id,score desc,l.preference
       ) evidence
       cross join lateral (
-        select a.artifact_id,a.semantic_id,r.semantic_version,r.revision_id,p.publication_set_id
+        select a.artifact_id,a.semantic_id,r.semantic_version,r.revision_id,p.publication_set_id%s
         %s
         where r.revision_id=evidence.revision_id and r.lifecycle_status='ACTIVE' and %s
           and a.artifact_type=q.filter->>'type'
           and (q.filter->>'namespace' is null or a.namespace=q.filter->>'namespace')
-          and (q.filter->>'domain' is null or %s)
-          and (q.filter->>'range' is null or %s)
+          %s
         offset 0
       ) pin
-      """.formatted(SemanticReadService.searchJoins(pinned), SemanticReadService.CURRENT_PUBLISHED,
-          SemanticReadService.referenceFilter("DOMAIN","q.filter->>'domain'",live),
-          SemanticReadService.referenceFilter("RANGE","q.filter->>'range'",live));
+      """.formatted(live ? ",a.artifact_type,r.definition_json definition"+PublishedReferences.FIELDS : "",
+          joins, SemanticReadService.CURRENT_PUBLISHED, live ? "" : """
+          and (q.filter->>'domain' is null or %s)
+          and (q.filter->>'range' is null or %s)
+          """.formatted(SemanticReadService.referenceFilter("DOMAIN","q.filter->>'domain'"),
+              SemanticReadService.referenceFilter("RANGE","q.filter->>'range'")));
   }
 
   private final JdbcTemplate db;
   private final ObjectMapper json;
+  private final boolean live;
+  private final TableOntology discovery;
+  private final RowModelCatalog catalog;
   public PublishedBatchSearch(JdbcTemplate db, ObjectMapper json) {
-    this(db, json, false);
+    this(db, json, false, Optional.empty(), Optional.empty());
   }
   @org.springframework.beans.factory.annotation.Autowired
   PublishedBatchSearch(JdbcTemplate db, ObjectMapper json,
-      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
-    current = live ? sql(false, true) : SQL;
-    pinned = sql(true, live);
+      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live,
+      Optional<TableOntology> discovery, Optional<RowModelCatalog> catalog) {
+    this.live = live;
+    this.discovery = discovery.orElse(null);
+    this.catalog = catalog.orElse(null);
     this.db = db;
     this.json = json;
   }
@@ -120,27 +132,33 @@ public class PublishedBatchSearch {
     // PostgreSQL text cannot contain NUL, so these intents can only return NONE.
     var byIndex = ordered.stream().filter(r -> r.intent.filter().representable()
         && r.intent.term().indexOf(0) < 0).toList();
+    boolean expand = live && byIndex.stream().map(r -> r.intent.filter()).anyMatch(f -> f.domain()!=null || f.range()!=null);
+    var refs = expand ? new PublishedReferences(catalog, discovery, publicationSet, json) : null;
     try {
       String arguments = json.writeValueAsString(byIndex.stream().map(r -> r.intent).toList());
       db.query(connection -> {
-        var query = connection.prepareStatement(publicationSet == null ? current : pinned);
+        var sql = publicationSet == null ? (expand ? LIVE : SQL) : (expand ? LIVE_PINNED : PINNED);
+        var query = connection.prepareStatement(sql);
         query.setString(1, arguments);
         if (publicationSet != null) query.setObject(2, publicationSet);
-        query.setFetchSize(128);
+        query.setFetchSize(expand ? 16 : 128);
         return query;
       }, (RowCallbackHandler) row -> {
         if (visible.test(row.getObject("artifact_id", UUID.class)))
-          byIndex.get(row.getInt("idx") - 1).consider(row);
+          byIndex.get(row.getInt("idx") - 1).consider(row, refs);
       });
     } catch (JsonProcessingException impossible) {
       throw new IllegalStateException(impossible);
     }
+    if (expand) refs.checkCurrent();
     return new Response(CONTRACT, ordered.stream().map(Ranking::result).toList());
   }
 
-  private record Ranked(Hit hit, int language, byte[] sortKey) {}
+  private record Ranked(Hit hit, int language, int domainDistance, int rangeDistance, byte[] sortKey) {}
   private static final Comparator<Ranked> ORDER = Comparator
       .comparingInt((Ranked r) -> r.hit.score()).reversed()
+      .thenComparingInt(Ranked::domainDistance)
+      .thenComparingInt(Ranked::rangeDistance)
       .thenComparingInt(Ranked::language)
       .thenComparing(Ranked::sortKey, Arrays::compareUnsigned)
       .thenComparing(r -> r.hit.revisionId().toString());
@@ -153,7 +171,10 @@ public class PublishedBatchSearch {
     boolean more;
     Ranking(Intent intent, int limit) { this.intent = intent; this.limit = limit; }
 
-    void consider(ResultSet row) throws SQLException {
+    void consider(ResultSet row, PublishedReferences refs) throws SQLException {
+      var filter = intent.filter();
+      var match = refs == null ? AssessmentRules.Match.UNFILTERED : refs.match(row,filter.domain(),filter.range());
+      if (match == null) return;
       int score = row.getInt("score"), language = row.getInt("preference");
       if (score >= 95 && strong < 2) strong++;
       String id = row.getString("semantic_id"), version = row.getString("semantic_version");
@@ -168,7 +189,7 @@ public class PublishedBatchSearch {
           : List.of(evidence,"PREFERRED_LANGUAGE");
       var hit = new Hit(id, version, row.getObject("revision_id",UUID.class),
           row.getObject("publication_set_id",UUID.class), score, reasons);
-      var ranked = new Ranked(hit,language,id.getBytes(StandardCharsets.UTF_8));
+      var ranked = new Ranked(hit,language,match.domain(),match.range(),id.getBytes(StandardCharsets.UTF_8));
       int position = Collections.binarySearch(best, ranked, ORDER);
       best.add(-position - 1, ranked);
       if (best.size() > limit) { best.removeLast(); more = true; }
