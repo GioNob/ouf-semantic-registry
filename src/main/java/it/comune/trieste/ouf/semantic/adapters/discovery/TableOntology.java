@@ -16,7 +16,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class TableOntology {
   private final OntopiaMirrorProvider mirror;
-  private final boolean requireResolvedParents;
+  private final boolean live;
   private final Map<String, OntopiaIndex.Entry> properties;
   private final Map<String, OntopiaIndex.Entry> relationships;
   private final RowClassMatcher names;
@@ -30,7 +30,7 @@ public class TableOntology {
   public TableOntology(OntopiaMirrorProvider mirror,
       @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
     this.mirror = mirror;
-    this.requireResolvedParents = live;
+    this.live = live;
     this.properties = entries("PROPERTY");
     this.relationships = entries("RELATIONSHIP");
     names = new RowClassMatcher(entries("CLASS").values());
@@ -64,6 +64,8 @@ public class TableOntology {
   public boolean hasClass(String ref) {
     return mirror.tableIndex() != null && mirror.admits(ref) && mirror.tableIndex().classEntry(ref) != null;
   }
+
+  public boolean live() { return live; }
 
   public boolean discoveryDisabled() { return mirror.tableIndex() == null && !mirror.enabled(); }
 
@@ -175,7 +177,7 @@ public class TableOntology {
       for (String ref : new TreeSet<>(entry.parents())) {
         if (!seen.add(ref)) continue;
         // Legacy receipts can end on an asserted leaf outside the mirror.
-        if (requireResolvedParents && (OWL.Thing.getURI().equals(ref) || !hasClass(ref))) continue;
+        if (live && (OWL.Thing.getURI().equals(ref) || !hasClass(ref))) continue;
         var proof = new ArrayList<>(path.proof());
         proof.add(new Triple(path.ref(), RDFS.subClassOf.getURI(), ref, mirror.tableRelease()));
         if (ref.equals(parent)) return List.copyOf(proof);
@@ -385,13 +387,13 @@ public class TableOntology {
         && (name.contains("istitut") || name.contains("circolo"));
   }
 
-  private static String compatibility(OntopiaIndex.Entry entry, Column column) {
+  private String compatibility(OntopiaIndex.Entry entry, Column column) {
     if (entry.unsupportedRange() || entry.term().ranges().isEmpty() || column.dataType() == DataType.UNKNOWN)
       return "DOMAIN_ONLY";
     if (entry.types().contains(OWL.ObjectProperty.getURI()))
       return column.dataType() == DataType.IRI ? "DOMAIN_COMPATIBLE" : "OBJECT_RESOLUTION_REQUIRED";
     for (String range : entry.term().ranges()) {
-      var expected = AssessmentRules.literalType(range);
+      var expected = AssessmentRules.expectedLiteral(column.dataType(), range, live);
       if (expected == DataType.UNKNOWN) return "DOMAIN_ONLY";
       if (!AssessmentRules.acceptsLiteral(column.dataType(), expected))
         return "RANGE_TYPE_INCOMPATIBLE";

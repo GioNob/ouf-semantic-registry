@@ -25,6 +25,10 @@ MCP sceglie la rotta privata per B5 tramite `CSVPublication`, che resta nel clie
 
 Entrambe le letture richiedono il grant HUMAN sulla capability `ouf.semantic.consultation.read`. L'equivalenza dei due scope nella policy vale solo per questa operazione READ a v2 attivo. Authorization valuta il principale firmato con i suoi scope originali e conserva i dinieghi espliciti. Il limite di risposta di `semantic.get` resta 262144 byte. Coordinare l'aggiornamento del firmatario Gateway con Semantic perché una ricevuta ordinaria sulla rotta privata produce il dettaglio, che MCP rifiuta come prova CSV.
 
+### Valori letterali generici
+
+Una proprietà dati con codominio `rdfs:Literal` ammette ogni valore letterale di tipo noto, mai un IRI. `rdf:PlainLiteral` ammette soltanto testo. Nella classifica viene prima il tipo XSD esatto, poi l'estensione da intero a decimale, infine il letterale generico. Il tipo pubblicato resta quello del lettore. La ricerca e la ricevuta applicano la regola a catalogo vivo acceso, la verifica finale al contratto `ouf.row-model.v2`. A catalogo spento e nel contratto v1 nulla cambia. Altri tipi XSD, come `xsd:int` e `xsd:gYear`, restano fuori perché richiedono il controllo dei limiti.
+
 ### Ricerca di pubblicati
 
 Con il catalogo vivo attivo, i filtri di dominio di `search` e `search-batch` includono anche i domini storici del mirror (`mirror_domain_projection`). Possono quindi trovare termini in più anche senza pin.

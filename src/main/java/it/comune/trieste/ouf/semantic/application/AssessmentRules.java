@@ -156,7 +156,7 @@ public final class AssessmentRules {
     }
     triple("ASSERTED_PROPERTY_TYPE", term, RDF.type, (literal ? OWL.DatatypeProperty : OWL.ObjectProperty).getURI());
     for (String range : new TreeSet<>(term.ranges())) {
-      if (literal) literalRange(range, actual);
+      if (literal) literalRange(range, actual, ontology != null && ontology.live());
       else if (valueClass == null) gap("OBJECT_RESOLUTION_REQUIRED");
       else {
         var proof = subclassProof(ontology, valueClass, range);
@@ -188,16 +188,26 @@ public final class AssessmentRules {
     };
   }
 
+  /**
+   * The type required by a range. rdfs:Literal is the class of every literal, so it imposes none.
+   * Historical receipts never admitted the generic ranges: callers enable them explicitly.
+   */
+  public static DataType expectedLiteral(DataType actual, String range, boolean generic) {
+    if (generic && range.equals(RDF.getURI() + "PlainLiteral")) return DataType.STRING;
+    if (!generic || !range.equals(RDFS.Literal.getURI())) return literalType(range);
+    return actual == DataType.IRI || actual == DataType.UNKNOWN ? DataType.STRING : actual;
+  }
+
   public static boolean acceptsLiteral(DataType actual, DataType expected) {
     return actual == expected || actual == DataType.INTEGER && expected == DataType.DECIMAL;
   }
 
-  private void literalRange(String range, DataType actual) {
-    var expected = literalType(range);
+  private void literalRange(String range, DataType actual, boolean generic) {
+    var expected = expectedLiteral(actual, range, generic);
     if (expected == DataType.UNKNOWN) gap("DATATYPE_RANGE_UNSUPPORTED");
     else if (actual == DataType.UNKNOWN) gap("TARGET_TYPE_UNRESOLVED");
     else if (!acceptsLiteral(actual, expected)) reject("RANGE_TYPE_INCOMPATIBLE");
-    else rangeDistance = Math.min(rangeDistance, actual == expected ? 0 : 1);
+    else rangeDistance = Math.min(rangeDistance, !range.startsWith(XSD) ? Integer.MAX_VALUE : actual == expected ? 0 : 1);
   }
 
   private void triple(String code, Term term, org.apache.jena.rdf.model.Property predicate, String object) {

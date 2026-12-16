@@ -21,6 +21,7 @@ import org.springframework.jdbc.core.*;
 class PublishedCompatibilityTest {
   static final String X = XSD.xstring.getNameSpace();
   static final String ID = NS+"segnale";
+  static final String LITERAL = RDFS.Literal.getURI(), PLAIN = RDF.getURI()+"PlainLiteral";
 
   static boolean fits(TableOntology ontology, TableOntology.Term term, String row, String range, DataType actual) {
     var profile = new Profile("id",1,"table:0",HASH,HASH);
@@ -73,13 +74,14 @@ class PublishedCompatibilityTest {
         List.of(NS+"Absent"),List.of(NS+"Parent",NS+"Other"),List.<String>of());
     var ranges = List.of(List.of(NS+"Parent"),List.of(THING),List.of(NS+"Other"),List.of(NS+"Absent"),
         List.of(NS+"Parent",NS+"Other"),List.of(X+"integer"),List.of(X+"decimal"),List.of(X+"string"),
-        List.of(X+"integer",X+"decimal"),List.of(X+"unsignedInt"),List.<String>of());
+        List.of(X+"integer",X+"decimal"),List.of(X+"unsignedInt"),List.<String>of(),
+        List.of(LITERAL),List.of(PLAIN),List.of(LITERAL,X+"integer"));
     int cases = 0;
     for (var domain : domains) for (var range : ranges) for (int anon=0; anon<4; anon++) {
       var model = ModelFactory.createDefaultModel();
       try {
         var subject = model.createResource(ID);
-        subject.addProperty(RDF.type, !range.isEmpty() && range.getFirst().startsWith(X)
+        subject.addProperty(RDF.type, !range.isEmpty() && (range.getFirst().startsWith(X) || Set.of(LITERAL,PLAIN).contains(range.getFirst()))
             ? OWL.DatatypeProperty : OWL.ObjectProperty);
         domain.forEach(d -> subject.addProperty(RDFS.domain,model.createResource(d)));
         range.forEach(r -> subject.addProperty(RDFS.range,model.createResource(r)));
@@ -104,7 +106,42 @@ class PublishedCompatibilityTest {
         }
       } finally { model.close(); }
     }
-    assertThat(cases).isEqualTo(4312);
+    assertThat(cases).isEqualTo(5488);
+  }
+
+  @Test void genericLiteralAcceptsEveryKnownLiteralOnlyWithLiveCatalog(@TempDir Path temp) throws Exception {
+    var provider = RowModelMirror.load(temp.resolve("mirror"),TREE);
+    var live = new TableOntology(provider,true);
+    var historical = new TableOntology(provider,false);
+    for (String range : List.of(LITERAL,PLAIN,X+"string")) for (boolean object : List.of(false,true)) {
+      var model = ModelFactory.createDefaultModel();
+      try {
+        model.createResource(ID).addProperty(RDF.type,object ? OWL.ObjectProperty : OWL.DatatypeProperty)
+            .addProperty(RDFS.domain,model.createResource(NS+"Child")).addProperty(RDFS.range,model.createResource(range));
+        var term = TableOntology.assertedTerm(model,ID,"PROPERTY",new TableOntology.Release("fixture",ID,HASH,null));
+        for (var type : DataType.values()) {
+          boolean expected = !object && (type == DataType.STRING
+              || range.equals(LITERAL) && type != DataType.IRI && type != DataType.UNKNOWN);
+          assertThat(fits(live,term,NS+"Child",NS+"Child",type)).as("%s %s %s",range,object,type).isEqualTo(expected);
+          assertThat(fits(historical,term,NS+"Child",NS+"Child",type)).as("off %s %s %s",range,object,type)
+              .isEqualTo(!object && type == DataType.STRING && range.equals(X+"string"));
+        }
+      } finally { model.close(); }
+    }
+    // An exact datatype ranks before a numeric widening, and that before any literal.
+    var distances = new ArrayList<Integer>();
+    for (String range : List.of(X+"integer",X+"decimal",LITERAL)) {
+      var model = ModelFactory.createDefaultModel();
+      try {
+        model.createResource(ID).addProperty(RDF.type,OWL.DatatypeProperty)
+            .addProperty(RDFS.range,model.createResource(range));
+        var match = AssessmentRules.match(live,TableOntology.assertedTerm(model,ID,"PROPERTY",
+            new TableOntology.Release("fixture",ID,HASH,null)),null,X+"integer");
+        assertThat(match).as(range).isNotNull();
+        distances.add(match.range());
+      } finally { model.close(); }
+    }
+    assertThat(distances).isSorted().doesNotHaveDuplicates();
   }
 
   @Test void nativeKindAndLiteralDirectionComeFromTheCodec(@TempDir Path temp) throws Exception {
