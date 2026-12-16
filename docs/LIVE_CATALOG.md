@@ -522,6 +522,6 @@ Su 409 per vista superata o `SEM_ASSESS_BINDING_STALE`, rileggere il pin e rival
 
 ## Verifiche
 
-`SemanticConsultationV2Test` usa ricevute firmate di prova e richieste servlet HTTP e HTTPS simulate. Verifica la distinzione tra i due purpose, il principale usato da Authorization, i vincoli B5 e il rifiuto delle ricevute su rotte incompatibili. `OrdinarySearchTest` controlla la presenza della proiezione dei domini nelle query SQL. La firma prodotta dal Gateway sulla rotta privata va verificata nell'integrazione con MCP.
+`SemanticConsultationV2Test` usa ricevute firmate di prova e richieste servlet HTTP e HTTPS simulate. Verifica la distinzione tra i due purpose, il principale usato da Authorization, i vincoli B5 e il rifiuto delle ricevute su rotte incompatibili. La presenza dei domini storici nelle ricerche è verificata da `PublishedCompatibilityTest` e `PublishedHierarchyRuntimeTest`. La firma prodotta dal Gateway sulla rotta privata va verificata nell'integrazione con MCP.
 
 `LiveCatalogTest` usa il costruttore reale dello snapshot su un dominio astronomico sintetico. `LivePublishedBatchTest` verifica il trasporto firmato con MockMvc. `LiveCatalogRuntimeTest` richiede il PostgreSQL isolato della suite e simula il pin di Onboarding e il callback. La conferma effettiva di una pratica e l'interoperabilità fra i tre servizi richiedono una prova integrata separata.
