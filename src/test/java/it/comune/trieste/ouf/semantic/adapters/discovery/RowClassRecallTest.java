@@ -152,6 +152,61 @@ class RowClassRecallTest {
     }
   }
 
+  // Headings often name attributes of a place, which also have classes. They can
+  // fill the list, so the class that the person names needs a place of its own.
+  @Test void namedClassAlwaysHasAPlace(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), PREFIX + """
+        :Address a owl:Class ; rdfs:label "Indirizzo"@it .
+        :AddressNumber a owl:Class ; rdfs:label "Numero civico"@it .
+        :City a owl:Class ; rdfs:label "Comune"@it .
+        :PostCode a owl:Class ; rdfs:label "CAP"@it .
+        :Latitude a owl:Class ; rdfs:label "Latitudine"@it .
+        :Longitude a owl:Class ; rdfs:label "Longitudine"@it .
+        :PointOfInterest a owl:Class ; rdfs:label "Punto di Interesse"@it, "Point of Interest"@en .
+        :SchoolBuilding a owl:Class ; rdfs:label "Edificio scolastico"@it .
+        :MonumentalTree a owl:Class ; rdfs:label "Albero monumentale"@it .
+        :Pharmacy a owl:Class ; rdfs:label "Farmacia"@it .
+        :DrugStore a owl:Class ; rdfs:label "Farmacia"@it .
+        """));
+    var place = List.of("indirizzo", "numero_civico", "cap", "comune", "latitudine", "longitudine");
+    var tables = Map.of(
+        "PointOfInterest", List.of("codice_punto", "nome_ufficiale", "nome_alternativo", "descrizione", "altitudine",
+            "data_apertura", "sito_web", "note", "rilievo_a", "rilievo_b", "sigla_interna", "operatore_rilievo"),
+        "SchoolBuilding", List.of("codice_meccanografico", "denominazione", "alunni"),
+        "MonumentalTree", List.of("specie", "altezza", "circonferenza"),
+        "Pharmacy", List.of("titolare", "turno"));
+    var names = Map.of("PointOfInterest", List.of("Punto di Interesse", "point of interest", "PointOfInterest"),
+        "SchoolBuilding", List.of("edificio scolastico", "SchoolBuilding"),
+        "MonumentalTree", List.of("ALBERO MONUMENTALE", "MonumentalTree"), "Pharmacy", List.of("Farmacia", "Pharmacy"));
+    var soft = new org.assertj.core.api.SoftAssertions();
+    tables.forEach((local, own) -> {
+      var columns = new ArrayList<>(own);
+      columns.addAll(place);
+      var headings = columns.toArray(String[]::new);
+      var plain = table.rowClasses(request(headings));
+      soft.assertThat(plain.candidates()).as(local).hasSize(5).extracting(RowClass::classRef).doesNotContain(BASE + local);
+      var hints = new ArrayList<>(names.get(local));
+      hints.addAll(List.of(BASE + local, " <" + BASE + local + "> ", "La classe è " + BASE + local + "."));
+      for (String hint : hints) {
+        var result = table.rowClasses(withHint(hint, headings));
+        // MCP offers the first three.
+        soft.assertThat(result.candidates()).as(hint).hasSize(5);
+        soft.assertThat(result.candidates().subList(0, 3)).as(hint).extracting(RowClass::classRef).contains(BASE + local);
+        soft.assertThat(result.recommendedRef()).as(hint).isNotEqualTo(BASE + local);
+      }
+    });
+    var columns = place.toArray(String[]::new);
+    soft.assertThat(table.rowClasses(withHint("Farmacia", columns)).candidates().subList(0, 2)).extracting(RowClass::classRef)
+        .containsExactlyInAnyOrder(BASE + "Pharmacy", BASE + "DrugStore");
+    soft.assertThat(table.rowClasses(withHint(BASE + "DrugStore", columns)).candidates()).extracting(RowClass::classRef)
+        .contains(BASE + "DrugStore").doesNotContain(BASE + "Pharmacy");
+    // Words that only contain a name, or an unknown IRI, change nothing.
+    for (String hint : List.of("una farmacia del centro", BASE + "Unknown"))
+      soft.assertThat(table.rowClasses(withHint(hint, columns)).candidates()).as(hint).extracting(RowClass::classRef)
+          .containsExactlyElementsOf(table.rowClasses(request(columns)).candidates().stream().map(RowClass::classRef).toList());
+    soft.assertAll();
+  }
+
   // Each route has a literal control, weak variants and an independent competitor.
   @Test void generatedRecallAndRemovalLaw(@TempDir Path temp) throws Exception {
     record Form(String label, String alternative, String inflected) {}
