@@ -58,7 +58,7 @@ class LiveCatalogTest {
     RowModelMirror.load(dir, turtle);
     config = RowModelMirror.settings(dir);
     var data = JSON.createObjectNode().put("version", "v4").put("publicationSetId", first.toString());
-    data.putArray("valueMaps").add("map");
+    data.put("turtle", "").putArray("valueMaps").add("map");
     Files.writeString(catalog, canonical(data));
     Files.writeString(pins, JSON.createObjectNode().put("epoch", epoch).put("catalogHash", hash(data))
         .put("mirrorManifestSha256", config.manifestSha256()).toString());
@@ -77,16 +77,15 @@ class LiveCatalogTest {
     }
   }
 
-  // During activation an old replica may still refuse the same installation read from its file.
-  @Test void fileReplicaCannotRejectTheLiveInstallation() {
-    var keys = new ArrayList<String>();
-    doAnswer(call -> { keys.add(call.getArgument(0)); return null; }).when(attempts).begin(any());
-    for (var live : Arrays.asList(null, source)) {
-      var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, live);
-      assertThat(worker.poll().installed().epoch()).isEqualTo(4);
-    }
-    // The file key is also written by versions that know no live mode.
-    assertThat(keys).doesNotHaveDuplicates().first().asString().startsWith("Pins[epoch=4,");
+  @Test void manifestWithoutAContractFieldIsRefusedBeforeAnyAttestation() throws Exception {
+    var data = read(Files.readAllBytes(catalog));
+    data.remove("turtle");
+    Files.writeString(catalog, canonical(data));
+    Files.writeString(pins, JSON.createObjectNode().put("epoch", 5).put("catalogHash", hash(data))
+        .put("mirrorManifestSha256", config.manifestSha256()).toString());
+    var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, source);
+    assertThatThrownBy(worker::poll).isExactlyInstanceOf(Unavailable.class);
+    verify(outbox, never()).observe(any());
   }
 
   @Test void onlyPublicationChangesWhileServingOldPinAndReusingBothIndexes() throws Exception {

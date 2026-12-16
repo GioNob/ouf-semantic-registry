@@ -63,6 +63,12 @@ public final class RowModelOutbox {
     return new Revision(entry.epoch, new View(entry.event.catalog, entry.event.generation));
   }
 
+  /** Zero before the first admission. */
+  long admittedEpoch() {
+    var entry = latest();
+    return entry == null ? 0 : entry.epoch;
+  }
+
   void requireCurrent(Release release) {
     if (!currentRevision().equals(release.revision())) throw new Unavailable();
   }

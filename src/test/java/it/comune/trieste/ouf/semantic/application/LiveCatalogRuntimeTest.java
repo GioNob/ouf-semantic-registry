@@ -124,11 +124,13 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
         Integer.class, scope, selected.pinHash())).isEqualTo(4);
   }
 
-  private RowModelCatalog restart() throws Exception {
+  private RowModelCatalog restart() throws Exception { return restart("release", "catalog", true); }
+
+  private RowModelCatalog restart(String release, String catalog, boolean live) throws Exception {
     var clock = Clock.systemUTC();
-    return new RowModelCatalog(temp.resolve("release"), temp.resolve("catalog"), RowModelMirror.settings(temp.resolve("mirror")),
+    return new RowModelCatalog(temp.resolve(release), temp.resolve(catalog), RowModelMirror.settings(temp.resolve("mirror")),
         new RowModelOutbox(db, tx, TENANT, "e".repeat(64), clock), null,
-        new RowModelCatalogAttempts(db, tx, TENANT, clock), new LiveCatalog(db, TENANT));
+        new RowModelCatalogAttempts(db, tx, TENANT, clock), live ? new LiveCatalog(db, TENANT) : null);
   }
 
   private UUID review(String action, UUID batch, Item item) {
@@ -206,7 +208,7 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     var dir = temp.resolve("mirror");
     RowModelMirror.load(dir, LiveCatalogTest.TURTLE);
     var data = JSON.createObjectNode().put("version", "v1").put("publicationSetId", initial.toString());
-    data.putArray("valueMaps");
+    data.put("turtle", "").putArray("valueMaps");
     Files.writeString(temp.resolve("catalog"), canonical(data));
     Files.writeString(temp.resolve("release"), JSON.createObjectNode().put("epoch", 1).put("catalogHash", hash(data))
         .put("mirrorManifestSha256", RowModelMirror.settings(dir).manifestSha256()).toString());
@@ -325,5 +327,24 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     assertThat(search.search(intents, 5, ignored -> true, initial).results().getFirst().hits()).isEmpty();
     assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_live_catalog where tenant_id=?", Integer.class, TENANT))
         .isEqualTo(3);
+    queue.deliver(owner, newest.revision());
+    // Mixed modes: a superseded installation stops alone, and never spends the shared load incident.
+    var oldFile = restart("release", "catalog", false);
+    refused(oldFile);
+    assertThat(restart().poll().view()).isEqualTo(newest.view());
+    data.put("version", "v2").put("publicationSetId", latest.toString());
+    Files.writeString(temp.resolve("catalog-2"), canonical(data));
+    Files.writeString(temp.resolve("release-2"), JSON.createObjectNode().put("epoch", newest.pins().epoch() + 1)
+        .put("catalogHash", hash(data)).put("mirrorManifestSha256", RowModelMirror.settings(dir).manifestSha256()).toString());
+    var returned = restart("release-2", "catalog-2", false).poll();
+    for (int i = 0; i < 2; i++) { refused(oldFile); refused(restart()); refused(worker); }
+    assertThat(restart("release-2", "catalog-2", false).poll().view()).isEqualTo(returned.view());
+  }
+
+  private void refused(RowModelCatalog old) {
+    for (int i = 0; i < 3; i++) assertThatThrownBy(old::poll).isExactlyInstanceOf(RowModelCatalog.Unavailable.class);
+    assertThat(old.phase()).isEqualTo(RowModelCatalog.Phase.BLOCKED);
+    assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_catalog_load where tenant_id=?",
+        Integer.class, TENANT)).isZero();
   }
 }

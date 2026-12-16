@@ -78,6 +78,11 @@ final class RowModelCatalogAttempts {
     });
   }
 
+  // Superseded while loading: the admission that overtook it had already closed the previous incident.
+  void withdraw(Attempt attempt) {
+    db.update("delete from ouf_sem.row_model_catalog_load where tenant_id=? and token=?", tenant, attempt.token);
+  }
+
   Instant failed(Attempt attempt, String rejected) {
     var now = clock.instant();
     var next = rejected == null ? retryAt(now, attempt.number) : now;
