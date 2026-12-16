@@ -19,9 +19,9 @@ c89b2c97cbd8c003ef065cc33e0bc23a8750613f2ed9fbcbf669aab2d36bec73  src/main/java/
 d1c3e4ff8346a8142b599fda03b7f40d28c46eef78c62f54b054ce9aa5ac226c  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaMirrorProvider.java
 ef472f530c72aa586d4c92c447379050e57e5a07a6b0410ab55a4b97c51f9414  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaSnapshot.java
 7132e4f79866e9dacf62ef07ecbca1bf3a7ea46cde1bd525157246c914c3e9f7  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/ProviderFailurePolicy.java
-4b213bc8b290b27d825dc466427910006841002f0c83da044b70d2bf2bef41a2  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowClassMatcher.java
+571e27b27ccb437f186c0801e6a5099e26341910786fec12ea095be1bee58750  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowClassMatcher.java
 b58c2adc49d4e69a823982736e8cce9186c313c41b8e20aee23d09c8aaeb9047  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowModelGatewayClient.java
-a582b7f05a3f80e9fbec117551d746b5ac31322a2174278b08b94afa833131a1  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/TableOntology.java
+06fee5c6714db0c06f7181463a9157c94f2e423156318ca271b58d99f9e7f1fa  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/TableOntology.java
 cb53dcb7031fc80637b30ee2e896aa0f0192e7e08366c10a56698ce2e460f854  src/main/java/it/comune/trieste/ouf/semantic/api/ProblemHandler.java
 c9b3fe7a398ab12b0b8e9984a9a3772ac6897a30d9205f7f1803e54b0feeb136  src/main/java/it/comune/trieste/ouf/semantic/api/RowModelApi.java
 dbb88be86e26ac8abe24505aba7f49d5458b29f93851ceb34faf64e5e122525a  src/main/java/it/comune/trieste/ouf/semantic/api/RowModelDatabaseErrors.java
@@ -77,7 +77,7 @@ b0374ecc4901f937bdc489d5dcdc8e934d88f9ebd35875d8bd624604fb88e5f4  src/test/java/
 f72f7fb050b71ad7b3c13318663dea7cfdfcdd5e3ea8639601e043c5343af14b  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/ClientCredentialsTokenSourceTest.java
 3ccf457608cbd1d7bb899fa6ae0127a9067cc80609f7b01daabdb9af1d40323d  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/MirrorTerms.java
 ef047a2ee914f0eae31bb04663511a905bdee643332d150e63289cc85f642fcf  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaSchoolsIndexTest.java
-75a9447280ff791b01c46cb511a47fc2d72245714f764d55a275bed851510467  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowClassRecallTest.java
+7f606955ff7c8e0e9c514f656b416af2b802b9bfe685c070bf2ca4312870726e  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowClassRecallTest.java
 1bb745d4b263a42fa76e27c8e5bfe69b1211b4550b06ef0b4c5150f3052b519f  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/RowModelGatewayClientTest.java
 ee95d6e0857e938e575b146f6d501436a8017b9919051b4cb79768a5f072a3a0  src/test/java/it/comune/trieste/ouf/semantic/adapters/discovery/TableDiscoveryRuntimeTest.java
 18e9eba58c379f001f5a33ff950ef7718a9db6c44e0dfb2b6a36f4815f3503db  src/test/java/it/comune/trieste/ouf/semantic/api/RowModelApiTest.java
