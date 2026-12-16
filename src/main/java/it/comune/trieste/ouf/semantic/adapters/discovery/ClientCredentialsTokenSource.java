@@ -74,6 +74,11 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
       return token;
     } finally { refreshLock.unlock(); }
   }
+  /** The recipient refused the cached token: ask the issuer again instead of replaying it until it expires. */
+  void discard() {
+    refreshLock.lock();
+    try { clear(); } finally { refreshLock.unlock(); }
+  }
   private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable){
     validate();
     try {

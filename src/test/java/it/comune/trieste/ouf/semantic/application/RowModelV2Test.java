@@ -1207,7 +1207,7 @@ class RowModelV2Test {
       doAnswer(call -> {
         if (writes.contains("checkpoint")) {
           assertThat(writes).containsExactlyInAnyOrder("review", "checkpoint");
-          throw new RowModelCatalog.AdmissionFull(null);
+          throw new RowModelCatalog.Temporary();
         }
         return release;
       }).when(catalog).snapshot();
@@ -1265,7 +1265,7 @@ class RowModelV2Test {
     var delay = java.time.Duration.ofSeconds(6);
     when(csv.pause(eq(claim), any())).thenReturn(delay);
     doAnswer(call -> {
-      doThrow(new RowModelCatalog.AdmissionFull(null)).when(catalog).snapshot();
+      doThrow(new RowModelCatalog.Temporary()).when(catalog).snapshot();
       return null;
     }).when(csv).append(any(), any(), anyLong(), any());
     var dynamic = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), store, csv, pins);

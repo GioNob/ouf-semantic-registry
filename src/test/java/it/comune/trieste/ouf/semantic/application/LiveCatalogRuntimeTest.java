@@ -455,6 +455,65 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
         .contains("VAL-002", "VAL-003");
   }
 
+  private void install(String suffix, int epoch, UUID set) throws Exception {
+    var dir = temp.resolve("mirror");
+    if (!Files.exists(dir)) RowModelMirror.load(dir, LiveCatalogTest.TURTLE);
+    var data = JSON.createObjectNode().put("version", "v" + epoch).put("publicationSetId", set.toString());
+    data.put("turtle", "").putArray("valueMaps");
+    Files.writeString(temp.resolve("catalog" + suffix), canonical(data));
+    Files.writeString(temp.resolve("release" + suffix), JSON.createObjectNode().put("epoch", epoch).put("catalogHash", hash(data))
+        .put("mirrorManifestSha256", RowModelMirror.settings(dir).manifestSha256()).toString());
+  }
+
+  private void deliver(it.comune.trieste.ouf.semantic.ports.RowModelGateway owner, RowModelCatalog.Release release, long later) {
+    new RowModelOutbox(db, tx, TENANT, "e".repeat(64), Clock.offset(Clock.systemUTC(), Duration.ofSeconds(later)))
+        .deliver(owner, release.revision());
+  }
+
+  /** R-104: a missing grant at activation refused the notice of the installed release, and live mode waited for it. */
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"READY", "BLOCKED", "EXHAUSTED"})
+  @org.springframework.transaction.annotation.Transactional
+  void noticeLeftBeforeTheActivationDoesNotHoldTheLiveCatalog(String left) throws Exception {
+    var set = publishClass("Attivazione" + left);
+    install("", 1, set);
+    install("-2", 2, set);
+    restart("release", "catalog", false).poll();
+    restart("release-2", "catalog-2", false).poll();
+    db.update("update ouf_sem.row_model_catalog_outbox set state=?,attempts=3 where tenant_id=? and epoch=2", left, TENANT);
+    var live = restart("release-2", "catalog-2", true).poll();
+    assertThat(live.view().catalog().publicationSetId()).isEqualTo(set);
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    deliver(owner, live, 1);
+    verify(owner).catalogChanged(any());
+    var next = publishClass("DopoAttivazione" + left);
+    assertThat(restart("release-2", "catalog-2", true).poll().view().catalog().publicationSetId()).isEqualTo(next);
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void unacknowledgedNoticeHoldsNewTermsOnlyForTheFirstAttempts() throws Exception {
+    install("", 1, publishClass("Primo"));
+    var first = restart().poll();
+    var second = publishClass("Secondo");
+    var held = restart().poll();
+    assertThat(held.view().catalog().publicationSetId()).isEqualTo(second);
+    var third = publishClass("Terzo");
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    doThrow(new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(Duration.ZERO)).when(owner).catalogChanged(any());
+    for (int i = 0; i < 5; i++) {
+      assertThat(restart().poll().view()).isEqualTo(held.view());
+      deliver(owner, held, i * 2000L);
+    }
+    verify(owner, times(5)).catalogChanged(any());
+    var advanced = restart().poll();
+    assertThat(advanced.view().catalog().publicationSetId()).isEqualTo(third);
+    assertThat(advanced.pins().epoch()).isGreaterThan(first.pins().epoch());
+    reset(owner);
+    deliver(owner, advanced, 1);
+    verify(owner).catalogChanged(any());
+    assertThat(new RowModelOutbox(db, tx, TENANT, "e".repeat(64), Clock.systemUTC()).pending()).isZero();
+  }
+
   @Test void oneHumanDecisionThenRestartConcurrentPublicationsAndLateReplica() throws Exception {
     var initial = publishClass("Corpo");
     var dir = temp.resolve("mirror");

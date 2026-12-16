@@ -368,6 +368,27 @@ final class DiscoveryRecovery {
     return true;
   }
 
+  // A suspended provider is asked again by the next search, one at a time, once the longest local wait has
+  // passed. Success closes the incident, another failure restarts the wait. Retry-After stays binding, except
+  // an unrepresentable one, which would never end: that is checked once a day. No decision is recorded here.
+  static final String PROBE_AT="""
+      case when isfinite(d.retry_not_before) is false then i.last_seen_at+interval '24 hours'
+        else greatest(d.retry_not_before,i.last_seen_at+make_interval(secs=>:cap)) end
+      """;
+
+  private void probeSuspended(Job job,String provider){
+    db.sql("""
+        update ouf_sem.discovery_dependency d set state='HEALTHY',generation=d.generation+1,attempts=0,
+          budget_deadline=null,recovery_budget_seconds=null,recovery_attempt_limit=null,
+          next_attempt_at=null,retry_not_before=null,busy_until=null,request_generation=null
+        from ouf_sem.discovery_incident i
+        where d.scope_subject=:actor and d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
+          and d.active_request is null and (d.busy_until is null or d.busy_until<=clock_timestamp())
+          and i.incident_id=d.incident_id and i.state='OPEN' and %s<=clock_timestamp()
+        """.formatted(PROBE_AT)).param("actor",job.actor()).param("provider",provider)
+        .param("cap",policy.backoffCap().getSeconds()).update();
+  }
+
   private record Denial(String state,String code,OffsetDateTime next) {}
 
   // Inspect the complete phase without creating attempts for unvisited siblings.
@@ -379,6 +400,7 @@ final class DiscoveryRecovery {
     if(existing.isEmpty())return null;
     var dependency=existing.getFirst();
     if(dependency.get("active_request")==null && dependency.get("budget_deadline")!=null)expireLocked(dependency);
+    probeSuspended(job,provider);
     return db.sql("""
         select d.state,i.code,d.active_request,o.request_id,
           greatest(d.next_attempt_at,d.retry_not_before)>clock_timestamp() as cooling,

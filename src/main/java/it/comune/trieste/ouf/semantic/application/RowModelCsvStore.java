@@ -11,7 +11,6 @@ import java.security.*;
 import java.sql.Timestamp;
 import java.time.*;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 import javax.crypto.*;
 import javax.crypto.spec.GCMParameterSpec;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -19,7 +18,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** One authorized assessment attempt at a time. Never hold a transaction over the gateway. */
 final class RowModelCsvStore {
-  private static final int[] DELAYS = {5, 15, 60, 300, 900};
   private static final int LEASE = 30;
   private static final SecureRandom RANDOM = new SecureRandom();
   private static final ObjectMapper ACTORS = new ObjectMapper().registerModule(new JavaTimeModule());
@@ -43,7 +41,7 @@ final class RowModelCsvStore {
 
   record Cursor(int pages, long offset, int bytes) {}
   record Claim(String scope, String pin, UUID session, int attempt, Instant deadline, Cursor cursor) {}
-  private record Stored(Claim claim, Checkpoint state, Instant next, boolean databaseFailure) {}
+  private record Stored(Claim claim, Checkpoint state, Instant next) {}
   record Delivery(Claim claim, Review review, byte[] body, PrincipalContext actor) {}
 
   // The checkpoint is the only lease and capacity reservation, also while delivering.
@@ -59,8 +57,7 @@ final class RowModelCsvStore {
     return new Stored(new Claim(rs.getString("scope_hash"), rs.getString("snapshot_hash"),
         rs.getObject("session_id", UUID.class), rs.getInt("attempt"), rs.getTimestamp("deadline").toInstant(),
         new Cursor(rs.getInt("page_count"), rs.getLong("next_offset"), rs.getInt("byte_count"))),
-        Checkpoint.valueOf(rs.getString("state")), rs.getTimestamp("next_at").toInstant(),
-        rs.getBoolean("database_failure"));
+        Checkpoint.valueOf(rs.getString("state")), rs.getTimestamp("next_at").toInstant());
   }
 
   private Timestamp now() { return Timestamp.from(clock.instant()); }
@@ -113,8 +110,6 @@ final class RowModelCsvStore {
     String scope = old.scope;
     var start = clock.instant();
     var lease = Timestamp.from(start.plusSeconds(LEASE));
-    if (row.state == Checkpoint.BLOCKED && row.databaseFailure && old.pin.equals(pin))
-      throw new RowModelFailure.DatabaseBlocked();
     if (!row.state.active()) throw new RowModelRemote.Stale();
     if (!old.pin.equals(pin)) {
       stop(scope, Checkpoint.BLOCKED);
@@ -390,19 +385,17 @@ final class RowModelCsvStore {
     } catch (RuntimeException failure) {
       var delay = RowModelFailure.retryAfter(failure);
       if (delay != null) throw new RowModelGateway.Unavailable(pause(claim, delay));
-      if (RowModelFailure.database(failure)) stop(claim, Checkpoint.BLOCKED, true);
-      else block(claim);
+      block(claim);
       throw failure;
     }
   }
 
   Duration pause(Claim claim, Duration requested) {
-    long base = DELAYS[Math.min(claim.attempt, DELAYS.length) - 1] * 1000L;
-    var delay = Duration.ofMillis(base + ThreadLocalRandom.current().nextLong(base / 5 + 1));
+    var delay = RowModelFailure.backoff(claim.attempt);
     if (requested.compareTo(delay) > 0) delay = requested;
     var at = clock.instant();
     if (claim.attempt == 128 || delay.compareTo(Duration.between(at, claim.deadline.minusSeconds(LEASE))) > 0) {
-      stop(claim, Checkpoint.EXHAUSTED, false);
+      stop(claim, Checkpoint.EXHAUSTED);
       throw new RowModelRemote.Stale();
     }
     update(claim, "state='PAUSED',next_at=?", Timestamp.from(at.plus(delay)));
@@ -410,12 +403,8 @@ final class RowModelCsvStore {
   }
 
   private void stop(String scope, Checkpoint state) {
-    stop(scope, state, false);
-  }
-
-  private void stop(String scope, Checkpoint state, boolean databaseFailure) {
-    if (state.active() || db.update("update ouf_sem.row_model_csv_checkpoint set state=?,database_failure=? "
-        + "where scope_hash=? and " + Checkpoint.ACTIVE, state.name(), databaseFailure, scope) != 1)
+    if (state.active() || db.update("update ouf_sem.row_model_csv_checkpoint set state=? where scope_hash=? and "
+        + Checkpoint.ACTIVE, state.name(), scope) != 1)
       throw new RowModelRemote.Stale();
     // RECONCILE retains the encrypted callback, prefix and incident budget.
     db.update("""
@@ -424,12 +413,12 @@ final class RowModelCsvStore {
         """, scope, scope);
   }
 
-  void block(Claim claim) { stop(claim, Checkpoint.BLOCKED, false); }
+  void block(Claim claim) { stop(claim, Checkpoint.BLOCKED); }
 
-  private void stop(Claim claim, Checkpoint state, boolean databaseFailure) {
+  private void stop(Claim claim, Checkpoint state) {
     tx.executeWithoutResult(status -> {
       check(claim);
-      stop(claim.scope, state, databaseFailure);
+      stop(claim.scope, state);
     });
   }
 
@@ -446,6 +435,16 @@ final class RowModelCsvStore {
   }
 
   void expire() {
+    // The previous version stopped a review for any database failure. Within its window, resume it: a callback
+    // kept its pages, an unfinished reading lost them and starts again.
+    db.update("""
+        update ouf_sem.row_model_csv_checkpoint c set state='PAUSED',database_failure=false,
+          page_count=case when kept then page_count else 0 end,next_offset=case when kept then next_offset else 0 end,
+          byte_count=case when kept then byte_count else 0 end
+        from (select s.scope_hash,exists(select 1 from ouf_sem.row_model_csv_page p where p.scope_hash=s.scope_hash) as kept
+              from ouf_sem.row_model_csv_checkpoint s) pages
+        where pages.scope_hash=c.scope_hash and c.state='BLOCKED' and c.database_failure and c.deadline>?
+        """, now());
     tx.executeWithoutResult(status -> db.queryForList("""
         select scope_hash from ouf_sem.row_model_csv_checkpoint
         where %s and deadline<=? for update skip locked

@@ -3,13 +3,18 @@ package it.comune.trieste.ouf.semantic.application;
 import java.sql.Timestamp;
 import java.time.*;
 import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** One open load incident per tenant. A crashed loader consumes its reservation. */
+/**
+ * One open load incident per tenant. A crashed loader consumes its reservation.
+ * PAUSED -> BUILDING -> removed on admission, else PAUSED again. BLOCKED means that these exact files were
+ * refused: a new installation is tried at once, the same one at the pace of the incident, since a file can be
+ * restored under unchanged pins. EXHAUSTED is only read, from the previous version.
+ */
 final class RowModelCatalogAttempts {
-  private static final int[] DELAYS = {5, 15, 60, 300, 900};
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(RowModelCatalogAttempts.class);
+  private static final Duration WINDOW = Duration.ofHours(24);
   private final JdbcTemplate db;
   private final TransactionTemplate tx;
   private final String tenant;
@@ -27,42 +32,43 @@ final class RowModelCatalogAttempts {
   }
 
   static Instant retryAt(Instant now, int number) {
-    long base = DELAYS[Math.min(number, DELAYS.length) - 1] * 1000L;
-    return now.plusMillis(base + ThreadLocalRandom.current().nextLong(base / 5 + 1));
+    return now.plus(RowModelFailure.backoff(number));
   }
 
   Attempt begin(String pins) {
-    Attempt reserved = tx.execute(status -> {
+    return tx.execute(status -> {
       var now = clock.instant();
       db.update("""
           insert into ouf_sem.row_model_catalog_load(tenant_id,deadline,next_at)
           values (?,?,?) on conflict do nothing
-          """, tenant, Timestamp.from(now.plus(Duration.ofHours(24))), Timestamp.from(now));
+          """, tenant, Timestamp.from(now.plus(WINDOW)), Timestamp.from(now));
       var prior = db.queryForObject("""
           select * from ouf_sem.row_model_catalog_load where tenant_id=? for update
           """, (rs, i) -> new Attempt(rs.getObject("token", UUID.class), rs.getInt("attempts"),
           rs.getTimestamp("deadline").toInstant(), rs.getTimestamp("next_at").toInstant(),
           rs.getString("state"), rs.getString("rejected_pin")), tenant);
       now = clock.instant();
-      if ("BLOCKED".equals(prior.state) && pins.equals(prior.rejected)) throw new RowModelCatalog.Unavailable();
-      if (now.isBefore(prior.next) && now.isBefore(prior.deadline) && "BUILDING".equals(prior.state))
-        throw new RowModelCatalog.Temporary(); // Poll for completion, not just lease expiry.
-      if (prior.expired(now) || "EXHAUSTED".equals(prior.state)) {
-        db.update("update ouf_sem.row_model_catalog_load set state='EXHAUSTED' where tenant_id=?", tenant);
-        return null;
+      if (now.isBefore(prior.next)) switch (prior.state) {
+        case "BUILDING" -> throw new RowModelCatalog.Temporary(); // Poll for completion, not just lease expiry.
+        case "BLOCKED" -> { if (pins.equals(prior.rejected)) throw new RowModelCatalog.Unavailable(); }
+        default -> throw new RowModelCatalog.Temporary(prior.next);
       }
-      if (now.isBefore(prior.next)) throw new RowModelCatalog.Temporary(prior.next);
+      int number = prior.number;
+      var deadline = prior.deadline;
+      if (prior.expired(now)) {
+        // The window includes the time spent switched off. It bounds the counter, never the recovery.
+        number = Math.min(number, RowModelFailure.DELAYS.length);
+        deadline = now.plus(WINDOW);
+        log.warn("row-model catalog still not loaded tenant={} attempts={}", tenant, prior.number);
+      }
       var token = UUID.randomUUID();
       var until = now.plusSeconds(300);
-      if (until.isAfter(prior.deadline)) until = prior.deadline;
       db.update("""
-          update ouf_sem.row_model_catalog_load set token=?, attempts=attempts+1, state='BUILDING',
+          update ouf_sem.row_model_catalog_load set token=?, attempts=?, deadline=?, state='BUILDING',
             next_at=?, rejected_pin=null where tenant_id=?
-          """, token, Timestamp.from(until), tenant);
-      return new Attempt(token, prior.number + 1, prior.deadline, until, "BUILDING", null);
+          """, token, number + 1, Timestamp.from(deadline), Timestamp.from(until), tenant);
+      return new Attempt(token, number + 1, deadline, until, "BUILDING", null);
     });
-    if (reserved == null) throw new RowModelCatalog.Exhausted();
-    return reserved;
   }
 
   // Removal and outbox admission commit together or both roll back. No index work in the transaction.
@@ -90,15 +96,13 @@ final class RowModelCatalogAttempts {
 
   Instant failed(Attempt attempt, String rejected) {
     var now = clock.instant();
-    var next = rejected == null ? retryAt(now, attempt.number) : now;
-    String state = attempt.expired(now) || !next.isBefore(attempt.deadline) ? "EXHAUSTED"
-        : rejected == null ? "PAUSED" : "BLOCKED";
+    var next = retryAt(now, attempt.number);
+    String state = rejected == null ? "PAUSED" : "BLOCKED";
     if (db.update("""
         update ouf_sem.row_model_catalog_load set state=?, next_at=?, rejected_pin=?
           where tenant_id=? and token=? and state='BUILDING' and next_at>?
         """, state, Timestamp.from(next), rejected, tenant, attempt.token, Timestamp.from(now)) != 1)
       throw new RowModelCatalog.Temporary();
-    if ("EXHAUSTED".equals(state)) throw new RowModelCatalog.Exhausted();
     return next;
   }
 }

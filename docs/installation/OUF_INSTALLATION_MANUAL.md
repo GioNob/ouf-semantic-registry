@@ -641,14 +641,19 @@ Non reimpostare tentativi o scadenze. Una modifica dell'identità o destinazione
 riconciliazione amministrativa prima della riattivazione.
 
 Ogni replica ammette due valutazioni simultanee per lasciare capacità alle letture
-di controllo. Un worker dedicato controlla la release ogni 5 secondi, un evento alla volta in ordine.
-Limite di 256 eventi pendenti per tenant. A saturazione si blocca l'ammissione della
-nuova release. Il destinatario deve deduplicare per eventId e rileggere il catalogo
-corrente anche se una notifica è storica. Lease di 30 secondi, chiamate token e
-Gateway limitate a 5 secondi ciascuna. Solo errori classificati transitori consentono
-nuovi tentativi con attese di 5/15/60/300/900 secondi più jitter fino al 20%,
-rispettando Retry-After. Massimo 128 tentativi entro 24 ore dalla creazione.
-Il primo evento BLOCKED o EXHAUSTED sospende la coda e richiede intervento.
+di controllo. Un worker dedicato controlla la release ogni 5 secondi e annuncia la sola
+release corrente. Onboarding conferma un evento solo se coincide con il catalogo che rilegge,
+e invalida ogni pratica legata a un altro: un evento superato non è più confermabile e quello
+nuovo ne ha tutto l'effetto. Perciò una nuova release chiude come ACKED gli eventi precedenti.
+Il destinatario deduplica per eventId. Lease di 30 secondi, chiamate token e
+Gateway limitate a 5 secondi ciascuna. Rete, TLS, token, 401, 403, 404, 409, 429, 5xx, certificato
+e database sono attese, con 5/15/60/300/900 secondi più jitter fino al 20%,
+rispettando Retry-After fino a un giorno, senza numero massimo. Ogni 24 ore o 128 tentativi si apre
+una nuova finestra (`recovery_session`) che mantiene il passo più lento e lascia un avviso nei log.
+BLOCKED indica che il destinatario ha rifiutato il contenuto: non trattiene il catalogo né la
+release successiva, e si riprova allo stesso passo. Le righe BLOCKED o EXHAUSTED lasciate dalla
+versione precedente ripartono da sole. `last_error`, `failing_since` e `next_at` dicono perché
+l'evento aspetta, da quando e fino a quando.
 Controllare le metriche `ouf.semantic.row.model.catalog.ready`,
 `ouf.semantic.row.model.notifications.pending`, `.stopped` ed `.errors`.
 La disponibilità del catalogo resta distinta dalla vitalità del processo.
@@ -667,18 +672,14 @@ V36 conserva in `ouf_sem.row_model_catalog_load` un solo caricamento aperto per 
 Includere la tabella nel backup coerente con l'outbox. Lo stato BUILDING prenota
 un tentativo per al massimo 300 secondi, inclusa la ricostruzione di un mirror
 diverso da discovery. Un esito tardivo non può pubblicare. PAUSED applica le attese
-5/15/60/300/900 secondi più jitter fino al 20%, con 128 tentativi entro 24 ore.
-BLOCKED richiede la verifica della configurazione e dei file prima di distribuire
-nuovi pin approvati. EXHAUSTED richiede intervento umano. Nessun rinnovo automatico.
-Il rinnovo dell'outbox riguarda soltanto le notifiche. Se PostgreSQL è irraggiungibile,
-il processo sospende i caricamenti e limita localmente le sonde al database.
-Un guasto transitorio comprovato del database durante la pubblicazione porta
-a PAUSED e permette di riprovare con gli stessi pin. Per SQLSTATE 57014 la
-diagnosi primaria PostgreSQL riconosciuta è `canceling statement due to statement timeout`
-(`lc_messages=C`). Una cancellazione esplicita o una diagnosi non riconosciuta
-restano bloccanti. Il solo errore Spring di acquisizione
-o di apertura della transazione non basta. Credenziali, configurazione,
-integrità e cause ignote restano bloccanti.
+5/15/60/300/900 secondi più jitter fino al 20%, senza numero massimo: 24 ore o 128 tentativi
+aprono una nuova finestra. BLOCKED indica che i file installati sono stati rifiutati. Il catalogo
+non si serve, e il controllo si ripete allo stesso passo, quindi basta ripristinare il file.
+Nuovi pin si provano subito. Se PostgreSQL non risponde o nega
+l'accesso, il processo sospende i caricamenti, interroga il database al più ogni
+72 secondi e riparte da solo, senza riavvio. Ogni errore del database
+è un'attesa, salvo dati non validi (SQLSTATE 22, 23 e 44). La readiness espone
+`cause`, e `failing_since` l'inizio dell'incidente.
 
 ### 14.7 D-135 ondata 2, profilo privato Semantic
 
@@ -797,8 +798,10 @@ rispettando eventuali attese superiori di Onboarding. A ogni ripresa riautorizza
 l'intero snapshot. Le consegne in RECONCILE trattengono le prove cifrate
 fuori dalla capacità ordinaria. Mantenere la fonte originale presso Onboarding. Monitorare
 `ouf.semantic.row.model.csv.paused` e `ouf.semantic.row.model.csv.stopped`.
-BLOCKED ed EXHAUSTED richiedono intervento. Il riarmo seguente riguarda solo
-le notifiche di catalogo.
+BLOCKED ed EXHAUSTED di una verifica CSV richiedono intervento. Fanno eccezione le verifiche che la
+versione precedente ha fermato per un errore del database: entro la loro scadenza ripartono da sole.
+Il riarmo seguente riguarda solo le notifiche di catalogo lasciate EXHAUSTED dalla versione precedente,
+e serve solo ad anticiparle.
 
 Solo HUMAN autorizzato nel tenant con scope e capability `ouf.semantic.row-model.retry`
 può inviare `POST /trusted-human/v1/semantic/row-model/catalog-changed/retry`, JSON

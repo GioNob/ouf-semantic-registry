@@ -220,17 +220,97 @@ class RowModelGatewayClientTest {
     HttpResponse<?> response = mock(HttpResponse.class);
     when(response.sslSession()).thenReturn(Optional.empty());
     assertThatThrownBy(() -> RowModelGatewayClient.requireCertificate(response))
-        .isInstanceOf(RowModelGateway.Rejected.class);
+        .isInstanceOf(RowModelGateway.Unavailable.class);
     var session = mock(SSLSession.class);
     when(response.sslSession()).thenReturn(Optional.of(session));
     assertThatThrownBy(() -> RowModelGatewayClient.requireCertificate(response))
-        .isInstanceOf(RowModelGateway.Rejected.class);
+        .isInstanceOf(RowModelGateway.Unavailable.class);
     var certificate = mock(X509Certificate.class);
     when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{certificate});
     RowModelGatewayClient.requireCertificate(response);
     verify(certificate).checkValidity();
     doThrow(new CertificateExpiredException()).when(certificate).checkValidity();
     assertThatThrownBy(() -> RowModelGatewayClient.requireCertificate(response))
+        .isInstanceOf(RowModelGateway.Unavailable.class);
+  }
+
+  @Test void onlyAnAnswerAboutTheContentIsARefusal() {
+    HttpResponse<byte[]> response = mock(HttpResponse.class);
+    when(response.headers()).thenReturn(java.net.http.HttpHeaders.of(java.util.Map.of(), (k,v) -> true));
+    for (int status : new int[]{401, 403, 404, 408, 409, 425, 429, 500, 501, 502, 503, 504, 507}) {
+      when(response.statusCode()).thenReturn(status);
+      assertThatThrownBy(() -> RowModelGatewayClient.accept(response, false, false)).as("%s", status)
+          .isInstanceOf(RowModelGateway.Unavailable.class);
+    }
+    for (int status : new int[]{302, 400, 410, 413, 415, 422}) {
+      when(response.statusCode()).thenReturn(status);
+      assertThatThrownBy(() -> RowModelGatewayClient.accept(response, false, false)).as("%s", status)
+          .isInstanceOf(RowModelGateway.Rejected.class);
+    }
+    // On a receipt the conflict is the owner's answer about this very version.
+    when(response.statusCode()).thenReturn(409);
+    assertThatThrownBy(() -> RowModelGatewayClient.accept(response, true, false))
         .isInstanceOf(RowModelGateway.Rejected.class);
   }
+
+  /** CSV activation requirement 24: scopes granted by mistake are never used, and need no restart once removed. */
+  @Test void announcementWaitsForTheRightTokenAndForTheTransport(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp)
+      throws Exception {
+    var file = java.nio.file.Files.writeString(temp.resolve("fixture"), "synthetic");
+    if (java.nio.file.Files.getFileStore(file).supportsFileAttributeView("posix"))
+      java.nio.file.Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", file);
+    var session = mock(SSLSession.class);
+    when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{mock(X509Certificate.class)});
+    java.util.function.Function<String,HttpResponse<byte[]>> token = suffix -> {
+      HttpResponse<byte[]> issued = mock(HttpResponse.class);
+      when(issued.statusCode()).thenReturn(200);
+      when(issued.headers()).thenReturn(java.net.http.HttpHeaders.of(
+          java.util.Map.of("Content-Type", java.util.List.of("application/json")), (k,v) -> true));
+      when(issued.body()).thenReturn(("{\"token_type\":\"Bearer\",\"access_token\":\"synthetic\",\"expires_in\":60,\"scope\":\""
+          + "ouf.onboarding.row-model.invalidate" + suffix + "\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      return issued;
+    };
+    java.util.function.IntFunction<HttpResponse<byte[]>> answer = status -> {
+      HttpResponse<byte[]> reply = mock(HttpResponse.class);
+      when(reply.statusCode()).thenReturn(status);
+      when(reply.sslSession()).thenReturn(Optional.of(session));
+      when(reply.headers()).thenReturn(java.net.http.HttpHeaders.of(java.util.Map.of(), (k,v) -> true));
+      return reply;
+    };
+    var body = "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var script = new java.util.ArrayDeque<java.util.concurrent.Callable<HttpResponse<byte[]>>>();
+    var called = new java.util.ArrayList<String>();
+    try (var http = mockStatic(BoundedResponseBody.class)) {
+      http.when(() -> BoundedResponseBody.send(any(), any(), anyInt())).thenAnswer(call -> {
+        var request = call.getArgument(1, java.net.http.HttpRequest.class);
+        called.add(request.uri().getPath().replaceAll(".*/", ""));
+        return script.remove().call();
+      });
+      var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+      script.add(() -> token.apply(" ouf.other.read"));
+      assertThatThrownBy(() -> gateway.catalogChanged(body))
+          .isInstanceOf(RowModelGatewayClient.CredentialFailure.class).hasMessage("GATEWAY_TOKEN_INVALID");
+      assertThat(called).containsExactly("token");
+      called.clear();
+      // The grant is corrected: same process, next attempt. A token refused by the recipient is not replayed.
+      script.add(() -> token.apply(""));
+      script.add(() -> answer.apply(401));
+      assertThatThrownBy(() -> gateway.catalogChanged(body)).isInstanceOf(RowModelGatewayClient.CredentialFailure.class);
+      script.add(() -> token.apply(""));
+      script.add(() -> { throw new java.util.concurrent.ExecutionException(new javax.net.ssl.SSLHandshakeException("fixture")); });
+      assertThatThrownBy(() -> gateway.catalogChanged(body)).isInstanceOf(RowModelGateway.Unavailable.class);
+      script.add(() -> { throw new InterruptedException(); });
+      assertThatThrownBy(() -> gateway.catalogChanged(body)).isInstanceOf(RowModelGateway.Unavailable.class);
+      assertThat(Thread.interrupted()).isTrue();
+      script.add(() -> answer.apply(204));
+      gateway.catalogChanged(body);
+      assertThat(called).containsExactly("token", "catalog-changed", "token", "catalog-changed", "catalog-changed", "catalog-changed");
+      assertThat(script).isEmpty();
+    }
+  }
+
 }

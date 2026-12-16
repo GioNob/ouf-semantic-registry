@@ -165,7 +165,7 @@ class LiveCatalogTest {
     }
     doAnswer(call -> call.getArgument(1, org.springframework.jdbc.core.ResultSetExtractor.class)
         .extractData(empty)).when(db).query(anyString(),
-            any(org.springframework.jdbc.core.ResultSetExtractor.class), eq("tenant-a"));
+            any(org.springframework.jdbc.core.ResultSetExtractor.class), any(), eq("tenant-a"));
     var live = spy(new LiveCatalog(db, "tenant-a"));
     var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, live);
     for (int i = 0; i < 130; i++) assertThatThrownBy(worker::poll).isInstanceOf(Temporary.class);

@@ -273,7 +273,7 @@ class RowModelReplicaTest {
     var catalog = mock(RowModelCatalog.class);
     when(catalog.snapshot()).thenAnswer(call -> {
       if (db.queryForObject("select count(*) from ouf_sem.row_model_csv_checkpoint where scope_hash=?",
-          Integer.class, dynamicScope()) > 0) throw new RowModelCatalog.AdmissionFull(null);
+          Integer.class, dynamicScope()) > 0) throw new RowModelCatalog.Temporary();
       return RowModelV2Test.release;
     });
     assertThatThrownBy(() -> dynamic(0, catalog).assess(command, tenant, this::grant))
@@ -533,7 +533,7 @@ class RowModelReplicaTest {
     when(catalog.snapshot()).thenAnswer(call -> {
       if (!offsets.isEmpty() && db.queryForObject("""
           select page_count from ouf_sem.row_model_csv_checkpoint where scope_hash=?
-          """, Integer.class, checkpoint) == 1) throw new RowModelCatalog.AdmissionFull(null);
+          """, Integer.class, checkpoint) == 1) throw new RowModelCatalog.Temporary();
       return RowModelV2Test.release;
     });
     assertThatThrownBy(() -> dynamic(0, catalog).assess(command, tenant, this::grant))
