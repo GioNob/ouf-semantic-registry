@@ -168,6 +168,28 @@ class PublishedCompatibilityTest {
     }
   }
 
+  @Test void genericLiteralsNeedNoDiscoveryCatalog() throws Exception {
+    var search = new PublishedBatchSearch(db,JSON,true,Optional.empty(),Optional.empty());
+    candidate(1);
+    var model = ModelFactory.createDefaultModel();
+    try {
+      for (String range : List.of(LITERAL,PLAIN)) {
+        var id = model.createResource(ID).removeProperties().addProperty(RDF.type,OWL.DatatypeProperty)
+            .addProperty(RDFS.range,model.createResource(range));
+        var bytes = new java.io.ByteArrayOutputStream();
+        id.getModel().write(bytes,"N-TRIPLES");
+        when(row.getObject("revision_id",UUID.class)).thenReturn(UUID.randomUUID());
+        when(row.getBytes("rdf_bytes")).thenReturn(bytes.toByteArray());
+        when(row.getString("rdf_hash")).thenReturn(HexFormat.of().formatHex(
+            MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray())));
+        for (String value : List.of(X+"string",X+"integer",X+"unsignedInt",NS+"Child"))
+          assertThat(search.search(List.of(intent(null,value)),1,i -> true).results().getFirst().hits())
+              .as("%s / %s",range,value)
+              .hasSize(value.equals(X+"string") || value.equals(X+"integer") && range.equals(LITERAL) ? 1 : 0);
+      }
+    } finally { model.close(); }
+  }
+
   @Test void blankNodesInvalidateOnlyTheirOwnRole(@TempDir Path temp) throws Exception {
     var ttl = TREE + """
         x:segnale a owl:ObjectProperty ; rdfs:domain x:Parent, [ a owl:Class ] ; rdfs:range x:Parent .

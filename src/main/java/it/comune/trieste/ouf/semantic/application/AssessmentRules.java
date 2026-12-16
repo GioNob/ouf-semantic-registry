@@ -15,6 +15,7 @@ public final class AssessmentRules {
   private final List<Evidence> evidence = new ArrayList<>();
   private final Set<String> gaps = new LinkedHashSet<>();
   private final Set<String> reasons = new LinkedHashSet<>();
+  private final boolean genericLiterals;
   private boolean incompatible;
   private int domainDistance = Integer.MAX_VALUE;
   private int rangeDistance = Integer.MAX_VALUE;
@@ -22,6 +23,8 @@ public final class AssessmentRules {
   record Match(int domain, int range) {
     static final Match UNFILTERED = new Match(0,0);
   }
+
+  private AssessmentRules(boolean genericLiterals) { this.genericLiterals = genericLiterals; }
 
   private Verdict verdict() {
     return incompatible ? INCOMPATIBLE : gaps.isEmpty() ? FIT : INSUFFICIENT_EVIDENCE;
@@ -33,8 +36,9 @@ public final class AssessmentRules {
 
   // Search asks for proof of just the supplied roles. Receipts also require
   // the path, transform, release and observed values checked in check().
+  // Only the live search calls this, possibly without a discovery ontology.
   static Match match(TableOntology ontology, Term term, String domain, String range) {
-    var rules = new AssessmentRules();
+    var rules = new AssessmentRules(true);
     if (domain != null && ontology != null && !ontology.hasClass(domain)) return null;
     boolean object = range != null && !range.startsWith(XSD);
     DataType actual = range == null ? null : (object ? DataType.IRI : literalType(range));
@@ -55,7 +59,7 @@ public final class AssessmentRules {
 
   static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
                          boolean releaseAdmitted) {
-    var rules = new AssessmentRules();
+    var rules = new AssessmentRules(ontology.live());
     rules.check(ontology, request.target(), context, candidate, releaseAdmitted);
     return new Result(rules.verdict(), List.copyOf(rules.evidence), List.copyOf(rules.gaps), List.copyOf(rules.reasons));
   }
@@ -156,7 +160,7 @@ public final class AssessmentRules {
     }
     triple("ASSERTED_PROPERTY_TYPE", term, RDF.type, (literal ? OWL.DatatypeProperty : OWL.ObjectProperty).getURI());
     for (String range : new TreeSet<>(term.ranges())) {
-      if (literal) literalRange(range, actual, ontology != null && ontology.live());
+      if (literal) literalRange(range, actual, genericLiterals);
       else if (valueClass == null) gap("OBJECT_RESOLUTION_REQUIRED");
       else {
         var proof = subclassProof(ontology, valueClass, range);

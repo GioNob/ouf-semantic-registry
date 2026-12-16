@@ -256,7 +256,8 @@ public final class RowModelCatalog {
     Exception missing = null;
     try { pins = readPins(); }
     catch (IOException | RuntimeException failure) { missing = failure; }
-    String key = pins == null ? "invalid" : pins.toString();
+    // A file-mode replica refuses an epoch advanced by live mode. That verdict is not about these pins.
+    String key = (live == null ? "" : "live/") + (pins == null ? "invalid" : pins);
     var attempt = attempts.begin(key);
     storageFailures = 0;
     var prior = state.get();

@@ -80,7 +80,7 @@ final class PublishedReferences {
         .thenComparingInt(Hit::position);
     var best = new ArrayList<Hit>();
     var mapper = new ColumnMapRowMapper();
-    query.withFetchSize(16).query((ResultSetExtractor<Void>) rows -> {
+    query.withFetchSize(16).query((ResultSetExtractor<Integer>) rows -> {
       int position = 0;
       while (rows.next()) {
         double score = rows.getDouble("score");
@@ -95,7 +95,7 @@ final class PublishedReferences {
         best.add(-Collections.binarySearch(best, hit, order)-1, hit);
         if (best.size() > limit) best.removeLast();
       }
-      return null;
+      return position; // JdbcClient rejects a null result.
     });
     checkCurrent();
     return best.stream().map(Hit::details).toList();

@@ -77,6 +77,18 @@ class LiveCatalogTest {
     }
   }
 
+  // During activation an old replica may still refuse the same installation read from its file.
+  @Test void fileReplicaCannotRejectTheLiveInstallation() {
+    var keys = new ArrayList<String>();
+    doAnswer(call -> { keys.add(call.getArgument(0)); return null; }).when(attempts).begin(any());
+    for (var live : Arrays.asList(null, source)) {
+      var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, live);
+      assertThat(worker.poll().installed().epoch()).isEqualTo(4);
+    }
+    // The file key is also written by versions that know no live mode.
+    assertThat(keys).doesNotHaveDuplicates().first().asString().startsWith("Pins[epoch=4,");
+  }
+
   @Test void onlyPublicationChangesWhileServingOldPinAndReusingBothIndexes() throws Exception {
     var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, source);
     var before = worker.poll();
