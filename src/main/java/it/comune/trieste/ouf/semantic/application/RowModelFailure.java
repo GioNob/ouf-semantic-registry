@@ -64,6 +64,7 @@ public final class RowModelFailure {
       case RowModelCatalog.Temporary catalog -> Duration.ofSeconds(catalog.retrySeconds());
       case RowModelCatalog.Unavailable catalog -> Duration.ZERO;
       case RowModelGatewayClient.CredentialFailure token -> Duration.ZERO;
+      case RowModelRemote.NotPermitted missing -> Duration.ZERO;
       case SecurityException denied -> null;
       default -> temporaryDatabase(failure) ? Duration.ZERO : null;
     };

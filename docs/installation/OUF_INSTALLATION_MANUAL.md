@@ -637,8 +637,11 @@ Conservare `ouf_sem.row_model_catalog_outbox` nel backup transazionale. Contiene
 metadati del tenant e della release, digest di destinazione, UUID, stato, tentativi e tempi.
 Non contiene credenziali né modelli. Ripristinare insieme configurazione, pin, catalogo,
 mirror e storia Flyway. Spegnere entrambi i flag per il ritorno senza eliminare V30.
-Non reimpostare tentativi o scadenze. Una modifica dell'identità o destinazione richiede
-riconciliazione amministrativa prima della riattivazione.
+Non reimpostare tentativi o scadenze. Dopo una modifica dell'identità o della destinazione il
+catalogo riparte da solo al primo caricamento: l'annuncio non ancora confermato va subito alla
+nuova destinazione con lo stesso eventId, quelli già confermati non si ripetono. Tutte le repliche
+devono avere la stessa configurazione. Una verifica CSV già sigillata resta invece legata alla
+destinazione per cui è nata e riparte solo se quella configurazione torna.
 
 Ogni replica ammette due valutazioni simultanee per lasciare capacità alle letture
 di controllo. Un worker dedicato controlla la release ogni 5 secondi e annuncia la sola
@@ -791,15 +794,21 @@ Dopo un timeout del callback
 Semantic ripete autonomamente l'attestazione identica. Conservare le tabelle
 nei backup. Per stati e transizioni consultare [TABLE_DISCOVERY](../TABLE_DISCOVERY.md#macchina-a-stati-della-verifica-csv-e-della-consegna).
 
-La capacità è di 32 ambiti attivi, sospesi o in attesa di ricevuta per DB. Ogni sessione dura al massimo
-24 ore e ammette 128 tentativi inclusi i crash, con lease di 30 secondi rinnovato
+La capacità è di 32 ambiti attivi, sospesi o in attesa di ricevuta per DB. Dal quinto
+tentativo una verifica in attesa non occupa più un posto. Non c'è un numero massimo di tentativi:
+ogni 24 ore o 128 tentativi si apre una nuova finestra allo stesso passo, con lease di 30 secondi rinnovato
 per pagina. Attese di 5, 15, 60, 300 e 900 secondi più jitter fino al 20%,
 rispettando eventuali attese superiori di Onboarding. A ogni ripresa riautorizzare
 l'intero snapshot. Le consegne in RECONCILE trattengono le prove cifrate
 fuori dalla capacità ordinaria. Mantenere la fonte originale presso Onboarding. Monitorare
 `ouf.semantic.row.model.csv.paused` e `ouf.semantic.row.model.csv.stopped`.
-BLOCKED ed EXHAUSTED di una verifica CSV richiedono intervento. Fanno eccezione le verifiche che la
-versione precedente ha fermato per un errore del database: entro la loro scadenza ripartono da sole.
+Un permesso che manca è un'attesa: si ricontrolla a ogni passo e la verifica riprende quando torna.
+Le modifiche ai permessi di altri non la toccano. BLOCKED è definitivo: regola DENY esplicita, pin
+revocato, contenuto o catalogo diversi, dato manomesso. Il rimedio è una nuova revisione da
+Onboarding. EXHAUSTED indica una lettura che nessun comando ha ripreso per una finestra intera: il
+comando successivo la ricomincia. Le verifiche fermate dalla versione precedente hanno un nuovo
+controllo completo, le consegne da sole e le letture al comando successivo. Con un ritorno alla
+versione precedente, le verifiche iniziate da questa vanno ripetute con una nuova revisione.
 Il riarmo seguente riguarda solo le notifiche di catalogo lasciate EXHAUSTED dalla versione precedente,
 e serve solo ad anticiparle.
 

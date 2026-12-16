@@ -491,6 +491,23 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
   }
 
   @Test @org.springframework.transaction.annotation.Transactional
+  void unacknowledgedNoticeHoldsNewTermsForHalfAnHourAtMost() throws Exception {
+    install("", 1, publishClass("PrimoTetto"));
+    restart().poll();
+    var second = publishClass("SecondoTetto");
+    var held = restart().poll();
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    doThrow(new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(java.time.Duration.ofHours(23)))
+        .when(owner).catalogChanged(any());
+    deliver(owner, held, 1);
+    var third = publishClass("TerzoTetto");
+    db.update("update ouf_sem.row_model_catalog_outbox set created_at=now()-interval '29 minutes' where tenant_id=?", TENANT);
+    assertThat(restart().poll().view().catalog().publicationSetId()).isEqualTo(second);
+    db.update("update ouf_sem.row_model_catalog_outbox set created_at=now()-interval '31 minutes' where tenant_id=?", TENANT);
+    assertThat(restart().poll().view().catalog().publicationSetId()).isEqualTo(third);
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
   void unacknowledgedNoticeHoldsNewTermsOnlyForTheFirstAttempts() throws Exception {
     install("", 1, publishClass("Primo"));
     var first = restart().poll();

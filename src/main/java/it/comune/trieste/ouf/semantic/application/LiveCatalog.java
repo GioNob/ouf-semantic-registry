@@ -22,7 +22,7 @@ final class LiveCatalog {
     Head(UUID set, long number, Previous previous) { this(set, number, previous, false); }
 
     // Onboarding compares the event to /catalog before acknowledging even a replay. Keep serving its exact
-    // release while the first attempts run, including across restart, so that frequent publications cannot
+    // release while the first attempts run, for 30 minutes at most, including across restart, so that frequent publications cannot
     // starve it. Then go on: the event of the next release has the whole effect of this one (RowModelOutbox).
     // A release admitted from the installed file has no publication set to hold.
     UUID target() { return pending && previous != null && previous.set() != null ? previous.set() : set; }
@@ -33,12 +33,13 @@ final class LiveCatalog {
     return db.query("""
         select p.publication_set_id,p.publication_no,o.epoch,coalesce(l.base_epoch,o.epoch),
                coalesce(l.base_hash,o.catalog_hash),l.mirror_hash,
-               l.publication_set_id,prior.publication_no,o.state in ('READY','CLAIMED') and o.attempts<?,o.state,
+               l.publication_set_id,prior.publication_no,o.state in ('READY','CLAIMED') and o.attempts<?
+                 and o.created_at>now()-interval '30 minutes',o.state,
                exists(select from ouf_sem.row_model_live_catalog history where history.tenant_id=o.tenant_id)
         from (values (1)) anchor
         left join (select publication_set_id,publication_no from ouf_sem.semantic_publication_set
               where status='PUBLISHED' order by publication_no desc limit 1) p on true
-        left join (select tenant_id,epoch,state,attempts,catalog_hash from ouf_sem.row_model_catalog_outbox
+        left join (select tenant_id,epoch,state,attempts,created_at,catalog_hash from ouf_sem.row_model_catalog_outbox
                    where tenant_id=? order by epoch desc limit 1) o on true
         left join ouf_sem.row_model_live_catalog l using(tenant_id,epoch)
         left join ouf_sem.semantic_publication_set prior on prior.publication_set_id=l.publication_set_id

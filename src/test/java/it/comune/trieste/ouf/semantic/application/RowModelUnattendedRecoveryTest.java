@@ -173,6 +173,29 @@ class RowModelUnattendedRecoveryTest {
     assertThat(state(2)).isEqualTo("ACKED");
   }
 
+  @Test void newRecipientGetsWhatIsStillUnconfirmedWithTheSameIdentity() {
+    fault = new RowModelGateway.Unavailable(Duration.ofHours(20));
+    queue(1).deliver(owner, release(2).revision());
+    fault = null;
+    var moved = new RowModelOutbox(db, tx, tenant, "b".repeat(64), at(2));
+    assertThatThrownBy(moved::currentRevision).isInstanceOf(Unavailable.class);
+    moved.observe(release(2));
+    moved.deliver(owner, moved.currentRevision());
+    assertThat(sent).containsExactly(event(2), event(2));
+    assertThat(state(2)).isEqualTo("ACKED");
+    moved.observe(release(3));
+    moved.deliver(owner, release(3).revision());
+    assertThat(state(3)).isEqualTo("ACKED");
+  }
+
+  @Test void newRecipientDoesNotGetAgainWhatWasConfirmed() {
+    queue(1).deliver(owner, release(2).revision());
+    var moved = new RowModelOutbox(db, tx, tenant, "b".repeat(64), at(2));
+    moved.observe(release(2));
+    moved.deliver(owner, moved.currentRevision());
+    assertThat(sent).hasSize(1);
+  }
+
   @Test void catalogLoadOutlivesMoreThanADayOfFaults() {
     long now = 0;
     int builds = 0;
@@ -197,10 +220,11 @@ class RowModelUnattendedRecoveryTest {
   }
 
   @Test void reviewStoppedByADatabaseFailureResumesAndAnyOtherStopStays() {
+    String before = "sha256:" + "e".repeat(64);
     var key = new javax.crypto.spec.SecretKeySpec(new byte[32], "AES");
     String stopped = "db-" + tenant, refused = "refused-" + tenant;
     try {
-      new RowModelCsvStore(db, tx, key, at(0)).open(stopped, "pin");
+      new RowModelCsvStore(db, tx, key, at(0)).open(stopped, before);
       new RowModelCsvStore(db, tx, key, at(0)).open(refused, "pin");
       // The previous version deleted the pages of the stopped reading and left its cursor.
       db.update("""
@@ -209,7 +233,7 @@ class RowModelUnattendedRecoveryTest {
           """, stopped, stopped, refused);
       var later = new RowModelCsvStore(db, tx, key, at(3600));
       later.expire();
-      assertThat(later.open(stopped, "pin").cursor()).isEqualTo(new RowModelCsvStore.Cursor(0, 0, 0));
+      assertThat(later.open(stopped, "v2:pin").cursor()).isEqualTo(new RowModelCsvStore.Cursor(0, 0, 0));
       assertThatThrownBy(() -> later.open(refused, "pin")).isInstanceOf(RowModelRemote.Stale.class);
     } finally {
       db.update("delete from ouf_sem.row_model_csv_checkpoint where scope_hash in (?,?)", stopped, refused);

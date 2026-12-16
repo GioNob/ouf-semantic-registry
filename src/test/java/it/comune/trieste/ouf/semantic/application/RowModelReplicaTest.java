@@ -724,16 +724,119 @@ class RowModelReplicaTest {
     assertThat(props.attestUri().resolve("csv-evidence")).isEqualTo(gateway.resolve("csv-evidence"));
   }
 
-  @Test void policySnapshotDriftWhilePausedBlocksBothReplicas() {
-    interrupt();
-    var changed = new RowModelRemote.Authority() {
-      public void require(String id) { grant(id); }
-      public String policyPin() { return "other-generation"; }
-    };
-    assertThatThrownBy(() -> replica(key, 18000).assess(command, tenant, changed)).isInstanceOf(RowModelRemote.Stale.class);
-    assertThatThrownBy(() -> replica(key, 18001).assess(command, tenant, this::grant)).isInstanceOf(RowModelRemote.Stale.class);
-    assertThat(offsets).containsExactly(0L, 1L);
-    verify(owner, never()).attest(any());
+  private String phase() {
+    return db.queryForObject("select phase from ouf_sem.row_model_csv_status where scope_hash=?", String.class, dynamicScope());
+  }
+
+  private void lostReceipt(RowModelV2Test.AssessmentHttp http, java.util.concurrent.atomic.AtomicBoolean down) {
+    interruptEvidence = false;
+    doReturn(canonical(pin()).getBytes(UTF_8)).when(owner).pin(source.profileId(), 1);
+    doReturn(new byte[0]).when(owner).csvEvidence(any());
+    doAnswer(call -> {
+      if (down.get()) throw new RowModelGateway.Unavailable(Duration.ZERO);
+      var ack = JSON.createObjectNode().put("version", 4).put("state", "BLOCKED")
+          .put("receiptRef", UUID.randomUUID().toString());
+      ack.putObject("next").put("contract", "ouf.next-step.v1").put("action", "DONE")
+          .put("reasonCode", "ROW_MODEL_RECORDED").put("outcome", "SUCCEEDED").put("userMessage", "Registrata");
+      return canonical(ack).getBytes(UTF_8);
+    }).when(owner).attest(any());
+    assertThatThrownBy(() -> dynamic(0).assess(command, tenant, http.worker(http.actor())))
+        .isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThat(phase()).isEqualTo("RETRY");
+  }
+
+  // Every step is a new process. The sealed verification must neither close nor be computed again.
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"permission", "recipient"})
+  void sealedVerificationOutlivesThreeDaysWithoutPermissionOrRecipient(String missing) throws Exception {
+    var http = new RowModelV2Test.AssessmentHttp(tenant);
+    var down = new java.util.concurrent.atomic.AtomicBoolean(true);
+    lostReceipt(http, down);
+    if (missing.equals("permission")) {
+      http.policy(false, false);
+      down.set(false);
+    }
+    long now = 1081;
+    int failures = 0;
+    for (; now < 3 * 86400; now += 1081) {
+      try { dynamic(now).deliverPending(http::worker); } catch (RuntimeException waiting) { failures++; }
+      new RowModelCsvStore(db, tx, key, Clock.fixed(START.plusSeconds(now), ZoneOffset.UTC)).expire();
+      assertThat(phase()).isEqualTo("RETRY");
+    }
+    assertThat(failures).isGreaterThan(200);
+    http.policy(true, false);
+    down.set(false);
+    dynamic(now).deliverPending(http::worker);
+    assertThat(phase()).isEqualTo("ACKED");
+    verify(owner).csvEvidence(any());
+  }
+
+  @Test void permissionRemovedWhileReadingAnswers403WithTheNextAttempt() throws Exception {
+    var http = new RowModelV2Test.AssessmentHttp(tenant);
+    doReturn(canonical(pin()).getBytes(UTF_8)).when(owner).pin(source.profileId(), 1);
+    doAnswer(call -> {
+      http.policy(false, false);
+      return new byte[0];
+    }).when(owner).csvEvidence(any());
+    var response = http.post(dynamic(0), command);
+    assertThat(response.getStatus()).isEqualTo(403);
+    assertThat(Integer.parseInt(response.getHeader("Retry-After"))).isBetween(5, 6);
+    assertThat(phase()).isEqualTo("PAUSED");
+  }
+
+  @Test void explicitDenialClosesTheVerificationForGood() throws Exception {
+    var http = new RowModelV2Test.AssessmentHttp(tenant);
+    var down = new java.util.concurrent.atomic.AtomicBoolean(true);
+    lostReceipt(http, down);
+    down.set(false);
+    http.policy(true, true);
+    assertThatThrownBy(() -> dynamic(1081).deliverPending(http::worker)).isInstanceOf(SecurityException.class);
+    assertThat(phase()).isEqualTo("RECONCILE");
+    http.policy(true, false);
+    dynamic(3000).deliverPending(http::worker);
+    assertThat(phase()).isEqualTo("RECONCILE");
+    verify(owner).attest(any());
+  }
+
+  @Test void catalogChangedWhileWaitingIsStillDetected() throws Exception {
+    var http = new RowModelV2Test.AssessmentHttp(tenant);
+    var down = new java.util.concurrent.atomic.AtomicBoolean(true);
+    lostReceipt(http, down);
+    down.set(false);
+    http.policy(true, false);
+    var release = RowModelV2Test.release;
+    var view = new RowModelCatalog.View(release.view().catalog(), SemanticReadService.definitionSha256("replacement"));
+    var catalog = mock(RowModelCatalog.class);
+    when(catalog.snapshot()).thenReturn(new RowModelCatalog.Release(null, view, release.manifest(), release.evaluator()));
+    assertThatThrownBy(() -> dynamic(1081, catalog).deliverPending(http::worker)).isInstanceOf(RowModelRemote.Stale.class);
+    assertThat(phase()).isEqualTo("RECONCILE");
+    verify(owner).attest(any());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+  void readingSurvivesAPolicyOfSomebodyElseAndAPermissionThatReturns(boolean granted) throws Exception {
+    var http = new RowModelV2Test.AssessmentHttp(tenant);
+    doReturn(canonical(pin()).getBytes(UTF_8)).when(owner).pin(source.profileId(), 1);
+    doAnswer(call -> {
+      http.policy(granted, false);
+      throw new RowModelGateway.Unavailable(Duration.ZERO);
+    }).when(owner).csvEvidence(any());
+    assertThatThrownBy(() -> dynamic(0).assess(command, tenant, http.worker(http.actor())))
+        .isInstanceOf(RowModelGateway.Unavailable.class);
+    if (!granted) {
+      assertThatThrownBy(() -> dynamic(1081).assess(command, tenant, http.worker(http.actor())))
+          .isInstanceOf(SecurityException.class);
+      http.policy(true, false);
+    }
+    var session = db.queryForObject("select session_id from ouf_sem.row_model_csv_checkpoint where scope_hash=?",
+        UUID.class, dynamicScope());
+    doThrow(new RowModelGateway.Unavailable(Duration.ZERO)).when(owner).csvEvidence(any());
+    assertThatThrownBy(() -> dynamic(2162).assess(command, tenant, http.worker(http.actor())))
+        .isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThat(db.queryForObject("""
+        select session_id::text||'/'||state||'/'||attempt from ouf_sem.row_model_csv_checkpoint where scope_hash=?
+        """, String.class, dynamicScope())).isEqualTo(session + "/PAUSED/2");
   }
 
   @Test void twoReplicasFindOneDurableCodelistProofAndRejectPolicyDrift() throws Exception {

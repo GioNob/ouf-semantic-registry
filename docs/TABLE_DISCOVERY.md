@@ -212,7 +212,7 @@ la regola `csv-draft-v2`. Semantic riconosce il membro `assess` del tenant
 generato da `CsvDraftRule` su `semantic.row-model`, con attributi
 `sourceMode=CSV` e `sourceState=DRAFT`. Il controllo della singola fonte usa
 `resourceId` e `sourceRef` del pin. Prevale ogni DENY applicabile. Una regola
-generica, un grant API o una politica assente, scaduta o cambiata impediscono
+generica, un grant API o una politica assente o scaduta impediscono
 il trattamento. Nessuna concessione automatica.
 
 Onboarding verifica lo stato DRAFT della versione nativa prima di servire
@@ -299,25 +299,24 @@ richiesta fallisce prima di acquisire il lease, il checkpoint resta invariato.
 | RETRY | SENDING da next_at, una replica o ripetizione della testa | No, corpo definitivo | No, già sigillata | No, serve lease di invio | No, attesa | Nuova, resta il recupero autonomo |
 | ACKED | Resta, testa autorizzata prima del controllo dei posti, restituisce ricevuta senza checkpoint | No, conclusa | No, conclusa | Resta, duplicato senza effetto | Resta, ricevuta già locale | Nuova, conserva ricevuta storica |
 | BLOCKED | No, blocco permanente | No, fermo | No, fermo | No, manca sigillo | No, nessun invio | Nuova, resta il blocco |
-| EXHAUSTED | No, budget finito | No, fermo | No, fermo | No, manca sigillo | No, nessun invio | Nuova, resta esaurito |
-| RECONCILE | No, serve intervento | No, corpo definitivo | No, già sigillata | No, lease decaduto | No, invii fermi | Nuova, conserva prove e causa |
+| EXHAUSTED | READING dall'inizio, con un posto già liberato | No, fermo | No, fermo | No, manca sigillo | No, nessun invio | Nuova, resta esaurito |
+| RECONCILE | No se BLOCKED, altrimenti SENDING | No, corpo definitivo | No, già sigillata | No, lease decaduto | No, invii fermi | Nuova, conserva prove e causa |
 
-| Stato | Revisione intermedia mai ammessa | Catalogo avanzato | Revoca | Perdita di trasporto comprovata | Budget esaurito | Riavvio |
+| Stato | Revisione intermedia mai ammessa | Catalogo avanzato | Revoca esplicita | Perdita di trasporto comprovata | Finestra trascorsa | Riavvio |
 |---|---|---|---|---|---|---|
 | Assente | Resta assente, controlla il salto all'ammissione | Richiede nuova base corrente | Nega ingresso | 503 sul pin, resta assente e riprende Onboarding | No, nessun budget locale | Resta assente |
-| READING | Resta, verifica il salto sulla nuova | BLOCKED al controllo | BLOCKED al controllo | PAUSED anche con zero pagine, conserva il prefisso | EXHAUSTED | Resta, ripresa dopo lease su comando |
-| PAUSED | Resta, verifica il salto sulla nuova | Nega vecchia base | Nega ripresa | 503 sul pin prima del lease, resta con budget e prefisso invariati | EXHAUSTED | Resta fino a next_at |
-| SENDING | Resta, nessun nuovo calcolo | RECONCILE, release diversa | RECONCILE, vieta invio | RETRY con stessi byte | RECONCILE per esaurimento | Resta, worker dopo lease |
-| RETRY | Resta, nessun nuovo calcolo | RECONCILE alla ripresa | RECONCILE alla ripresa | Resta fino alla ripresa | RECONCILE per esaurimento | Resta fino a next_at |
+| READING | Resta, verifica il salto sulla nuova | BLOCKED al controllo | BLOCKED al controllo | PAUSED anche con zero pagine, conserva il prefisso | Rinnovata alla ripresa, EXHAUSTED se nessuno riprende | Resta, ripresa dopo lease su comando |
+| PAUSED | Resta, verifica il salto sulla nuova | Nega vecchia base | Nega ripresa | 503 sul pin prima del lease, resta con budget e prefisso invariati | Rinnovata alla ripresa, EXHAUSTED se nessuno riprende | Resta fino a next_at |
+| SENDING | Resta, nessun nuovo calcolo | RECONCILE, release diversa | RECONCILE, vieta invio | RETRY con stessi byte | Rinnovata dal worker | Resta, worker dopo lease |
+| RETRY | Resta, nessun nuovo calcolo | RECONCILE alla ripresa | RECONCILE alla ripresa | Resta fino alla ripresa | Rinnovata dal worker | Resta fino a next_at |
 | ACKED | Resta, verifica il salto sulla nuova | Conserva storico, nega vecchia base | Nega rilettura | Resta, nessun reinvio | No, budget chiuso | Resta con ricevuta senza budget |
 | BLOCKED | Resta, nessuna ammissione implicita | Resta | Resta | No, fermo | No, già fermo | Resta |
-| EXHAUSTED | Resta, nessuna ammissione implicita | Resta | Resta | No, fermo | Resta | Resta |
+| EXHAUSTED | Resta fino a un comando | Resta | Resta | No, fermo | Resta | Resta |
 | RECONCILE | Resta, nessuna ammissione implicita | Resta | Resta | No, fermo | Resta, conserva causa | Resta con prove |
 
 L'ACK elimina corpo, attore, pagine e checkpoint nella stessa transazione.
 In RECONCILE restano corpo, pagine, sessione, tentativi e causa del fermo
-(`BLOCKED` o `EXHAUSTED`), senza prenotazione di capacità. Il budget prevale
-sulle transizioni di attesa. La perdita di trasporto include il rinnovo del
+(`BLOCKED` o `EXHAUSTED`), senza prenotazione di capacità. La perdita di trasporto include il rinnovo del
 token anche nella lettura del pin di assessment. Prima del lease riprova
 Onboarding con il suo budget persistente, dopo il lease riprova Semantic
 per la consegna o attende la ripetizione del comando per le pagine. TLS, credenziali respinte
@@ -331,11 +330,15 @@ La sola ammissione successiva non invalida il pin. Nessuna transazione
 rimane aperta durante le chiamate. Onboarding deve restituire la stessa ricevuta
 alla ripetizione identica anche se la pratica è avanzata.
 
-Il limite è di 128 tentativi e 24 ore dalla prima ammissione, incluse le
-chiamate. Le attese sono di 5, 15, 60, 300 e poi 900 secondi più jitter fino al
-20%, rispettando `Retry-After` se maggiore. Un'attesa incompatibile con il
-budget porta subito allo stato di intervento. Anche il controllo periodico
-della scadenza può chiudere il budget. Un riavvio non lo rinnova.
+Ogni 128 tentativi o 24 ore si apre una nuova finestra, che conserva sessione,
+prefisso e passo più lento: il numero dei tentativi non chiude una verifica. Le attese sono di 5, 15, 60, 300 e poi 900 secondi più jitter fino al
+20%, rispettando `Retry-After` se maggiore. Il controllo periodico libera solo il posto delle
+letture che nessuno riprende. Dal quinto tentativo un'attesa non occupa un posto.
+
+Un permesso mancante, una politica non aggiornata e un pin non ancora valido sono
+attese: 403, con `Retry-After` se la verifica è già aperta, e stato PAUSED o RETRY.
+Solo un DENY esplicito e un pin revocato sono una revoca. L'impronta della
+verifica non comprende la politica dei permessi: conta quella in vigore a ogni passo.
 
 La temporanea assenza del file di release o catalogo, un timeout o la
 saturazione dell'outbox sospendono il lavoro. Una release diversa, una

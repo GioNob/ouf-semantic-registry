@@ -249,14 +249,21 @@ class RowModelCsvStoreRuntimeTest {
     store.sending(claim, review, page);
     store.pause(claim, Duration.ofHours(5));
     var restarted = restart(86401);
+    var elsewhere = new RowModelCsvStore(db, tx, key, Clock.fixed(start.plusSeconds(86401), ZoneOffset.UTC), "elsewhere");
     restarted.expire();
+    assertThat(state()).isEqualTo("PAUSED/1/1");
+    // After a change of recipient nobody delivers it: it frees its place and waits for its own recipient.
+    elsewhere.expire();
     assertThat(state()).isEqualTo("EXHAUSTED/1/1");
     assertThat(db.queryForObject("select phase from ouf_sem.row_model_csv_status where scope_hash=?",
         String.class, scope)).isEqualTo("RECONCILE");
-    assertThat(restarted.due()).isNull();
+    assertThat(elsewhere.due()).isNull();
     assertThat(db.queryForObject("select sealed from ouf_sem.row_model_csv_review where scope_hash=?",
         byte[].class, scope)).hasSize(page.length + 28);
-    assertThatThrownBy(() -> restarted.admit(scope, review, "intent", RowModelJson.JSON.missingNode())).isInstanceOf(RowModelRemote.Stale.class);
+    var resumed = restarted.admit(scope, review, "intent", RowModelJson.JSON.missingNode());
+    assertThat(resumed.body()).isEqualTo(page);
+    assertThat(resumed.claim().session()).isEqualTo(claim.session());
+    restarted.block(resumed.claim());
     try {
       for (int i = 0; i < 32; i++) restarted.open(scope + i, "other");
       assertThatThrownBy(() -> restarted.open(scope + 32, "other")).isInstanceOf(RowModelGateway.Unavailable.class);
@@ -312,22 +319,87 @@ class RowModelCsvStoreRuntimeTest {
     assertThat(state()).isEqualTo("BLOCKED/1/0");
   }
 
-  @Test void deadlineRemovesAccessAndRestartCannotResetTheBudget() {
+  @Test void abandonedReadingFreesItsPlaceAndTheNextCommandStartsAgain() {
     var store = restart(0);
     var claim = store.open(scope, "a");
     store.append(claim, claim.cursor(), 1, page);
     restart(86400).expire();
     assertThat(state()).isEqualTo("EXHAUSTED/1/0");
-    assertThatThrownBy(() -> restart(86401).open(scope, "a")).isInstanceOf(RowModelRemote.Stale.class);
+    assertThatThrownBy(() -> restart(86401).check(claim)).isInstanceOf(RowModelRemote.Stale.class);
+    var fresh = restart(86401).open(scope, "a");
+    assertThat(fresh.cursor()).isEqualTo(new RowModelCsvStore.Cursor(0, 0, 0));
+    assertThat(fresh.session()).isNotEqualTo(claim.session());
   }
 
-  @Test void lastAttemptIsFiniteEvenAcrossCrashes() {
-    restart(0).open(scope, "a");
+  @Test void reviewsWaitingForAPersonDoNotTakeThePlaceOfTheOthers() {
+    try {
+      for (int i = 0; i < 32; i++) restart(0).open(scope + i, "other");
+      assertThatThrownBy(() -> restart(0).open(scope, "a")).isInstanceOf(RowModelGateway.Unavailable.class);
+      db.update("update ouf_sem.row_model_csv_checkpoint set state='PAUSED',attempt=5 where scope_hash like ?", scope + "%");
+      restart(1).open(scope, "a");
+    } finally {
+      db.update("delete from ouf_sem.row_model_csv_checkpoint where scope_hash like ?", scope + "%");
+    }
+  }
+
+  @Test void longRecipientWaitKeepsThePrefixBeyondTheWindow() {
+    var first = restart(0).open(scope, "a");
+    restart(0).append(first, first.cursor(), 1, page);
+    restart(0).pause(first, Duration.ofDays(3));
+    restart(86401).expire();
+    assertThatThrownBy(() -> restart(86401).open(scope, "a")).isInstanceOf(RowModelGateway.Unavailable.class);
+    var resumed = restart(3 * 86400).open(scope, "a");
+    assertThat(restart(3 * 86400).load(resumed, 0)).isEqualTo(page);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"PAUSED", "BLOCKED", "EXHAUSTED"})
+  void verificationStoppedByThePreviousVersionGetsOneMoreCheck(String stopped) {
+    String old = "sha256:" + "a".repeat(64);
+    var actor = new it.comune.trieste.ouf.authorization.PrincipalContext("subject", "tenant",
+        it.comune.trieste.ouf.authorization.PrincipalContext.ActorType.SERVICE, "owner", "acr", "issuer", "audience",
+        java.util.Set.of("ouf.semantic.row-model.assess"));
+    var review = new RowModelCsvStore.Review(scope, 2, 1, "first", scope, "pin", "identity");
+    var claim = restart(0).admit(scope, review, old, RowModelJson.JSON.missingNode()).claim();
+    restart(0).append(claim, claim.cursor(), 1, page);
+    restart(0).sending(claim, review, page, actor);
+    db.update("update ouf_sem.row_model_csv_checkpoint set state=?,attempt=128 where scope_hash=?", stopped, scope);
+    restart(3 * 86400).expire();
+    var delivery = restart(3 * 86400).due();
+    assertThat(delivery.body()).isEqualTo(page);
+    assertThat(delivery.actor()).isEqualTo(actor);
+    assertThat(delivery.claim().inherited()).isTrue();
+    // A true stop is found again by the same checks, and stays.
+    restart(3 * 86400).block(delivery.claim());
+    assertThat(restart(4 * 86400).due()).isNull();
+    assertThatThrownBy(() -> restart(4 * 86400).admit(scope, review, "v2:new", RowModelJson.JSON.missingNode()))
+        .isInstanceOf(RowModelRemote.Stale.class);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"PAUSED", "BLOCKED", "EXHAUSTED"})
+  void readingOfThePreviousVersionStartsAgainUnderTheNewIntent(String stopped) {
+    var old = restart(0).open(scope, "sha256:" + "a".repeat(64));
+    restart(0).append(old, old.cursor(), 1, page);
+    db.update("update ouf_sem.row_model_csv_checkpoint set state=? where scope_hash=?", stopped, scope);
+    var fresh = restart(60).open(scope, "v2:new");
+    assertThat(fresh.cursor()).isEqualTo(new RowModelCsvStore.Cursor(0, 0, 0));
+    assertThat(state()).isEqualTo("READING/2/0");
+    restart(60).block(fresh);
+    assertThatThrownBy(() -> restart(120).open(scope, "v2:new")).isInstanceOf(RowModelRemote.Stale.class);
+  }
+
+  @Test void attemptsOpenANewWindowAtTheSlowestPaceAndKeepThePrefix() {
+    var first = restart(0).open(scope, "a");
+    restart(0).append(first, first.cursor(), 1, page);
     db.update("update ouf_sem.row_model_csv_checkpoint set attempt=127 where scope_hash=?", scope);
     var last = restart(31);
     var claim = last.open(scope, "a");
-    assertThatThrownBy(() -> last.pause(claim, Duration.ZERO)).isInstanceOf(RowModelRemote.Stale.class);
-    assertThat(state()).isEqualTo("EXHAUSTED/128/0");
-    assertThatThrownBy(() -> restart(600).open(scope, "a")).isInstanceOf(RowModelRemote.Stale.class);
+    assertThat(last.pause(claim, Duration.ZERO)).isGreaterThanOrEqualTo(Duration.ofMinutes(15));
+    assertThat(state()).isEqualTo("PAUSED/128/1");
+    var renewed = restart(1200).open(scope, "a");
+    assertThat(state()).isEqualTo("READING/6/1");
+    assertThat(renewed.deadline()).isEqualTo(start.plusSeconds(1200 + 86400));
+    assertThat(restart(1200).load(renewed, 0)).isEqualTo(page);
   }
 }

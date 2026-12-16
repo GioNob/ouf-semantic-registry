@@ -86,9 +86,26 @@ public final class RowModelOutbox {
     db.query("select pg_advisory_xact_lock(hashtextextended(?, 0))", rs -> { }, "row-model:" + tenant);
   }
 
+  // The configuration of the replica that loads the catalog decides the recipient. What is still unconfirmed
+  // goes to the new one with the same eventId, at once: the old waits belonged to the old recipient.
+  void redirect() {
+    tx.executeWithoutResult(ignored -> {
+      lockStream();
+      var prior = latest();
+      if (prior == null || destination.equals(prior.destination)) return;
+      db.update("""
+          update ouf_sem.row_model_catalog_outbox set destination_hash=?,next_at=?,
+            state=case when state in ('BASELINE','ACKED') then state else 'READY' end
+          where tenant_id=? and epoch=?
+          """, destination, Timestamp.from(clock.instant()), tenant, prior.epoch);
+      log.warn("row-model notifications have a new recipient epoch={}", prior.epoch);
+    });
+  }
+
   void observe(Release release) {
     tx.executeWithoutResult(ignored -> {
       lockStream();
+      redirect();
       var prior = latest();
       long epoch = release.pins().epoch();
       if (prior != null) {
@@ -96,7 +113,6 @@ public final class RowModelOutbox {
           requireCurrent(release);
           return;
         }
-        if (!destination.equals(prior.destination)) throw new Unavailable();
       }
       boolean unchanged = prior == null || matches(prior, release);
       var catalog = release.view().catalog();
@@ -173,7 +189,7 @@ public final class RowModelOutbox {
       lockStream();
       var event = first(PENDING + " order by epoch desc limit 1 for update");
       // Onboarding reads back /catalog: announce only what this replica validated as current.
-      // Another destination is an administrative change. Leave the event as it is.
+      // After a change of destination, wait for redirect.
       if (event == null || !destination.equals(event.destination) || !currentRevision().equals(validated)) return null;
       var now = clock.instant();
       if (now.isBefore(event.next)) return null;

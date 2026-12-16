@@ -274,6 +274,7 @@ public final class RowModelCatalog {
       if (Thread.currentThread().isInterrupted() || !pins.equals(readPins())) throw new Temporary();
       manifest(pins);
       attempts.publish(attempt, () -> {
+        outbox.redirect();
         if (live != null) {
           live.fence(head);
           var previous = head.previous();

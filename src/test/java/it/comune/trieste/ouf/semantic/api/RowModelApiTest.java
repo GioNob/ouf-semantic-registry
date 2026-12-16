@@ -218,9 +218,9 @@ class RowModelApiTest {
       var actor = ServletAuthorization.principal(req).context();
       var runtime = (LocalAuthorization) req.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
       var authority = deliveryAuthority(runtime, settings, actor);
-      if (deny) assertThatThrownBy(() -> authority.require(sourceId)).isInstanceOf(SecurityException.class);
+      if (deny) assertThatThrownBy(() -> authority.require(sourceId)).isExactlyInstanceOf(SecurityException.class);
       else authority.require(sourceId);
-      assertThatThrownBy(() -> authority.require("other")).isInstanceOf(SecurityException.class);
+      assertThatThrownBy(() -> authority.require("other")).isInstanceOf(RowModelRemote.NotPermitted.class);
       when(settings.onboardingClient()).thenReturn("different");
       assertThatThrownBy(() -> deliveryAuthority(runtime, settings, actor)).isInstanceOf(SecurityException.class);
     }

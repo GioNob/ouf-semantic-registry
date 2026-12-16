@@ -368,7 +368,7 @@ final class DiscoveryRecovery {
     return true;
   }
 
-  // A suspended provider is asked again by the next search, one at a time, once the longest local wait has
+  // A suspended provider is asked again by the next search, one full cycle at a time (up to 4 calls), once the longest local wait has
   // passed. Success closes the incident, another failure restarts the wait. Retry-After stays binding, except
   // an unrepresentable one, which would never end: that is checked once a day. No decision is recorded here.
   static final String PROBE_AT="""
