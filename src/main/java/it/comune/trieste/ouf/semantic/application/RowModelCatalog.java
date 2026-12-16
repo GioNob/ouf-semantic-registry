@@ -117,7 +117,7 @@ public final class RowModelCatalog {
     var provider = attempts == null ? new OntopiaMirrorProvider(config)
         : OntopiaMirrorProvider.forCatalog(config, reuse == null ? discovery : reuse.evaluator().mirror());
     var evaluator = reuse != null && provider == reuse.evaluator().mirror()
-        ? reuse.evaluator().rebind(pins.catalogHash()) : new RowModelAssessmentService(provider, pins.catalogHash());
+        ? reuse.evaluator().rebind(pins.catalogHash()) : new RowModelAssessmentService(provider, pins.catalogHash(), live());
     var view = new View(new Catalog(version, id, pins.catalogHash()), evaluator.generation());
     return new Release(pins, view, manifest, evaluator, installed);
   }

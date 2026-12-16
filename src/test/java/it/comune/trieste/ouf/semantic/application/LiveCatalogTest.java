@@ -64,6 +64,19 @@ class LiveCatalogTest {
         .put("mirrorManifestSha256", config.manifestSha256()).toString());
   }
 
+  @Test void catalogModeReachesTheLazyCsvEvaluatorAndSurvivesRebinding() throws Exception {
+    install(5, PublishedHierarchyTest.TREE);
+    for (boolean live : List.of(false,true)) {
+      var worker = new RowModelCatalog(pins,catalog,config,outbox,null,attempts,live ? source : null);
+      var evaluator = worker.poll().evaluator();
+      var table = evaluator.table();
+      assertThat(evaluator.rebind("sha256:"+"b".repeat(64)).table()).isSameAs(table);
+      var proof = table.subclassProof(NS+"Child",NS+"Absent");
+      if (live) assertThat(proof).isNull();
+      else assertThat(proof).extracting(TableOntology.Triple::object).containsExactly(NS+"Absent");
+    }
+  }
+
   @Test void onlyPublicationChangesWhileServingOldPinAndReusingBothIndexes() throws Exception {
     var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, source);
     var before = worker.poll();

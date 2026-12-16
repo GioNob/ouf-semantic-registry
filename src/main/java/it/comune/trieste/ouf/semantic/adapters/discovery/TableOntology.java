@@ -16,13 +16,21 @@ import org.springframework.stereotype.Component;
 @Component
 public class TableOntology {
   private final OntopiaMirrorProvider mirror;
+  private final boolean requireResolvedParents;
   private final Map<String, OntopiaIndex.Entry> properties;
   private final Map<String, OntopiaIndex.Entry> relationships;
   private final RowClassMatcher names;
   private final RowClassMatcher attributes;
 
   public TableOntology(OntopiaMirrorProvider mirror) {
+    this(mirror, false);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  public TableOntology(OntopiaMirrorProvider mirror,
+      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
     this.mirror = mirror;
+    this.requireResolvedParents = live;
     this.properties = entries("PROPERTY");
     this.relationships = entries("RELATIONSHIP");
     names = new RowClassMatcher(entries("CLASS").values());
@@ -54,8 +62,10 @@ public class TableOntology {
   }
 
   public boolean hasClass(String ref) {
-    return mirror.admits(ref) && mirror.tableIndex().classEntry(ref) != null;
+    return mirror.tableIndex() != null && mirror.admits(ref) && mirror.tableIndex().classEntry(ref) != null;
   }
+
+  public boolean discoveryDisabled() { return mirror.tableIndex() == null && !mirror.enabled(); }
 
   public Term property(String ref) {
     return property(ref, "PROPERTY");
@@ -164,6 +174,8 @@ public class TableOntology {
       var entry = mirror.tableIndex().classEntry(path.ref());
       for (String ref : new TreeSet<>(entry.parents())) {
         if (!seen.add(ref)) continue;
+        // Legacy receipts can end on an asserted leaf outside the mirror.
+        if (requireResolvedParents && (OWL.Thing.getURI().equals(ref) || !hasClass(ref))) continue;
         var proof = new ArrayList<>(path.proof());
         proof.add(new Triple(path.ref(), RDFS.subClassOf.getURI(), ref, mirror.tableRelease()));
         if (ref.equals(parent)) return List.copyOf(proof);
@@ -381,7 +393,7 @@ public class TableOntology {
     for (String range : entry.term().ranges()) {
       var expected = AssessmentRules.literalType(range);
       if (expected == DataType.UNKNOWN) return "DOMAIN_ONLY";
-      if (column.dataType() != expected && !(column.dataType() == DataType.INTEGER && expected == DataType.DECIMAL))
+      if (!AssessmentRules.acceptsLiteral(column.dataType(), expected))
         return "RANGE_TYPE_INCOMPATIBLE";
     }
     return "DOMAIN_COMPATIBLE";
