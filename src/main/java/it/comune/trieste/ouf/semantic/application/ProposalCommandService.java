@@ -120,7 +120,8 @@ public class ProposalCommandService {
           return result;
         },stored->{
           var receipt=assessments.requireFit(ref,analysis,scope,context,principal.tenantId(),selected,generation,active);
-          if(receipt.binding().published()==null && "PUBLISHED".equals(stored.get("origin")))
+          var csv=receipt.binding().csv();
+          if((csv==null ? receipt.binding().published() : csv.publication())==null && "PUBLISHED".equals(stored.get("origin")))
             assessments.requireCurrentPublication(receiptRevision(stored.get("revisionId")),
                 receiptRevision(stored.get("publicationSetId")));
           assessments.fenceAtCommit(generation,active,receipt.expiresAt());

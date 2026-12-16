@@ -146,6 +146,7 @@ public class DiscoveryAssessmentService {
     CandidateEvidence discovered = null;
     Publication published = null;
     boolean admitted = true;
+    boolean inactive = false;
     if (ref.termRef() == null) {
       var row = candidate(ref, scope, false);
       if (!row.expiresAt().isAfter(now)) throw new GovernanceService.Conflict("CANDIDATE_EXPIRED");
@@ -155,13 +156,28 @@ public class DiscoveryAssessmentService {
       admitted = matchesMirror(discovered, term);
       if (!admitted) term = new Term(discovered.iri(), discovered.type(), Set.of(), Set.of(), Set.of(), false,
           false, new Release(discovered.provider(), discovered.sourceRef(), discovered.contentHash(), discovered.companionHash()));
+      else if (selected != null && pins.live()) {
+        // prepareTerms compares an RDF snapshot with the candidate. A native revision has none:
+        // only its own published definition can prove the column.
+        var set = selected.view().catalog().publicationSetId();
+        var revision = memberRevision(term.iri(), set);
+        try {
+          var member = revision.isEmpty() ? null : publication(revision.get(), true, set);
+          if (member != null && member.rdfHash() == null) {
+            published = member;
+            term = publishedTerm(member);
+          }
+        } catch (NoSuchElementException notActive) { inactive = true; }
+      }
     } else {
       published = publication(ref.termRef(), selected != null, selected == null ? null : selected.view().catalog().publicationSetId());
       if (selected == null && !inCatalog(published, context)) throw new NoSuchElementException("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
       term = publishedTerm(published);
     }
 
-    var result = AssessmentRules.evaluate(ontology, request, context, term, admitted);
+    var result = inactive ? new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, List.of(),
+        List.of("PUBLISHED_TERM_NOT_ACTIVE"), List.of("PUBLISHED_TERM_NOT_ACTIVE"))
+        : AssessmentRules.evaluate(ontology, request, context, term, admitted);
     List<CsvTerm> terms = List.of();
     if (selected != null && pins.live() && result.verdict() == Verdict.FIT) {
       terms = ontology.csvTerms(context.rowClassRef(), request.target().path(), context.targetProfile().valueClassRef(),
@@ -184,7 +200,7 @@ public class DiscoveryAssessmentService {
       if (!pins.live()) return receipt;
       var set = selected.view().catalog().publicationSetId();
       var member = published;
-      if (member == null && admitted) member = member(term.iri(), set);
+      if (member == null && admitted && !inactive) member = member(term.iri(), set);
       return new Assessment(receipt.verdict(), receipt.assessRef(), receipt.bindingHash(), receipt.expiresAt(),
           receipt.evidence(), receipt.gaps(), receipt.reasonCodes(), List.of(), new Availability(reference(member)));
     }
@@ -201,11 +217,14 @@ public class DiscoveryAssessmentService {
   }
 
   private Publication member(String iri, UUID set) {
-    var revision = db.sql("""
+    return memberRevision(iri, set).map(id -> publication(id, true, set)).orElse(null);
+  }
+
+  private Optional<UUID> memberRevision(String iri, UUID set) {
+    return db.sql("""
         select revision_id from ouf_sem.semantic_publication_member
         where publication_set_id=:set and semantic_id=:iri
         """).param("set", set).param("iri", iri).query(UUID.class).optional();
-    return revision.map(id -> publication(id, true, set)).orElse(null);
   }
 
   // Read the revision's own assertions (including native views), under the same shared locks
@@ -245,8 +264,10 @@ public class DiscoveryAssessmentService {
       if (member != null) {
         if (!term.type().equals(member.artifactType()) &&
             !("LINK".equals(term.role()) && "RELATIONSHIP".equals(member.artifactType()))) throw stale();
-        if (target.equals(term.iri()) && proof.discovered() != null &&
-            !proof.discovered().contentHash().equals(member.rdfHash())) throw stale();
+        // The same candidate can never pass: the caller has to assess the published revision (termRef).
+        if (target.equals(term.iri()) && proof.published() == null &&
+            !proof.discovered().contentHash().equals(member.rdfHash()))
+          throw new GovernanceService.Conflict(STALE, "PUBLISHED_DEFINITION_DIFFERS");
       }
       var binding = new Binding(proof.rules(), proof.scope(), proof.mirrorGeneration(), proof.authority(),
           proof.request(), proof.context(), proof.discovered(), proof.published(), proof.candidateEvidenceHash(),
@@ -272,6 +293,8 @@ public class DiscoveryAssessmentService {
         request.expectedRevision(), request.target().ordinal(), request.candidate()));
     if (pins.live()) {
       identity.add(binding.pinHash());
+      // Never collide with an earlier receipt that proved the mirror definition instead.
+      if (binding.discovered() != null && binding.published() != null) identity.add(binding.published().revisionId());
       if (binding.csv() != null) identity.add(binding.csv().term().iri());
     }
     String key = RowModelJson.hash(RowModelJson.JSON.valueToTree(identity));
@@ -378,9 +401,10 @@ public class DiscoveryAssessmentService {
     if (binding.csv() != null) {
       if (selected == null || !publishedLinksHold(selected, binding.request().target().path())) throw stale();
       var resolved = binding.csv().publication();
-      if (resolved != null) {
+      // Every receipt of the column also depends on the published terminal that proved it.
+      for (var used : new Publication[] {resolved, binding.published()}) if (used != null) {
         try {
-          if (!resolved.equals(publication(resolved.revisionId(), true, selected.view().catalog().publicationSetId())))
+          if (!used.equals(publication(used.revisionId(), true, selected.view().catalog().publicationSetId())))
             throw stale();
         } catch (NoSuchElementException missing) { throw stale(); }
       }

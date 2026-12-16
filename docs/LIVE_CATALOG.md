@@ -516,7 +516,7 @@ Se manca un solo IRI, l'intera richiesta restituisce 422
 }
 ```
 
-Su 409 per vista superata o `SEM_ASSESS_BINDING_STALE`, rileggere il pin e rivalutare. Su indisponibilità temporanea, 503 con `Retry-After`, sospendere il lavoro dipendente conservando intento, budget e checkpoint. Errori infrastrutturali permanenti richiedono intervento. Per la ricerca con pin una risposta temporanea può avere il corpo
+Su 409 per vista superata o `SEM_ASSESS_BINDING_STALE`, rileggere il pin e rivalutare. Se il 409 riporta `reason` `PUBLISHED_DEFINITION_DIFFERS`, la definizione adottata e pubblicata è diversa da quella del mirror. Ripetere lo stesso candidato dà sempre lo stesso esito, quindi va valutata la revisione pubblicata con `termRef`. Un termine pubblicato senza snapshot RDF viene invece valutato sulla sua definizione pubblicata, anche quando il candidato arriva dal mirror. Su indisponibilità temporanea, 503 con `Retry-After`, sospendere il lavoro dipendente conservando intento, budget e checkpoint. Errori infrastrutturali permanenti richiedono intervento. Per la ricerca con pin una risposta temporanea può avere il corpo
 
 ```json
 {
