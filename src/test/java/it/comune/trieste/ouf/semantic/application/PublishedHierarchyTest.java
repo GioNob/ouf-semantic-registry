@@ -38,10 +38,12 @@ class PublishedHierarchyTest {
     return new Intent("csv", "segnale", List.of("it"), new Filter(ArtifactType.PROPERTY, NS, row, value));
   }
 
-  static OntopiaMirrorProvider fullMirror() {
-    return new OntopiaMirrorProvider(new OntopiaMirrorProperties(true, Path.of(System.getProperty("mirror.dir")),
+  static OntopiaMirrorProvider fullMirror() { return new OntopiaMirrorProvider(fullMirrorSettings()); }
+
+  static OntopiaMirrorProperties fullMirrorSettings() {
+    return new OntopiaMirrorProperties(true, Path.of(System.getProperty("mirror.dir")),
         "33cf72b7f9f268c7f00a8022c949367d83d5d7b5a2f85da055ebf1bab59f8811", null,
-        List.of("https://w3id.org/italia/onto/"), 10));
+        List.of("https://w3id.org/italia/onto/"), 10);
   }
 
   @Test @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="mirror.dir", matches=".+")

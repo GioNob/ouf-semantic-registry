@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.semantic.application;
 import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 import static it.comune.trieste.ouf.semantic.application.TableDiscovery.Verdict.*;
 
+import it.comune.trieste.ouf.semantic.adapters.discovery.ClassExpressions;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Term;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Triple;
@@ -11,11 +12,14 @@ import org.apache.jena.vocabulary.*;
 
 public final class AssessmentRules {
   static final String VERSION = "d129-assess-v2";
+  // Only for receipts whose outcome can depend on a class union. The others keep their version and key.
+  static final String UNION_VERSION = "d129-assess-v3";
   private static final String XSD = "http://www.w3.org/2001/XMLSchema#";
   private final List<Evidence> evidence = new ArrayList<>();
   private final Set<String> gaps = new LinkedHashSet<>();
   private final Set<String> reasons = new LinkedHashSet<>();
-  private final boolean genericLiterals;
+  // Generic literals and class unions. Historical receipts never admitted either.
+  private final boolean live;
   private boolean incompatible;
   private int domainDistance = Integer.MAX_VALUE;
   private int rangeDistance = Integer.MAX_VALUE;
@@ -24,7 +28,7 @@ public final class AssessmentRules {
     static final Match UNFILTERED = new Match(0,0);
   }
 
-  private AssessmentRules(boolean genericLiterals) { this.genericLiterals = genericLiterals; }
+  private AssessmentRules(boolean live) { this.live = live; }
 
   private Verdict verdict() {
     return incompatible ? INCOMPATIBLE : gaps.isEmpty() ? FIT : INSUFFICIENT_EVIDENCE;
@@ -55,6 +59,16 @@ public final class AssessmentRules {
     if (schema) return failed ? RowModelAssessmentService.Status.DA_RIVEDERE
         : RowModelAssessmentService.Status.VERIFICATO_SU_SCHEMA;
     return failed ? RowModelAssessmentService.Status.BLOCKED : RowModelAssessmentService.Status.PASS;
+  }
+
+  static String version(TableOntology ontology, Target target, Term candidate) {
+    if (!ontology.live()) return VERSION;
+    var terms = new ArrayList<Term>(List.of(candidate));
+    for (String link : target.path().subList(0, target.path().size() - 1)) {
+      var step = ontology.property(link);
+      if (step != null) terms.add(step);
+    }
+    return terms.stream().anyMatch(t -> t.domain().union() || t.range().union()) ? UNION_VERSION : VERSION;
   }
 
   static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
@@ -91,7 +105,7 @@ public final class AssessmentRules {
         reject("PATH_STEP_NOT_OBJECT_PROPERTY");
         return;
       }
-      if (!domainsHold(ontology, subjects, step) || !rangesKnown(step)) return;
+      if (!domainsHold(ontology, subjects, step) || !rangesKnown(step, false)) return;
       if (!step.ranges().stream().allMatch(ref -> ontology.hasClass(ref) || OWL.Thing.getURI().equals(ref))) {
         gap("PATH_RANGE_CLASS_UNRESOLVED");
         return;
@@ -105,7 +119,7 @@ public final class AssessmentRules {
                         DataType actual, String valueClass, int ordinal) {
     // Both checks contribute to the receipt even when one side is missing.
     if (subjects != null) domainsHold(ontology, subjects, term);
-    if (actual != null && rangesKnown(term)) targetRange(ontology, actual, valueClass, ordinal, term);
+    if (actual != null && rangesKnown(term, live && term.objectProperty())) targetRange(ontology, actual, valueClass, ordinal, term);
   }
 
   private static List<Triple> subclassProof(TableOntology ontology, String child, String parent) {
@@ -118,37 +132,56 @@ public final class AssessmentRules {
     return OWL.Thing.getURI().equals(ref) ? Integer.MAX_VALUE : proof.size();
   }
 
+  private record Proof(String ref, List<Triple> links) {}
+
+  /** The nearest member of one declaration that a subject is proven to belong to, or null. */
+  private static Proof nearest(TableOntology ontology, Set<String> subjects, Set<String> members) {
+    Proof best = null;
+    for (String member : new TreeSet<>(members)) {
+      for (String subject : new TreeSet<>(subjects)) {
+        var links = subclassProof(ontology, subject, member);
+        if (links == null) continue;
+        if (best == null || distance(member, links) < distance(best.ref(), best.links())) best = new Proof(member, links);
+        break;
+      }
+    }
+    return best;
+  }
+
   private boolean domainsHold(TableOntology ontology, Set<String> subjects, Term term) {
-    if (term.unsupportedDomain() || term.domains().isEmpty()) {
-      gap(term.unsupportedDomain() ? "DOMAIN_EXPRESSION_UNRESOLVED" : "DOMAIN_EVIDENCE_MISSING");
+    var declarations = term.domain().declarations(live);
+    if (declarations == null || declarations.isEmpty()) {
+      gap(declarations == null ? "DOMAIN_EXPRESSION_UNRESOLVED" : "DOMAIN_EVIDENCE_MISSING");
       return false;
     }
     boolean satisfied = true;
-    for (String domain : new TreeSet<>(term.domains())) {
-      List<Triple> proof = null;
-      for (String subject : new TreeSet<>(subjects)) {
-        proof = subclassProof(ontology, subject, domain);
-        if (proof != null) break;
-      }
+    for (var members : declarations) {
+      var proof = nearest(ontology, subjects, members);
       if (proof == null) {
         // An open-world release without an asserted path cannot prove compatibility.
         gap("DOMAIN_NOT_ESTABLISHED");
         satisfied = false;
       } else {
-        domainDistance = Math.min(domainDistance, distance(domain, proof));
-        triple("ASSERTED_DOMAIN", term, RDFS.domain, domain);
-        for (var link : proof) evidence.add(new Evidence("ASSERTED_SUBCLASS", null, Map.of("triple", link)));
+        domainDistance = Math.min(domainDistance, distance(proof.ref(), proof.links()));
+        asserted("ASSERTED_DOMAIN", term, term.domain(), RDFS.domain, members);
+        // The receipt keeps the whole union next to the member that satisfied it.
+        if (!term.domain().names(members))
+          evidence.add(new Evidence("DOMAIN_UNION_MEMBER", null, Map.of("classRef", proof.ref())));
+        for (var link : proof.links()) evidence.add(new Evidence("ASSERTED_SUBCLASS", null, Map.of("triple", link)));
       }
     }
     return satisfied;
   }
 
-  private boolean rangesKnown(Term term) {
-    if (term.unsupportedRange() || term.ranges().isEmpty()) {
-      gap(term.unsupportedRange() ? "RANGE_EXPRESSION_UNRESOLVED" : "RANGE_EVIDENCE_MISSING");
+  // A union range never proves the class of the next subject: a path step does not admit it. The
+  // terminal may, because the value brings its own proven class.
+  private boolean rangesKnown(Term term, boolean unions) {
+    var declarations = term.range().declarations(unions);
+    if (declarations == null || declarations.isEmpty()) {
+      gap(declarations == null ? "RANGE_EXPRESSION_UNRESOLVED" : "RANGE_EVIDENCE_MISSING");
       return false;
     }
-    for (String range : new TreeSet<>(term.ranges())) triple("ASSERTED_RANGE", term, RDFS.range, range);
+    for (var members : declarations) asserted("ASSERTED_RANGE", term, term.range(), RDFS.range, members);
     return true;
   }
 
@@ -159,18 +192,18 @@ public final class AssessmentRules {
       return;
     }
     triple("ASSERTED_PROPERTY_TYPE", term, RDF.type, (literal ? OWL.DatatypeProperty : OWL.ObjectProperty).getURI());
-    for (String range : new TreeSet<>(term.ranges())) {
-      if (literal) literalRange(range, actual, genericLiterals);
+    for (var members : term.range().declarations()) {
+      if (literal) literalRange(members.iterator().next(), actual, live);
       else if (valueClass == null) gap("OBJECT_RESOLUTION_REQUIRED");
       else {
-        var proof = subclassProof(ontology, valueClass, range);
-        if (range.startsWith(XSD)) reject("RANGE_TYPE_INCOMPATIBLE");
+        var proof = nearest(ontology, Set.of(valueClass), members);
+        if (members.stream().allMatch(ref -> ref.startsWith(XSD))) reject("RANGE_TYPE_INCOMPATIBLE");
         else if (proof == null || ontology != null && !ontology.hasClass(valueClass)) gap("OBJECT_RANGE_NOT_ESTABLISHED");
         else {
-          rangeDistance = Math.min(rangeDistance, distance(range, proof));
+          rangeDistance = Math.min(rangeDistance, distance(proof.ref(), proof.links()));
           evidence.add(new Evidence("VERIFIED_OBJECT_VALUE_CLASS", ordinal,
-              Map.of("classRef", valueClass, "range", range)));
-          for (var link : proof) evidence.add(new Evidence("ASSERTED_SUBCLASS", null, Map.of("triple", link)));
+              Map.of("classRef", valueClass, "range", proof.ref())));
+          for (var link : proof.links()) evidence.add(new Evidence("ASSERTED_SUBCLASS", null, Map.of("triple", link)));
         }
       }
     }
@@ -212,6 +245,13 @@ public final class AssessmentRules {
     else if (actual == DataType.UNKNOWN) gap("TARGET_TYPE_UNRESOLVED");
     else if (!acceptsLiteral(actual, expected)) reject("RANGE_TYPE_INCOMPATIBLE");
     else rangeDistance = Math.min(rangeDistance, !range.startsWith(XSD) ? Integer.MAX_VALUE : actual == expected ? 0 : 1);
+  }
+
+  private void asserted(String code, Term term, ClassExpressions role, org.apache.jena.rdf.model.Property predicate,
+                        Set<String> members) {
+    if (role.names(members)) triple(code, term, predicate, members.iterator().next());
+    else evidence.add(new Evidence(code + "_UNION", null, Map.of("subject", term.iri(), "predicate", predicate.getURI(),
+        "unionOf", List.copyOf(members), "release", term.release().ref())));
   }
 
   private void triple(String code, Term term, org.apache.jena.rdf.model.Property predicate, String object) {

@@ -5,6 +5,7 @@ import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.authorization.PrincipalContext;
+import it.comune.trieste.ouf.semantic.adapters.discovery.ClassExpressions;
 import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Release;
@@ -29,6 +30,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 @Service
 public class DiscoveryAssessmentService {
   private static final Duration TTL = Duration.ofMinutes(15);
+  private static final List<String> INACTIVE = List.of("PUBLISHED_TERM_NOT_ACTIVE");
   private static final String STALE = "SEM_ASSESS_BINDING_STALE";
   private final JdbcClient db;
   private final ObjectMapper json;
@@ -154,8 +156,8 @@ public class DiscoveryAssessmentService {
       discovered = row.evidence();
       term = ontology.property(discovered.iri(), discovered.type());
       admitted = matchesMirror(discovered, term);
-      if (!admitted) term = new Term(discovered.iri(), discovered.type(), Set.of(), Set.of(), Set.of(), false,
-          false, new Release(discovered.provider(), discovered.sourceRef(), discovered.contentHash(), discovered.companionHash()));
+      if (!admitted) term = new Term(discovered.iri(), discovered.type(), Set.of(), ClassExpressions.NONE,
+          ClassExpressions.NONE, new Release(discovered.provider(), discovered.sourceRef(), discovered.contentHash(), discovered.companionHash()));
       else if (selected != null && pins.live()) {
         // prepareTerms compares an RDF snapshot with the candidate. A native revision has none:
         // only its own published definition can prove the column.
@@ -175,8 +177,7 @@ public class DiscoveryAssessmentService {
       term = publishedTerm(published);
     }
 
-    var result = inactive ? new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, List.of(),
-        List.of("PUBLISHED_TERM_NOT_ACTIVE"), List.of("PUBLISHED_TERM_NOT_ACTIVE"))
+    var result = inactive ? new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, List.of(), INACTIVE, INACTIVE)
         : AssessmentRules.evaluate(ontology, request, context, term, admitted);
     List<CsvTerm> terms = List.of();
     if (selected != null && pins.live() && result.verdict() == Verdict.FIT) {
@@ -191,7 +192,7 @@ public class DiscoveryAssessmentService {
       }
     }
     String evidenceHash = hash(encode(ref.termRef() == null ? discovered : published));
-    var binding = new Binding(AssessmentRules.VERSION, scope, mirrorGeneration, generation, request, context,
+    var binding = new Binding(AssessmentRules.version(ontology, request.target(), term), scope, mirrorGeneration, generation, request, context,
         discovered, published, evidenceHash, result, expiresAt.toString(), selected == null ? null : selected.pinHash(), null);
     if (selected != null) {
       fenceRelease(principal.tenantId(), selected);
@@ -240,9 +241,13 @@ public class DiscoveryAssessmentService {
   static boolean provesLink(Term expected, Term actual) {
     return expected != null && expected.iri().equals(actual.iri()) && expected.objectProperty()
         && actual.objectProperty() && !actual.rdfTypes().contains(org.apache.jena.vocabulary.OWL.DatatypeProperty.getURI())
-        && !actual.unsupportedDomain() && !actual.unsupportedRange()
-        && !expected.domains().isEmpty() && expected.domains().equals(actual.domains())
-        && !expected.ranges().isEmpty() && expected.ranges().equals(actual.ranges());
+        && sameDeclarations(expected.domain(), actual.domain(), true)
+        && sameDeclarations(expected.range(), actual.range(), false);
+  }
+
+  private static boolean sameDeclarations(ClassExpressions expected, ClassExpressions actual, boolean unions) {
+    var declarations = expected.declarations(unions);
+    return declarations != null && !declarations.isEmpty() && declarations.equals(actual.declarations(unions));
   }
 
   private static PublicationRef reference(Publication member) {
@@ -296,6 +301,10 @@ public class DiscoveryAssessmentService {
       // Never collide with an earlier receipt that proved the mirror definition instead.
       if (binding.discovered() != null && binding.published() != null) identity.add(binding.published().revisionId());
       if (binding.csv() != null) identity.add(binding.csv().term().iri());
+      // The pin survives a deprecation and a change of rules, but the outcome does not. Other keys
+      // stay as they were: their saved receipts remain valid.
+      if (INACTIVE.equals(result.reasons())) identity.addAll(INACTIVE);
+      if (!AssessmentRules.VERSION.equals(binding.rules())) identity.add(binding.rules());
     }
     String key = RowModelJson.hash(RowModelJson.JSON.valueToTree(identity));
     String payload = encode(binding);
@@ -373,7 +382,7 @@ public class DiscoveryAssessmentService {
         !binding.expiresAt().equals(receipt.expiresAt().toString()) ||
         !binding.authority().equals(generation) || !context.profile().profileDigest().equals(current.profileDigest()) ||
         !context.catalogHash().equals(current.catalogHash()) || !context.rowClassRef().equals(current.rowClassRef()) ||
-        !AssessmentRules.VERSION.equals(binding.rules())) throw stale();
+        !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION).contains(binding.rules())) throw stale();
     if (!Objects.equals(binding.pinHash(), selected == null ? null : selected.pinHash())) throw stale();
     if (selected != null) fenceRelease(tenant, selected);
     String mirrorGeneration;
@@ -504,7 +513,7 @@ public class DiscoveryAssessmentService {
     var release = new Release(publication.publicationSetId().toString(), publication.revisionId().toString(),
         publication.rdfHash() == null ? publication.contentHash() : publication.rdfHash(), null);
     if (!Set.of("PROPERTY", "RELATIONSHIP").contains(type))
-      return new Term(publication.semanticId(), type, Set.of(), Set.of(), Set.of(), false, false, release);
+      return new Term(publication.semanticId(), type, Set.of(), ClassExpressions.NONE, ClassExpressions.NONE, release);
     Model model;
     if (publication.rdfHash() != null) {
       var snapshot = db.sql("""

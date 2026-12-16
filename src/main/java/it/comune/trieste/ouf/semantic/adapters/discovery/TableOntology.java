@@ -51,8 +51,11 @@ public class TableOntology {
   }
 
   public record Release(String ref, String sourceRef, String contentHash, String companionHash) {}
-  public record Term(String iri, String type, Set<String> rdfTypes, Set<String> domains, Set<String> ranges,
-                     boolean unsupportedDomain, boolean unsupportedRange, Release release) {
+  public record Term(String iri, String type, Set<String> rdfTypes, ClassExpressions domain, ClassExpressions range,
+                     Release release) {
+    /** Named declarations only. A union is never one of these. */
+    public Set<String> domains() { return domain.named(); }
+    public Set<String> ranges() { return range.named(); }
     public boolean objectProperty() { return rdfTypes.contains(OWL.ObjectProperty.getURI()); }
   }
 
@@ -80,8 +83,8 @@ public class TableOntology {
       default -> null;
     };
     if (entry == null) return null;
-    return new Term(ref, entry.definition().type().name(), entry.types(), entry.domains(), entry.term().ranges(),
-        entry.unsupportedDomain(), entry.unsupportedRange(), new Release(mirror.tableRelease(), mirror.tableSource(entry),
+    return new Term(ref, entry.definition().type().name(), entry.types(), entry.domain(), entry.range(),
+        new Release(mirror.tableRelease(), mirror.tableSource(entry),
         mirror.tableContentHash(entry), mirror.tableCompanionHash(entry)));
   }
 
@@ -144,11 +147,8 @@ public class TableOntology {
 
   public static Term assertedTerm(Model model, String ref, String type, Release release) {
     var subject = model.getResource(ref);
-    var domains = objects(subject, RDFS.domain);
-    var ranges = objects(subject, RDFS.range);
-    return new Term(ref, type, iris(objects(subject, RDF.type)), iris(domains), iris(ranges),
-        domains.stream().anyMatch(node -> !node.isURIResource()),
-        ranges.stream().anyMatch(node -> !node.isURIResource()), release);
+    return new Term(ref, type, iris(objects(subject, RDF.type)), ClassExpressions.read(subject, RDFS.domain),
+        ClassExpressions.read(subject, RDFS.range), release);
   }
 
   private static List<RDFNode> objects(Resource subject, Property predicate) {
@@ -304,6 +304,7 @@ public class TableOntology {
       var matches = attributes.match(column.name());
       for (String iri : new TreeSet<>(matches.keySet())) {
         var hit = properties.getOrDefault(iri, relationships.get(iri));
+        // A union does not identify one class, so it is no evidence for any of its members.
         if (hit.unsupportedDomain() || hit.domains().size() != 1) continue;
         String domain = hit.domains().iterator().next();
         if (OWL.Thing.getURI().equals(domain) || !hasClass(domain)) continue;

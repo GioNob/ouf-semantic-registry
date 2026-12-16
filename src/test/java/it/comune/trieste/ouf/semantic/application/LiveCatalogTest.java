@@ -349,7 +349,7 @@ class LiveCatalogTest {
     var ontology = new TableOntology(new OntopiaMirrorProvider(config));
     String row = NS+"Occultazione", iri = "https://example.test/numero";
     var active = new TableOntology.Term(iri, "PROPERTY", Set.of("http://www.w3.org/2002/07/owl#DatatypeProperty"),
-        Set.of(row), Set.of("http://www.w3.org/2001/XMLSchema#integer"), false, false,
+        ClassExpressions.named(Set.of(row)), ClassExpressions.named(Set.of("http://www.w3.org/2001/XMLSchema#integer")),
         new TableOntology.Release(first.toString(), second.toString(), "f".repeat(64), null));
     assertThat(ontology.csvTerms(row, List.of(iri), null, active))
         .extracting(TableDiscovery.CsvTerm::iri).containsExactly(row, iri);

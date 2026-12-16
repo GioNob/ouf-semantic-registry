@@ -146,20 +146,30 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     final CandidateRef candidate;
     final String iri;
 
+    final TableOntology ontology;
+
     Column(String ns, UUID set) throws Exception {
-      iri = ns+"focale";
-      var ontology = ontology(ns, "corrente", LiveCatalogTest.TURTLE);
+      this(ns, set, "focale", "Strumento", ontology(ns, "corrente", LiveCatalogTest.TURTLE));
+    }
+
+    Column(String ns, UUID set, String property, String row, TableOntology ontology) {
+      this(ns, set, property, row, ontology, "8");
+    }
+
+    Column(String ns, UUID set, String property, String row, TableOntology ontology, String pin) {
+      this.ontology = ontology;
+      iri = ns+property;
       var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("v1", set, "sha256:"+ANALYSIS), ontology.generation());
       var pins = mock(RowModelPins.class);
       when(pins.live()).thenReturn(true);
       when(pins.current(TENANT)).thenReturn(view);
       when(pins.discovery(TENANT, profile, ANALYSIS)).thenReturn(
-          new RowModelPins.Selection(view, ontology, "sha256:"+"8".repeat(64)));
+          new RowModelPins.Selection(view, ontology, "sha256:"+pin.repeat(64)));
       discovery.configure(tx.getTransactionManager(), Optional.of(pins));
       var target = new TargetProfile(0, "row", DataType.INTEGER, 3L, 0L, null);
       var fields = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(target);
       fields.remove("valueClassRef");
-      context = new AssessContext(profile, ANALYSIS, ns+"Strumento", hash(fields).substring(7), target, null, null);
+      context = new AssessContext(profile, ANALYSIS, ns+row, hash(fields).substring(7), target, null, null);
       current = new CurrentContext(profile.profileDigest(), ANALYSIS, context.rowClassRef());
       candidate = adoption.capture(ontology.csvCandidate(iri, "PROPERTY"), scope, Instant.now().plusSeconds(600));
     }
@@ -238,6 +248,115 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     assertThat(result.terms()).isEmpty();
     assertThat(column.assess(column.candidate)).isEqualTo(result);
     assertThatThrownBy(() -> column.adopt(key(), result.assessRef())).hasMessage("SEM_ASSESS_FIT_REQUIRED");
+  }
+
+  private UUID adopt(Column column) {
+    return id(commands.adopt(HUMAN, key(), column.candidate.requestId(), column.candidate.candidateId()).get("revisionId"));
+  }
+
+  /** The key of every receipt saved before the rules could change under the same pin. */
+  private static String savedKey(Column column) {
+    return hash(JSON.valueToTree(List.of(column.scope, ANALYSIS, 1L, 0, column.candidate, "sha256:"+"8".repeat(64))));
+  }
+
+  private int receipts(Column column) {
+    return db.queryForObject("select count(*) from ouf_sem.discovery_assessment where scope_ref=? and binding->'discovered'->>'iri'=?",
+        Integer.class, column.scope, column.iri);
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void deprecationAfterANegativeVerdictIsANewOutcomeUnderTheSamePin() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Ritiro/");
+    classes(ns);
+    var revision = adopt(new Column(ns, UUID.randomUUID()));
+    var column = new Column(ns, publish(revision), "focale", "Occultazione", ontology(ns, "stesso", LiveCatalogTest.TURTLE));
+    var negative = column.assess(column.candidate);
+    assertThat(negative.reasonCodes()).containsExactly("DOMAIN_NOT_ESTABLISHED");
+    assertThat(column.assess(column.candidate)).isEqualTo(negative);
+    assertThat(db.queryForObject("select logical_key from ouf_sem.discovery_assessment where assess_ref=?",
+        String.class, negative.assessRef())).isEqualTo(savedKey(column));
+    deprecate(revision);
+    var inactive = column.assess(column.candidate);
+    assertThat(inactive.reasonCodes()).containsExactly("PUBLISHED_TERM_NOT_ACTIVE");
+    assertThat(inactive.assessRef()).isNotEqualTo(negative.assessRef());
+    assertThat(column.assess(column.candidate)).isEqualTo(inactive);
+    assertThat(receipts(column)).isEqualTo(2);
+    for (var receipt : List.of(negative, inactive))
+      assertThatThrownBy(() -> column.adopt(key(), receipt.assessRef())).hasMessage("SEM_ASSESS_FIT_REQUIRED");
+  }
+
+  private static final String UNION = LiveCatalogTest.TURTLE + """
+      x:Lente a owl:Class ; rdfs:label "Lente"@it ; rdfs:isDefinedBy x: ; rdfs:subClassOf x:Strumento .
+      x:Altro a owl:Class ; rdfs:label "Altro"@it ; rdfs:isDefinedBy x: .
+      x:nitidezza a owl:DatatypeProperty ; rdfs:label "Nitidezza"@it ; rdfs:isDefinedBy x: ;
+        rdfs:domain [ a owl:Class ; owl:unionOf (x:Occultazione x:Strumento) ] ;
+        rdfs:range <http://www.w3.org/2001/XMLSchema#integer> .
+      """;
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void negativeReceiptOfTheOldUnionRuleNeitherConflictsNorSurvives() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Regola/");
+    var set = classes(ns);
+    var column = new Column(ns, set, "nitidezza", "Altro", ontology(ns, "unione", UNION));
+    var current = column.assess(column.candidate);
+    assertThat(current.reasonCodes()).containsExactly("DOMAIN_NOT_ESTABLISHED");
+    // Put back what the previous version saved for exactly this request.
+    var old = UUID.randomUUID();
+    assertThat(db.update("""
+        update ouf_sem.discovery_assessment a set assess_ref=?,logical_key=?,binding=b,
+          binding_hash=encode(public.digest(convert_to(b::text,'UTF8'),'sha256'),'hex')
+        from (select assess_ref,binding||jsonb_build_object('rules','d129-assess-v2','result',jsonb_build_object(
+          'verdict','INSUFFICIENT_EVIDENCE','evidence',jsonb_build_array(),
+          'gaps',jsonb_build_array('DOMAIN_EXPRESSION_UNRESOLVED'),
+          'reasons',jsonb_build_array('DOMAIN_EXPRESSION_UNRESOLVED'))) b
+          from ouf_sem.discovery_assessment) saved where a.assess_ref=saved.assess_ref and a.assess_ref=?
+        """, old, savedKey(column), current.assessRef())).isOne();
+    var renewed = column.assess(column.candidate);
+    assertThat(renewed.assessRef()).isNotEqualTo(old);
+    assertThat(renewed.reasonCodes()).containsExactly("DOMAIN_NOT_ESTABLISHED");
+    assertThat(column.assess(column.candidate)).isEqualTo(renewed);
+    assertThatThrownBy(() -> column.adopt(key(), old)).hasMessage("SEM_ASSESS_FIT_REQUIRED");
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void unionSurvivesAdoptionPublicationSearchAndEveryProof() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Unione/");
+    var ontology = ontology(ns, "unione", UNION);
+    var candidate = new Column(ns, classes(ns), "nitidezza", "Lente", ontology);
+    var fit = candidate.assess(candidate.candidate);
+    assertThat(fit.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(fit.evidence()).extracting(Evidence::code).contains("ASSERTED_DOMAIN_UNION", "DOMAIN_UNION_MEMBER");
+    var receipt = candidate.adopt(key(), fit.terms().getLast().assessRef());
+    var revision = id(receipt.get("revisionId"));
+    var set = publish(revision);
+    // Published definition: no member posing as a required domain. The union is in the immutable RDF.
+    assertThat(JSON.readTree(db.queryForObject("select definition_json::text from ouf_sem.artifact_revision where revision_id=?",
+        String.class, revision)).path("domainRefs")).isEmpty();
+    assertThat(db.queryForObject("select count(*) from ouf_sem.semantic_dependency where source_revision_id=?",
+        Integer.class, revision)).isZero();
+    assertThat(new String(db.queryForObject("select content_bytes from ouf_sem.revision_rdf_snapshot where revision_id=?",
+        byte[].class, revision), java.nio.charset.StandardCharsets.UTF_8)).contains("owl#unionOf", ns+"Occultazione", ns+"Strumento");
+    var index = new RowModelIndex(new OntopiaMirrorProvider(
+        RowModelMirror.settings(temp.resolve(ns.replaceAll("[^A-Za-z]", "")+"unione")))).forV2();
+    var rows = new LinkedHashMap<String,Boolean>();
+    rows.put("Lente", true);
+    rows.put("Strumento", true);
+    rows.put("Occultazione", true);
+    rows.put("Altro", false);
+    PublishedHierarchyTest.live(db, ontology).run(context -> {
+      int pin = 1;
+      for (var row : rows.entrySet()) {
+        var hits = context.getBean(PublishedBatchSearch.class).search(List.of(new PublishedBatchSearch.Intent("csv",
+            "nitidezza", List.of("it"), new PublishedBatchSearch.Filter(PublishedBatchSearch.ArtifactType.PROPERTY, ns,
+                ns+row.getKey(), null))), 5, ignored -> true, set).results().getFirst().hits();
+        assertThat(hits).as(row.getKey()).hasSize(row.getValue() ? 1 : 0);
+        var column = new Column(ns, set, "nitidezza", row.getKey(), ontology, ""+pin++);
+        for (var ref : List.of(new CandidateRef(null, null, revision), column.candidate))
+          assertThat(column.assess(ref).verdict() == Verdict.FIT).as("%s %s", row.getKey(), ref).isEqualTo(row.getValue());
+        var verified = catchThrowable(() -> index.literal(ns+"nitidezza", new RowModelIndex.Subject(ns+row.getKey(), false), false));
+        assertThat(verified == null).as("verifier %s", row.getKey()).isEqualTo(row.getValue());
+      }
+    });
   }
 
   @Test @org.springframework.transaction.annotation.Transactional
