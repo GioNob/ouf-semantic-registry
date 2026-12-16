@@ -16,7 +16,18 @@ Gli esempi mostrano i campi applicativi degli envelope Gateway firmati, senza cr
 
 Prima della prima pubblicazione il catalogo resta in attesa con 503 e `Retry-After`. Il worker riprende al primo sondaggio utile senza consumare prenotazioni di caricamento durante l'attesa. A installazione invariata cambia soltanto il manifesto in memoria e riusa gli indici verificati. Una replica segue al massimo tre manifesti per lettura. Se la testa continua ad avanzare restituisce 503 con `Retry-After` e conserva gli indici per la riconciliazione.
 
+### Consultazione ordinaria e verifica CSV B5
+
+MCP sceglie la rotta privata per B5 tramite `CSVPublication`, che resta nel client. Entrambe le rotte Gateway inoltrano la richiesta a `POST /api/internal/v1/semantic/consultation/get`. Semantic distingue le due letture dal campo `purpose` della ricevuta firmata. Restano invariati i campi, la chiave e il dominio HMAC `ouf-semantic-read-owner-v1.`. HTTP, HTTPS e gli header del proxy non influiscono sulla scelta. Semantic rifiuta un purpose sconosciuto o incompatibile con la rotta e la capability firmate.
+
+- **Consultazione ordinaria** (`mcp-semantic-get`, `semantic-read-owner`). Semantic restituisce il dettaglio storico anche per l'insieme corrente e con entrambi gli scope. Il resolver ammette la revisione omessa per DATATYPE e VALUE_MAP. Gli schemi di ingresso MCP e Gateway continuano a richiederla. A v2 spento resta obbligatorio `ouf.semantic.read`. Con v2 attivo basta questo scope oppure `ouf.semantic.consultation.read`.
+- **Verifica CSV B5** (`row-model-get`, `semantic-row-model-read-owner`). Solo il firmatario privato del Gateway deve emettere questo purpose. Servono v2 attivo (`RowModelPins` presente), scope firmato `ouf.semantic.consultation.read`, revisione esplicita, insieme corrente e membro attivo. Semantic legge la release del tenant prima e dopo la verifica. Se cambia, anche solo nella generazione, la verifica fallisce. In caso di errore non viene mai restituito il dettaglio ordinario. La risposta contiene esattamente `semanticId`, `semanticVersion`, `revisionId`, `publicationSetId`, `artifactType` e `status`. MCP rifiuta campi mancanti o aggiuntivi.
+
+Entrambe le letture richiedono il grant HUMAN sulla capability `ouf.semantic.consultation.read`. L'equivalenza dei due scope nella policy vale solo per questa operazione READ a v2 attivo. Authorization valuta il principale firmato con i suoi scope originali e conserva i dinieghi espliciti. Il limite di risposta di `semantic.get` resta 262144 byte. Coordinare l'aggiornamento del firmatario Gateway con Semantic perché una ricevuta ordinaria sulla rotta privata produce il dettaglio, che MCP rifiuta come prova CSV.
+
 ### Ricerca di pubblicati
+
+Con il catalogo vivo attivo, i filtri di dominio di `search` e `search-batch` includono anche i domini storici del mirror (`mirror_domain_projection`). Possono quindi trovare termini in più anche senza pin.
 
 Con il catalogo vivo attivo, per `POST /api/internal/v1/semantic/consultation/search-batch` (`ouf.semantic.search.batch`) MCP aggiunge agli `Arguments` il campo opzionale `publicationSetId` preso dal pin. È un UUID canonico. Semantic seleziona l'appartenenza a quell'insieme prima del ranking, compresi i termini pubblicati in passato e mantenuti attivi. Restano i controlli di visibilità per artefatto. Senza campo vale la ricerca storica sull'ultima pubblicazione. Un UUID malformato o il campo inviato a opzione spenta producono 400. Nessun risultato autorizza un cambio di pin.
 
@@ -510,5 +521,7 @@ Su 409 per vista superata o `SEM_ASSESS_BINDING_STALE`, rileggere il pin e rival
 ```
 
 ## Verifiche
+
+`SemanticConsultationV2Test` usa ricevute firmate di prova e richieste servlet HTTP e HTTPS simulate. Verifica la distinzione tra i due purpose, il principale usato da Authorization, i vincoli B5 e il rifiuto delle ricevute su rotte incompatibili. `OrdinarySearchTest` controlla la presenza della proiezione dei domini nelle query SQL. La firma prodotta dal Gateway sulla rotta privata va verificata nell'integrazione con MCP.
 
 `LiveCatalogTest` usa il costruttore reale dello snapshot su un dominio astronomico sintetico. `LivePublishedBatchTest` verifica il trasporto firmato con MockMvc. `LiveCatalogRuntimeTest` richiede il PostgreSQL isolato della suite e simula il pin di Onboarding e il callback. La conferma effettiva di una pratica e l'interoperabilità fra i tre servizi richiedono una prova integrata separata.
