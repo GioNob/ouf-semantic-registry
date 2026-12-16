@@ -66,6 +66,28 @@ class RowModelOutboxRuntimeTest {
         Integer.class, tenant)).isZero();
   }
 
+  @Test void supersededInstallationLeavesOtherIncidentsUntouched() {
+    var queue = restart(0);
+    var admitted = release(2).pins();
+    assertThat(queue.supersedes(admitted)).isFalse();
+    assertThat(queue.supersedes(release(3).pins())).isFalse();
+    assertThat(queue.supersedes(release(1).pins())).isTrue();
+    // Live mode may admit a derived manifest at the very epoch of its base.
+    assertThat(queue.supersedes(new Pins(2, "sha256:" + "d".repeat(64), admitted.mirrorManifestSha256()))).isTrue();
+
+    var first = new RowModelCatalogAttempts(db, tx, tenant, Clock.fixed(start, ZoneOffset.UTC));
+    first.withdraw(first.begin("old"));
+    assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_catalog_load where tenant_id=?",
+        Integer.class, tenant)).isZero();
+    var ticket = first.begin("pins");
+    var retry = first.failed(ticket, null);
+    var later = new RowModelCatalogAttempts(db, tx, tenant, Clock.fixed(retry.plusSeconds(1), ZoneOffset.UTC));
+    later.withdraw(later.begin("old"));
+    var next = later.begin("pins");
+    assertThat(next.number()).isEqualTo(2);
+    assertThat(next.deadline()).isEqualTo(ticket.deadline());
+  }
+
   private String state() {
     return db.queryForObject("""
         select state || '/' || attempts from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2

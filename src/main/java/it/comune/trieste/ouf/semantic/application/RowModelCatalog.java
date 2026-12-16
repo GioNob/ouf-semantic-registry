@@ -254,7 +254,7 @@ public final class RowModelCatalog {
   }
 
   private boolean superseded(Pins pins, LiveCatalog.Head head) {
-    if (live == null) return outbox.admittedEpoch() > pins.epoch();
+    if (live == null) return outbox.supersedes(pins);
     return head.previous() != null && head.previous().baseEpoch() > pins.epoch();
   }
 
