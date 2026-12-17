@@ -223,11 +223,23 @@ public class TableOntology {
       });
     }
     var hinted = new HashSet<String>();
-    for (String hint : request.hints()) classMatches(hint, historical).forEach((iri, match) -> {
-      boolean scored = historical || match != WEAK;
-      if (scored && !hinted.add(iri)) return;
-      labels.add(iri, scored, new Evidence("HINT_CLASS_LABEL", null, Map.of("hint", hint)));
-    });
+    var asked = new HashSet<String>();
+    for (String hint : request.hints()) {
+      var matches = classMatches(hint, historical);
+      var named = historical ? Set.<String>of() : names.named(hint);
+      if (!named.isEmpty()) {
+        matches = new HashMap<>();
+        for (String iri : named) matches.put(iri, EXACT);
+      }
+      matches.forEach((iri, match) -> {
+        boolean scored = historical || match != WEAK;
+        boolean exact = !historical && match == EXACT;
+        if (exact) asked.add(iri);
+        if (scored && !hinted.add(iri)) return;
+        labels.add(iri, scored, new Evidence("HINT_CLASS_LABEL", null,
+            exact ? Map.of("hint", hint, "match", EXACT.name()) : Map.of("hint", hint)));
+      });
+    }
 
     var specificDomains = new HashSet<String>();
     var domains = new Observations();
@@ -259,10 +271,16 @@ public class TableOntology {
     while (position < ranked.size() && ranked.get(position).named()) position++;
     ranked.addAll(position, extraNames.values());
     ranked.addAll(extraDomains.values());
-    // Reserve the historical shortlist first. CSV evidence may describe the
+    // A class that the person names exactly always comes first, whatever the
+    // headings suggest. The order is not a choice and recommends nothing.
+    // Then reserve the historical shortlist. CSV evidence may describe the
     // same class, but a new IRI can only occupy a free slot.
     var selected = new LinkedHashMap<String, RowClass>();
-    for (var prior : previous) selected.put(prior.classRef(), prior);
+    for (var hit : ranked)
+      if (selected.size() < 5 && asked.contains(hit.entry().uri()))
+        selected.put(hit.entry().uri(), new RowClass(hit.entry().uri(), definition(hit.entry()), List.of(), List.of()));
+    for (var prior : previous)
+      if (selected.size() < 5 || selected.containsKey(prior.classRef())) selected.put(prior.classRef(), prior);
     for (var hit : ranked) {
       String iri = hit.entry().uri();
       if (selected.size() == 5 && !selected.containsKey(iri)) continue;

@@ -12,9 +12,11 @@ final class RowClassMatcher {
   private final Map<String, List<Phrase>> literals = new HashMap<>();
   private final Map<String, List<Phrase>> proposals = new HashMap<>();
   private final Map<Set<String>, Set<String>> byConcepts = new HashMap<>();
+  private final Set<String> iris = new HashSet<>();
 
   RowClassMatcher(Collection<OntopiaIndex.Entry> entries) {
     for (var entry : entries) {
+      iris.add(entry.uri());
       index(entry.uri(), entry.localName(), "und", entry.term().localName());
       for (var label : entry.term().labels()) index(entry.uri(), label.text(), label.language(), label.tokens());
     }
@@ -58,6 +60,16 @@ final class RowClassMatcher {
       }
     }
     return hits;
+  }
+
+  /** A person can copy the IRI itself, alone or in a sentence. */
+  Set<String> named(String text) {
+    var found = new TreeSet<String>();
+    for (String word : text.split("[\\s<>\"«»]+")) {
+      if (!iris.contains(word)) word = word.replaceAll("^\\(+|[.,;:!?)]+$", "");
+      if (iris.contains(word)) found.add(word);
+    }
+    return found;
   }
 
   private static List<List<String>> projections(String text) {
