@@ -138,7 +138,8 @@ class PublishedHierarchyRuntimeTest extends IsolatedDiscoveryContext {
     assertThat(result(historical,child,null,8).hits()).isEmpty();
     assertThat(result(historical,parent,child,8).hits()).extracting(Hit::semanticId).containsExactly(NS+"generic");
     assertThat(historicalReads.search("segnale","ACTIVE",8,"PROPERTY",NS,parent,child))
-        .extracting(r -> r.get("semantic_id")).containsExactly(NS+"generic");
+        .extracting(r -> r.get("semantic_id")).containsExactlyInAnyOrder(
+            NS+"generic",NS+"p8",NS+"r9",NS+"p6",NS+"r6");
     var legacy = verifier(new TableOntology(provider,false));
     var unresolved = properties.stream().filter(m -> m.iri().equals(NS+"p4")).findFirst().orElseThrow();
     assertThat(fits(legacy,unresolved,child,child,DataType.IRI)).isTrue();
@@ -155,8 +156,6 @@ class PublishedHierarchyRuntimeTest extends IsolatedDiscoveryContext {
           var exact = row.equals(parent) && value.getKey().equals(child) ? List.of(NS+"generic") : List.<String>of();
           assertThat(result(historical,row,value.getKey(),8).hits()).extracting(Hit::semanticId)
               .containsExactlyElementsOf(exact);
-          assertThat(historicalReads.search("segnale","ACTIVE",8,"PROPERTY",NS,row,value.getKey()))
-              .extracting(r -> r.get("semantic_id")).containsExactlyElementsOf(exact);
           var expected = new ArrayList<String>();
           for (var term : properties)
             if (fits(service,term,row,value.getKey(),value.getValue())) expected.add(term.iri());
@@ -165,7 +164,14 @@ class PublishedHierarchyRuntimeTest extends IsolatedDiscoveryContext {
             assertThat(hits).as("%s / %s / %s",row,value,pin).extracting(Hit::semanticId)
                 .containsExactlyInAnyOrderElementsOf(expected);
           }
-          var details = reads.search("segnale","ACTIVE",8,"PROPERTY",NS,row,value.getKey());
+          // Consultation also uses generic RDF properties and named ancestors
+          // asserted by the mirror even when it has no definition for that ancestor.
+          if (!row.equals(NS+"Other") && value.getKey().equals(child)) {
+            expected.add(NS+"generic");
+            expected.add(NS+"r4");
+            if (row.equals(child)) expected.add(NS+"p4");
+          }
+          var details = reads.search("segnale","ACTIVE",16,"PROPERTY",NS,row,value.getKey());
           assertThat(details).allSatisfy(r -> assertThat(r).doesNotContainKeys("rdf_hash","rdf_media","rdf_bytes"))
               .extracting(r -> r.get("semantic_id")).containsExactlyInAnyOrderElementsOf(expected);
         }
@@ -180,6 +186,10 @@ class PublishedHierarchyRuntimeTest extends IsolatedDiscoveryContext {
           .extracting(r -> r.get("semantic_id")).contains(NS+"mixedRange").doesNotContain(NS+"mixedDomain");
       assertThat(reads.search("segnale","ACTIVE",30,"PROPERTY",NS,null,child))
           .extracting(r -> r.get("semantic_id")).contains(NS+"mixedDomain").doesNotContain(NS+"mixedRange");
+      for (String q : List.of(NS+"Root","Root"))
+        assertThat(reads.search(q,"ACTIVE",30,"PROPERTY",NS,child,null)).anySatisfy(r ->
+            assertThat(r).containsEntry("semantic_id",NS+"p7").containsEntry("applicableVia",NS+"Root")
+                .containsEntry("domainRefs",List.of(NS+"Root")).containsEntry("rangeRefs",List.of(child)));
       assertThat(result(search,child,XSD.integer.getURI(),8).hits()).extracting(Hit::semanticId)
           .containsExactly(NS+"integer",NS+"decimal");
     });

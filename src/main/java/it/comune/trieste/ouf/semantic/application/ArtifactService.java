@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.application;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
 import it.comune.trieste.ouf.semantic.api.ArtifactApi.CreateArtifact;
 import it.comune.trieste.ouf.semantic.api.ArtifactApi.PatchRevision;
 import java.util.*;
@@ -15,12 +16,19 @@ import org.springframework.transaction.annotation.Transactional;
 public class ArtifactService {
   private final JdbcClient db; private final ObjectMapper json; private final SemanticReadService reads;
   private final ReviewBatchLocks batchLocks;
+  private final OntopiaMirrorProvider mirror;
   public ArtifactService(JdbcClient db,ObjectMapper json,SemanticReadService reads,ReviewBatchLocks batchLocks){
-    this.db=db;this.json=json;this.reads=reads;this.batchLocks=batchLocks;
+    this(db,json,reads,batchLocks,null);
+  }
+  @org.springframework.beans.factory.annotation.Autowired
+  public ArtifactService(JdbcClient db,ObjectMapper json,SemanticReadService reads,ReviewBatchLocks batchLocks,
+      OntopiaMirrorProvider mirror){
+    this.db=db;this.json=json;this.reads=reads;this.batchLocks=batchLocks;this.mirror=mirror;
   }
   private String j(Object o){try{return json.writeValueAsString(o==null?Map.of():o);}catch(JsonProcessingException e){throw new IllegalArgumentException(e);}}
-  @Transactional
+  @Transactional(noRollbackFor = TermGovernanceRules.PreWriteRejection.class)
   public Map<String,Object> create(CreateArtifact c,String actor,String actorType,String correlation){
+    TermGovernanceRules.requireUnreserved(mirror,c.semanticId());
     UUID a=UUID.randomUUID(),r=UUID.randomUUID();
     boolean valueMap="VALUE_MAP".equals(c.artifactType());
     try {

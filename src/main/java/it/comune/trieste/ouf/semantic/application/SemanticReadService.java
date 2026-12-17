@@ -7,6 +7,10 @@ import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /** Internal search and exact historical reads; no discovery or lifecycle mutation. */
 @Service
@@ -15,23 +19,39 @@ public class SemanticReadService {
   private final JdbcClient db;
   private final ObjectMapper json;
   private final int maxResultBytes;
+  private final PublishedClassHierarchy classHierarchy;
   @Value("${ouf.semantic.row-model.live-catalog:false}")
   private boolean live;
   private TableOntology discovery;
   private RowModelCatalog catalog;
+  private TransactionOperations searchSnapshot = TransactionOperations.withoutTransaction();
 
   @org.springframework.beans.factory.annotation.Autowired
   void configureSearch(Optional<TableOntology> discovery, Optional<RowModelCatalog> catalog) {
     this.discovery = discovery.orElse(null);
     this.catalog = catalog.orElse(null);
   }
+
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  void configureSearchSnapshot(PlatformTransactionManager transactions) {
+    var snapshot = new TransactionTemplate(transactions);
+    snapshot.setReadOnly(true);
+    snapshot.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+    searchSnapshot = snapshot;
+  }
   public SemanticReadService(JdbcClient db, ObjectMapper json,
       @Value("${ouf.semantic.read.max-result-bytes:262144}") int maxResultBytes) {
     if (maxResultBytes < 1024 || maxResultBytes > 1048576)
       throw new IllegalArgumentException("SEM_READ_LIMIT_INVALID");
     this.db=db; this.json=json; this.maxResultBytes=maxResultBytes;
+    this.classHierarchy = new PublishedClassHierarchy(db,json);
   }
 
+  // Match domain and range IRIs as declared references, without tokenizing their shared namespace.
+  private static final String SEARCH_DEFINITION = """
+      case when a.artifact_type in ('PROPERTY','RELATIONSHIP')
+           then r.definition_json - 'domainRefs' - 'rangeRefs' - 'adoptionProvenance' else r.definition_json end
+      """;
   private static final String REVISION_FIELDS = "r.revision_id,r.semantic_version,r.lifecycle_status status,r.content_hash";
   static final String REFERENCE_DETAIL = "a.semantic_id,a.artifact_type,"+REVISION_FIELDS;
   private static final String DETAIL = """
@@ -137,32 +157,72 @@ public class SemanticReadService {
       throw new IllegalArgumentException("SEM_SEARCH_STATUS_INVALID");
     if (type!=null && !Set.of("CLASS","PROPERTY","RELATIONSHIP","VOCABULARY","CONCEPT","ONTOLOGY","DATATYPE","VALUE_MAP").contains(type))
       throw new IllegalArgumentException("SEM_SEARCH_TYPE_INVALID");
-    var refs = live && "ACTIVE".equals(status) && (domain != null || range != null)
-        ? new PublishedReferences(catalog,discovery,null,json) : null;
+    boolean active = "ACTIVE".equals(status), filtered = domain != null || range != null;
+    boolean propertySearch = active && (type == null || AssessmentRules.propertyType(type));
+    if (active && filtered && !propertySearch) return List.of();
+    var refs = propertySearch ? new PublishedReferences(live && filtered ? catalog : null,discovery,null,json) : null;
+    String lexical = """
+        ((not :iriQuery and (a.semantic_id %% :q or a.local_name %% :q)) or
+         strpos(lower(a.semantic_id),lower(:q))>0 or
+         exists(select 1 from jsonb_each_text(r.label_json) l where starts_with(lower(l.value),lower(:q))) or
+         jsonb_to_tsvector('simple',jsonb_build_array(r.label_json,r.description_json,%s),'["string"]')
+             @@ plainto_tsquery('simple',:q) or
+         (a.artifact_type='CLASS' and cardinality(search_terms.terms)>0
+           and description.hits>=least(2,cardinality(search_terms.terms))))
+        """.formatted(SEARCH_DEFINITION);
+    // Historical RDF-only adoptions may name classes that have no JSON projection.
+    // Send those candidates to the same asserted-reference reader used for applicability.
+    String namedReferences = """
+        or (a.artifact_type in ('PROPERTY','RELATIONSHIP') and (
+          rdf.content_hash is not null or exists (
+            select from jsonb_array_elements_text(jsonb_path_query_array(r.definition_json,
+              '$.domainRefs[*] ? (@.type() == "string")')) ref(iri)
+            where lower(ref.iri)=lower(:q) or lower(regexp_replace(ref.iri,'^.*[/#:]',''))=lower(:q)
+          ) or exists (
+            select from jsonb_array_elements_text(jsonb_path_query_array(r.definition_json,
+              '$.rangeRefs[*] ? (@.type() == "string")')) ref(iri)
+            where lower(ref.iri)=lower(:q) or lower(regexp_replace(ref.iri,'^.*[/#:]',''))=lower(:q)
+          )))
+        """;
     String sql="""
+        with search_terms as (
+          select tsvector_to_array(to_tsvector('italian',:q)) terms
+        )
         select %s,p.publication_set_id,p.checksum publication_checksum,
           case when lower(a.semantic_id)=lower(:q) or lower(a.local_name)=lower(:q) then 10
                when exists(select 1 from jsonb_each_text(r.label_json) l where lower(l.value)=lower(:q)) then 8
                else 0 end + greatest(similarity(a.semantic_id,:q),similarity(a.local_name,:q)) +
-          ts_rank(jsonb_to_tsvector('simple',jsonb_build_array(r.label_json,r.description_json,r.definition_json),'["string"]'),
-                  plainto_tsquery('simple',:q)) score
+          ts_rank(jsonb_to_tsvector('simple',jsonb_build_array(r.label_json,r.description_json,%s),'["string"]'),
+                  plainto_tsquery('simple',:q)) + least(.95, .15 * coalesce(description.hits,0)) score%s
         %s
+        cross join search_terms
+        left join lateral (
+          select count(*) hits from unnest(search_terms.terms) word
+          where word = any(tsvector_to_array(jsonb_to_tsvector('italian',r.description_json,'["string"]')))
+        ) description on a.artifact_type='CLASS'
         where r.lifecycle_status=:status
+          and (:status<>'DRAFT' or a.retired_at is null)
           and (:status<>'ACTIVE' or (%s))
-          and (a.semantic_id %% :q or a.local_name %% :q or
-               strpos(lower(a.semantic_id),lower(:q))>0 or
-               exists(select 1 from jsonb_each_text(r.label_json) l where starts_with(lower(l.value),lower(:q))) or
-               jsonb_to_tsvector('simple',jsonb_build_array(r.label_json,r.description_json,r.definition_json),'["string"]')
-                   @@ plainto_tsquery('simple',:q))
+          and (%s%s)
         """.formatted(refs == null ? DETAIL : DETAIL+PublishedReferences.FIELDS,
-            refs == null ? SEARCH_JOINS : SEARCH_JOINS+PublishedReferences.JOIN,CURRENT_PUBLISHED);
+            SEARCH_DEFINITION,refs == null ? "" : ","+lexical+" lexical_match",
+            refs == null ? SEARCH_JOINS : SEARCH_JOINS+PublishedReferences.JOIN,CURRENT_PUBLISHED,
+            lexical, refs == null ? "" : namedReferences);
     var params=new LinkedHashMap<String,Object>();
-    params.put("q",q.strip()); params.put("status",status); params.put("n",limit);
+    params.put("q",q.strip()); params.put("iriQuery",q.strip().matches("[A-Za-z][A-Za-z0-9+.-]*:\\S+"));
+    params.put("status",status); params.put("n",limit);
     if(type!=null){sql+=" and a.artifact_type=:type";params.put("type",type);}
     if(namespace!=null){sql+=" and a.namespace=:namespace";params.put("namespace",namespace);}
     if (refs != null) {
+      if (filtered && type == null) sql+=" and a.artifact_type in ('PROPERTY','RELATIONSHIP')";
       sql+=" order by score desc,a.semantic_id,r.revision_no desc";
-      var rows=refs.search(db.sql(sql).params(params),domain,range,limit);
+      var query = db.sql(sql).params(params);
+      var rows = searchSnapshot.execute(ignored -> {
+        var hierarchy = filtered ? classHierarchy.current(refs.ontology()) : Map.<String,Map<String,Integer>>of();
+        return refs.search(query,q.strip(),domain,range,limit,hierarchy);
+      });
+      // Check the admitted release outside the database snapshot used for matching.
+      refs.checkCurrent();
       return boundedResult(JsonbRows.decode(json, rows));
     }
     for(var filter:Map.of("DOMAIN",domain==null?"":domain,"RANGE",range==null?"":range).entrySet()) {

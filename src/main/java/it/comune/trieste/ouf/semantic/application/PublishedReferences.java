@@ -3,12 +3,14 @@ package it.comune.trieste.ouf.semantic.application;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
+import it.comune.trieste.ouf.semantic.adapters.discovery.ClassExpressions;
 import it.comune.trieste.ouf.semantic.application.AssessmentRules.Match;
 import it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import java.sql.*;
 import java.util.*;
 import org.apache.jena.rdf.model.Model;
+import org.apache.jena.vocabulary.OWL;
 import org.springframework.jdbc.core.ColumnMapRowMapper;
 import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -47,11 +49,17 @@ final class PublishedReferences {
 
   Match match(ResultSet row, String domain, String range) throws SQLException {
     if (domain == null && range == null) return Match.UNFILTERED;
-    String type = row.getString("artifact_type");
-    if (!AssessmentRules.propertyType(type)) return null;
+    if (!AssessmentRules.propertyType(row.getString("artifact_type"))) return null;
+    return AssessmentRules.match(ontology,term(row),domain,range);
+  }
+
+  TableOntology ontology() { return ontology; }
+
+  private TableOntology.Term term(ResultSet row) throws SQLException {
     UUID revision = row.getObject("revision_id",UUID.class);
     var term = terms.get(revision);
     if (term == null) {
+      String type = row.getString("artifact_type");
       String iri = row.getString("semantic_id");
       String hash = row.getString("rdf_hash");
       var source = new TableOntology.Release(row.getString("publication_set_id"), revision.toString(), hash, null);
@@ -68,16 +76,67 @@ final class PublishedReferences {
       finally { model.close(); }
       terms.put(revision, term);
     }
-    return AssessmentRules.match(ontology,term,domain,range);
+    return term;
+  }
+
+  private static final String THING = OWL.Thing.getURI();
+
+  private record Via(String ref, int distance) {
+    static final Via UNFILTERED = new Via(null,0);
+    static final Via UNRESTRICTED = new Via(null,Integer.MAX_VALUE);
+  }
+
+  private static final Comparator<Via> NEAREST = Comparator.comparingInt(Via::distance).thenComparing(Via::ref);
+
+  private static Via applicable(String requested, Map<String,Integer> ancestors, ClassExpressions expression,
+      boolean domain, boolean unions) {
+    if (requested == null) return Via.UNFILTERED;
+    var declarations = expression.declarations(unions);
+    if (declarations == null) return null;
+    if (declarations.isEmpty()) return domain ? Via.UNRESTRICTED : null;
+
+    var actual = domain ? TableDiscovery.DataType.UNKNOWN : AssessmentRules.literalType(requested);
+    Via nearest = null;
+    for (var alternatives : declarations) {
+      Via match = null;
+      for (String ref : alternatives) {
+        Integer distance = ancestors.get(ref);
+        if (ref.equals(requested)) distance = 0;
+        else if (actual == TableDiscovery.DataType.UNKNOWN && THING.equals(ref)) distance = Integer.MAX_VALUE - 1;
+        else if (actual != TableDiscovery.DataType.UNKNOWN) {
+          if (AssessmentRules.acceptsLiteral(actual, AssessmentRules.expectedLiteral(actual,ref,true))) distance = 1;
+        }
+        if (distance == null) continue;
+        var via = new Via(ref,distance);
+        if (match == null || NEAREST.compare(via,match) < 0) match = via;
+      }
+      if (match == null) return null;
+      if (nearest == null || NEAREST.compare(match,nearest) < 0) nearest = match;
+    }
+    return nearest;
+  }
+
+  private static boolean names(String q, ClassExpressions expression) {
+    var groups = expression.declarations();
+    if (groups == null) return expression.named().stream().anyMatch(iri -> matchesName(q,iri));
+    return groups.stream().flatMap(Set::stream).anyMatch(iri -> matchesName(q,iri));
+  }
+
+  private static boolean matchesName(String q, String iri) {
+    int start = Math.max(iri.lastIndexOf(':'), Math.max(iri.lastIndexOf('/'), iri.lastIndexOf('#')))+1;
+    return iri.equalsIgnoreCase(q) || iri.substring(start).equalsIgnoreCase(q);
   }
 
   // SQL provides the text order and stable database tie-breaks. Only a
   // tie on score needs reordering. Never truncate before checking assertions.
-  List<Map<String,Object>> search(JdbcClient.StatementSpec query, String domain, String range, int limit) {
-    record Hit(double score, Match match, int position, Map<String,Object> details) {}
+  List<Map<String,Object>> search(JdbcClient.StatementSpec query, String q, String domain, String range, int limit,
+      Map<String,Map<String,Integer>> hierarchy) {
+    record Hit(double score, Via domain, Via range, int position, Map<String,Object> details) {}
     var order = Comparator.comparingDouble(Hit::score).reversed()
-        .thenComparingInt(h -> h.match.domain()).thenComparingInt(h -> h.match.range())
+        .thenComparingInt(h -> h.domain.distance()).thenComparingInt(h -> h.range.distance())
         .thenComparingInt(Hit::position);
+    var domainAncestors = domain == null ? Map.<String,Integer>of() : hierarchy.getOrDefault(domain, Map.of());
+    var rangeAncestors = range == null ? Map.<String,Integer>of() : hierarchy.getOrDefault(range, Map.of());
     var best = new ArrayList<Hit>();
     var mapper = new ColumnMapRowMapper();
     query.withFetchSize(16).query((ResultSetExtractor<Integer>) rows -> {
@@ -85,19 +144,35 @@ final class PublishedReferences {
       while (rows.next()) {
         double score = rows.getDouble("score");
         if (best.size() == limit && score < best.getLast().score()) break;
-        var match = match(rows, domain, range);
-        if (match == null) continue;
+        boolean property = AssessmentRules.propertyType(rows.getString("artifact_type"));
+        if (!property && (domain != null || range != null)) continue;
+        var term = property ? term(rows) : null;
+        if (!rows.getBoolean("lexical_match") && (term == null || !names(q,term.domain()) && !names(q,term.range()))) continue;
+        var viaDomain = term == null ? Via.UNFILTERED : applicable(domain,domainAncestors,term.domain(),true,true);
+        var viaRange = term == null ? Via.UNFILTERED : applicable(range,rangeAncestors,term.range(),false,term.objectProperty());
+        if (viaDomain == null || viaRange == null) continue;
         var details = mapper.mapRow(rows, position);
         details.remove("rdf_bytes");
         details.remove("rdf_media");
         details.remove("rdf_hash");
-        var hit = new Hit(score, match, position++, details);
+        details.remove("lexical_match");
+        if (term != null) {
+          details.put("domainRefs",List.copyOf(term.domains()));
+          details.put("rangeRefs",List.copyOf(term.ranges()));
+          details.put("applicableVia",viaDomain.ref() == null ? viaRange.ref() : viaDomain.ref());
+          if (domain != null && range != null) {
+            var byRole = new LinkedHashMap<String,String>();
+            byRole.put("domain",viaDomain.ref());
+            byRole.put("range",viaRange.ref());
+            details.put("applicableViaByRole",byRole);
+          }
+        }
+        var hit = new Hit(score, viaDomain, viaRange, position++, details);
         best.add(-Collections.binarySearch(best, hit, order)-1, hit);
         if (best.size() > limit) best.removeLast();
       }
       return position; // JdbcClient rejects a null result.
     });
-    checkCurrent();
     return best.stream().map(Hit::details).toList();
   }
 }

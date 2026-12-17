@@ -51,9 +51,9 @@ class DiscoveryAdoptionRuntimeTest {
     DiscoveryFixtures.completed(db,nativeDiscovery,request,"CLASS",intent,SemanticDiscoveryDelegation.jobSubject(principal,json));
     db.sql("""
         insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,
-          artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,expires_at)
+          artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,expires_at,discovery_labels)
         values(:id,:r,'TEST',:uri,:source,'CLASS','HIGH',1,'{}',:hash,'text/turtle',:bytes,
-          clock_timestamp()+cast(:ttl as interval))
+          clock_timestamp()+cast(:ttl as interval),'{"it":"Classe di prova"}')
         """).param("id",candidate).param("r",request).param("uri",uri).param("source",SOURCE).param("hash",hash)
         .param("bytes",bytes).param("ttl",expired?"-1 hour":"1 hour").update();
     return new Candidate(request,candidate,uri,bytes,hash);

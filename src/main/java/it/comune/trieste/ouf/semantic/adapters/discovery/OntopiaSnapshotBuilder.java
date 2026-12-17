@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import static it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshot.*;
 
+import it.comune.trieste.ouf.semantic.domain.ItalianTermLabel;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -57,7 +58,7 @@ public final class OntopiaSnapshotBuilder {
   private static final int MAX_TURTLE_BYTES = 256 * 1024 * 1024;
   private static final String POI_ALIGNMENT_SHA256 = "da21af742fe1e3733274b308335fb959768b871251ab6eeb5c7e5068d26f913c";
   private static final String POI_EXCLUSION = "UNPARSEABLE_LEGACY_ALIGNMENT_OUTSIDE_SCOPE";
-  private static final String PARSER_BASE = "https://ontopia-checkout.invalid/";
+  static final String PARSER_BASE = "https://ontopia-checkout.invalid/";
 
   private OntopiaSnapshotBuilder() {}
 
@@ -88,8 +89,9 @@ public final class OntopiaSnapshotBuilder {
   }
 
   record Build(String commit, String date, Map<String, String> files, Map<String, String> exclusions,
-               List<Definition> definitions) {}
+               List<Definition> definitions, Map<String, byte[]> labelSources) {}
   private record Sourced(Definition definition, boolean declaresOwner) {}
+  record OwnedTerm(Key key, String ontology) {}
   private record VersionedConcept(String uri, String version) {}
 
   @FunctionalInterface interface ReadSource { byte[] read(String path) throws IOException; }
@@ -98,6 +100,8 @@ public final class OntopiaSnapshotBuilder {
     var files = new TreeMap<String, String>();
     var exclusions = new TreeMap<String, String>();
     var definitions = new HashMap<Key, Sourced>();
+    var italian = new HashMap<OwnedTerm, String>();
+    var missing = new HashSet<Key>();
     var topConceptOf = new HashMap<VersionedConcept, Set<String>>();
     for (var entry : new TreeMap<>(blobs).entrySet()) {
       String path = entry.getKey();
@@ -114,14 +118,31 @@ public final class OntopiaSnapshotBuilder {
         exclusions.put(path, POI_EXCLUSION);
         continue;
       }
-      extract(definitions, topConceptOf, commit, path, digest, bytes);
+      extract(definitions, italian, missing, topConceptOf, commit, path, digest, bytes);
     }
     if (files.isEmpty() || definitions.isEmpty()) throw new IOException("Checkout has no OntoPiA definitions");
     // Materialize links from the selected definition's version, including links in separate files.
     var sorted = definitions.values().stream().map(Sourced::definition)
         .map(definition -> withTopConceptOf(definition, topConceptOf))
         .sorted(Comparator.comparing(Definition::uri).thenComparing(Definition::type)).toList();
-    return new Build(commit, OffsetDateTime.parse(date).toString(), files, exclusions, sorted);
+    var sourcePaths = new TreeSet<String>();
+    for (var key : missing) {
+      var selected = definitions.get(key).definition();
+      String backup = italian.get(new OwnedTerm(key, selected.ontology()));
+      if (backup != null && compareSources(selected.sourceFile(), backup) < 0) sourcePaths.add(backup);
+    }
+    var labelSources = new TreeMap<String, byte[]>();
+    long remaining = OntopiaHistoricalLabels.MAX_BYTES;
+    for (var path : sourcePaths) {
+      byte[] bytes = source.read(path);
+      if (!files.get(path).equals(sha256(bytes)))
+        bytes = new String(bytes, StandardCharsets.UTF_8).replace("\r\n", "\n").getBytes(StandardCharsets.UTF_8);
+      if (!files.get(path).equals(sha256(bytes))) throw new IOException("Historical source changed");
+      if (bytes.length > remaining) throw new IOException("Historical label sources exceed size limit");
+      remaining -= bytes.length;
+      labelSources.put(path, bytes);
+    }
+    return new Build(commit, OffsetDateTime.parse(date).toString(), files, exclusions, sorted, labelSources);
   }
 
   private static boolean isOutOfScopeLegacyAlignment(String path, String digest) {
@@ -193,13 +214,18 @@ public final class OntopiaSnapshotBuilder {
           build.files(), counts(build.definitions()), build.exclusions(), true);
       byte[] manifestBytes = jsonBytes(manifest);
       Files.write(staging.resolve(MANIFEST), manifestBytes);
+      for (var source : build.labelSources().entrySet()) {
+        var target = staging.resolve(OntopiaHistoricalLabels.DIRECTORY).resolve(source.getKey());
+        Files.createDirectories(target.getParent());
+        Files.write(target, source.getValue());
+      }
       OntopiaSnapshot.read(staging, sha256(manifestBytes));
       Files.move(staging, output, StandardCopyOption.ATOMIC_MOVE);
     } finally {
       if (Files.exists(staging)) {
-        Files.deleteIfExists(staging.resolve(MANIFEST));
-        Files.deleteIfExists(staging.resolve(ARTIFACT));
-        Files.delete(staging);
+        try (var tree = Files.walk(staging)) {
+          for (var path : tree.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
+        }
       }
     }
   }
@@ -208,7 +234,8 @@ public final class OntopiaSnapshotBuilder {
     return (JSON.writeValueAsString(value) + "\n").getBytes(StandardCharsets.UTF_8);
   }
 
-  private static void extract(Map<Key, Sourced> definitions, Map<VersionedConcept, Set<String>> topConceptOf,
+  private static void extract(Map<Key, Sourced> definitions, Map<OwnedTerm, String> italian, Set<Key> missing,
+                              Map<VersionedConcept, Set<String>> topConceptOf,
                               String commit, String path, String digest, byte[] bytes) throws IOException {
     var model = ModelFactory.createDefaultModel();
     try {
@@ -241,8 +268,17 @@ public final class OntopiaSnapshotBuilder {
         String rdf = block(subject);
         String companion = ontologyMetadata(model, subject, ontology, ownerMetadata);
         for (var kind : kinds) {
+          var key = new Key(uri, kind);
           var definition = new Definition(uri, kind, labels, comments, ontology, path, digest, rdf, companion);
-          definitions.merge(new Key(uri, kind), new Sourced(definition, declaresOwner), OntopiaSnapshotBuilder::preferred);
+          String label = ItalianTermLabel.select(subject, kind.name());
+          var candidate = new Sourced(definition, declaresOwner);
+          if (definitions.merge(key, candidate, OntopiaSnapshotBuilder::preferred) == candidate) {
+            if (label == null) missing.add(key);
+            else missing.remove(key);
+          }
+          if (declaresOwner && label != null) {
+            italian.merge(new OwnedTerm(key, ontology), path, (a, b) -> compareSources(a, b) <= 0 ? a : b);
+          }
         }
       }
     } catch (RuntimeException error) {
@@ -252,7 +288,7 @@ public final class OntopiaSnapshotBuilder {
     }
   }
 
-  private static EnumSet<Kind> kinds(Resource subject) {
+  static EnumSet<Kind> kinds(Resource subject) {
     var kinds = EnumSet.noneOf(Kind.class);
     if (subject.hasProperty(RDF.type, OWL.Class) || subject.hasProperty(RDF.type, RDFS.Class)) kinds.add(Kind.CLASS);
     if (subject.hasProperty(RDF.type, RDF.Property) || subject.hasProperty(RDF.type, OWL.DatatypeProperty)
@@ -267,7 +303,7 @@ public final class OntopiaSnapshotBuilder {
     return kinds;
   }
 
-  private static String ontology(Resource subject, List<String> ontologies, List<String> schemes) {
+  static String ontology(Resource subject, List<String> ontologies, List<String> schemes) {
     var explicit = namedObjects(subject, RDFS.isDefinedBy);
     if (!explicit.isEmpty()) return explicit.getFirst();
     var inScheme = namedObjects(subject, SKOS.inScheme);
@@ -381,7 +417,7 @@ public final class OntopiaSnapshotBuilder {
     return historical.find() ? historical.group(1) : "unversioned";
   }
 
-  private static int compareSources(String a, String b) {
+  static int compareSources(String a, String b) {
     var av = VERSION_DIRECTORY.matcher(a);
     var bv = VERSION_DIRECTORY.matcher(b);
     boolean historicalA = av.find();

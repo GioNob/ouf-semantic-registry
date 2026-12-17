@@ -13,9 +13,17 @@ import org.springframework.transaction.annotation.Transactional;
 public class GovernanceService {
   private final JdbcClient db;private final ObjectMapper json;private final String thsOrigin;
   private final ReviewBatchLocks batchLocks;
+  private final TermGovernanceRules termRules;
   @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}")
   private boolean live;
-  public GovernanceService(JdbcClient db,ObjectMapper json,ReviewBatchLocks batchLocks,@org.springframework.beans.factory.annotation.Value("${ouf.authorization.ths.public-origin:}") String origin){
+  public GovernanceService(JdbcClient db,ObjectMapper json,ReviewBatchLocks batchLocks,String origin) {
+    this(db,json,batchLocks,origin,new TermGovernanceRules(db,json,null));
+  }
+  @org.springframework.beans.factory.annotation.Autowired
+  GovernanceService(JdbcClient db,ObjectMapper json,ReviewBatchLocks batchLocks,
+      @org.springframework.beans.factory.annotation.Value("${ouf.authorization.ths.public-origin:}") String origin,
+      TermGovernanceRules termRules) {
+    this.termRules=termRules;
     this.batchLocks=batchLocks;this.db=db;this.json=json;this.thsOrigin=origin.replaceAll("/+$", "");
     if(!thsOrigin.isBlank()) {
       var uri=java.net.URI.create(thsOrigin);
@@ -93,10 +101,12 @@ public class GovernanceService {
         Map.of("decisionId",id,"revisionId",revision,"contentHash",row.get("target_content_hash"),"authorizationDecisionRef",authorizationDecisionRef));
     return Map.of("decisionId",id,"challengeId",challenge,"decision",decision);
   }
-  @Transactional public Map<String,Object> publish(UUID revision,UUID decision,String key,String hash,String actor,String type,String correlation) {
+  @Transactional(noRollbackFor = TermGovernanceRules.PreWriteRejection.class)
+  public Map<String,Object> publish(UUID revision,UUID decision,String key,String hash,String actor,String type,String correlation) {
     human(type);
     if(revision==null||decision==null||hash==null)throw new IllegalArgumentException("PUBLICATION_INTENT_REQUIRED");
-    UUID member=batchLocks.revision(revision,null,actor,null,false).member();
+    UUID member=batchLocks.revision(revision,null,actor,null,false,
+        () -> termRules.requirePublishable(List.of(revision))).member();
     if(member!=null && db.sql("select state='UNDER_REVIEW' from ouf_sem.review_batch where review_batch_id=:id")
         .param("id",member).query(Boolean.class).single())
       throw new ReviewBatchProblem("DECISION_REQUIRED",Map.of("reviewBatchId",member));

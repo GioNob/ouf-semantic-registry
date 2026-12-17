@@ -129,10 +129,9 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
     String analysis = "a".repeat(64);
     publish(member.revision(), key());
     String iri = CLV + "Region";
-    var cls = interchange.importDraft(iri, "CLASS", CLV, "Region", "owner", "authority", "1.0.0",
-        "text/turtle", ("<" + iri + "> a <http://www.w3.org/2002/07/owl#Class> .").getBytes(StandardCharsets.UTF_8),
-        ACTOR.subjectId());
-    UUID classRevision = (UUID) cls.get("revisionId");
+    var cls = seed(ontology.csvCandidate(iri,"CLASS"), "Regione");
+    var adoptedClass = commands.adopt(ACTOR,key(),cls.requestId(),cls.candidateId());
+    UUID classRevision = UUID.fromString(adoptedClass.get("revisionId").toString());
     UUID set = publish(classRevision, key());
     publish(other.revision(), key());
     var pins = org.mockito.Mockito.mock(RowModelPins.class);
@@ -338,7 +337,14 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
         """.formatted(iri, ROW_CLASS).getBytes(StandardCharsets.UTF_8);
     var draft = interchange.importDraft(iri, "PROPERTY", namespace, local, "owner", "authority", "1.0.0",
         "text/turtle", turtle, ACTOR.subjectId());
-    return new ImportedProperty((UUID) draft.get("revisionId"), iri);
+    return new ImportedProperty(labelImportedFixture(draft), iri);
+  }
+
+  private UUID labelImportedFixture(Map<String,Object> draft) {
+    var revision = (UUID) draft.get("revisionId");
+    db.sql("update ouf_sem.artifact_revision set label_json = '{\"it\": \"Termine di prova\"}' where revision_id = ?")
+        .param(revision).update();
+    return revision;
   }
 
   private Map<String,Object> adopt(String analysis, Assessment receipt, String key) {
@@ -346,19 +352,24 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
   }
 
   private CandidateRef seed(String search, String localName) {
-    UUID request = UUID.randomUUID(), candidate = UUID.randomUUID();
     var term = mirror.search(new Query("PROPERTY", search, List.of("it"))).stream()
         .filter(result -> result.canonicalUri().equals(CLV + localName)).findFirst().orElseThrow();
-    DiscoveryFixtures.completed(db,frameService,request,"PROPERTY","source ordinal 26: " + search,SemanticDiscoveryDelegation.jobSubject(ACTOR,json));
+    return seed(term,search);
+  }
+
+  private CandidateRef seed(it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate term, String search) {
+    UUID request = UUID.randomUUID(), candidate = UUID.randomUUID();
+    DiscoveryFixtures.completed(db,frameService,request,term.artifactType(),search,SemanticDiscoveryDelegation.jobSubject(ACTOR,json));
     db.sql("""
         insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,
-          artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,ontology_rdf,ontology_sha256,expires_at)
-        values(:candidate,:request,:provider,:iri,:source,'PROPERTY','HIGH',1,'{}',:hash,:media,:bytes,:ontology,:companion,
-          clock_timestamp()+interval '1 hour')
+          artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,ontology_rdf,ontology_sha256,expires_at,discovery_labels)
+        values(:candidate,:request,:provider,:iri,:source,:kind,'HIGH',1,'{}',:hash,:media,:bytes,:ontology,:companion,
+          clock_timestamp()+interval '1 hour',cast(:labels as jsonb))
         """).param("candidate", candidate).param("request", request).param("provider", mirror.providerId())
         .param("iri", term.canonicalUri()).param("source", term.sourceLocation()).param("hash", OntopiaSnapshot.sha256(term.content()))
         .param("media", term.mediaType()).param("bytes", term.content()).param("ontology", term.ontologyProvenance())
-        .param("companion", OntopiaSnapshot.sha256(term.ontologyProvenance())).update();
+        .param("companion", OntopiaSnapshot.sha256(term.ontologyProvenance())).param("kind",term.artifactType())
+        .param("labels",json.valueToTree(term.labels()).toString()).update();
     return new CandidateRef(request, candidate, null);
   }
 
@@ -373,7 +384,10 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
   static class Fixture {
     @Bean @Primary OntopiaMirrorProvider tableMirror() throws Exception {
       try (var in = Objects.requireNonNull(getClass().getResourceAsStream("/discovery/ontopia/schools-index-v1.ttl"))) {
-        String metadata = "\nclv:coordinateSystem <http://purl.org/dc/terms/publisher> <https://example.test/ontology-owner> .\n";
+        String metadata = """
+            clv:coordinateSystem <http://purl.org/dc/terms/publisher> <https://example.test/ontology-owner> .
+            clv:Region <http://purl.org/dc/terms/publisher> <https://example.test/ontology-owner> .
+            """;
         byte[] turtle = (new String(in.readAllBytes(), StandardCharsets.UTF_8)
             .replace(OntopiaSnapshot.ONTO + "CLV/", CLV) + metadata).getBytes(StandardCharsets.UTF_8);
         var temp = Files.createTempDirectory("d129-ontopia");

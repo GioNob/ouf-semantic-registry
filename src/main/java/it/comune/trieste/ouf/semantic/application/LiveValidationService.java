@@ -1,12 +1,10 @@
 package it.comune.trieste.ouf.semantic.application;
 
-import java.util.Map;
 import java.util.UUID;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 /** Select the live SQL entry point for both direct and proposal validations. */
 @Service
@@ -15,15 +13,14 @@ import org.springframework.transaction.annotation.Transactional;
 class LiveValidationService extends ValidationService {
   private final JdbcClient db;
 
-  LiveValidationService(JdbcClient db, SemanticReadService reads, com.fasterxml.jackson.databind.ObjectMapper json) {
-    super(db, reads, json);
+  LiveValidationService(JdbcClient db, SemanticReadService reads, com.fasterxml.jackson.databind.ObjectMapper json,
+      TermGovernanceRules termRules) {
+    super(db, reads, json, termRules);
     this.db = db;
   }
 
-  @Override @Transactional
-  public Map<String,Object> validate(UUID revision, String actor) {
-    var run = db.sql("select ouf_sem.validate_live_revision(:r,:a)")
+  @Override protected UUID runValidation(UUID revision, String actor) {
+    return db.sql("select ouf_sem.validate_live_revision(:r,:a)")
         .param("r", revision).param("a", actor).query(UUID.class).single();
-    return validation(run);
   }
 }

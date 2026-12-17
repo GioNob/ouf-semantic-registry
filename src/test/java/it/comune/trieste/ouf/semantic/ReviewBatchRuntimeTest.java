@@ -244,8 +244,8 @@ class ReviewBatchRuntimeTest {
     String ctx=context();Item first=draft();
     UUID batch=add(ctx,first);
     UUID another=db.sql("""
-        insert into ouf_sem.artifact_revision(revision_id,revision_no,artifact_id,lifecycle_status,semantic_version,created_by_subject)
-        select gen_random_uuid(),2,artifact_id,'DRAFT','2.0.0',created_by_subject from ouf_sem.artifact_revision where revision_id=:r
+        insert into ouf_sem.artifact_revision(revision_id,revision_no,artifact_id,lifecycle_status,semantic_version,label_json,created_by_subject)
+        select gen_random_uuid(),2,artifact_id,'DRAFT','2.0.0',label_json,created_by_subject from ouf_sem.artifact_revision where revision_id=:r
         returning revision_id
         """).param("r",first.revisionId()).query(UUID.class).single();
     var duplicate=validate(another,0);
@@ -597,7 +597,7 @@ class ReviewBatchRuntimeTest {
     var initial=draft();
     UUID batch=add(ctx,initial);
     artifacts.patch(initial.revisionId(),"\"0\"",new PatchRevision(
-        null,null,version),actor,"HUMAN","test");
+        Map.of("it","Prova"),null,version),actor,"HUMAN","test");
     var refreshed=validate(initial.revisionId(),1);
     assertUnsupportedAdd(ctx,refreshed,"CLASS","SEMANTIC_VERSION_TOO_LONG");
     assertThat(db.sql("select validation_run_id from ouf_sem.review_batch_item where review_batch_id=:b and revision_id=:r")
@@ -686,8 +686,8 @@ class ReviewBatchRuntimeTest {
         select gen_random_uuid(),:prefix||g,'CLASS',:prefix,'Term'||g,'owner','authority','NATIVE' from generate_series(1,:n) g
         """).param("prefix",prefix).param("n",size).update();
     db.sql("""
-        insert into ouf_sem.artifact_revision(revision_id,artifact_id,revision_no,lifecycle_status,semantic_version,created_by_subject,definition_json)
-        select gen_random_uuid(),artifact_id,1,'DRAFT','1.0.0',:actor,jsonb_build_object('note',repeat('x',:bytes))
+        insert into ouf_sem.artifact_revision(revision_id,artifact_id,revision_no,lifecycle_status,semantic_version,created_by_subject,label_json,definition_json)
+        select gen_random_uuid(),artifact_id,1,'DRAFT','1.0.0',:actor,'{"it":"Termine"}',jsonb_build_object('note',repeat('x',:bytes))
         from ouf_sem.semantic_artifact where namespace=:prefix
         """).param("prefix",prefix).param("actor",actor).param("bytes",definitionBytes).update();
     db.sql("""
@@ -709,7 +709,7 @@ class ReviewBatchRuntimeTest {
     // Compute the available definition bytes in a valid signed-transport CLASS envelope.
     String ns="https://example.org/"+key()+"/",commandKey=key();
     var args=json.valueToTree(new CreateArtifact(ns+"100","CLASS",ns,"Term100","owner","authority",
-        "1.0.0",Map.of(),Map.of("note","")));
+        "1.0.0",Map.of("it","Termine"),Map.of("note","")));
     ((ObjectNode)args).put("commandKey",commandKey);
     var envelope=Map.of("Owner","semantic","CapabilityID","ouf.semantic.propose",
         "GatewayBindingRef","capability://ouf.semantic.propose","OperationClass","COMMAND",
@@ -945,8 +945,8 @@ class ReviewBatchRuntimeTest {
     waitForExpiry(expired);
     var initial=add(other,historical);submit(other,initial);decide(initial,decision(initial,"APPROVED"));
     UUID replacement=db.sql("""
-        insert into ouf_sem.artifact_revision(revision_id,revision_no,artifact_id,lifecycle_status,semantic_version,created_by_subject)
-        select gen_random_uuid(),2,artifact_id,'DRAFT','2.0.0',created_by_subject from ouf_sem.artifact_revision
+        insert into ouf_sem.artifact_revision(revision_id,revision_no,artifact_id,lifecycle_status,semantic_version,created_by_subject,label_json)
+        select gen_random_uuid(),2,artifact_id,'DRAFT','2.0.0',created_by_subject,label_json from ouf_sem.artifact_revision
         where revision_id=:r returning revision_id
         """).param("r",historical.revisionId()).query(UUID.class).single();
     db.sql("select ouf_sem.compute_impact(:old,:new,:a)").param("old",historical.revisionId()).param("new",replacement)

@@ -25,7 +25,7 @@ public final class RowModelIndex {
   public RowModelIndex(OntopiaMirrorProvider mirror) {
     ontology = null;
     var index = mirror.tableIndex();
-    generation = mirror.checkpointIdentity();
+    generation = mirror.catalogIdentity();
     if (index == null || generation == null) throw new IllegalStateException("SEM_DISCOVERY_MIRROR_UNAVAILABLE");
     for (String kind : List.of("CLASS", "PROPERTY", "CONCEPT", "VOCABULARY")) {
       var entries = new HashMap<String, OntopiaIndex.Entry>();
