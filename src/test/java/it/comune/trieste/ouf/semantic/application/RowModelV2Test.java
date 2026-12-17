@@ -1226,7 +1226,7 @@ class RowModelV2Test {
       if (sql.contains("insert into ouf_sem.row_model_csv_review")) writes.add("review");
       return 1;
     });
-    when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+    when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(0);
     if (!event.equals("advanced"))
       when(db.queryForList(contains("for share"), eq(Long.class), eq(tenant), eq("pin"))).thenReturn(List.of(1L));
     if (event.equals("catalog")) {
@@ -1259,9 +1259,9 @@ class RowModelV2Test {
         readReceipt.set(true);
         return List.of(canonical(receipt));
       });
-      when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(32);
+      when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(32);
       if (event.equals("crash")) {
-        when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+        when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(0);
         doAnswer(call -> {
           if (readReceipt.get() || !writes.isEmpty()) throw new AssertionError("replica stopped");
           return release;
@@ -1270,7 +1270,7 @@ class RowModelV2Test {
             .hasMessage("replica stopped");
       } else assertThat(dynamic.assess(request, tenant, id -> {})).isEqualTo(receipt);
       assertThat(writes).isEmpty();
-      verify(db, never()).queryForObject(contains("count(*)"), eq(Integer.class));
+      verify(db, never()).queryForObject(contains("count(*)"), eq(Integer.class), any());
     }
     verify(owner, never()).csvEvidence(any());
     verify(owner, never()).attest(any());
