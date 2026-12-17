@@ -333,7 +333,8 @@ alla ripetizione identica anche se la pratica è avanzata.
 Ogni 128 tentativi o 24 ore si apre una nuova finestra, che conserva sessione,
 prefisso e passo più lento: il numero dei tentativi non chiude una verifica. Le attese sono di 5, 15, 60, 300 e poi 900 secondi più jitter fino al
 20%, rispettando `Retry-After` se maggiore. Il controllo periodico libera solo il posto delle
-letture che nessuno riprende. Dal quinto tentativo un'attesa non occupa un posto.
+letture che nessuno riprende. Un'attesa non occupa un posto
+dal quinto tentativo o se supera 15 minuti. `Retry-After` vale fino a un giorno.
 
 Un permesso mancante, una politica non aggiornata e un pin non ancora valido sono
 attese: 403, con `Retry-After` se la verifica è già aperta, e stato PAUSED o RETRY.

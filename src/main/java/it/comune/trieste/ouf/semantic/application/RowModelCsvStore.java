@@ -66,8 +66,10 @@ final class RowModelCsvStore {
 
     boolean active() { return this == READING || this == PAUSED; }
     static final String ACTIVE = "state in ('READING','PAUSED')";
-    // Past the growing delays a review may wait for a person for days. It must not take the place of the others.
-    static final String WORKING = "(state='READING' or state='PAUSED' and attempt<" + RowModelFailure.DELAYS.length + ")";
+    // Past the growing delays a review may wait for a person for days, or the recipient may ask for hours.
+    // Neither takes the place of the others.
+    static final String WORKING = "(state='READING' or state='PAUSED' and next_at<=? and attempt<"
+        + RowModelFailure.DELAYS.length + ")";
   }
 
   private Stored stored(java.sql.ResultSet rs, int index) throws java.sql.SQLException {
@@ -109,7 +111,7 @@ final class RowModelCsvStore {
   private Claim reserve(Stored stored, String scope, String pin) {
     if (stored != null) return reclaim(stored, pin);
     if (db.queryForObject("select count(*) from ouf_sem.row_model_csv_checkpoint where " + Checkpoint.WORKING,
-        Integer.class) >= 32) throw new RowModelGateway.Unavailable(Duration.ofSeconds(60));
+        Integer.class, Timestamp.from(clock.instant().plus(Duration.ofMinutes(15)))) >= 32) throw new RowModelGateway.Unavailable(Duration.ofSeconds(60));
     var start = clock.instant();
     var deadline = start.plus(WINDOW);
     UUID session = UUID.randomUUID();
@@ -426,7 +428,7 @@ final class RowModelCsvStore {
 
   Duration pause(Claim claim, Duration requested) {
     var delay = RowModelFailure.backoff(claim.attempt);
-    if (requested.compareTo(delay) > 0) delay = requested;
+    if (requested.compareTo(delay) > 0) delay = requested.compareTo(WINDOW) > 0 ? WINDOW : requested;
     update(claim, "state='PAUSED',next_at=?", Timestamp.from(clock.instant().plus(delay)));
     return delay;
   }

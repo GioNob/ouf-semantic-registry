@@ -345,11 +345,25 @@ class RowModelCsvStoreRuntimeTest {
   @Test void longRecipientWaitKeepsThePrefixBeyondTheWindow() {
     var first = restart(0).open(scope, "a");
     restart(0).append(first, first.cursor(), 1, page);
-    restart(0).pause(first, Duration.ofDays(3));
+    // A recipient cannot ask for more than a day: the hold ends just after the window of the first admission.
+    assertThat(restart(20).pause(first, Duration.ofDays(3650))).isEqualTo(Duration.ofDays(1));
     restart(86401).expire();
     assertThatThrownBy(() -> restart(86401).open(scope, "a")).isInstanceOf(RowModelGateway.Unavailable.class);
-    var resumed = restart(3 * 86400).open(scope, "a");
-    assertThat(restart(3 * 86400).load(resumed, 0)).isEqualTo(page);
+    var resumed = restart(86420).open(scope, "a");
+    assertThat(restart(86420).load(resumed, 0)).isEqualTo(page);
+  }
+
+  @Test void longHoldsOfTheRecipientDoNotTakeThePlaceOfTheOthers() {
+    try {
+      for (int i = 0; i < 32; i++) {
+        var store = restart(0);
+        store.pause(store.open(scope + i, "other"), i == 0 ? Duration.ofMinutes(15) : Duration.ofHours(5));
+      }
+      for (int i = 32; i < 63; i++) restart(1).open(scope + i, "other");
+      assertThatThrownBy(() -> restart(1).open(scope, "a")).isInstanceOf(RowModelGateway.Unavailable.class);
+    } finally {
+      db.update("delete from ouf_sem.row_model_csv_checkpoint where scope_hash like ?", scope + "%");
+    }
   }
 
   @org.junit.jupiter.params.ParameterizedTest

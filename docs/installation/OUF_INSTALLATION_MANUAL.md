@@ -795,10 +795,10 @@ Semantic ripete autonomamente l'attestazione identica. Conservare le tabelle
 nei backup. Per stati e transizioni consultare [TABLE_DISCOVERY](../TABLE_DISCOVERY.md#macchina-a-stati-della-verifica-csv-e-della-consegna).
 
 La capacità è di 32 ambiti attivi, sospesi o in attesa di ricevuta per DB. Dal quinto
-tentativo una verifica in attesa non occupa più un posto. Non c'è un numero massimo di tentativi:
+tentativo, o se l'attesa supera 15 minuti, una verifica non occupa più un posto. Non c'è un numero massimo di tentativi:
 ogni 24 ore o 128 tentativi si apre una nuova finestra allo stesso passo, con lease di 30 secondi rinnovato
 per pagina. Attese di 5, 15, 60, 300 e 900 secondi più jitter fino al 20%,
-rispettando eventuali attese superiori di Onboarding. A ogni ripresa riautorizzare
+rispettando eventuali attese superiori di Onboarding, fino a un giorno. A ogni ripresa riautorizzare
 l'intero snapshot. Le consegne in RECONCILE trattengono le prove cifrate
 fuori dalla capacità ordinaria. Mantenere la fonte originale presso Onboarding. Monitorare
 `ouf.semantic.row.model.csv.paused` e `ouf.semantic.row.model.csv.stopped`.

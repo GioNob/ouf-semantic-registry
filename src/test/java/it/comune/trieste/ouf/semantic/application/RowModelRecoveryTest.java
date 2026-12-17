@@ -33,7 +33,7 @@ class RowModelRecoveryTest {
   }
 
   private RowModelCsvStore store(JdbcTemplate db, TransactionTemplate tx) {
-    when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+    when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(0);
     when(db.queryForList(contains("for share"), eq(Long.class), eq("tenant"), anyString())).thenReturn(List.of(2L));
     return new RowModelCsvStore(db, tx, new javax.crypto.spec.SecretKeySpec(new byte[32], "AES"), Clock.systemUTC());
   }

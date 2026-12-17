@@ -188,6 +188,17 @@ class RowModelUnattendedRecoveryTest {
     assertThat(state(3)).isEqualTo("ACKED");
   }
 
+  @Test void newRecipientGetsAlsoAnAnnouncementWaitingUnderABaseline() {
+    var same = new Release(new Pins(3, release(2).pins().catalogHash(), "c".repeat(64)), release(2).view(), null, null);
+    queue(1).observe(same);
+    assertThat(state(3)).isEqualTo("BASELINE");
+    var moved = new RowModelOutbox(db, tx, tenant, "b".repeat(64), at(2));
+    moved.observe(same);
+    moved.deliver(owner, moved.currentRevision());
+    assertThat(sent).containsExactly(event(2));
+    assertThat(state(2)).isEqualTo("ACKED");
+  }
+
   @Test void newRecipientDoesNotGetAgainWhatWasConfirmed() {
     queue(1).deliver(owner, release(2).revision());
     var moved = new RowModelOutbox(db, tx, tenant, "b".repeat(64), at(2));

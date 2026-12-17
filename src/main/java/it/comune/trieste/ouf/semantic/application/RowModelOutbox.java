@@ -93,10 +93,11 @@ public final class RowModelOutbox {
       lockStream();
       var prior = latest();
       if (prior == null || destination.equals(prior.destination)) return;
+      // The head may be a BASELINE with the announcement still waiting below it.
       db.update("""
           update ouf_sem.row_model_catalog_outbox set destination_hash=?,next_at=?,
             state=case when state in ('BASELINE','ACKED') then state else 'READY' end
-          where tenant_id=? and epoch=?
+          where tenant_id=? and (epoch=? or state not in ('BASELINE','ACKED'))
           """, destination, Timestamp.from(clock.instant()), tenant, prior.epoch);
       log.warn("row-model notifications have a new recipient epoch={}", prior.epoch);
     });
