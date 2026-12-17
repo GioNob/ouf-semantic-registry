@@ -147,7 +147,7 @@ class RowModelOutboxRuntimeTest {
     assertThat(state()).isEqualTo("ACKED/2");
   }
 
-  @Test void expiredWorkerCannotCompleteAnotherClaimOrBypassRevocation() {
+  @Test void expiredWorkerCannotCompleteAnotherClaim() {
     var denied = mock(RowModelGateway.class);
     doThrow(new RowModelGateway.Rejected()).when(denied).catalogChanged(any());
     var late = restart(0);
@@ -158,25 +158,12 @@ class RowModelOutboxRuntimeTest {
       return null;
     }).when(gateway).catalogChanged(any());
     late.deliver(gateway, release(2).revision());
-    restart(3600).deliver(denied, release(2).revision());
     verify(denied).catalogChanged(any());
     assertThat(state()).isEqualTo("BLOCKED/2");
   }
 
-  @Test void finiteBudgetsAndBlockedHeadSurviveNewReleases() {
-    db.update("update ouf_sem.row_model_catalog_outbox set attempts=127 where tenant_id=? and epoch=2", tenant);
-    doThrow(new RowModelGateway.Unavailable(Duration.ZERO)).when(gateway).catalogChanged(any());
-    restart(1).deliver(gateway, release(2).revision());
-    restart(2).observe(release(3));
-    restart(36000).deliver(gateway, release(3).revision());
-    verify(gateway).catalogChanged(any());
-    assertThat(state()).isEqualTo("EXHAUSTED/128");
-    assertThat(restart(36000).pending()).isEqualTo(2);
-  }
-
   @Test void renewalKeepsIdentityHistoryAndFencesConcurrentOperators() throws Exception {
-    db.update("update ouf_sem.row_model_catalog_outbox set attempts=128 where tenant_id=? and epoch=2", tenant);
-    restart(1).deliver(gateway, release(2).revision());
+    db.update("update ouf_sem.row_model_catalog_outbox set attempts=128,state='EXHAUSTED' where tenant_id=? and epoch=2", tenant);
     UUID id = db.queryForObject("select event_id from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2",
         UUID.class, tenant);
     for (String invalid : List.of("   ", "a".repeat(513)))
@@ -214,29 +201,31 @@ class RowModelOutboxRuntimeTest {
   }
 
   @Test void renewalNeverShortensRetryAfterAndBlockedIsNotRenewable() {
-    db.update("update ouf_sem.row_model_catalog_outbox set attempts=127 where tenant_id=? and epoch=2", tenant);
+    db.update("""
+        update ouf_sem.row_model_catalog_outbox set attempts=128,state='EXHAUSTED',next_at=? where tenant_id=? and epoch=2
+        """, java.sql.Timestamp.from(start.plusSeconds(18000)), tenant);
     var event = db.queryForObject("select event_id from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2",
         UUID.class, tenant);
-    doThrow(new RowModelGateway.Unavailable(Duration.ofHours(5))).doThrow(new RowModelGateway.Rejected())
-        .when(gateway).catalogChanged(any());
-    restart(0).deliver(gateway, release(2).revision());
+    doThrow(new RowModelGateway.Rejected()).when(gateway).catalogChanged(any());
     restart(1).renew(event, "restore", "operator", () -> "decision");
     restart(17999).deliver(gateway, release(2).revision());
-    verify(gateway).catalogChanged(any());
+    verifyNoInteractions(gateway);
     restart(18000).deliver(gateway, release(2).revision());
     assertThat(state()).isEqualTo("BLOCKED/1");
     assertThatThrownBy(() -> restart(18001).renew(event, "retry", "operator", () -> "decision"))
         .isInstanceOf(RowModelRemote.Stale.class);
   }
 
-  @Test void deadlineIncludesAttemptAndCannotRestart() {
+  @Test void deadlineOpensANewWindowForTheSameEvent() {
     restart(86400 - 10).deliver(gateway, release(2).revision());
-    restart(86401).deliver(gateway, release(2).revision());
-    verifyNoInteractions(gateway);
-    assertThat(state()).isEqualTo("EXHAUSTED/0");
+    verify(gateway).catalogChanged(any());
+    assertThat(state()).isEqualTo("ACKED/1");
+    assertThat(db.queryForObject("""
+        select recovery_session from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2
+        """, Integer.class, tenant)).isOne();
   }
 
-  @Test void admissionStopsBeforeOverflowAndResumesAfterDelivery() {
+  @Test void newReleaseTakesThePlaceOfAnyBacklog() {
     var queue = restart(0);
     db.update("""
         insert into ouf_sem.row_model_catalog_outbox
@@ -248,18 +237,13 @@ class RowModelOutboxRuntimeTest {
         where tenant_id=? and epoch=2
         """, tenant);
     assertThat(queue.pending()).isEqualTo(256);
-    var full = Assertions.assertThrows(AdmissionFull.class, () -> queue.observe(release(258)));
-    assertThat(full.validated).isEqualTo(release(258).revision());
-    var other = restart(0);
-    var competing = new Release(release(258).pins(), release(259).view(), null, null);
-    var waiting = Assertions.assertThrows(AdmissionFull.class, () -> other.observe(competing));
-    queue.deliver(gateway, full.validated);
-    assertThat(queue.pending()).isEqualTo(255);
     queue.observe(release(258));
-    assertThat(queue.pending()).isEqualTo(256);
-    // Both replicas validated epoch 258 while full, but only one generation was admitted.
-    other.deliver(gateway, waiting.validated);
+    assertThat(queue.pending()).isOne();
+    // A replica that validated another generation of the same epoch cannot announce it.
+    queue.deliver(gateway, new Revision(258, release(259).view()));
+    verifyNoInteractions(gateway);
+    queue.deliver(gateway, release(258).revision());
     verify(gateway).catalogChanged(any());
-    assertThat(queue.pending()).isEqualTo(256);
+    assertThat(queue.pending()).isZero();
   }
 }

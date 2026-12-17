@@ -1123,13 +1123,14 @@ class RowModelV2Test {
     private final LocalAuthorization runtime;
     private final TrustedPrincipal principal;
     private final RowModelRemoteProperties settings;
+    private final Grant draft;
 
     AssessmentHttp(String tenant) throws Exception {
       var scopeName = "ouf.semantic.row-model.assess";
       runtime = TestAuthorization.runtime("owner", "SERVICE", Set.of(scopeName));
       var base = runtime.currentSnapshot().bundle();
       var grant = base.grants().getFirst();
-      var draft = new Grant("csv-draft-v2:" + UUID.nameUUIDFromBytes(tenant.getBytes(UTF_8)) + ":assess",
+      draft = new Grant("csv-draft-v2:" + UUID.nameUUIDFromBytes(tenant.getBytes(UTF_8)) + ":assess",
           scopeName, tenant, null, "owner", null, grant.validFrom(), grant.validUntil(),
           new GrantConstraints("ALLOW", null, "semantic.row-model", null,
               Map.of("sourceMode", "CSV", "sourceState", "DRAFT"), null, null, null, null, null));
@@ -1140,6 +1141,31 @@ class RowModelV2Test {
       settings = mock(RowModelRemoteProperties.class);
       when(settings.tenant()).thenReturn(tenant);
       when(settings.onboardingClient()).thenReturn("owner");
+    }
+
+    /** A later policy. The grant of somebody else always changes. */
+    void policy(boolean granted, boolean denied) throws Exception {
+      var base = runtime.currentSnapshot().bundle();
+      var other = new Grant("other-" + base.version(), draft.capabilityId(), draft.tenantId(), null, "somebody", null,
+          draft.validFrom(), draft.validUntil(), draft.constraints());
+      var grants = new ArrayList<>(List.of(other));
+      if (granted) grants.add(draft);
+      if (denied) grants.add(new Grant("deny", draft.capabilityId(), draft.tenantId(), null, "owner", null,
+          draft.validFrom(), draft.validUntil(), new GrantConstraints("DENY", null, "semantic.row-model", null,
+              Map.of(), null, null, null, null, null)));
+      TestAuthorization.install(runtime, new PolicyBundle(base.bundleId(), base.version() + 1,
+          base.publishedAt(), base.capabilities(), grants));
+    }
+
+    PrincipalContext actor() { return principal.context(); }
+
+    RowModelRemote.Authority worker(PrincipalContext actor) {
+      var live = it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime, settings, actor);
+      return new RowModelRemote.Authority() {
+        @Override public void require(String id) { live.require(id); }
+        @Override public void requireDraft(String id) { live.requireDraft(id); }
+        @Override public PrincipalContext actor() { return actor; }
+      };
     }
 
     org.springframework.mock.web.MockHttpServletResponse post(RowModelRemote remote, byte[] command) throws Exception {
@@ -1200,14 +1226,14 @@ class RowModelV2Test {
       if (sql.contains("insert into ouf_sem.row_model_csv_review")) writes.add("review");
       return 1;
     });
-    when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+    when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(0);
     if (!event.equals("advanced"))
       when(db.queryForList(contains("for share"), eq(Long.class), eq(tenant), eq("pin"))).thenReturn(List.of(1L));
     if (event.equals("catalog")) {
       doAnswer(call -> {
         if (writes.contains("checkpoint")) {
           assertThat(writes).containsExactlyInAnyOrder("review", "checkpoint");
-          throw new RowModelCatalog.AdmissionFull(null);
+          throw new RowModelCatalog.Temporary();
         }
         return release;
       }).when(catalog).snapshot();
@@ -1233,9 +1259,9 @@ class RowModelV2Test {
         readReceipt.set(true);
         return List.of(canonical(receipt));
       });
-      when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(32);
+      when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(32);
       if (event.equals("crash")) {
-        when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+        when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(0);
         doAnswer(call -> {
           if (readReceipt.get() || !writes.isEmpty()) throw new AssertionError("replica stopped");
           return release;
@@ -1244,7 +1270,7 @@ class RowModelV2Test {
             .hasMessage("replica stopped");
       } else assertThat(dynamic.assess(request, tenant, id -> {})).isEqualTo(receipt);
       assertThat(writes).isEmpty();
-      verify(db, never()).queryForObject(contains("count(*)"), eq(Integer.class));
+      verify(db, never()).queryForObject(contains("count(*)"), eq(Integer.class), any());
     }
     verify(owner, never()).csvEvidence(any());
     verify(owner, never()).attest(any());
@@ -1265,7 +1291,7 @@ class RowModelV2Test {
     var delay = java.time.Duration.ofSeconds(6);
     when(csv.pause(eq(claim), any())).thenReturn(delay);
     doAnswer(call -> {
-      doThrow(new RowModelCatalog.AdmissionFull(null)).when(catalog).snapshot();
+      doThrow(new RowModelCatalog.Temporary()).when(catalog).snapshot();
       return null;
     }).when(csv).append(any(), any(), anyLong(), any());
     var dynamic = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), store, csv, pins);

@@ -27,7 +27,12 @@ public interface RowModelGateway {
 
   final class Unavailable extends RuntimeException {
     public final Duration retryAfter;
-    public Unavailable(Duration retryAfter) { this.retryAfter = retryAfter; }
+    public Unavailable(Duration retryAfter) { this(retryAfter, null); }
+    /** The code is safe to log, never issuer or recipient content. */
+    public Unavailable(Duration retryAfter, String code) {
+      super(code);
+      this.retryAfter = retryAfter;
+    }
   }
 
   final class Rejected extends RuntimeException {}

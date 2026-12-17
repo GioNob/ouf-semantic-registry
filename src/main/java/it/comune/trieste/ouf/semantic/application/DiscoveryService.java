@@ -95,6 +95,8 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     return new ActiveRecovery(frame.digest(),requireActiveFrame(),recovery);
   }
 
+  DiscoveryRecoveryPolicy recoveryPolicy(){return recovery;}
+
   public String configurationDigest(){return frame.digest();}
   private List<SemanticDiscoveryProvider> enabledProviders(List<SemanticDiscoveryProvider> configured){
     return sourcePolicy.select(configured.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId)).toList())

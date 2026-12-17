@@ -230,89 +230,55 @@ class RowModelCatalogStartupTest {
     verify(outbox, never()).observe(any());
   }
 
-  @Test void permanentPoolFailureStopsAcquisitionUntilRestartAndExplainsReadiness() throws Exception {
+  @Test void refusedDatabaseLoginExplainsReadinessAndNeedsNoRestart() throws Exception {
     var attempts = mock(RowModelCatalogAttempts.class);
-    var driver = new org.postgresql.util.PSQLException("Invalid sslmode value: internal",
-        org.postgresql.util.PSQLState.CONNECTION_UNABLE_TO_CONNECT);
+    var driver = new org.postgresql.util.PSQLException("internal", org.postgresql.util.PSQLState.CONNECTION_REJECTED);
     var pool = new SQLTransientConnectionException("pool", driver.getSQLState(), driver);
     pool.setNextException(driver);
-    when(attempts.begin(anyString())).thenThrow(new CannotCreateTransactionException("internal", pool));
+    when(attempts.begin(anyString())).thenThrow(new CannotCreateTransactionException("internal", pool)).thenReturn(null);
     var catalog = catalog(attempts);
     var availability = mock(ApplicationAvailability.class);
     when(availability.getReadinessState()).thenReturn(ReadinessState.ACCEPTING_TRAFFIC);
     var readiness = new RowModelRemoteConfiguration().readinessStateHealthIndicator(catalog, availability);
-    for (int cycle = 1; cycle <= 3; cycle++) {
-      assertThatThrownBy(catalog::poll).isInstanceOf(RowModelCatalog.Unavailable.class);
-      assertThat(catalog.phase()).isEqualTo(RowModelCatalog.Phase.BLOCKED);
-      assertThat(readiness.health().getStatus().getCode()).isEqualTo("DOWN");
-      verify(attempts, times(1)).begin(anyString());
-    }
-    assertThat(readiness.health().getDetails()).containsEntry("cause", "DATABASE_PERMANENT")
+    for (int cycle = 1; cycle <= 3; cycle++)
+      assertThatThrownBy(catalog::poll).isInstanceOf(RowModelCatalog.Temporary.class);
+    verify(attempts).begin(anyString());
+    assertThat(catalog.phase()).isEqualTo(RowModelCatalog.Phase.PAUSED);
+    assertThat(readiness.health().getStatus().getCode()).isEqualTo("DOWN");
+    assertThat(readiness.health().getDetails()).containsEntry("cause", "DATABASE_08004")
         .doesNotContainValue("internal");
-    assertThatThrownBy(catalog::snapshot).isInstanceOf(org.springframework.dao.NonTransientDataAccessException.class);
-    assertThatThrownBy(catalog(attempts)::poll).isInstanceOf(RowModelCatalog.Unavailable.class);
-    verify(attempts, times(2)).begin(anyString());
+    assertThatThrownBy(catalog::snapshot).isInstanceOf(RowModelCatalog.Temporary.class);
+    await().atMost(Duration.ofSeconds(12)).ignoreException(RowModelCatalog.Temporary.class)
+        .until(() -> catalog.poll() != null);
+    assertThat(readiness.health().getStatus().getCode()).isEqualTo("UP");
   }
 
-  @Test void permanentReadFailureStopsPollingAndDependentClaims() {
+  @Test void revokedReadPermissionPausesAndResumesWithoutARestart() {
     var attempts = mock(RowModelCatalogAttempts.class);
     var catalog = catalog(attempts);
     var release = catalog.poll();
-    doThrow(new CannotGetJdbcConnectionException("internal", new java.sql.SQLException("denied", "28P01")))
-        .when(outbox).requireCurrent(release);
-    assertThatThrownBy(catalog::snapshot).isInstanceOf(org.springframework.dao.NonTransientDataAccessException.class);
-    var csv = mock(RowModelCsvStore.class);
-    var remote = new RowModelRemote(catalog, null, new RowModelNegotiation(true, java.util.List.of()),
-        null, csv, mock(RowModelPins.class));
-    for (int cycle = 2; cycle <= 3; cycle++) {
-      assertThatThrownBy(catalog::poll).isExactlyInstanceOf(RowModelCatalog.Unavailable.class);
-      remote.deliverPending(actor -> fail("blocked catalog"));
-    }
-    verify(attempts).begin(anyString());
-    verify(outbox).requireCurrent(release);
-    verifyNoInteractions(csv);
+    var denied = new CannotGetJdbcConnectionException("internal", new java.sql.SQLException("denied", "28P01"));
+    doThrow(denied).when(outbox).requireCurrent(release);
+    assertThatThrownBy(catalog::snapshot).isInstanceOf(RowModelCatalog.Temporary.class);
+    doNothing().when(outbox).requireCurrent(any());
+    assertThat(catalog.poll().revision()).isEqualTo(release.revision());
+    assertThat(catalog.phase()).isEqualTo(RowModelCatalog.Phase.READY);
   }
 
-  @Test void permanentPublicationFailureDoesNotReacquireOrRejectPins() {
+  @Test void missingPermissionAtPublicationReleasesTheAttemptAndResumes() {
     var attempts = mock(RowModelCatalogAttempts.class);
     var ticket = new RowModelCatalogAttempts.Attempt(java.util.UUID.randomUUID(), 1, Instant.MAX,
         Instant.now().plusSeconds(300), "BUILDING", null);
     when(attempts.begin(anyString())).thenReturn(ticket);
-    doThrow(new CannotCreateTransactionException("tx", new java.sql.SQLException("denied", "42501")))
+    when(attempts.failed(ticket, null)).thenReturn(Instant.EPOCH);
+    doThrow(new CannotCreateTransactionException("tx", new java.sql.SQLException("denied", "42501"))).doNothing()
         .when(attempts).publish(eq(ticket), any());
     var catalog = catalog(attempts);
-    for (int cycle = 1; cycle <= 3; cycle++)
-      assertThatThrownBy(catalog::poll).isExactlyInstanceOf(RowModelCatalog.Unavailable.class);
-    verify(attempts).begin(anyString());
-    verify(attempts).publish(eq(ticket), any());
-    verifyNoMoreInteractions(attempts);
-    assertThatThrownBy(catalog::snapshot).isInstanceOf(org.springframework.dao.NonTransientDataAccessException.class);
-  }
-
-  @Test void unprovenOrContradictoryCausesStayBlocked() {
-    var cycle = new SQLTransientConnectionException();
-    var wrapped = new CannotCreateTransactionException("tx", cycle);
-    cycle.initCause(wrapped);
-    RuntimeException deep = new CannotGetJdbcConnectionException("pool", new SQLTransientConnectionException());
-    for (int i = 0; i < 64; i++) deep = new CannotCreateTransactionException("tx", deep);
-    for (var failure : java.util.List.of(wrapped, deep,
-        new CannotCreateTransactionException("configuration", new IllegalArgumentException()),
-        new CannotGetJdbcConnectionException("auth", new java.sql.SQLException("denied", "28P01")),
-        new CannotCreateTransactionException("pool", new SQLTransientConnectionException("auth", "28P01")),
-        new CannotCreateTransactionException("pool", new SQLTransientConnectionException(
-            new java.sql.SQLIntegrityConstraintViolationException())),
-        new CannotCreateTransactionException("unknown", new java.sql.SQLException()),
-        new CannotCreateTransactionException("tx"),
-        new CannotCreateTransactionException("pool", new SQLTransientConnectionException("unknown", "XXXXX")),
-        new CannotCreateTransactionException("pool", new SQLTransientConnectionException(new SecurityException())),
-        new QueryTimeoutException("integrity", new java.sql.SQLException("fixture", "23505")),
-        new SecurityException(new SQLTransientConnectionException()))) {
-      var attempts = mock(RowModelCatalogAttempts.class);
-      when(attempts.begin(anyString())).thenThrow(failure);
-      var catalog = catalog(attempts);
-      assertThatThrownBy(catalog::poll).isExactlyInstanceOf(RowModelCatalog.Unavailable.class);
-      assertThat(catalog.phase()).isEqualTo(RowModelCatalog.Phase.BLOCKED);
-    }
+    assertThatThrownBy(catalog::poll).isInstanceOf(RowModelCatalog.Temporary.class);
+    assertThat(catalog.cause()).isEqualTo("DATABASE_42501");
+    verify(attempts).failed(ticket, null);
+    assertThat(catalog.poll()).isNotNull();
+    assertThat(catalog.phase()).isEqualTo(RowModelCatalog.Phase.READY);
   }
 
   @Test void storageTimeoutWhileSavingTheFailurePreservesTheReservation() {
@@ -356,8 +322,6 @@ class RowModelCatalogStartupTest {
       Files.writeString(path, " ");
       var mismatch = catchThrowable(() -> OntopiaMirrorProvider.forCatalog(settings, provider));
       assertThat(mismatch).isInstanceOf(java.io.IOException.class);
-      assertThat(RowModelFailure.transientDatabase(new java.sql.SQLException("fixture", "08006", mismatch)))
-          .isFalse();
       Files.write(path, original);
     }
   }
@@ -386,7 +350,7 @@ class RowModelCatalogStartupTest {
     });
   }
 
-  @Test void restartHonoursThePriorDelayDeadlineAndAttemptLimit() {
+  @Test void restartHonoursThePriorDelayAndNeverSpendsTheLastAttempt() {
     var db = mock(JdbcTemplate.class);
     var tx = new org.springframework.transaction.support.TransactionTemplate(
         mock(org.springframework.transaction.PlatformTransactionManager.class));
@@ -409,8 +373,11 @@ class RowModelCatalogStartupTest {
     assertThat(resumed.deadline()).isEqualTo(deadline);
     assertThatThrownBy(() -> later.publish(resumed, () -> fail("lost lease")))
         .isInstanceOf(RowModelCatalog.Temporary.class);
-    for (int i = 0; i < 2; i++) assertThatThrownBy(() -> attempts.begin("pins"))
-        .isInstanceOf(RowModelCatalog.Exhausted.class);
+    for (int expected : new int[]{6, 2}) {
+      var window = attempts.begin("pins");
+      assertThat(window.number()).isEqualTo(expected);
+      assertThat(window.deadline()).isEqualTo(now.plus(Duration.ofHours(24)));
+    }
     int number = 0;
     for (int delay : new int[]{5, 15, 60, 300, 900, 900}) {
       var next = RowModelCatalogAttempts.retryAt(now, ++number);

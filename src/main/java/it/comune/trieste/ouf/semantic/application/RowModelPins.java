@@ -140,7 +140,7 @@ public final class RowModelPins {
       source = JSON.treeToValue(fields, RowModelNegotiation.Source.class);
       // Reject scalar coercion, including in the nested governed proofs.
       sameTypes(fields, JSON.valueToTree(source));
-      if (Instant.parse(pin.path("eligibleFrom").textValue()).isAfter(clock.instant())) throw new SecurityException();
+      if (Instant.parse(pin.path("eligibleFrom").textValue()).isAfter(clock.instant())) throw new RowModelRemote.NotPermitted();
     } catch (com.fasterxml.jackson.core.JsonProcessingException | DateTimeException invalid) {
       throw new IllegalArgumentException("ROW_MODEL_PIN");
     }

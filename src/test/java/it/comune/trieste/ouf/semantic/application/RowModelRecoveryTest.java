@@ -33,7 +33,7 @@ class RowModelRecoveryTest {
   }
 
   private RowModelCsvStore store(JdbcTemplate db, TransactionTemplate tx) {
-    when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+    when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(0);
     when(db.queryForList(contains("for share"), eq(Long.class), eq("tenant"), anyString())).thenReturn(List.of(2L));
     return new RowModelCsvStore(db, tx, new javax.crypto.spec.SecretKeySpec(new byte[32], "AES"), Clock.systemUTC());
   }
@@ -51,48 +51,24 @@ class RowModelRecoveryTest {
     })).isInstanceOfSatisfying(it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable.class,
         wait -> assertThat(wait.retryAfter).isBetween(Duration.ofSeconds(15), Duration.ofSeconds(18)));
     verify(db).update(contains("state='PAUSED'"), any(), eq("scope"), eq("pin"), eq(claim.session()),
-        eq(2), any(), any());
+        eq(2), any());
     verify(db, never()).update(contains("delete"), any(Object[].class));
   }
 
-  @Test void permanentDatabaseFailureStaysInfrastructureFailureOnReentry() throws Exception {
+  @Test void missingDatabasePermissionPausesTheReviewAndOnlyInvalidDataStopsIt() {
     var db = mock(JdbcTemplate.class);
-    var tx = new TransactionTemplate(mock(PlatformTransactionManager.class));
-    var initial = store(db, tx);
+    var store = store(db, new TransactionTemplate(mock(PlatformTransactionManager.class)));
     var claim = new RowModelCsvStore.Claim("scope", "intent", UUID.randomUUID(), 1, Instant.MAX,
         new RowModelCsvStore.Cursor(0, 0, 0));
+    when(db.update(anyString(), any(Object[].class))).thenReturn(1);
     var denied = new org.springframework.dao.PermissionDeniedDataAccessException("internal",
         new java.sql.SQLException("internal", "42501"));
-    var row = mock(java.sql.ResultSet.class);
-    when(row.getString("scope_hash")).thenReturn("scope");
-    when(row.getString("snapshot_hash")).thenReturn("intent");
-    when(row.getString("state")).thenReturn("BLOCKED");
-    when(row.getTimestamp(anyString())).thenReturn(java.sql.Timestamp.from(Instant.now()));
-    when(db.update(anyString(), any(Object[].class))).thenReturn(1);
-    when(db.update(contains("database_failure=?"), eq("BLOCKED"), anyBoolean(), eq("scope")))
-        .thenAnswer(call -> {
-          boolean blocked = call.getArgument(2);
-          when(row.getBoolean("database_failure")).thenReturn(blocked);
-          return 1;
-        });
-    assertThatThrownBy(() -> initial.attempt(claim, () -> { throw denied; })).isSameAs(denied);
-    when(db.query(contains("row_model_csv_checkpoint"), any(RowMapper.class), eq("scope")))
-        .thenAnswer(call -> List.of(call.getArgument(1, RowMapper.class).mapRow(row, 0)));
-    var restarted = store(db, tx);
-    assertThatThrownBy(() -> restarted.open("scope", "intent"))
-        .isInstanceOf(org.springframework.dao.NonTransientDataAccessException.class)
-        .hasNoCause().hasMessageNotContaining("internal");
-    var remote = mock(RowModelRemote.class);
-    when(remote.assess(any(), anyString(), any())).thenAnswer(call -> restarted.open("scope", "intent"));
-    var http = new RowModelV2Test.AssessmentHttp(UUID.randomUUID().toString());
-    var response = http.post(remote, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-    assertThat(response.getStatus()).isEqualTo(500);
-    assertThat(response.getHeader("Retry-After")).isNull();
-    assertThat(response.getContentAsByteArray()).isEmpty();
-    assertThatThrownBy(() -> restarted.open("scope", "other")).isInstanceOf(RowModelRemote.Stale.class);
-    when(row.getBoolean("database_failure")).thenReturn(false);
-    assertThatThrownBy(() -> restarted.open("scope", "intent")).isInstanceOf(RowModelRemote.Stale.class);
-    verify(db, never()).update(contains("attempt=attempt+1"), any(Object[].class));
+    assertThatThrownBy(() -> store.attempt(claim, () -> { throw denied; }))
+        .isInstanceOf(it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable.class);
+    verify(db).update(contains("state='PAUSED'"), any(Object[].class));
+    var invalid = new org.springframework.dao.DataIntegrityViolationException("internal");
+    assertThatThrownBy(() -> store.attempt(claim, () -> { throw invalid; })).isSameAs(invalid);
+    verify(db).update(contains("set state=?"), eq("BLOCKED"), eq("scope"));
   }
 
   @Test void sealedDeliveryAndReceiptStayOnTheirOriginalVersionAfterAdmission() {

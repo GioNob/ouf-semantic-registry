@@ -34,7 +34,7 @@ final class RowModelCsv {
   }
 
   static RowModelAssessmentService.Receipt assess(RowModelGateway gateway, ObjectNode command, String profileHash,
-      RowModelProfile profile, Runnable fence, RowModelCsvStore store, String generation, String policyHash,
+      RowModelProfile profile, Runnable fence, RowModelCsvStore store, String generation, String sourceHash,
       Function<Map<String, List<String>>, RowModelAssessmentService.Receipt> evaluate) {
     require(!profile.schema, "SCHEMA_INSTANCES");
     if (profile.rowCount == 0 || profile.included.isEmpty()) return evaluate.apply(Map.of());
@@ -42,11 +42,11 @@ final class RowModelCsv {
     var basis = request.remove("basis");
     var scope = request.deepCopy().put("tenant", basis.path("tenant").asText());
     var pin = scope.deepCopy().put("profileHash", profileHash).put("generation", generation)
-        .put("fileHash", basis.at("/source/observed/fileHash").asText()).put("policyHash", policyHash)
+        .put("fileHash", basis.at("/source/observed/fileHash").asText()).put("sourceHash", sourceHash)
         .put("basisHash", hash(basis));
     pin.set("columns", JSON.valueToTree(new TreeSet<>(profile.included)));
     fence.run();
-    var claim = store.open(hash(scope), hash(pin));
+    var claim = store.open(hash(scope), RowModelCsvStore.intent(pin));
     return store.attempt(claim, () -> {
       var result = collect(gateway::csvEvidence, request.put("profileHash", profileHash).put("limit", PAGE),
           profileHash, profile, fence, store, claim);

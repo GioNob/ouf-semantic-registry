@@ -60,11 +60,7 @@ class RowModelSwitchRuntimeTest {
   private final IsolatedSemanticDatabase database = new IsolatedSemanticDatabase();
   private final RowModelGateway gateway = mock(RowModelGateway.class);
   private final List<UUID> sent = new CopyOnWriteArrayList<>();
-  private record Validation(long epoch, String version, boolean full) {
-    Validation(RowModelCatalog.Revision revision, boolean full) {
-      this(revision.epoch(), revision.view().catalog().version(), full);
-    }
-  }
+  private record Validation(long epoch, String version) {}
   private final List<Validation> validatedAtSend = new CopyOnWriteArrayList<>();
   private WebApplicationContextRunner runner;
   private Path catalog, pins;
@@ -149,14 +145,9 @@ class RowModelSwitchRuntimeTest {
                 var observed = spy(local);
                 doAnswer(call -> {
                   validated.remove();
-                  try {
-                    var release = (RowModelCatalog.Release) call.callRealMethod();
-                    validated.set(new Validation(release.revision(), false));
-                    return release;
-                  } catch (RowModelCatalog.AdmissionFull full) {
-                    validated.set(new Validation(full.validated, true));
-                    throw full;
-                  }
+                  var release = (RowModelCatalog.Release) call.callRealMethod();
+                  validated.set(new Validation(release.revision().epoch(), release.view().catalog().version()));
+                  return release;
                 }).when(observed).poll();
                 return observed;
               }
@@ -260,7 +251,8 @@ class RowModelSwitchRuntimeTest {
         context.getBean(RowModelCatalog.class).poll();
         checkCatalog(http, 200);
       }
-      assertThat(states(db)).containsExactly("BASELINE/0", "READY/0", "READY/0");
+      // Nobody can acknowledge release 2 any more: the announcement of release 3 replaces it.
+      assertThat(states(db)).containsExactly("BASELINE/0", "ACKED/0", "READY/0");
       expected = db.queryForList("""
           select event_id from ouf_sem.row_model_catalog_outbox where state='READY' order by epoch
           """, UUID.class);
@@ -319,9 +311,9 @@ class RowModelSwitchRuntimeTest {
       if ("missing".equals(fault)) {
         publish(3);
         await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
-            assertThat(states(db)).containsExactly("BASELINE/0", "ACKED/1", "ACKED/1"));
+            assertThat(states(db)).containsExactly("BASELINE/0", "ACKED/0", "ACKED/1"));
         assertThat(sent).containsExactlyElementsOf(expected);
-        assertThat(validatedAtSend).hasSize(2).containsOnly(new Validation(3, "release-3", false));
+        assertThat(validatedAtSend).containsExactly(new Validation(3, "release-3"));
       }
     });
   }
@@ -357,43 +349,18 @@ class RowModelSwitchRuntimeTest {
     });
   }
 
-  @Test void capacityAloneMustNotDeadlockAValidatedRelease() throws Exception {
-    startAndQueue();
-    boot(false, (context, db, http) -> {
-      db.update("""
-          insert into ouf_sem.row_model_catalog_outbox
-          (tenant_id,epoch,event_id,catalog_version,publication_set_id,catalog_hash,generation,
-           destination_hash,state,deadline,next_at)
-          select tenant_id,n,gen_random_uuid(),catalog_version,publication_set_id,catalog_hash,generation,
-                 destination_hash,state,deadline,next_at
-          from ouf_sem.row_model_catalog_outbox cross join generate_series(4,257) s(n)
-          where epoch=3
-          """);
-    });
-    publish(258);
-    boot(true, (context, db, http) -> {
-      assertThat(sent).startsWith(expected.getFirst());
-      assertThat(validatedAtSend).startsWith(new Validation(258, "release-258", true));
-      await().atMost(Duration.ofSeconds(20)).until(() ->
-          context.getBean(RowModelCatalog.class).phase() == RowModelCatalog.Phase.READY);
-      checkCatalog(http, 200);
-      assertThat(db.queryForObject("select max(epoch) from ouf_sem.row_model_catalog_outbox", Long.class))
-          .isEqualTo(258L);
-    });
-  }
-
   @Test void returnWithPendingWorkAndRevocationWithoutSqlDowngrade() {
     startAndQueue();
     offWithBacklog();
   }
 
-  @Test void orderedRestartAndReturnWithoutSqlDowngrade() {
+  @Test void restartAndReturnWithoutSqlDowngrade() {
     startAndQueue();
     boot(true, (context, db, http) -> {
       await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
-          assertThat(states(db)).containsExactly("BASELINE/0", "ACKED/1", "ACKED/1"));
+          assertThat(states(db)).containsExactly("BASELINE/0", "ACKED/0", "ACKED/1"));
       assertThat(sent).containsExactlyElementsOf(expected);
-      assertThat(validatedAtSend).hasSize(2).containsOnly(new Validation(3, "release-3", false));
+      assertThat(validatedAtSend).containsExactly(new Validation(3, "release-3"));
       assertThatThrownBy(() -> context.getBean(RowModelCsvStore.class).open("revoked", "snapshot"))
           .isInstanceOf(RowModelRemote.Stale.class);
       before = snapshot(db);
@@ -401,7 +368,7 @@ class RowModelSwitchRuntimeTest {
     boot(true, (context, db, http) -> assertThat(snapshot(db)).isEqualTo(before));
     boot(false, (context, db, http) -> assertThat(snapshot(db)).isEqualTo(before));
     assertThat(sent).containsExactlyElementsOf(expected);
-    verify(gateway, times(2)).catalogChanged(any());
+    verify(gateway).catalogChanged(any());
     verifyNoMoreInteractions(gateway);
   }
 }

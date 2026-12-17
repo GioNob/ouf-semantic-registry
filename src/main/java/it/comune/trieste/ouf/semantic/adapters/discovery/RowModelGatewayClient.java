@@ -12,7 +12,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.transaction.TransactionException;
 
 public final class RowModelGatewayClient implements RowModelGateway {
-  /** Permanent, code-only failure. Never carry issuer content or credentials to HTTP or logs. */
+  /** Code-only failure of our own identity, retried by the caller. Never carry issuer content or credentials. */
   public static final class CredentialFailure extends RuntimeException {
     private CredentialFailure(String code) { super(code); }
   }
@@ -70,14 +70,13 @@ public final class RowModelGatewayClient implements RowModelGateway {
   }
 
   static void requireCertificate(HttpResponse<?> response) {
-    var session = response.sslSession().orElseThrow(Rejected::new);
-    var local = session.getLocalCertificates();
+    var local = response.sslSession().map(javax.net.ssl.SSLSession::getLocalCertificates).orElse(null);
     if (local == null || local.length == 0 || !(local[0] instanceof java.security.cert.X509Certificate certificate))
-      throw new Rejected();
+      throw new Unavailable(Duration.ZERO, "CLIENT_CERTIFICATE_MISSING");
     try {
       certificate.checkValidity();
     } catch (java.security.cert.CertificateException invalid) {
-      throw new Rejected();
+      throw new Unavailable(Duration.ZERO, "CLIENT_CERTIFICATE_INVALID");
     }
   }
 
@@ -97,30 +96,31 @@ public final class RowModelGatewayClient implements RowModelGateway {
           .header("Accept", "application/json").header("Authorization", "Bearer " + token);
       if (body == null) builder.GET();
       else builder.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body));
-      HttpResponse<byte[]> response;
       check.run();
-      try {
-        response = BoundedResponseBody.send(http, builder.build(), tokens == evidence || tokens == pin
-            ? RowModelRemote.LIMIT : 65536);
-      } catch (java.util.concurrent.ExecutionException failure) {
-        if (v2 && receipt && ProviderFailurePolicy.transportLost(failure)) throw new Unavailable(Duration.ZERO);
-        throw failure;
-      }
+      var response = BoundedResponseBody.send(http, builder.build(), tokens == evidence || tokens == pin
+          ? RowModelRemote.LIMIT : 65536);
       if (v2) requireCertificate(response);
-      if (v2 && response.statusCode() == 401) throw new CredentialFailure("GATEWAY_TOKEN_REJECTED");
+      if (response.statusCode() == 401) {
+        tokens.discard();
+        throw new CredentialFailure("GATEWAY_TOKEN_REJECTED");
+      }
       if (v2 && tokens == invalidate && response.statusCode() == 200) throw new Rejected();
       return accept(response, receipt, tokens == evidence);
     } catch (DataAccessException | TransactionException local) {
       // The final fence ran before dispatch. The checkpoint owner classifies its database failure.
       throw local;
-    } catch (CredentialFailure | Unavailable | SecurityException | RowModelRemote.Stale | RowModelCatalog.Unavailable e) {
+    } catch (CredentialFailure | Unavailable | Rejected | SecurityException | RowModelRemote.Stale
+        | RowModelCatalog.Unavailable e) {
       throw e;
     } catch (InterruptedException e) {
+      // A shutdown during the call says nothing about the request.
       Thread.currentThread().interrupt();
+      throw new Unavailable(Duration.ZERO, "INTERRUPTED");
+    } catch (IllegalArgumentException | com.fasterxml.jackson.core.JsonProcessingException e) {
       throw new Rejected();
     } catch (Exception e) {
       var decision = ProviderFailurePolicy.exception(e);
-      if (v2 && e instanceof BoundedGatewayClient.ProviderFailure) {
+      if (e instanceof BoundedGatewayClient.ProviderFailure) {
         switch (decision.code()) {
           case "GATEWAY_CREDENTIAL_FILE_INVALID", "GATEWAY_TOKEN_INVALID", "GATEWAY_TOKEN_REJECTED",
               "GATEWAY_TOKEN_UNAVAILABLE", "GATEWAY_AUTH_CONFIGURATION_INVALID", "GATEWAY_AUTH_REQUIRED" ->
@@ -129,16 +129,27 @@ public final class RowModelGatewayClient implements RowModelGateway {
       }
       if (v2 && tokens == evidence && "PROVIDER_RESPONSE_TOO_LARGE".equals(decision.code()))
         throw new RowModelRemote.TooLarge();
-      if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT) throw new Unavailable(decision.retryAfter());
-      throw new Rejected();
+      if ("PROVIDER_RESPONSE_TOO_LARGE".equals(decision.code())) throw new Rejected();
+      // TLS and unrecognized transport failures included: nothing was refused.
+      throw new Unavailable(decision.retryAfter(), decision.code());
     }
+  }
+
+  // The recipient refused this content. Any other answer describes its present condition: authorization and
+  // routes not ready, a catalog not aligned yet, an overloaded or failing service.
+  private static boolean refused(int status, boolean receipt) {
+    return switch (status) {
+      case 401, 403, 404, 407, 408, 425, 429 -> false;
+      case 409 -> receipt;
+      default -> status < 500;
+    };
   }
 
   static byte[] accept(HttpResponse<byte[]> response, boolean receipt, boolean evidence) {
     int status = response.statusCode();
     var decision = ProviderFailurePolicy.http(status, response.headers().firstValue("Retry-After").orElse(null),
         Clock.systemUTC());
-    if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT) throw new Unavailable(decision.retryAfter());
+    if (!refused(status, receipt)) throw new Unavailable(decision.retryAfter(), "HTTP_" + status);
     if ((!receipt || evidence) && status == 204) return response.body();
     if (status != 200 || receipt && !response.headers().firstValue("Content-Type").orElse("")
         .split(";", 2)[0].strip().equalsIgnoreCase("application/json")) throw new Rejected();

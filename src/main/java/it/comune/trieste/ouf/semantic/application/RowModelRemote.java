@@ -14,11 +14,17 @@ public final class RowModelRemote {
   public static final class TooLarge extends RuntimeException {}
   public static final class Stale extends RuntimeException {}
 
+  /** The live permission is missing now. It can come back, unlike an explicit denial or a revoked pin. */
+  public static final class NotPermitted extends SecurityException {
+    public final java.time.Duration retryAfter;
+    public NotPermitted() { this(null); }
+    NotPermitted(java.time.Duration retryAfter) { this.retryAfter = retryAfter; }
+  }
+
   @FunctionalInterface
   public interface Authority {
     void require(String sourceRef);
     default void requireDraft(String sourceRef) { require(sourceRef); }
-    default String policyPin() { return ""; }
     default PrincipalContext actor() { return null; }
   }
 
@@ -161,7 +167,7 @@ public final class RowModelRemote {
       receipt = RowModelCsv.assess(gateway, command, binding.profileHash(), draft, () -> {
         authority.require(sourceRef);
         if (release != catalog.snapshot()) throw new Stale();
-      }, csv, release.view().generation(), hash(JSON.valueToTree(List.of(source, authority.policyPin()))),
+      }, csv, release.view().generation(), hash(JSON.valueToTree(source)),
           columns -> release.evaluator().assess(document, release.manifest(), columns, codes));
     } else {
       receipt = release.evaluator().assess(document, release.manifest(), Map.of(), codes);
@@ -226,8 +232,9 @@ public final class RowModelRemote {
             .add(command.get("analysisId")).add(pin.asset().toString()).add(pin.fileHash())));
   }
 
-  private String intent(String basisHash, Authority authority, RowModelCatalog.Release release, int pageSize) {
-    return hash(JSON.createArrayNode().add(basisHash).add(authority.policyPin())
+  // What is being verified. Permissions are not part of it: every step checks the live ones.
+  private String intent(String basisHash, RowModelCatalog.Release release, int pageSize) {
+    return RowModelCsvStore.intent(JSON.createArrayNode().add(basisHash)
         .add(release.view().generation()).add(pageSize));
   }
 
@@ -245,7 +252,7 @@ public final class RowModelRemote {
     };
     fence.run();
     var progress = csv.admit(basis.get("tenant").textValue(), review,
-        intent(binding.basisHash(), authority, release, pageSize), basis.at("/plan/change"));
+        intent(binding.basisHash(), release, pageSize), basis.at("/plan/change"));
     if (progress.phase() == RowModelCsvStore.Phase.ACKED) {
       fence.run();
       return read(progress.receipt().getBytes(UTF_8));
@@ -271,7 +278,7 @@ public final class RowModelRemote {
   }
 
   void deliverPending(java.util.function.Function<PrincipalContext, Authority> authorize) {
-    if (!negotiation.v2Enabled() || pins == null || catalog.databaseBlocked()) return;
+    if (!negotiation.v2Enabled() || pins == null) return;
     var pending = csv.due();
     if (pending == null) return;
     csv.attempt(pending.claim(), () -> deliver(pending.claim(), pending.review(), pending.body(),
@@ -293,7 +300,7 @@ public final class RowModelRemote {
     var draft = new RowModelProfile(basis, Map.of());
     var pageSize = pins.pageSize(draft.rowCount, draft.columns.size());
     if (!generation.equals(release.view().generation()) || !JSON.valueToTree(release.view().catalog()).equals(basis.get("catalog"))
-        || !claim.pin().equals(intent(review.basis(), authority, release, pageSize))
+        || !claim.inherited() && !claim.pin().equals(intent(review.basis(), release, pageSize))
         || !review.equals(identity(command, basis, pins.model(command, release, authority)))) throw new Stale();
     Runnable fence = () -> {
       if (release != catalog.snapshot()) throw new Stale();

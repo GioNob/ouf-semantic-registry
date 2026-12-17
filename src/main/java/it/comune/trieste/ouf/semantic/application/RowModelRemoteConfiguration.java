@@ -61,8 +61,8 @@ public class RowModelRemoteConfiguration {
         super.doHealthCheck(builder);
         var phase = catalog.phase();
         builder.withDetail("catalog", phase);
-        if (catalog.databaseBlocked()) builder.withDetail("cause", "DATABASE_PERMANENT");
-        if (phase != RowModelCatalog.Phase.READY) builder.down();
+        if (phase != RowModelCatalog.Phase.READY)
+          builder.down().withDetail("cause", catalog.cause());
       }
     };
   }
@@ -118,7 +118,7 @@ public class RowModelRemoteConfiguration {
     worker.scheduleWithFixedDelay(() -> {
       try {
         remote.deliverPending(actor -> it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime, settings, actor));
-      } catch (RuntimeException unavailable) {
+      } catch (RuntimeException | Error unavailable) { // The executor would drop the schedule.
         failures.increment();
       }
     }, 0, 5, TimeUnit.SECONDS);
@@ -147,13 +147,9 @@ public class RowModelRemoteConfiguration {
       try {
         validated = catalog.poll().revision();
         legacyReady.set(1);
-      } catch (RowModelCatalog.AdmissionFull full) {
-        validated = full.validated;
-        legacyReady.set(0);
-      } catch (RuntimeException unavailable) {
+      } catch (RuntimeException | Error unavailable) { // The executor would drop the schedule.
         legacyReady.set(0);
       }
-      if (catalog.databaseBlocked()) return;
       try {
         if (validated != null) outbox.deliver(gateway, validated);
         pending.set(outbox.pending());
@@ -163,7 +159,7 @@ public class RowModelRemoteConfiguration {
           csvPaused.set(csv.paused());
           csvStopped.set(csv.stopped());
         }
-      } catch (RuntimeException unavailable) {
+      } catch (RuntimeException | Error unavailable) {
         failures.increment();
       }
     }, 0, 5, TimeUnit.SECONDS);

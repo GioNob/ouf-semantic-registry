@@ -53,10 +53,12 @@ class RowModelApiTest {
         arguments(new RuntimeException(timeout), 503),
         arguments(new DataAccessResourceFailureException("internal", socket), 503),
         arguments(pool, 503),
-        arguments(new RuntimeException(denied), 500),
-        arguments(new TransactionTimedOutException("internal", denied), 500),
-        arguments(new DataAccessResourceFailureException("internal", new javax.net.ssl.SSLHandshakeException("internal")), 500),
-        arguments(new CannotCreateTransactionException("internal", new SecurityException()), 500));
+        arguments(new RuntimeException(denied), 503),
+        arguments(new TransactionTimedOutException("internal", denied), 503),
+        arguments(new DataAccessResourceFailureException("internal", new javax.net.ssl.SSLHandshakeException("internal")), 503),
+        arguments(new CannotCreateTransactionException("internal", new SecurityException()), 503),
+        arguments(new org.springframework.dao.DataIntegrityViolationException("internal"), 500),
+        arguments(new TransactionTimedOutException("internal", new java.sql.SQLException("internal", "23505")), 500));
   }
 
   @ParameterizedTest
@@ -216,9 +218,9 @@ class RowModelApiTest {
       var actor = ServletAuthorization.principal(req).context();
       var runtime = (LocalAuthorization) req.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
       var authority = deliveryAuthority(runtime, settings, actor);
-      if (deny) assertThatThrownBy(() -> authority.require(sourceId)).isInstanceOf(SecurityException.class);
+      if (deny) assertThatThrownBy(() -> authority.require(sourceId)).isExactlyInstanceOf(SecurityException.class);
       else authority.require(sourceId);
-      assertThatThrownBy(() -> authority.require("other")).isInstanceOf(SecurityException.class);
+      assertThatThrownBy(() -> authority.require("other")).isInstanceOf(RowModelRemote.NotPermitted.class);
       when(settings.onboardingClient()).thenReturn("different");
       assertThatThrownBy(() -> deliveryAuthority(runtime, settings, actor)).isInstanceOf(SecurityException.class);
     }
