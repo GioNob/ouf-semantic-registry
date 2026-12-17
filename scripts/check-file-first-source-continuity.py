@@ -52,6 +52,7 @@ expected.add('src/main/resources/db/migration/V36__csv_admission_and_catalog_loa
 expected.add('src/main/resources/db/migration/V37__live_catalog.sql')
 expected.add('src/main/resources/db/migration/V38__mirror_assertions.sql')
 expected.add('src/main/resources/db/migration/V39__unattended_recovery.sql')
+expected.add('src/main/resources/db/migration/V40__mirror_revision_snapshots.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
 versions = sorted(int(Path(p).name[1:].split('__', 1)[0]) for p in actual)
 if actual != expected or versions != list(range(1, len(expected) + 1)):
