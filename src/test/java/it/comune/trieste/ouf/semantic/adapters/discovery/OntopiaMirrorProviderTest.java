@@ -23,6 +23,39 @@ class OntopiaMirrorProviderTest {
   private static final String COV = OntopiaSnapshot.ONTO + "COV/";
   @TempDir Path temp;
 
+  @Test void verifiedHistoricalLabelChangesSearchAndCheckpointWithoutChangingCatalogGeneration() throws Exception {
+    String primary = """
+        @prefix : <https://w3id.org/italia/onto/CLV/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        <https://w3id.org/italia/onto/CLV> a owl:Ontology .
+        :Archive a owl:Class .
+        :Other a owl:Class ; rdfs:comment "Archivio"@it .
+        """;
+    String historical = "Ontologie/CLV/v0.1/CLV.ttl";
+    var directory = temp.resolve("labels-mirror");
+    var with = RowModelMirror.load(directory, Map.of("Ontologie/CLV/latest/CLV.ttl", primary, historical,
+        primary.replace(":Archive a owl:Class .", ":Archive a owl:Class ; rdfs:label \"Archivio\"@it .")));
+    var query = new Query("CLASS", "Archivio", List.of("it"));
+    assertThat(with.search(query)).extracting(c -> c.canonicalUri()).startsWith(CLV+"Archive");
+    var table = new TableOntology(with);
+    var input = RowClassRecallTest.request("Descrizione");
+    var rowRequest = new it.comune.trieste.ouf.semantic.application.TableDiscovery.RowClassesRequest(
+        input.analysisId(),input.profile(),input.catalogHash(),input.profileSummary(),List.of("Archivio"));
+    assertThat(table.rowClasses(rowRequest).candidates().getFirst().classRef()).isEqualTo(CLV+"Archive");
+    var auxiliary = directory.resolve("label-sources").resolve(historical);
+    byte[] original = Files.readAllBytes(auxiliary);
+    Files.delete(auxiliary);
+    var without = provider(directory,manifestPin(directory),OntopiaSnapshot.ONTO,OntopiaSnapshot.CV);
+    assertThat(without.search(query)).extracting(c -> c.canonicalUri()).doesNotContain(CLV+"Archive");
+    assertThat(with.checkpointIdentity()).isNotEqualTo(without.checkpointIdentity());
+    assertThat(table.generation()).isEqualTo(new TableOntology(without).generation());
+    Files.writeString(auxiliary,"invalid");
+    var rejected = provider(directory,manifestPin(directory),OntopiaSnapshot.ONTO,OntopiaSnapshot.CV);
+    assertThat(rejected.checkpointIdentity()).isEqualTo(without.checkpointIdentity());
+    Files.write(auxiliary,original);
+  }
+
   static OntopiaSnapshotBuilder.Build fixture() throws IOException {
     var blobs = new LinkedHashMap<String, String>();
     var sources = new LinkedHashMap<String, byte[]>();
@@ -263,7 +296,7 @@ class OntopiaMirrorProviderTest {
     assertThat(relaxed.search(new Query("CLASS", "tipo di procedimento", List.of("it"))))
         .extracting(candidate -> candidate.canonicalUri()).startsWith(CLV + "Z", CLV + "D");
     assertThat(mirror.search(new Query("CLASS", "Procedimento", List.of("it"))))
-        .extracting(candidate -> candidate.canonicalUri()).containsExactly(CLV + "Z", CLV + "D");
+        .extracting(candidate -> candidate.canonicalUri()).containsExactly(CLV + "Z", CLV + "D", CLV + "A");
   }
 
   @Test void springDefaultsToDisabledEvenWhenTheSnapshotDoesNotExist() {

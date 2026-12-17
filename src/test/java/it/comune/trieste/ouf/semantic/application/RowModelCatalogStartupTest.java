@@ -100,6 +100,27 @@ class RowModelCatalogStartupTest {
     });
   }
 
+  @Test void anAdmittedV2GenerationCanBeReopenedAtTheSameEpoch() throws Exception {
+    var manifest = read(Files.readAllBytes(settings.snapshotDirectory().resolve("manifest.json")));
+    var indexHash = SemanticReadService.definitionSha256("ontopia-index-v2\n" + manifest.path("artifactSha256").asText());
+    var generation = SemanticReadService.definitionSha256(settings.manifestSha256() + "\n" + indexHash + "\n"
+        + settings.ranking() + "\n" + String.join("\n", new java.util.TreeSet<>(settings.namespacePrefixes())));
+    // The durable outbox already contains the generation computed by e9eec83.
+    doAnswer(call -> {
+      var release = call.getArgument(0, RowModelCatalog.Release.class);
+      assertThat(release.pins().epoch()).isOne();
+      assertThat(release.view().generation()).isEqualTo(generation);
+      return null;
+    }).when(outbox).observe(any());
+    for (int boot = 0; boot < 2; boot++) {
+      var catalog = catalog(null);
+      var release = catalog.poll();
+      assertThat(release.view().generation()).isEqualTo(generation);
+      assertThat(release.pins().mirrorManifestSha256()).isEqualTo(settings.manifestSha256());
+    }
+    verify(outbox, times(2)).observe(any());
+  }
+
   @Test void legacyReadinessDoesNotWaitForCatalog() {
     hold(1);
     boot(false).run(ctx -> {

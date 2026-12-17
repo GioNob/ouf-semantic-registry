@@ -33,7 +33,7 @@ public final class RowModelMirror {
       var manifest = new OntopiaSnapshot.Manifest(1, "", "", generation, Map.of(), Map.of(), Map.of(), true);
       var mirror = mock(OntopiaMirrorProvider.class);
       when(mirror.tableIndex()).thenReturn(new OntopiaIndex(new OntopiaSnapshot.Verified(manifest, generation, definitions)));
-      when(mirror.checkpointIdentity()).thenReturn(generation);
+      when(mirror.catalogIdentity()).thenReturn(generation);
       when(mirror.admits(anyString())).thenReturn(true);
       return mirror;
     } finally {
@@ -47,10 +47,18 @@ public final class RowModelMirror {
   }
 
   public static OntopiaMirrorProvider load(Path directory, String turtle) throws IOException {
-    byte[] bytes = turtle.getBytes(StandardCharsets.UTF_8);
-    var build = OntopiaSnapshotBuilder.build(
-        Map.of("Ontologie/Fixture/v1.0/model.ttl", OntopiaSnapshotBuilder.gitBlob(bytes)),
-        ignored -> bytes, "a".repeat(40), "2026-12-12T00:00:00Z");
+    return load(directory, Map.of("Ontologie/Fixture/v1.0/model.ttl", turtle));
+  }
+
+  public static OntopiaMirrorProvider load(Path directory, Map<String,String> turtle) throws IOException {
+    var blobs = new HashMap<String,String>();
+    var sources = new HashMap<String,byte[]>();
+    turtle.forEach((path, value) -> {
+      byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+      blobs.put(path, OntopiaSnapshotBuilder.gitBlob(bytes));
+      sources.put(path, bytes);
+    });
+    var build = OntopiaSnapshotBuilder.build(blobs, sources::get, "a".repeat(40), "2026-12-12T00:00:00Z");
     OntopiaSnapshotBuilder.write(build, directory);
     return OntopiaMirrorProviderTest.provider(directory, OntopiaMirrorProviderTest.manifestPin(directory),
         OntopiaSnapshot.ONTO, OntopiaSnapshot.CV);

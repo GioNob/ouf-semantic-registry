@@ -110,6 +110,15 @@ final class DiscoveryLexicalRanking {
     return new Match(Math.clamp(score, 0, 1), reason, best);
   }
 
+  /** Require distinctive overlap before definitions alone can recall a class. */
+  static double definitionMatch(Set<String> intent, Term term, Corpus corpus) {
+    if (intent.isEmpty() || term.comments().isEmpty()) return 0;
+    long overlap = intent.stream().filter(term.comments()::contains).count();
+    if (overlap < Math.min(2, intent.size())) return 0;
+    double coverage = coverage(intent, term.comments(), corpus);
+    return coverage < .40 ? 0 : coverage * (.80 + .20 * coverage(term.comments(), intent, corpus));
+  }
+
   private static double similarity(Set<String> intent, Set<String> field, Corpus corpus) {
     return coverage(intent, field, corpus) * (.30 + .70 * coverage(field, intent, corpus));
   }

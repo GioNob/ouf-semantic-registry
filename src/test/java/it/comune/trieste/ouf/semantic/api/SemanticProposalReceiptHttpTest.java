@@ -51,6 +51,7 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     var args=new LinkedHashMap<>(Map.<String,Object>of("semanticId",root+localName,"namespace",root,
         "localName",localName,"artifactType","VALUE_MAP","semanticVersion","1.0.0","ownerRef","owner",
         "authorityRef","authority","commandKey",key,"definition",definition,"rationale",Map.of("sourceColumn",source)));
+    args.put("labels",Map.of("it","Codici servizio"));
     byte[] envelope=envelope(cap,"COMMAND",key,args);
     assertThat(envelope.length).isBetween(65537,1048576);
     var created=send("create",cap,cap,key,args,CAPS,200);

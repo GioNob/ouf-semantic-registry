@@ -89,7 +89,8 @@ class ClassUnionTest {
     assertThat(search(off,ROW).diagnostics().explanation()).contains("dominio assente o non risolto: 1.");
     var historical = evaluate(new TableOntology(off,false),List.of(ID),ROW,null);
     assertThat(historical.gaps()).containsExactly("DOMAIN_EXPRESSION_UNRESOLVED");
-    assertThat(off.checkpointIdentity()).isEqualTo(provider.checkpointIdentity());
+    assertThat(off.checkpointIdentity()).isNotEqualTo(provider.checkpointIdentity());
+    assertThat(new TableOntology(off,false).generation()).isEqualTo(table.generation());
     assertThat(table.csvCandidate(ID,"PROPERTY").ontologyProvenance())
         .isEqualTo(new TableOntology(off,false).csvCandidate(ID,"PROPERTY").ontologyProvenance());
   }

@@ -37,12 +37,13 @@ public class ProposalObservation {
     State state=State.UNKNOWN;
     if(revision!=null) {
       var row=db.sql("""
-          select r.row_version,r.lifecycle_status,coalesce(b.review_batch_id,c.challenge_id,h.challenge_id) challenge_id,
+          select r.row_version,case when r.lifecycle_status='DRAFT' and a.retired_at is not null then 'RETIRED'
+            else r.lifecycle_status end lifecycle_status,coalesce(b.review_batch_id,c.challenge_id,h.challenge_id) challenge_id,
             coalesce(c.expires_at,h.expires_at) expires_at,
             case when c.status='OPEN' and c.expires_at<=statement_timestamp() then 'EXPIRED'
                  else coalesce(c.status,h.status) end challenge_status,
             v.validation_run_id,v.status validation_status
-          from ouf_sem.artifact_revision r
+          from ouf_sem.artifact_revision r join ouf_sem.semantic_artifact a using(artifact_id)
           left join lateral (
             select challenge_id,status,expires_at from ouf_sem.approval_challenge
             where r.lifecycle_status='UNDER_REVIEW' and revision_id=r.revision_id
@@ -53,7 +54,7 @@ public class ProposalObservation {
           left join ouf_sem.review_batch b on b.review_batch_id=bi.review_batch_id and b.state='UNDER_REVIEW'
           left join lateral (
             select validation_run_id,status from ouf_sem.validation_run
-            where r.lifecycle_status='DRAFT' and revision_id=r.revision_id
+            where r.lifecycle_status='DRAFT' and a.retired_at is null and revision_id=r.revision_id
               and validated_row_version=r.row_version and (status='FAIL' or (status='PASS' and error_count=0))
               and validated_content_hash=encode(public.digest(
                 convert_to(r.label_json::text||r.description_json::text||r.definition_json::text,'UTF8'),'sha256'),'hex')
@@ -61,7 +62,7 @@ public class ProposalObservation {
           ) v on true
           left join lateral (
             select challenge_id,status,expires_at from ouf_sem.approval_challenge
-            where r.lifecycle_status='DRAFT' and v.status is null and revision_id=r.revision_id
+            where r.lifecycle_status='DRAFT' and a.retired_at is null and v.status is null and revision_id=r.revision_id
               and status in ('REJECTED','EXPIRED')
             order by created_at desc,challenge_id desc limit 1
           ) h on true

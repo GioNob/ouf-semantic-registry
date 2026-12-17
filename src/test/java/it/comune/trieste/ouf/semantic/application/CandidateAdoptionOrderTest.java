@@ -198,7 +198,11 @@ class CandidateAdoptionOrderTest {
       source.put("rdfSha256", (String)legacy.get("content_hash"));
     }
     revision.put("provenance", faults.contains(PROVENANCE) ? "invalid" : source.toString());
-    rows(db, "for update of r", faults.contains(NO_REVISION) ? List.of()
+    var audit = statement(db,"select (detail_json->>'revisionId')::uuid");
+    var inserted = mock(JdbcClient.MappedQuerySpec.class);
+    doReturn(inserted).when(audit).query(UUID.class);
+    when(inserted.optional()).thenReturn(Optional.empty());
+    rows(db, "select a.semantic_id,r.revision_id", faults.contains(NO_REVISION) ? List.of()
         : faults.contains(MANY_REVISIONS) ? List.of(revision, revision) : List.of(revision));
     var publications = mock(JdbcClient.MappedQuerySpec.class);
     var publication = statement(db, "select m.publication_set_id");
@@ -229,7 +233,7 @@ class CandidateAdoptionOrderTest {
       default -> { }
     }
     if (first.ordinal() < IDENTITY.ordinal()) verify(db, never()).sql(contains("adopt_or_find_candidate"));
-    if (first == IDENTITY || first == WRITE_EXPIRED) verify(db, never()).sql(contains("for update of r"));
+    if (first == IDENTITY || first == WRITE_EXPIRED) verify(db, never()).sql(contains("select a.semantic_id,r.revision_id"));
     if (first != BIND_EXPIRED) verify(db, never()).sql(contains("update ouf_sem.discovery_candidate set"));
   }
 
@@ -240,7 +244,7 @@ class CandidateAdoptionOrderTest {
     var bound = new HashMap<>(candidate(Set.of(fault)));
     bound.put("adopted_artifact_id", UUID.randomUUID());
     rows(db, "for update of c,j", List.of(bound));
-    rows(db, "for update of r", List.of());
+    rows(db, "select a.semantic_id,r.revision_id", List.of());
     assertThatThrownBy(() -> adopt(db)).isExactlyInstanceOf(GovernanceService.Conflict.class)
         .hasMessage("SEMANTIC_IDENTITY_MISMATCH");
     verify(db, never()).sql(contains("adopt_or_find_candidate"));

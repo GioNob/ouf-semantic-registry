@@ -109,8 +109,11 @@ class SemanticDiscoveryMcpTest {
     var issues = new org.postgresql.util.PGobject();
     issues.setType("jsonb");
     issues.setValue("[\"BLOCKED\"]");
-    when(db.sql(contains("validation_run where")).param("i", id).query().singleRow()).thenReturn(Map.of());
-    when(db.sql(contains("validation_issue")).param("i", id).query().listOfRows())
+    when(db.sql(contains("from ouf_sem.validation_run")).param("i", id).query().singleRow()).thenReturn(Map.of());
+    when(db.sql(contains("validation_issue")).param("i", id)
+        .param(eq("mirror"), anyString()).param(eq("label"), anyString()).param(eq("withdrawn"), anyString())
+        .param(eq("adoptionLabel"), anyString()).param(eq("superseded"), anyString())
+        .query().listOfRows())
         .thenReturn(List.of(new LinkedHashMap<>(Map.of("details_json", details))));
     when(db.sql(contains("impact_report")).param("i", id).query().singleRow())
         .thenReturn(new LinkedHashMap<>(Map.of("impacts", details, "blocking_issues", issues)));

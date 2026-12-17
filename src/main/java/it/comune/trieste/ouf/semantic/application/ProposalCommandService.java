@@ -47,8 +47,9 @@ public class ProposalCommandService {
     String jobSubject=SemanticDiscoveryDelegation.jobSubject(principal,json);
     return execute(principal.tenantId(),principal.subjectId(),key,"ADOPT",
         Map.of("requestId",requestId,"candidateId",candidateId,"jobSubject",jobSubject),
-        ()->resolveAdoptionChallenge(adoption.adopt(requestId,candidateId,jobSubject,principal.subjectId())),stored->{
-          var current=resolveAdoptionChallenge(adoption.reference(requestId,candidateId,jobSubject,UUID.fromString((String)stored.get("artifactId")),true));
+        ()->resolveAdoptionChallenge(adoption.adopt(requestId,candidateId,jobSubject,principal.subjectId(),principal.tenantId(),null)),stored->{
+          var current=resolveAdoptionChallenge(adoption.reference(requestId,candidateId,jobSubject,
+              receiptRevision(stored.get("artifactId")),receiptRevision(stored.get("revisionId")),true));
           current.put("receiptSemantics",stored.get("receiptSemantics"));
           current.put("runtimeAuthorityIssued",false);
           current.put("notReleaseAcceptance",true);
@@ -91,7 +92,8 @@ public class ProposalCommandService {
                 var exact = selected.ontology().csvCandidate(csv.term().iri(), csv.term().type());
                 candidate = adoption.capture(exact, scope, receipt.expiresAt());
               }
-              result=resolveAdoptionChallenge(adoption.adopt(candidate.requestId(),candidate.candidateId(),scope,principal.subjectId()));
+              result=resolveAdoptionChallenge(adoption.adopt(candidate.requestId(),candidate.candidateId(),scope,
+                  principal.subjectId(),principal.tenantId(),selected == null ? null : selected.ontology().mirror()));
             } catch (GovernanceService.Conflict conflict) {
               if("CANDIDATE_EXPIRED".equals(conflict.getMessage()))
                 throw new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE");
