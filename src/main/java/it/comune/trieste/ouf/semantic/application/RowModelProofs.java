@@ -10,6 +10,67 @@ final class RowModelProofs {
   private final JdbcTemplate db;
   RowModelProofs(JdbcTemplate db) { this.db = db; }
 
+  CodelistIndexStore indexes() { return new CodelistIndexStore(db); }
+  CodelistSessions sessions() { return new CodelistSessions(db, java.time.Clock.systemUTC()); }
+
+  void save(CodelistSessions.Claim claim, String pin, ObjectNode result) {
+    var receipt = result.path("receipt");
+    var candidate = result.path("candidate");
+    db.update("""
+        insert into ouf_sem.codelist_receipt
+        (tenant_id,operation,assessment_ref,pin_hash,index_ref,receipt,receipt_hash,candidate,descriptor)
+        values (?,?,?,?,?,cast(? as jsonb),?,cast(? as jsonb),cast(? as jsonb))
+        """, claim.tenant(), claim.operation(), UUID.fromString(receipt.get("assessmentRef").asText()), pin,
+        candidate.at("/rule/vocabulary/indexRef").textValue(), canonical(receipt), hash(receipt),
+        result.has("candidate") ? canonical(candidate) : null,
+        result.has("descriptor") ? canonical(result.get("descriptor")) : null);
+  }
+
+  void requireBinding(String tenant, UUID assessment, String binding) {
+    var found = db.queryForList("""
+        select e.binding from ouf_sem.codelist_receipt r join ouf_sem.codelist_evaluation e
+        using(tenant_id,operation) where tenant_id=? and assessment_ref=?
+        """, String.class, tenant, assessment);
+    if (!found.equals(java.util.List.of(binding))) throw new RowModelRemote.Stale();
+  }
+
+  ObjectNode load(String tenant, String pin, String operation, UUID assessment) {
+    var rows = db.query("""
+        select receipt::text,receipt_hash,candidate::text,descriptor::text from ouf_sem.codelist_receipt
+        where tenant_id=? and pin_hash=? and (operation=? or assessment_ref=?)
+        """, (rs,i) -> {
+          var receipt = read(rs.getBytes(1));
+          require(hash(receipt).equals(rs.getString(2)), "CODELIST_RECEIPT_HASH");
+          var result = CodelistVerification.response(receipt);
+          if (rs.getString(3) != null) {
+            var candidate = read(rs.getBytes(3));
+            var descriptor = read(rs.getBytes(4));
+            var rule = candidate.path("rule");
+            var definition = descriptor.path("definition");
+            require(hash(rule).equals(receipt.get("ruleHash").asText())
+                && candidate.equals(new CodelistIndexPublication(descriptor, (ObjectNode) rule).candidate(receipt))
+                && descriptor.path("valueMapRef").equals(rule.get("valueMapRef"))
+                && descriptor.path("revisionId").equals(rule.at("/vocabulary/revisionId"))
+                && descriptor.path("targetVocabulary").asText().equals(rule.at("/vocabulary/schemeIri").asText()
+                    + "@" + rule.path("publicationSetId").asText())
+                && descriptor.path("targetVocabulary").equals(definition.get("targetVocabulary"))
+                && hash(definition).substring(7).equals(descriptor.path("definitionSha256").asText())
+                && definition.path("indexRef").equals(rule.at("/vocabulary/indexRef"))
+                && definition.path("indexHash").equals(rule.at("/vocabulary/indexHash")), "CODELIST_BINDING");
+            result.set("candidate", candidate);
+            result.set("descriptor", descriptor);
+          }
+          return result;
+        }, tenant, pin, operation, assessment);
+    if (rows.size() != 1) throw new RowModelRemote.Stale();
+    var result = rows.getFirst();
+    if (result.has("descriptor")) {
+      var index = result.at("/descriptor/definition");
+      indexes().manifest(tenant, index.get("indexRef").asText(), index.get("indexHash").asText());
+    }
+    return result;
+  }
+
   String save(String tenant, ObjectNode proof) {
     String digest = hash(proof);
     db.update("""

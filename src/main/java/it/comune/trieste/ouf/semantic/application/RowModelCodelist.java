@@ -32,6 +32,38 @@ final class RowModelCodelist {
     maps = index(read(release.manifest()).get("valueMaps"), "valueMapRef");
   }
 
+  private UUID practice;
+
+  private RowModelNegotiation config;
+
+  RowModelCodelist negotiated(UUID practice, RowModelNegotiation config) {
+    this.config = config;
+    this.practice = practice;
+    return this;
+  }
+
+  boolean negotiated() { return practice != null && pinHash != null; }
+
+  private void reconcile(JsonNode model, RowModelProfile profile, JsonNode leaf) {
+    require(negotiated(), "CODELIST_NEGOTIATION");
+    var list = leaf.path("codelist");
+    var ref = UUID.fromString(list.at("/verification/assessmentRef").asText());
+    var binding = release.verificationBinding(config, list.path("rule"), pinHash);
+    proofs.requireBinding(tenant, ref, binding);
+    var saved = proofs.load(tenant, pinHash, null, ref);
+    var receipt = saved.path("receipt");
+    require(saved.path("candidate").equals(list)
+        && saved.path("descriptor").equals(profile.maps.get(leaf.path("valueMapRef").asText()))
+        && practice.toString().equals(receipt.path("practiceRef").asText())
+        && receipt.path("sourceId").equals(model.at("/source/sourceId"))
+        && receipt.path("profileHash").asText().equals(hash(model.path("source")))
+        && receipt.path("analysisId").equals(model.path("analysisId"))
+        && receipt.path("revision").asLong() == model.path("revision").asLong()
+        && receipt.path("catalogHash").equals(model.at("/catalog/hash"))
+        && receipt.path("generation").asText().equals(CodelistEvidenceReader.generation(release.view()))
+        && (profile.schema || receipt.at("/rows/total").asLong() == profile.rowCount), "CODELIST_PROOF");
+  }
+
   private static String text(JsonNode object, String field) {
     String value = object.path(field).textValue();
     require(value != null && !trim(value).isEmpty(), "CODELIST_" + field);
@@ -284,6 +316,10 @@ final class RowModelCodelist {
     profile.knownDataset = RowModelLocalKey.knownDataset(model, pinHash != null);
     attestations(profile);
     profile.leaves.forEach((field, leaf) -> {
+      if (indexed(leaf)) {
+        reconcile(model, profile, leaf);
+        return;
+      }
       if (!leaf.has("codelist") || !profile.schema && !profile.values.keySet().containsAll(profile.included)) return;
       var list = leaf.get("codelist");
       var request = JSON.createObjectNode().put("field", field).put("generation", release.view().generation())

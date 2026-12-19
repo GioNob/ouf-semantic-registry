@@ -371,7 +371,27 @@ final class RowModelCsvStore {
     return crypt(claim, page, sealed.getFirst(), false);
   }
 
+  record PendingVerification(byte[] request, PrincipalContext actor) {}
+
+  byte[] sealVerification(String operation, byte[] request, PrincipalContext actor) {
+    try {
+      return crypt("codelist-v1/" + operation, true,
+          ACTORS.writeValueAsBytes(new PendingVerification(request, actor)), true);
+    } catch (java.io.IOException invalid) { throw new SecurityException(); }
+  }
+
+  PendingVerification verification(String operation, byte[] sealed) {
+    try {
+      return ACTORS.readValue(crypt("codelist-v1/" + operation, true, sealed, false), PendingVerification.class);
+    } catch (java.io.IOException invalid) { throw new SecurityException(); }
+  }
+
   private byte[] crypt(Claim claim, int page, byte[] input, boolean encrypt) {
+    return crypt(claim.scope + "/" + claim.sealedPin() + "/" + claim.session + "/" + page,
+        page == -2, input, encrypt);
+  }
+
+  private byte[] crypt(String context, boolean bindDestination, byte[] input, boolean encrypt) {
     if (!encrypt && (input == null || input.length < 29)) throw new SecurityException();
     try {
       var nonce = new byte[12];
@@ -379,8 +399,8 @@ final class RowModelCsvStore {
       else ByteBuffer.wrap(input).get(nonce);
       var cipher = Cipher.getInstance("AES/GCM/NoPadding");
       cipher.init(encrypt ? Cipher.ENCRYPT_MODE : Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, nonce));
-      cipher.updateAAD((claim.scope + "/" + claim.sealedPin() + "/" + claim.session + "/" + page).getBytes(UTF_8));
-      if (page == -2) cipher.updateAAD(destination.getBytes(UTF_8));
+      cipher.updateAAD(context.getBytes(UTF_8));
+      if (bindDestination) cipher.updateAAD(destination.getBytes(UTF_8));
       if (!encrypt) return cipher.doFinal(input, nonce.length, input.length - nonce.length);
       var ciphertext = cipher.doFinal(input);
       return ByteBuffer.allocate(nonce.length + ciphertext.length).put(nonce).put(ciphertext).array();

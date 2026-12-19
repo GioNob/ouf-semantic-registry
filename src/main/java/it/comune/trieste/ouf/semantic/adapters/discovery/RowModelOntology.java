@@ -40,6 +40,39 @@ final class RowModelOntology {
     }
   }
 
+  // Additional predicates are supplied by the release owner. Never guess validity from local names.
+  static void project(OntopiaIndex.Entry entry, com.fasterxml.jackson.databind.node.ObjectNode concept,
+      String level, String from, String until) {
+    var model = ModelFactory.createDefaultModel();
+    try {
+      RDFParser.fromString(entry.definition().rdf()).lang(Lang.NTRIPLES).parse(model);
+      var term = model.getResource(entry.uri());
+      var labels = concept.putArray("labels");
+      for (var predicate : List.of(SKOS.prefLabel, SKOS.altLabel)) {
+        var ordered = new TreeMap<String,TreeSet<String>>();
+        term.listProperties(predicate).forEachRemaining(statement -> {
+          var literal = statement.getLiteral();
+          String language = literal.getLanguage();
+          ordered.computeIfAbsent(language.isEmpty() ? "und" : language, k -> new TreeSet<>())
+              .add(literal.getLexicalForm());
+        });
+        ordered.forEach((language, texts) -> texts.forEach(text -> labels.addObject()
+            .put("kind", predicate.equals(SKOS.prefLabel) ? "PREF" : "ALT")
+            .put("language", language).put("text", text)));
+      }
+      var levels = concept.putArray("levels");
+      if (level != null) new TreeSet<>(values(term, model.getProperty(level), true)).forEach(levels::add);
+      var validity = concept.putObject("validity");
+      for (String side : List.of("from", "until")) {
+        String predicate = side.equals("from") ? from : until;
+        if (predicate == null) continue;
+        var dates = values(term, model.getProperty(predicate), true);
+        if (dates.size() > 1) throw new Violation("VALIDITY_AMBIGUOUS", entry.uri());
+        dates.forEach(date -> validity.put(side, date));
+      }
+    } finally { model.close(); }
+  }
+
   private static Set<String> values(Resource term, Property predicate, boolean literal) {
     var result = new HashSet<String>();
     term.listProperties(predicate).forEachRemaining(s -> {

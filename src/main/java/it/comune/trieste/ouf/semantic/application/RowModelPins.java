@@ -14,7 +14,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 /** Onboarding owns the head. The local high-water mark cannot authorize a read. */
 public final class RowModelPins {
   public record Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash) {}
-  record Pin(RowModelNegotiation.Source source, String digest, UUID practice, UUID asset, String fileHash) {}
+  record Pin(RowModelNegotiation.Source source, String digest, UUID practice, UUID asset, String fileHash,
+      long version, JsonNode evidenceHashes) {
+    Pin(RowModelNegotiation.Source source, String digest, UUID practice, UUID asset, String fileHash) {
+      this(source, digest, practice, asset, fileHash, 0, null);
+    }
+  }
   private record Locator(UUID profile, int version, UUID practice) {}
   private final String tenant;
   private final RowModelCatalog catalog;
@@ -108,8 +113,28 @@ public final class RowModelPins {
     });
   }
 
+  Pin verification(String actual, UUID profile, int version, String id, String hash, RowModelCatalog.Release release,
+      RowModelRemote.Authority authority, boolean collection) {
+    tenant(actual);
+    Runnable check = () -> {
+      if (collection) authority.require(id);
+      else authority.requireDraft(id);
+    };
+    return fetch(profile, version, release, true, check, pin -> {
+      if (!id.equals(pin.source().sourceId()) || !hash.equals(pin.source().profileHash())
+          || collection != "collection:0".equals(pin.source().unitRef()) || pin.evidenceHashes() == null)
+        throw new SecurityException();
+      check.run();
+    }, collection);
+  }
+
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify) {
+    return fetch(profile, version, release, durable, admission, verify, false);
+  }
+
+  private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
+      java.util.function.Consumer<Pin> verify, boolean collection) {
     byte[] raw = gateway.pin(profile, version, admission, durable);
     if (raw == null || raw.length == 0) throw new RowModelGateway.Rejected();
     if (raw.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
@@ -119,15 +144,24 @@ public final class RowModelPins {
     var serial = pin.path("version");
     // Onboarding adds the frozen column-access policy only to practices created with it.
     boolean governed = pin.has("accessPolicyRef");
-    require(pin.size() == (governed ? 17 : 16)
+    String digest = hash(pin);
+    boolean codes = pin.has("extensions");
+    if (codes) {
+      require(JSON.createArrayNode().add(CODELIST).equals(pin.get("extensions"))
+          && pin.path("evidenceHashes").isArray() && "DRAFT".equals(pin.path("practiceState").textValue()),
+          "CODELIST_PIN");
+      if (!pin.has("classifications")) pin.putArray("classifications");
+    }
+    require(pin.size() == (governed ? 17 : 16) + (codes ? 3 : 0) - (collection ? 2 : 0)
         && (!governed || RowModelLocalKey.POLICY.equals(pin.get("accessPolicyRef").textValue())) && ref.isObject() && ref.size() == 4
         && profile.toString().equals(ref.path("profileId").textValue())
         && ref.path("profileVersion").isIntegralNumber() && ref.get("profileVersion").longValue() == version
-        && "table:0".equals(ref.path("unitRef").textValue())
-        && pin.path("fileHash").asText().matches("sha256:[a-f0-9]{64}")
+        && (collection ? "collection:0" : "table:0").equals(ref.path("unitRef").textValue())
+        && (collection ? codes && !pin.has("assetId") && !pin.has("fileHash")
+            : pin.path("fileHash").asText().matches("sha256:[a-f0-9]{64}"))
         && serial.isIntegralNumber() && serial.longValue() > 0
         && pin.path("eligibleFrom").isTextual() && pin.path("state").isTextual(), "ROW_MODEL_PIN");
-    var asset = UUID.fromString(uuid(pin.path("assetId")));
+    var asset = collection ? null : UUID.fromString(uuid(pin.path("assetId")));
     var practice = UUID.fromString(uuid(pin.path("practiceRef")));
     var fields = ((ObjectNode) ref).deepCopy();
     for (String name : List.of("sourceId", "profileHash", "contracts", "classifications", "sharedLists", "points")) {
@@ -145,8 +179,8 @@ public final class RowModelPins {
       throw new IllegalArgumentException("ROW_MODEL_PIN");
     }
     new RowModelNegotiation(true, List.of(source)).source(source.sourceId(), source.profileHash());
-    String digest = hash(pin);
-    var candidate = new Pin(source, digest, practice, asset, pin.get("fileHash").textValue());
+    var candidate = new Pin(source, digest, practice, asset, pin.path("fileHash").textValue(),
+        serial.longValue(), pin.get("evidenceHashes"));
     // Discovery seeds the first codelist selector before VERIFYING. Never seed from another release.
     boolean active = "ACTIVE".equals(pin.get("state").textValue());
     if (active && (!JSON.valueToTree(release.view().catalog()).equals(pin.get("catalog"))

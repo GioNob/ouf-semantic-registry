@@ -29,6 +29,8 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   private final SemanticReadService reads;
   private final RowModelRemoteProperties settings;
   private final boolean v2;
+  @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.index-readers:}")
+  private String indexReaders = "";
   private final Semaphore assessments = new Semaphore(2);
 
   public RowModelApi(RowModelRemote remote, RowModelRemoteProperties settings, RowModelNegotiation negotiation,
@@ -177,6 +179,23 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   @SemanticCapability(ASSESS)
   public ObjectNode assess(HttpServletRequest request) throws IOException {
     return evaluate(request, false);
+  }
+
+  @PostMapping(value = "/codelist/index", consumes = "application/json")
+  @SemanticCapability(READ)
+  public ObjectNode index(HttpServletRequest request) throws IOException {
+    var actor = OwnerAuthorization.bind(request).principal();
+    if (!v2 || actor.actorType() != PrincipalContext.ActorType.SERVICE
+        || !settings.tenant().equals(actor.tenantId()) || !actor.scopes().equals(java.util.Set.of(READ))
+        || actor.servicePrincipalId() == null || actor.servicePrincipalId().isBlank()
+        || java.util.Arrays.stream(indexReaders.split(",")).map(String::strip).noneMatch(actor.servicePrincipalId()::equals))
+      throw new SecurityException();
+    requirePeer(request);
+    return remote.indexPage(request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1), settings.tenant(), ref -> {
+      requirePeer(request);
+      requireGrant(live(request), actor, new ResourceContext("semantic.row-model", ref, actor.tenantId(), null,
+          Map.of("module", "SEMANTIC", "indexRef", ref)), READ);
+    });
   }
 
   @PostMapping(value = "/codelist", consumes = "application/json")
