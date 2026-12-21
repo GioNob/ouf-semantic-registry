@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+OUF_LIVE_SPARQL_URL="${OUF_LIVE_SPARQL_URL:-https://schema.gov.it/sparql}"
+
 repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
 evidence_dir="$repo_dir/pairwise/evidence/semantic-gateway-live-v1"
 mkdir -p "$evidence_dir"
@@ -32,11 +34,36 @@ retry_http() {
 }
 
 # An explicit live preflight proves that this run reached the official service.
-curl --fail --silent --show-error --max-time 20 \
-  -H 'Accept: application/sparql-results+json' \
-  -H 'Content-Type: application/x-www-form-urlencoded' \
-  --data-urlencode 'query=SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } } LIMIT 1' \
-  https://schema.gov.it/sparql >"$evidence_dir/live-probe.json"
+# Live CI v1: bound the wait for this read-only query to 105s plus four requests.
+delays=(15 30 60)
+for attempt in 1 2 3 4; do
+  rc=0
+  code="$(curl -q --silent --max-time 20 --write-out '%{http_code}' \
+    --output "$evidence_dir/live-probe.json" \
+    -H 'Accept: application/sparql-results+json' \
+    -H 'Content-Type: application/x-www-form-urlencoded' \
+    --data-urlencode 'query=SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } } LIMIT 1' \
+    "$OUF_LIVE_SPARQL_URL")" || rc=$?
+  case "$code" in
+    4??) echo "Live preflight: HTTP $code" >&2; exit 22 ;;
+    5??) reason="$code" ;;
+    *)
+      case "$rc" in
+        0) [[ "$code" == 2?? ]] && break
+           echo "Live preflight: HTTP $code" >&2; exit 22 ;;
+        28) reason=timeout ;;
+        5|6|7|18|52|55|56) reason="rete (curl $rc)" ;;
+        *) echo "Live preflight: curl $rc" >&2; exit "$rc" ;;
+      esac ;;
+  esac
+  if (( attempt == 4 )); then
+    message="servizio nazionale non disponibile ($reason, $attempt tentativi)"
+    echo "OUF_LIVE_UNAVAILABLE: $message" >&2
+    echo "::error title=Servizio nazionale non disponibile::$message"
+    exit 75
+  fi
+  sleep "${delays[attempt-1]}"
+done
 python3 - "$evidence_dir/live-probe.json" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
