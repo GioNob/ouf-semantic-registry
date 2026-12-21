@@ -66,6 +66,8 @@ jobs:
         -Daether.transport.http.retryHandler.serviceUnavailable=429,503
     steps:
       - uses: actions/checkout@v4
+      - name: Test predecessor publication and retrieval offline
+        run: python3 scripts/predecessor-return/test_predecessor.py
       - name: Test Maven Central configuration
         run: node --test scripts/test-maven-central.mjs
       - uses: actions/checkout@v4
@@ -293,34 +295,11 @@ jobs:
             echo "::error::D-080 requires the reviewed commit, governed artifact run and installed Docker image ID."
             exit 1
           }
-      - name: Retrieve the D-130 predecessor from the release
-        if: env.PREDECESSOR_RUN == '46394630601'
+      - name: Retrieve the predecessor from D-130 or Actions if absent
         env:
           GH_TOKEN: ${{ github.token }}
-          PREDECESSOR_ZIP_SHA256: 4bfdfa6d6e7e088856b71b7a349a63ab305047d3c66ec6d32c260e6e3dc8fa02
-        run: |
-          set -euo pipefail
-          asset=semantic-registry-governed-image-46394630601.zip
-          scratch="$(mktemp -d)"
-          trap 'rm -f -- "$scratch/$asset"; rmdir -- "$scratch"' EXIT
-
-          gh release download predecessor/semantic-ffa8169 --repo "$GITHUB_REPOSITORY" \
-            --pattern "$asset" --dir "$scratch"
-          if ! printf '%s  %s\n' "$PREDECESSOR_ZIP_SHA256" "$asset" |
-            (cd "$scratch" && sha256sum --check --strict); then
-            echo "::error::D-130 predecessor ZIP failed SHA-256 verification."
-            exit 1
-          fi
-          mkdir -p target/predecessor
-          unzip -q "$scratch/$asset" -d target/predecessor
-      - name: Retrieve the governed predecessor
-        if: github.event_name == 'workflow_dispatch' && env.PREDECESSOR_RUN != '46394630601'
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ env.PREDECESSOR_RUN }}
-          name: semantic-registry-governed-image-${{ env.PREDECESSOR_RUN }}
-          path: target/predecessor
+          PREDECESSOR_ZIP_SHA256: ${{ env.PREDECESSOR_RUN == '46394630601' && '4bfdfa6d6e7e088856b71b7a349a63ab305047d3c66ec6d32c260e6e3dc8fa02' || '' }}
+        run: python3 scripts/predecessor-return/predecessor.py retrieve
       - name: Retrieve the candidate built by container-smoke
         uses: actions/download-artifact@v4
         with:
@@ -330,7 +309,7 @@ jobs:
       - name: Exercise both release images on one PostgreSQL database
         run: bash scripts/predecessor-return/run.sh
       - name: Upload tested image without publishing a release
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: semantic-registry-governed-image-${{ github.run_id }}
