@@ -100,6 +100,16 @@ public final class RowModelGatewayClient implements RowModelGateway {
       var response = BoundedResponseBody.send(http, builder.build(), tokens == evidence || tokens == pin
           ? RowModelRemote.LIMIT : 65536);
       if (v2) requireCertificate(response);
+      // Only an explicit owner decision on this notice can hold it. A bare 403 is service admission.
+      if (tokens == invalidate && response.statusCode() >= 400 && response.statusCode() < 500) {
+        try {
+          var error = json.readTree(response.body());
+          if (error != null && error.path("code").isTextual())
+            throw new Rejected(Denial.valueOf(error.path("code").textValue()));
+        } catch (java.io.IOException | IllegalArgumentException unknown) {
+          // Unrecognized responses retain their HTTP classification.
+        }
+      }
       if (response.statusCode() == 401) {
         tokens.discard();
         throw new CredentialFailure("GATEWAY_TOKEN_REJECTED");

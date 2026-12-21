@@ -35,5 +35,10 @@ public interface RowModelGateway {
     }
   }
 
-  final class Rejected extends RuntimeException {}
+  enum Denial { VETO, REVOKED, CONTENT_CHANGED, CONSENT_EXPIRED }
+  final class Rejected extends RuntimeException {
+    public final Denial denial;
+    public Rejected() { this(null); }
+    public Rejected(Denial denial) { this.denial = denial; }
+  }
 }

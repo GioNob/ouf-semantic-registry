@@ -96,7 +96,7 @@ public final class RowModelOutbox {
       // The head may be a BASELINE with the announcement still waiting below it.
       db.update("""
           update ouf_sem.row_model_catalog_outbox set destination_hash=?,next_at=?,
-            state=case when state in ('BASELINE','ACKED') then state else 'READY' end
+            state=case when starts_with(last_error,'HELD_') then 'BLOCKED' when state in ('BASELINE','ACKED') then state else 'READY' end
           where tenant_id=? and (epoch=? or state not in ('BASELINE','ACKED'))
           """, destination, Timestamp.from(clock.instant()), tenant, prior.epoch);
       log.warn("row-model notifications have a new recipient epoch={}", prior.epoch);
@@ -134,6 +134,7 @@ public final class RowModelOutbox {
     db.update("""
         update ouf_sem.row_model_catalog_outbox set state='ACKED'
         where tenant_id=? and epoch<? and state not in ('BASELINE','ACKED')
+          and not starts_with(coalesce(last_error,''),'HELD_')
         """, tenant, epoch);
   }
 
@@ -194,6 +195,9 @@ public final class RowModelOutbox {
       if (event == null || !destination.equals(event.destination) || !currentRevision().equals(validated)) return null;
       var now = clock.instant();
       if (now.isBefore(event.next)) return null;
+      if ("BLOCKED".equals(event.state) && Boolean.TRUE.equals(db.queryForObject(
+          "select starts_with(last_error,'HELD_') from ouf_sem.row_model_catalog_outbox where event_id=?",
+          Boolean.class, event.event.eventId))) return null;
       int attempts = event.attempts;
       long session = event.session;
       var deadline = event.deadline;
@@ -234,12 +238,18 @@ public final class RowModelOutbox {
         // Honour the recipient, but a wait beyond a day would stop the stream for good.
         delay = requested.compareTo(WINDOW) > 0 ? WINDOW : requested;
       var next = clock.instant().plus(delay);
-      String cause = RowModelFailure.code(failure);
+      var denial = failure instanceof RowModelGateway.Rejected rejected ? rejected.denial : null;
+      String cause = denial != null ? "HELD_" + denial : RowModelFailure.code(failure);
       tx.executeWithoutResult(ignored -> {
         if (finish(claim, requested == null ? "BLOCKED" : "READY", next)) db.update("""
             update ouf_sem.row_model_catalog_outbox set last_error=?, failing_since=coalesce(failing_since,?) where event_id=?
             """, cause, Timestamp.from(clock.instant()), claim.event.eventId);
       });
+      if (denial != null) {
+        log.warn("row-model notification HELD event={} cause={} action=REQUEST_NEW_THS_CONFIRMATION",
+            claim.event.eventId, cause);
+        return;
+      }
       log.warn("row-model notification waiting event={} cause={} attempts={} next={}", claim.event.eventId,
           cause, claim.attempts, next);
       return;

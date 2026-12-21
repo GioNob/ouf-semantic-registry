@@ -25,7 +25,14 @@ import org.springframework.stereotype.Component;
 
 @Component
 @EnableConfigurationProperties({SchemaGovProperties.class,GatewayOAuthProperties.class})
-public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
+public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider,
+    it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.HealthProbe {
+  @Override public void probe(Instant deadline){
+    var rows=new QueryCalls(deadline,DiscoveryTraffic.NONE).select("SELECT (1 AS ?ok) WHERE {} LIMIT 1");
+    if(rows.size()!=1 || !"1".equals(rows.path(0).path("ok").path("value").asText()))
+      throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
+  }
+
   public static final String ID="SCHEMA_GOV_IT";
   public static final String FETCH_DENIED="CANDIDATE_FETCH_DENIED";
   private static final Logger LOG=LoggerFactory.getLogger(SchemaGovProvider.class);

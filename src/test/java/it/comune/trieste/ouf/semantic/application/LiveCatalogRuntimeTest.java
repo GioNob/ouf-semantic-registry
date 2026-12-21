@@ -491,6 +491,38 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
   }
 
   @Test @org.springframework.transaction.annotation.Transactional
+  void permissionGrantedReleasesTheSameNoticeAndMakesTheNewTermSearchable() throws Exception {
+    install("", 1, publishClass("Origine"));
+    var replica = restart();
+    replica.poll();
+    publishClass("Intermedio");
+    var pending = replica.poll();
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    doThrow(new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(Duration.ZERO, "HTTP_403"))
+        .doNothing().when(owner).catalogChanged(any());
+    deliver(owner, pending, 1);
+    var set = publishClass("Astrolabio");
+    assertThat(replica.poll().pins().epoch()).isEqualTo(pending.pins().epoch());
+    assertThat(db.queryForObject("select last_error from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=? and state='READY'",
+        String.class, TENANT, pending.pins().epoch())).isEqualTo("HTTP_403");
+    deliver(owner, pending, 2000);
+    deliver(owner, pending, 4000);
+    var events = org.mockito.ArgumentCaptor.forClass(byte[].class);
+    verify(owner, times(2)).catalogChanged(events.capture());
+    assertThat(events.getAllValues().getFirst()).isEqualTo(events.getValue());
+    assertThat(db.queryForObject("select state from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=?",
+        String.class, TENANT, pending.pins().epoch())).isEqualTo("ACKED");
+    var current = replica.poll();
+    assertThat(current.pins().epoch()).isGreaterThan(pending.pins().epoch());
+    assertThat(current.view().catalog().publicationSetId()).isEqualTo(set);
+    assertThat(replica.poll().pins().epoch()).isEqualTo(current.pins().epoch());
+    var filter = new PublishedBatchSearch.Filter(PublishedBatchSearch.ArtifactType.CLASS, NS, null, null);
+    var intents = List.of(new PublishedBatchSearch.Intent("csv", "Astrolabio", List.of("it"), filter));
+    assertThat(search.search(intents, 5, ignored -> true, set).results().getFirst().hits())
+        .extracting(PublishedBatchSearch.Hit::semanticId).contains(NS+"Astrolabio");
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
   void unacknowledgedNoticeHoldsNewTermsForHalfAnHourAtMost() throws Exception {
     install("", 1, publishClass("PrimoTetto"));
     restart().poll();
@@ -529,6 +561,24 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     deliver(owner, advanced, 1);
     verify(owner).catalogChanged(any());
     assertThat(new RowModelOutbox(db, tx, TENANT, "e".repeat(64), Clock.systemUTC()).pending()).isZero();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(it.comune.trieste.ouf.semantic.ports.RowModelGateway.Denial.class)
+  @org.springframework.transaction.annotation.Transactional
+  void explicitDenialSurvivesRestart(it.comune.trieste.ouf.semantic.ports.RowModelGateway.Denial reason) throws Exception {
+    install("", 1, publishClass("Origine"));
+    var replica = restart();
+    replica.poll();
+    publishClass("Astrolabio");
+    var pending = replica.poll();
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    doThrow(new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Rejected(reason)).when(owner).catalogChanged(any());
+    deliver(owner, pending, 1);
+    deliver(owner, restart().poll(), 90000);
+    verify(owner).catalogChanged(any());
+    assertThat(db.queryForObject("select last_error from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=? and state='BLOCKED'",
+        String.class, TENANT, pending.pins().epoch())).isEqualTo("HELD_" + reason);
   }
 
   @Test void oneHumanDecisionThenRestartConcurrentPublicationsAndLateReplica() throws Exception {

@@ -368,13 +368,61 @@ final class DiscoveryRecovery {
     return true;
   }
 
-  // A suspended provider is asked again by the next search, one full cycle at a time (up to 4 calls), once the longest local wait has
+  // Idle probes and the next search share the same admission time. A search may start once the longest local wait has
   // passed. Success closes the incident, another failure restarts the wait. Retry-After stays binding, except
   // an unrepresentable one, which would never end: that is checked once a day. No decision is recorded here.
   static final String PROBE_AT="""
       case when isfinite(d.retry_not_before) is false then i.last_seen_at+interval '24 hours'
         else greatest(d.retry_not_before,i.last_seen_at+make_interval(secs=>:cap)) end
       """;
+
+  record Probe(UUID incident,long generation) {}
+
+  // Suspended -> reserved until retry_not_before -> suspended or healthy.
+  // A crash consumes the interval. No request or recovery budget is reopened by a failed probe.
+  Probe reserveProbe(String provider){
+    return db.sql("""
+        with candidate as (
+          select d.dependency_id from ouf_sem.discovery_dependency d
+          join ouf_sem.discovery_incident i on i.incident_id=d.incident_id
+          where d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
+            and d.active_request is null and d.busy_until is null and i.state='OPEN'
+            and i.code in ('PROVIDER_HTTP_408','PROVIDER_HTTP_429','PROVIDER_HTTP_500','PROVIDER_HTTP_502',
+              'PROVIDER_HTTP_503','PROVIDER_HTTP_504','PROVIDER_TIMEOUT','PROVIDER_UNAVAILABLE',
+              'PROVIDER_HTTP_401','PROVIDER_HTTP_403','GATEWAY_TOKEN_INVALID')
+            and %s<=clock_timestamp()
+          order by i.last_seen_at,d.dependency_id limit 1 for update of d skip locked
+        )
+        update ouf_sem.discovery_dependency d set generation=generation+1,
+          retry_not_before=clock_timestamp()+make_interval(secs=>:cap)
+        from candidate c where c.dependency_id=d.dependency_id returning d.incident_id,d.generation
+        """.formatted(PROBE_AT)).param("provider",provider).param("cap",policy.backoffCap().getSeconds())
+        .query((rs,n)->new Probe(rs.getObject(1,UUID.class),rs.getLong(2))).optional().orElse(null);
+  }
+
+  void finishProbe(Probe probe,String code,long delay){
+    boolean healthy=code==null;
+    int changed=db.sql("""
+        update ouf_sem.discovery_dependency set
+          state=case when :ok then 'HEALTHY' else state end,
+          attempts=case when :ok then 0 else attempts end,
+          budget_deadline=case when not :ok then budget_deadline end,
+          recovery_budget_seconds=case when not :ok then recovery_budget_seconds end,
+          recovery_attempt_limit=case when not :ok then recovery_attempt_limit end,
+          retry_not_before=case when not :ok then ouf_sem.discovery_retry_at(clock_timestamp(),:delay) end,
+          incident_id=case when not :ok then incident_id end
+        where incident_id=:id and generation=:generation and active_request is null
+          and state in ('BLOCKED','PAUSED_EXHAUSTED') and retry_not_before>clock_timestamp()
+        """).param("ok",healthy).param("delay",delay).param("id",probe.incident())
+        .param("generation",probe.generation()).update();
+    if(changed==1 && db.sql("""
+        update ouf_sem.discovery_incident set last_seen_at=clock_timestamp(),code=coalesce(:code,code),
+          state=case when :ok then 'RESOLVED' else 'OPEN' end,
+          resolved_at=case when :ok then clock_timestamp() end
+        where incident_id=:id and state='OPEN'
+        """).param("ok",healthy).param("code",code).param("id",probe.incident()).update()!=1)
+      throw new IllegalStateException(INVALID);
+  }
 
   private void probeSuspended(Job job,String provider){
     db.sql("""
@@ -384,7 +432,9 @@ final class DiscoveryRecovery {
         from ouf_sem.discovery_incident i
         where d.scope_subject=:actor and d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
           and d.active_request is null and (d.busy_until is null or d.busy_until<=clock_timestamp())
-          and i.incident_id=d.incident_id and i.state='OPEN' and %s<=clock_timestamp()
+          and i.incident_id=d.incident_id and i.state='OPEN'
+          and i.code not in ('VETO','REVOKED','CONTENT_CHANGED','CONSENT_EXPIRED')
+          and %s<=clock_timestamp()
         """.formatted(PROBE_AT)).param("actor",job.actor()).param("provider",provider)
         .param("cap",policy.backoffCap().getSeconds()).update();
   }

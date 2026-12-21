@@ -431,6 +431,32 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     return new Run(machine.admit(job,phase(plan),resume),plan);
   }
 
+  private void probeIdle(long generation){
+    for(var provider:enabledProviders(providers)){
+      if(!(provider instanceof SemanticDiscoveryProvider.HealthProbe health))continue;
+      var probe=transactions.execute(tx->{
+        var gate=frame.enter();
+        return gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && gate.generation()==generation
+            ? machine.reserveProbe(provider.providerId()) : null;
+      });
+      if(probe==null)continue;
+      ProviderFailurePolicy.Decision result;
+      try{
+        health.probe(java.time.Instant.now().plus(recovery.backoffCap()).minusMillis(100));
+        result=null;
+      }catch(RuntimeException failure){
+        result=ProviderFailurePolicy.exception(failure);
+      }
+      var outcome=result;
+      transactions.executeWithoutResult(tx->{
+        var gate=frame.enter();
+        if(gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && gate.generation()==generation)
+          machine.finishProbe(probe,outcome==null?null:outcome.code(),outcome==null?0:outcome.retrySeconds());
+      });
+      return;
+    }
+  }
+
   private static List<String> phase(Plan plan){
     var remaining=plan.remaining();
     if(plan.localFirst() && DiscoverySourcePolicy.mirror(remaining.getFirst()))
@@ -465,6 +491,7 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
       if(run==null){
         if(initial.state()==DiscoveryFrame.State.ACTIVE){
           transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.reconcileDeferred();});
+          probeIdle(initial.generation());
         }else{
           transactions.executeWithoutResult(tx->frame.progress(machine,initial.generation()));
         }
