@@ -16,13 +16,21 @@ import org.springframework.stereotype.Component;
 @Component
 public class TableOntology {
   private final OntopiaMirrorProvider mirror;
+  private final boolean live;
   private final Map<String, OntopiaIndex.Entry> properties;
   private final Map<String, OntopiaIndex.Entry> relationships;
   private final RowClassMatcher names;
   private final RowClassMatcher attributes;
 
   public TableOntology(OntopiaMirrorProvider mirror) {
+    this(mirror, false);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  public TableOntology(OntopiaMirrorProvider mirror,
+      @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
     this.mirror = mirror;
+    this.live = live;
     this.properties = entries("PROPERTY");
     this.relationships = entries("RELATIONSHIP");
     names = new RowClassMatcher(entries("CLASS").values());
@@ -43,8 +51,11 @@ public class TableOntology {
   }
 
   public record Release(String ref, String sourceRef, String contentHash, String companionHash) {}
-  public record Term(String iri, String type, Set<String> rdfTypes, Set<String> domains, Set<String> ranges,
-                     boolean unsupportedDomain, boolean unsupportedRange, Release release) {
+  public record Term(String iri, String type, Set<String> rdfTypes, ClassExpressions domain, ClassExpressions range,
+                     Release release) {
+    /** Named declarations only. A union is never one of these. */
+    public Set<String> domains() { return domain.named(); }
+    public Set<String> ranges() { return range.named(); }
     public boolean objectProperty() { return rdfTypes.contains(OWL.ObjectProperty.getURI()); }
   }
 
@@ -54,8 +65,12 @@ public class TableOntology {
   }
 
   public boolean hasClass(String ref) {
-    return mirror.admits(ref) && mirror.tableIndex().classEntry(ref) != null;
+    return mirror.tableIndex() != null && mirror.admits(ref) && mirror.tableIndex().classEntry(ref) != null;
   }
+
+  public boolean live() { return live; }
+
+  public boolean discoveryDisabled() { return mirror.tableIndex() == null && !mirror.enabled(); }
 
   public Term property(String ref) {
     return property(ref, "PROPERTY");
@@ -68,8 +83,8 @@ public class TableOntology {
       default -> null;
     };
     if (entry == null) return null;
-    return new Term(ref, entry.definition().type().name(), entry.types(), entry.domains(), entry.term().ranges(),
-        entry.unsupportedDomain(), entry.unsupportedRange(), new Release(mirror.tableRelease(), mirror.tableSource(entry),
+    return new Term(ref, entry.definition().type().name(), entry.types(), entry.domain(), entry.range(),
+        new Release(mirror.tableRelease(), mirror.tableSource(entry),
         mirror.tableContentHash(entry), mirror.tableCompanionHash(entry)));
   }
 
@@ -132,11 +147,8 @@ public class TableOntology {
 
   public static Term assertedTerm(Model model, String ref, String type, Release release) {
     var subject = model.getResource(ref);
-    var domains = objects(subject, RDFS.domain);
-    var ranges = objects(subject, RDFS.range);
-    return new Term(ref, type, iris(objects(subject, RDF.type)), iris(domains), iris(ranges),
-        domains.stream().anyMatch(node -> !node.isURIResource()),
-        ranges.stream().anyMatch(node -> !node.isURIResource()), release);
+    return new Term(ref, type, iris(objects(subject, RDF.type)), ClassExpressions.read(subject, RDFS.domain),
+        ClassExpressions.read(subject, RDFS.range), release);
   }
 
   private static List<RDFNode> objects(Resource subject, Property predicate) {
@@ -164,6 +176,8 @@ public class TableOntology {
       var entry = mirror.tableIndex().classEntry(path.ref());
       for (String ref : new TreeSet<>(entry.parents())) {
         if (!seen.add(ref)) continue;
+        // Legacy receipts can end on an asserted leaf outside the mirror.
+        if (live && (OWL.Thing.getURI().equals(ref) || !hasClass(ref))) continue;
         var proof = new ArrayList<>(path.proof());
         proof.add(new Triple(path.ref(), RDFS.subClassOf.getURI(), ref, mirror.tableRelease()));
         if (ref.equals(parent)) return List.copyOf(proof);
@@ -209,11 +223,23 @@ public class TableOntology {
       });
     }
     var hinted = new HashSet<String>();
-    for (String hint : request.hints()) classMatches(hint, historical).forEach((iri, match) -> {
-      boolean scored = historical || match != WEAK;
-      if (scored && !hinted.add(iri)) return;
-      labels.add(iri, scored, new Evidence("HINT_CLASS_LABEL", null, Map.of("hint", hint)));
-    });
+    var asked = new HashSet<String>();
+    for (String hint : request.hints()) {
+      var matches = classMatches(hint, historical);
+      var named = historical ? Set.<String>of() : names.named(hint);
+      if (!named.isEmpty()) {
+        matches = new HashMap<>();
+        for (String iri : named) matches.put(iri, EXACT);
+      }
+      matches.forEach((iri, match) -> {
+        boolean scored = historical || match != WEAK;
+        boolean exact = !historical && match == EXACT;
+        if (exact) asked.add(iri);
+        if (scored && !hinted.add(iri)) return;
+        labels.add(iri, scored, new Evidence("HINT_CLASS_LABEL", null,
+            exact ? Map.of("hint", hint, "match", EXACT.name()) : Map.of("hint", hint)));
+      });
+    }
 
     var specificDomains = new HashSet<String>();
     var domains = new Observations();
@@ -245,10 +271,16 @@ public class TableOntology {
     while (position < ranked.size() && ranked.get(position).named()) position++;
     ranked.addAll(position, extraNames.values());
     ranked.addAll(extraDomains.values());
-    // Reserve the historical shortlist first. CSV evidence may describe the
+    // A class that the person names exactly always comes first, whatever the
+    // headings suggest. The order is not a choice and recommends nothing.
+    // Then reserve the historical shortlist. CSV evidence may describe the
     // same class, but a new IRI can only occupy a free slot.
     var selected = new LinkedHashMap<String, RowClass>();
-    for (var prior : previous) selected.put(prior.classRef(), prior);
+    for (var hit : ranked)
+      if (selected.size() < 5 && asked.contains(hit.entry().uri()))
+        selected.put(hit.entry().uri(), new RowClass(hit.entry().uri(), definition(hit.entry()), List.of(), List.of()));
+    for (var prior : previous)
+      if (selected.size() < 5 || selected.containsKey(prior.classRef())) selected.put(prior.classRef(), prior);
     for (var hit : ranked) {
       String iri = hit.entry().uri();
       if (selected.size() == 5 && !selected.containsKey(iri)) continue;
@@ -290,6 +322,7 @@ public class TableOntology {
       var matches = attributes.match(column.name());
       for (String iri : new TreeSet<>(matches.keySet())) {
         var hit = properties.getOrDefault(iri, relationships.get(iri));
+        // A union does not identify one class, so it is no evidence for any of its members.
         if (hit.unsupportedDomain() || hit.domains().size() != 1) continue;
         String domain = hit.domains().iterator().next();
         if (OWL.Thing.getURI().equals(domain) || !hasClass(domain)) continue;
@@ -373,15 +406,15 @@ public class TableOntology {
         && (name.contains("istitut") || name.contains("circolo"));
   }
 
-  private static String compatibility(OntopiaIndex.Entry entry, Column column) {
+  private String compatibility(OntopiaIndex.Entry entry, Column column) {
     if (entry.unsupportedRange() || entry.term().ranges().isEmpty() || column.dataType() == DataType.UNKNOWN)
       return "DOMAIN_ONLY";
     if (entry.types().contains(OWL.ObjectProperty.getURI()))
       return column.dataType() == DataType.IRI ? "DOMAIN_COMPATIBLE" : "OBJECT_RESOLUTION_REQUIRED";
     for (String range : entry.term().ranges()) {
-      var expected = AssessmentRules.literalType(range);
+      var expected = AssessmentRules.expectedLiteral(column.dataType(), range, live);
       if (expected == DataType.UNKNOWN) return "DOMAIN_ONLY";
-      if (column.dataType() != expected && !(column.dataType() == DataType.INTEGER && expected == DataType.DECIMAL))
+      if (!AssessmentRules.acceptsLiteral(column.dataType(), expected))
         return "RANGE_TYPE_INCOMPATIBLE";
     }
     return "DOMAIN_COMPATIBLE";

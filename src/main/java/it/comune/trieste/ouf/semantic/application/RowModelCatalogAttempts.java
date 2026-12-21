@@ -78,6 +78,16 @@ final class RowModelCatalogAttempts {
     });
   }
 
+  // A superseded replica gives its attempt back. An incident opened by others keeps its history.
+  void withdraw(Attempt attempt) {
+    if (attempt.number == 1)
+      db.update("delete from ouf_sem.row_model_catalog_load where tenant_id=? and token=?", tenant, attempt.token);
+    else db.update("""
+        update ouf_sem.row_model_catalog_load set state='PAUSED', attempts=attempts-1, next_at=?
+          where tenant_id=? and token=?
+        """, Timestamp.from(clock.instant()), tenant, attempt.token);
+  }
+
   Instant failed(Attempt attempt, String rejected) {
     var now = clock.instant();
     var next = rejected == null ? retryAt(now, attempt.number) : now;

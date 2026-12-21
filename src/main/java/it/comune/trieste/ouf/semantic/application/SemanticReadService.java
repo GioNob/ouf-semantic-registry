@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.application;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -16,6 +17,14 @@ public class SemanticReadService {
   private final int maxResultBytes;
   @Value("${ouf.semantic.row-model.live-catalog:false}")
   private boolean live;
+  private TableOntology discovery;
+  private RowModelCatalog catalog;
+
+  @org.springframework.beans.factory.annotation.Autowired
+  void configureSearch(Optional<TableOntology> discovery, Optional<RowModelCatalog> catalog) {
+    this.discovery = discovery.orElse(null);
+    this.catalog = catalog.orElse(null);
+  }
   public SemanticReadService(JdbcClient db, ObjectMapper json,
       @Value("${ouf.semantic.read.max-result-bytes:262144}") int maxResultBytes) {
     if (maxResultBytes < 1024 || maxResultBytes > 1048576)
@@ -128,6 +137,8 @@ public class SemanticReadService {
       throw new IllegalArgumentException("SEM_SEARCH_STATUS_INVALID");
     if (type!=null && !Set.of("CLASS","PROPERTY","RELATIONSHIP","VOCABULARY","CONCEPT","ONTOLOGY","DATATYPE","VALUE_MAP").contains(type))
       throw new IllegalArgumentException("SEM_SEARCH_TYPE_INVALID");
+    var refs = live && "ACTIVE".equals(status) && (domain != null || range != null)
+        ? new PublishedReferences(catalog,discovery,null,json) : null;
     String sql="""
         select %s,p.publication_set_id,p.checksum publication_checksum,
           case when lower(a.semantic_id)=lower(:q) or lower(a.local_name)=lower(:q) then 10
@@ -143,11 +154,17 @@ public class SemanticReadService {
                exists(select 1 from jsonb_each_text(r.label_json) l where starts_with(lower(l.value),lower(:q))) or
                jsonb_to_tsvector('simple',jsonb_build_array(r.label_json,r.description_json,r.definition_json),'["string"]')
                    @@ plainto_tsquery('simple',:q))
-        """.formatted(DETAIL,SEARCH_JOINS,CURRENT_PUBLISHED);
+        """.formatted(refs == null ? DETAIL : DETAIL+PublishedReferences.FIELDS,
+            refs == null ? SEARCH_JOINS : SEARCH_JOINS+PublishedReferences.JOIN,CURRENT_PUBLISHED);
     var params=new LinkedHashMap<String,Object>();
     params.put("q",q.strip()); params.put("status",status); params.put("n",limit);
     if(type!=null){sql+=" and a.artifact_type=:type";params.put("type",type);}
     if(namespace!=null){sql+=" and a.namespace=:namespace";params.put("namespace",namespace);}
+    if (refs != null) {
+      sql+=" order by score desc,a.semantic_id,r.revision_no desc";
+      var rows=refs.search(db.sql(sql).params(params),domain,range,limit);
+      return boundedResult(JsonbRows.decode(json, rows));
+    }
     for(var filter:Map.of("DOMAIN",domain==null?"":domain,"RANGE",range==null?"":range).entrySet()) {
       if(!filter.getValue().isEmpty()) {
         String key=filter.getKey().toLowerCase(Locale.ROOT);

@@ -12,13 +12,17 @@ import org.apache.jena.vocabulary.*;
 /** Search projection of the hash-verified N-Triples already stored in snapshot format 1. */
 final class OntopiaIndex {
   record Entry(OntopiaSnapshot.Definition definition, DiscoveryLexicalRanking.Term term, String localName,
-               Set<String> parents, Set<String> domains, boolean unsupportedDomain, boolean unsupportedRange, Set<String> schemes,
+               Set<String> parents, ClassExpressions domain, ClassExpressions range, Set<String> schemes,
                Set<String> types, Set<String> values, List<String> versions) {
     String uri() { return definition.uri(); }
-    String domainGap() {
+    Set<String> domains() { return domain.named(); }
+    boolean unsupportedDomain() { return domain.anonymous(); }
+    boolean unsupportedRange() { return range.anonymous(); }
+    String domainGap(boolean unions) {
       if (definition.type() != PROPERTY && definition.type() != RELATIONSHIP) return null;
-      if (unsupportedDomain) return "DOMAIN_EXPRESSION_UNRESOLVED";
-      return domains.isEmpty() ? "DOMAIN_EVIDENCE_MISSING" : null;
+      var declarations = domain.declarations(unions);
+      if (declarations == null) return "DOMAIN_EXPRESSION_UNRESOLVED";
+      return declarations.isEmpty() ? "DOMAIN_EVIDENCE_MISSING" : null;
     }
   }
   record Corpus(List<Entry> terms, DiscoveryLexicalRanking.Corpus weights, Map<String, List<Entry>> postings) {
@@ -89,22 +93,28 @@ final class OntopiaIndex {
     return found.size() == 1 ? found.getFirst().uri() : null;
   }
 
-  record Profile(Set<String> direct, Set<String> inherited, List<Set<String>> relatedByLink) {
+  record Profile(Set<String> direct, Set<String> inherited, List<Set<String>> relatedByLink, boolean unions) {
     int hop(Entry entry) {
-      if (entry.unsupportedDomain() || entry.domains().isEmpty()) return 0;
-      if (direct.containsAll(entry.domains())) return 1;
-      if (inherited.containsAll(entry.domains())) return 2;
-      return relatedByLink.stream().anyMatch(domains -> domains.containsAll(entry.domains())) ? 3 : 0;
+      var domain = entry.domain().declarations(unions);
+      if (domain == null || domain.isEmpty()) return 0;
+      if (satisfies(direct, domain)) return 1;
+      if (satisfies(inherited, domain)) return 2;
+      return relatedByLink.stream().anyMatch(classes -> satisfies(classes, domain)) ? 3 : 0;
     }
   }
 
-  Profile profile(String rowClass, java.util.function.Predicate<String> admitted) {
+  private static boolean satisfies(Set<String> classes, List<Set<String>> declarations) {
+    return declarations.stream().noneMatch(members -> Collections.disjoint(members, classes));
+  }
+
+  Profile profile(String rowClass, java.util.function.Predicate<String> admitted, boolean unions) {
     var direct = Set.of(rowClass, OWL.Thing.getURI());
     var inherited = ancestors(direct);
     var relatedByLink = new ArrayList<Set<String>>();
     var properties = corpus(PROPERTY.name());
     if (properties != null) for (var entry : properties.terms()) {
-      if (entry.unsupportedDomain() || entry.domains().isEmpty() || !inherited.containsAll(entry.domains())
+      var domain = entry.domain().declarations(unions);
+      if (domain == null || domain.isEmpty() || !satisfies(inherited, domain)
           || !entry.types().contains(OWL.ObjectProperty.getURI()) || !admitted.test(entry.uri())) continue;
       var ranges = new HashSet<>(entry.term().ranges());
       ranges.removeIf(range -> OWL.Thing.getURI().equals(range) || !admitted.test(range));
@@ -113,7 +123,7 @@ final class OntopiaIndex {
         relatedByLink.add(ancestors(ranges));
       }
     }
-    return new Profile(direct, inherited, List.copyOf(relatedByLink));
+    return new Profile(direct, inherited, List.copyOf(relatedByLink), unions);
   }
 
   private Set<String> ancestors(Set<String> start) {
@@ -164,9 +174,8 @@ final class OntopiaIndex {
         labels.forEach(label -> values.add(valueKey(label.text())));
         strings(subject, SKOS.notation).forEach(notation -> values.add(valueKey(notation)));
       }
-      return new Entry(definition, term, localName, iris(subject, RDFS.subClassOf), iris(subject, RDFS.domain),
-          subject.listProperties(RDFS.domain).toList().stream().anyMatch(stmt -> !stmt.getObject().isURIResource()),
-          subject.listProperties(RDFS.range).toList().stream().anyMatch(stmt -> !stmt.getObject().isURIResource()),
+      return new Entry(definition, term, localName, iris(subject, RDFS.subClassOf),
+          ClassExpressions.read(subject, RDFS.domain), ClassExpressions.read(subject, RDFS.range),
           Set.copyOf(schemes), iris(subject, RDF.type), Set.copyOf(values), List.copyOf(versions));
     } finally {
       model.close();

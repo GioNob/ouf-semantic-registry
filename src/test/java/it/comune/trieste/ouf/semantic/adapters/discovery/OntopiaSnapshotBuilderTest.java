@@ -15,6 +15,26 @@ class OntopiaSnapshotBuilderTest {
   private static final String OPTION = "--max-turtle-bytes=";
   @TempDir Path temp;
 
+  @Test void mergesLabelsAcrossDeclarationsIncludingUntypedAnnotations() throws IOException {
+    String term = "<" + OntopiaSnapshot.ONTO + "Test/title> ";
+    String type = "a <http://www.w3.org/2002/07/owl#DatatypeProperty> .";
+    String label = "<http://www.w3.org/2000/01/rdf-schema#label> ";
+    String latest = "Ontologie/Test/latest/model.ttl";
+    var files = Map.of(latest, term + type,
+        FILE, term + type + "\n" + term + label + "\"Titolo\"@it .",
+        "Ontologie/Test/notes.ttl", term + label + "\"Title\"@en, \"Titolo\"@it, \"Nome\"@it .");
+    var blobs = new java.util.HashMap<String, String>();
+    files.forEach((path, ttl) -> blobs.put(path, OntopiaSnapshotBuilder.gitBlob(
+        ttl.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+    var build = OntopiaSnapshotBuilder.build(blobs,
+        path -> files.get(path).getBytes(java.nio.charset.StandardCharsets.UTF_8),
+        "a".repeat(40), "2026-10-21T16:58:07+02:00");
+    assertEquals(1, build.definitions().size());
+    var definition = build.definitions().getFirst();
+    assertEquals(latest, definition.sourceFile());
+    assertEquals(Map.of("it", List.of("Nome", "Titolo"), "en", List.of("Title")), definition.labels());
+  }
+
   @Test void rejectsOversizeWithActualSizeAndLimitBeforeReadingTheWholeFile() throws IOException {
     var checkout = temp.toRealPath();
     Files.createDirectories(checkout.resolve(FILE).getParent());

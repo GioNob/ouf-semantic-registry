@@ -111,13 +111,15 @@ public final class RowModelCatalog {
     var id = UUID.fromString(parsed.path("publicationSetId").asText());
     String version = parsed.path("version").textValue();
     if (version == null || version.isBlank() || !id.toString().equals(parsed.path("publicationSetId").textValue())
-        || !parsed.path("valueMaps").isArray() || !mirror.enabled()) throw new Unavailable();
+        || !parsed.path("valueMaps").isArray() || !mirror.enabled()
+        // The v2 attestation repeats the manifest, and its contract always has this field.
+        || attempts != null && !parsed.path("turtle").isTextual()) throw new Unavailable();
     var config = new OntopiaMirrorProperties(true, mirror.snapshotDirectory(), pins.mirrorManifestSha256(),
         mirror.provenanceBaseUrl(), mirror.namespacePrefixes(), mirror.maxCandidates(), mirror.ranking());
     var provider = attempts == null ? new OntopiaMirrorProvider(config)
         : OntopiaMirrorProvider.forCatalog(config, reuse == null ? discovery : reuse.evaluator().mirror());
     var evaluator = reuse != null && provider == reuse.evaluator().mirror()
-        ? reuse.evaluator().rebind(pins.catalogHash()) : new RowModelAssessmentService(provider, pins.catalogHash());
+        ? reuse.evaluator().rebind(pins.catalogHash()) : new RowModelAssessmentService(provider, pins.catalogHash(), live());
     var view = new View(new Catalog(version, id, pins.catalogHash()), evaluator.generation());
     return new Release(pins, view, manifest, evaluator, installed);
   }
@@ -251,11 +253,18 @@ public final class RowModelCatalog {
     }
   }
 
+  private boolean superseded(Pins pins, LiveCatalog.Head head) {
+    if (live == null) return outbox.supersedes(pins);
+    return head.previous() != null && head.previous().baseEpoch() > pins.epoch();
+  }
+
   private Release build(LiveCatalog.Head head) {
     Pins pins = null;
     Exception missing = null;
     try { pins = readPins(); }
     catch (IOException | RuntimeException failure) { missing = failure; }
+    // A newer release is already admitted. This replica waits alone for a new installation.
+    if (pins != null && superseded(pins, head)) throw new Unavailable();
     String key = pins == null ? "invalid" : pins.toString();
     var attempt = attempts.begin(key);
     storageFailures = 0;
@@ -308,6 +317,10 @@ public final class RowModelCatalog {
       // Do not reacquire the failed database or reject a valid pin. The existing lease survives restart.
       if (!(failure instanceof Temporary) && RowModelFailure.database(error))
         throw new RowModelFailure.DatabaseBlocked();
+      if (!(failure instanceof Temporary) && pins != null && superseded(pins, live == null ? null : live.latest())) {
+        attempts.withdraw(attempt);
+        throw failure;
+      }
       var retry = attempts.failed(attempt, failure instanceof Temporary ? null : key);
       if (failure instanceof AdmissionFull full) {
         state.set(new State(Phase.PAUSED, null, retry));

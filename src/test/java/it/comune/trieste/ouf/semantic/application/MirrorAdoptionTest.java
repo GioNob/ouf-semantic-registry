@@ -65,7 +65,7 @@ class MirrorAdoptionTest {
     var first = UUID.randomUUID();
     var second = UUID.randomUUID();
     var data = JSON.createObjectNode().put("version", "v4").put("publicationSetId", first.toString());
-    data.putArray("valueMaps");
+    data.put("turtle", "").putArray("valueMaps");
     var catalog = Files.writeString(temp.resolve("catalog"), canonical(data));
     var pins = Files.writeString(temp.resolve("release"), JSON.createObjectNode().put("epoch", 4)
         .put("catalogHash", hash(data)).put("mirrorManifestSha256", config.manifestSha256()).toString());

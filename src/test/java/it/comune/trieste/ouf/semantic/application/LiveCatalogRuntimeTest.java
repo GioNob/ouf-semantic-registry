@@ -54,7 +54,10 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
   }
 
   private UUID publish(CreateArtifact body) {
-    UUID revision = id(commands.create(TENANT, ACTOR, "HUMAN", key(), body, ANALYSIS).get("revisionId"));
+    return publish(id(commands.create(TENANT, ACTOR, "HUMAN", key(), body, ANALYSIS).get("revisionId")));
+  }
+
+  private UUID publish(UUID revision) {
     var validation = commands.validate(TENANT, ACTOR, key(), revision, 0);
     var review = commands.review(TENANT, ACTOR, "HUMAN", key(), revision, 0,
         id(validation.get("validation_run_id")), ANALYSIS);
@@ -124,11 +127,262 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
         Integer.class, scope, selected.pinHash())).isEqualTo(4);
   }
 
-  private RowModelCatalog restart() throws Exception {
+  private static CreateArtifact term(String ns, String type, String name, Map<String,Object> definition) {
+    return new CreateArtifact(ns+name, type, ns, name, "owner", "authority", "1.0.0", Map.of("it", name), definition);
+  }
+
+  private UUID classes(String ns) {
+    UUID set = null;
+    for (var name : List.of("Occultazione", "Strumento")) set = publish(term(ns, "CLASS", name, Map.of()));
+    return set;
+  }
+
+  /** The candidate always comes from the mirror, where focale is an integer with domain Strumento. */
+  private final class Column {
+    final String scope = SemanticDiscoveryDelegation.jobSubject(HUMAN, json);
+    final Profile profile = new Profile(key(), 1, "table:0", "b".repeat(64), "d".repeat(64));
+    final CurrentContext current;
+    final AssessContext context;
+    final CandidateRef candidate;
+    final String iri;
+
+    final TableOntology ontology;
+
+    Column(String ns, UUID set) throws Exception {
+      this(ns, set, "focale", "Strumento", ontology(ns, "corrente", LiveCatalogTest.TURTLE));
+    }
+
+    Column(String ns, UUID set, String property, String row, TableOntology ontology) {
+      this(ns, set, property, row, ontology, "8");
+    }
+
+    Column(String ns, UUID set, String property, String row, TableOntology ontology, String pin) {
+      this.ontology = ontology;
+      iri = ns+property;
+      var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("v1", set, "sha256:"+ANALYSIS), ontology.generation());
+      var pins = mock(RowModelPins.class);
+      when(pins.live()).thenReturn(true);
+      when(pins.current(TENANT)).thenReturn(view);
+      when(pins.discovery(TENANT, profile, ANALYSIS)).thenReturn(
+          new RowModelPins.Selection(view, ontology, "sha256:"+pin.repeat(64)));
+      discovery.configure(tx.getTransactionManager(), Optional.of(pins));
+      var target = new TargetProfile(0, "row", DataType.INTEGER, 3L, 0L, null);
+      var fields = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(target);
+      fields.remove("valueClassRef");
+      context = new AssessContext(profile, ANALYSIS, ns+row, hash(fields).substring(7), target, null, null);
+      current = new CurrentContext(profile.profileDigest(), ANALYSIS, context.rowClassRef());
+      candidate = adoption.capture(ontology.csvCandidate(iri, "PROPERTY"), scope, Instant.now().plusSeconds(600));
+    }
+
+    Assessment assess(CandidateRef ref) {
+      return discovery.assess(HUMAN, AUTH, () -> AUTH, new AssessRequest(ANALYSIS, 1L, ref, new Target(0, "row",
+          List.of(iri), new Transform("IDENTITY", 1, JSON.createObjectNode()))), context);
+    }
+
+    Map<String,Object> adopt(String key, UUID ref) {
+      return commands.adoptAssessed(HUMAN, key, ANALYSIS, ref, current, AUTH, () -> AUTH);
+    }
+  }
+
+  private TableOntology ontology(String ns, String name, String turtle) throws Exception {
+    var dir = temp.resolve(ns.replaceAll("[^A-Za-z]", "")+name);
+    RowModelMirror.load(dir, turtle.replace(NS, ns));
+    return new TableOntology(new OntopiaMirrorProvider(RowModelMirror.settings(dir)), true);
+  }
+
+  private void deprecate(UUID revision) {
+    governance.lifecycle(revision, "DEPRECATED", "reviewer", "HUMAN", "fixture", ANALYSIS);
+  }
+
+  private UUID revision(String iri) {
+    return db.queryForObject("""
+        select r.revision_id from ouf_sem.artifact_revision r join ouf_sem.semantic_artifact a using(artifact_id)
+        where a.semantic_id=?""", UUID.class, iri);
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void mirrorCandidateAlreadyPublishedNativelyIsProvenByThePublishedDefinition() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Nativo/");
+    classes(ns);
+    var set = publish(term(ns, "PROPERTY", "focale", Map.of("domainRefs", List.of(ns+"Strumento"),
+        "datatype", "http://www.w3.org/2001/XMLSchema#decimal")));
+    var column = new Column(ns, set);
+    var fit = column.assess(column.candidate);
+    assertThat(fit.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(column.assess(column.candidate)).isEqualTo(fit);
+    // The proof cites the published range, not the integer of the mirror.
+    assertThat(fit.evidence().toString()).contains("XMLSchema#decimal").doesNotContain("XMLSchema#integer");
+    var revision = revision(column.iri);
+    assertThat(fit.terms()).hasSize(2).allMatch(t -> t.published().publicationSetId().equals(set));
+    assertThat(fit.terms().getLast().published().revisionId()).isEqualTo(revision);
+    var key = key();
+    var adopted = column.adopt(key, fit.assessRef());
+    assertThat(adopted).containsEntry("status", "ACTIVE").containsEntry("origin", "PUBLISHED")
+        .containsEntry("revisionId", revision.toString()).containsEntry("publicationSetId", set.toString());
+    assertThat(column.adopt(key, fit.assessRef())).isEqualTo(adopted);
+    deprecate(revision);
+    for (var term : fit.terms())
+      assertThatThrownBy(() -> column.adopt(key(), term.assessRef())).hasMessage("SEM_ASSESS_BINDING_STALE");
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({
+      "Dominio,PROPERTY,Occultazione,integer,INSUFFICIENT_EVIDENCE,DOMAIN_NOT_ESTABLISHED",
+      "SenzaDominio,PROPERTY,,integer,INSUFFICIENT_EVIDENCE,DOMAIN_EVIDENCE_MISSING",
+      "Codominio,PROPERTY,Strumento,boolean,INCOMPATIBLE,RANGE_TYPE_INCOMPATIBLE",
+      "Tipo,CLASS,,,INCOMPATIBLE,CANDIDATE_TYPE_INCOMPATIBLE",
+      "Stato,PROPERTY,Strumento,integer,INSUFFICIENT_EVIDENCE,PUBLISHED_TERM_NOT_ACTIVE"})
+  @org.springframework.transaction.annotation.Transactional
+  void publishedNativeDefinitionThatFailsTheProofIsANegativeVerdict(String name, String type, String domain,
+      String datatype, Verdict verdict, String reason) throws Exception {
+    var ns = NS.replace("/Orbite/", "/"+name+"/");
+    classes(ns);
+    var definition = new HashMap<String,Object>();
+    if (domain != null) definition.put("domainRefs", List.of(ns+domain));
+    if (datatype != null) definition.put("datatype", "http://www.w3.org/2001/XMLSchema#"+datatype);
+    var column = new Column(ns, publish(term(ns, type, "focale", definition)));
+    if (name.equals("Stato")) deprecate(revision(column.iri));
+    var result = column.assess(column.candidate);
+    assertThat(result.verdict()).isEqualTo(verdict);
+    assertThat(result.reasonCodes()).containsExactly(reason);
+    assertThat(result.terms()).isEmpty();
+    assertThat(column.assess(column.candidate)).isEqualTo(result);
+    assertThatThrownBy(() -> column.adopt(key(), result.assessRef())).hasMessage("SEM_ASSESS_FIT_REQUIRED");
+  }
+
+  private UUID adopt(Column column) {
+    return id(commands.adopt(HUMAN, key(), column.candidate.requestId(), column.candidate.candidateId()).get("revisionId"));
+  }
+
+  /** The key of every receipt saved before the rules could change under the same pin. */
+  private static String savedKey(Column column) {
+    return hash(JSON.valueToTree(List.of(column.scope, ANALYSIS, 1L, 0, column.candidate, "sha256:"+"8".repeat(64))));
+  }
+
+  private int receipts(Column column) {
+    return db.queryForObject("select count(*) from ouf_sem.discovery_assessment where scope_ref=? and binding->'discovered'->>'iri'=?",
+        Integer.class, column.scope, column.iri);
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void deprecationAfterANegativeVerdictIsANewOutcomeUnderTheSamePin() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Ritiro/");
+    classes(ns);
+    var revision = adopt(new Column(ns, UUID.randomUUID()));
+    var column = new Column(ns, publish(revision), "focale", "Occultazione", ontology(ns, "stesso", LiveCatalogTest.TURTLE));
+    var negative = column.assess(column.candidate);
+    assertThat(negative.reasonCodes()).containsExactly("DOMAIN_NOT_ESTABLISHED");
+    assertThat(column.assess(column.candidate)).isEqualTo(negative);
+    assertThat(db.queryForObject("select logical_key from ouf_sem.discovery_assessment where assess_ref=?",
+        String.class, negative.assessRef())).isEqualTo(savedKey(column));
+    deprecate(revision);
+    var inactive = column.assess(column.candidate);
+    assertThat(inactive.reasonCodes()).containsExactly("PUBLISHED_TERM_NOT_ACTIVE");
+    assertThat(inactive.assessRef()).isNotEqualTo(negative.assessRef());
+    assertThat(column.assess(column.candidate)).isEqualTo(inactive);
+    assertThat(receipts(column)).isEqualTo(2);
+    for (var receipt : List.of(negative, inactive))
+      assertThatThrownBy(() -> column.adopt(key(), receipt.assessRef())).hasMessage("SEM_ASSESS_FIT_REQUIRED");
+  }
+
+  private static final String UNION = LiveCatalogTest.TURTLE + """
+      x:Lente a owl:Class ; rdfs:label "Lente"@it ; rdfs:isDefinedBy x: ; rdfs:subClassOf x:Strumento .
+      x:Altro a owl:Class ; rdfs:label "Altro"@it ; rdfs:isDefinedBy x: .
+      x:nitidezza a owl:DatatypeProperty ; rdfs:label "Nitidezza"@it ; rdfs:isDefinedBy x: ;
+        rdfs:domain [ a owl:Class ; owl:unionOf (x:Occultazione x:Strumento) ] ;
+        rdfs:range <http://www.w3.org/2001/XMLSchema#integer> .
+      """;
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void negativeReceiptOfTheOldUnionRuleNeitherConflictsNorSurvives() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Regola/");
+    var set = classes(ns);
+    var column = new Column(ns, set, "nitidezza", "Altro", ontology(ns, "unione", UNION));
+    var current = column.assess(column.candidate);
+    assertThat(current.reasonCodes()).containsExactly("DOMAIN_NOT_ESTABLISHED");
+    // Put back what the previous version saved for exactly this request.
+    var old = UUID.randomUUID();
+    assertThat(db.update("""
+        update ouf_sem.discovery_assessment a set assess_ref=?,logical_key=?,binding=b,
+          binding_hash=encode(public.digest(convert_to(b::text,'UTF8'),'sha256'),'hex')
+        from (select assess_ref,binding||jsonb_build_object('rules','d129-assess-v2','result',jsonb_build_object(
+          'verdict','INSUFFICIENT_EVIDENCE','evidence',jsonb_build_array(),
+          'gaps',jsonb_build_array('DOMAIN_EXPRESSION_UNRESOLVED'),
+          'reasons',jsonb_build_array('DOMAIN_EXPRESSION_UNRESOLVED'))) b
+          from ouf_sem.discovery_assessment) saved where a.assess_ref=saved.assess_ref and a.assess_ref=?
+        """, old, savedKey(column), current.assessRef())).isOne();
+    var renewed = column.assess(column.candidate);
+    assertThat(renewed.assessRef()).isNotEqualTo(old);
+    assertThat(renewed.reasonCodes()).containsExactly("DOMAIN_NOT_ESTABLISHED");
+    assertThat(column.assess(column.candidate)).isEqualTo(renewed);
+    assertThatThrownBy(() -> column.adopt(key(), old)).hasMessage("SEM_ASSESS_FIT_REQUIRED");
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void unionSurvivesAdoptionPublicationSearchAndEveryProof() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Unione/");
+    var ontology = ontology(ns, "unione", UNION);
+    var candidate = new Column(ns, classes(ns), "nitidezza", "Lente", ontology);
+    var fit = candidate.assess(candidate.candidate);
+    assertThat(fit.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(fit.evidence()).extracting(Evidence::code).contains("ASSERTED_DOMAIN_UNION", "DOMAIN_UNION_MEMBER");
+    var receipt = candidate.adopt(key(), fit.terms().getLast().assessRef());
+    var revision = id(receipt.get("revisionId"));
+    var set = publish(revision);
+    // Published definition: no member posing as a required domain. The union is in the immutable RDF.
+    assertThat(JSON.readTree(db.queryForObject("select definition_json::text from ouf_sem.artifact_revision where revision_id=?",
+        String.class, revision)).path("domainRefs")).isEmpty();
+    assertThat(db.queryForObject("select count(*) from ouf_sem.semantic_dependency where source_revision_id=?",
+        Integer.class, revision)).isZero();
+    assertThat(new String(db.queryForObject("select content_bytes from ouf_sem.revision_rdf_snapshot where revision_id=?",
+        byte[].class, revision), java.nio.charset.StandardCharsets.UTF_8)).contains("owl#unionOf", ns+"Occultazione", ns+"Strumento");
+    var index = new RowModelIndex(new OntopiaMirrorProvider(
+        RowModelMirror.settings(temp.resolve(ns.replaceAll("[^A-Za-z]", "")+"unione")))).forV2();
+    var rows = new LinkedHashMap<String,Boolean>();
+    rows.put("Lente", true);
+    rows.put("Strumento", true);
+    rows.put("Occultazione", true);
+    rows.put("Altro", false);
+    PublishedHierarchyTest.live(db, ontology).run(context -> {
+      int pin = 1;
+      for (var row : rows.entrySet()) {
+        var hits = context.getBean(PublishedBatchSearch.class).search(List.of(new PublishedBatchSearch.Intent("csv",
+            "nitidezza", List.of("it"), new PublishedBatchSearch.Filter(PublishedBatchSearch.ArtifactType.PROPERTY, ns,
+                ns+row.getKey(), null))), 5, ignored -> true, set).results().getFirst().hits();
+        assertThat(hits).as(row.getKey()).hasSize(row.getValue() ? 1 : 0);
+        var column = new Column(ns, set, "nitidezza", row.getKey(), ontology, ""+pin++);
+        for (var ref : List.of(new CandidateRef(null, null, revision), column.candidate))
+          assertThat(column.assess(ref).verdict() == Verdict.FIT).as("%s %s", row.getKey(), ref).isEqualTo(row.getValue());
+        var verified = catchThrowable(() -> index.literal(ns+"nitidezza", new RowModelIndex.Subject(ns+row.getKey(), false), false));
+        assertThat(verified == null).as("verifier %s", row.getKey()).isEqualTo(row.getValue());
+      }
+    });
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void differentAdoptedSnapshotStaysAConflictWithAWayOut() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Impronta/");
+    classes(ns);
+    var prior = ontology(ns, "precedente", LiveCatalogTest.TURTLE.replace("millimetri", "centimetri"));
+    var captured = adoption.capture(prior.csvCandidate(ns+"focale", "PROPERTY"),
+        SemanticDiscoveryDelegation.jobSubject(HUMAN, json), Instant.now().plusSeconds(600));
+    var revision = id(commands.adopt(HUMAN, key(), captured.requestId(), captured.candidateId()).get("revisionId"));
+    var column = new Column(ns, publish(revision));
+    assertThatThrownBy(() -> column.assess(column.candidate)).hasMessage("SEM_ASSESS_BINDING_STALE")
+        .extracting(e -> ((GovernanceService.Conflict) e).reason()).isEqualTo("PUBLISHED_DEFINITION_DIFFERS");
+    // Repeating the same candidate cannot succeed: the published revision is the way out.
+    var published = column.assess(new CandidateRef(null, null, revision));
+    assertThat(published.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(column.adopt(key(), published.assessRef())).containsEntry("revisionId", revision.toString());
+  }
+
+  private RowModelCatalog restart() throws Exception { return restart("release", "catalog", true); }
+
+  private RowModelCatalog restart(String release, String catalog, boolean live) throws Exception {
     var clock = Clock.systemUTC();
-    return new RowModelCatalog(temp.resolve("release"), temp.resolve("catalog"), RowModelMirror.settings(temp.resolve("mirror")),
+    return new RowModelCatalog(temp.resolve(release), temp.resolve(catalog), RowModelMirror.settings(temp.resolve("mirror")),
         new RowModelOutbox(db, tx, TENANT, "e".repeat(64), clock), null,
-        new RowModelCatalogAttempts(db, tx, TENANT, clock), new LiveCatalog(db, TENANT));
+        new RowModelCatalogAttempts(db, tx, TENANT, clock), live ? new LiveCatalog(db, TENANT) : null);
   }
 
   private UUID review(String action, UUID batch, Item item) {
@@ -206,7 +460,7 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     var dir = temp.resolve("mirror");
     RowModelMirror.load(dir, LiveCatalogTest.TURTLE);
     var data = JSON.createObjectNode().put("version", "v1").put("publicationSetId", initial.toString());
-    data.putArray("valueMaps");
+    data.put("turtle", "").putArray("valueMaps");
     Files.writeString(temp.resolve("catalog"), canonical(data));
     Files.writeString(temp.resolve("release"), JSON.createObjectNode().put("epoch", 1).put("catalogHash", hash(data))
         .put("mirrorManifestSha256", RowModelMirror.settings(dir).manifestSha256()).toString());
@@ -325,5 +579,24 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     assertThat(search.search(intents, 5, ignored -> true, initial).results().getFirst().hits()).isEmpty();
     assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_live_catalog where tenant_id=?", Integer.class, TENANT))
         .isEqualTo(3);
+    queue.deliver(owner, newest.revision());
+    // Mixed modes: a superseded installation stops alone, and never spends the shared load incident.
+    var oldFile = restart("release", "catalog", false);
+    refused(oldFile);
+    assertThat(restart().poll().view()).isEqualTo(newest.view());
+    data.put("version", "v2").put("publicationSetId", latest.toString());
+    Files.writeString(temp.resolve("catalog-2"), canonical(data));
+    Files.writeString(temp.resolve("release-2"), JSON.createObjectNode().put("epoch", newest.pins().epoch() + 1)
+        .put("catalogHash", hash(data)).put("mirrorManifestSha256", RowModelMirror.settings(dir).manifestSha256()).toString());
+    var returned = restart("release-2", "catalog-2", false).poll();
+    for (int i = 0; i < 2; i++) { refused(oldFile); refused(restart()); refused(worker); }
+    assertThat(restart("release-2", "catalog-2", false).poll().view()).isEqualTo(returned.view());
+  }
+
+  private void refused(RowModelCatalog old) {
+    for (int i = 0; i < 3; i++) assertThatThrownBy(old::poll).isExactlyInstanceOf(RowModelCatalog.Unavailable.class);
+    assertThat(old.phase()).isEqualTo(RowModelCatalog.Phase.BLOCKED);
+    assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_catalog_load where tenant_id=?",
+        Integer.class, TENANT)).isZero();
   }
 }

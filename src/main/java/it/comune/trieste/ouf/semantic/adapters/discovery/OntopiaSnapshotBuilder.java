@@ -98,6 +98,7 @@ public final class OntopiaSnapshotBuilder {
     var files = new TreeMap<String, String>();
     var exclusions = new TreeMap<String, String>();
     var definitions = new HashMap<Key, Sourced>();
+    var labelsByUri = new HashMap<String, Map<String, List<String>>>();
     var topConceptOf = new HashMap<VersionedConcept, Set<String>>();
     for (var entry : new TreeMap<>(blobs).entrySet()) {
       String path = entry.getKey();
@@ -114,11 +115,12 @@ public final class OntopiaSnapshotBuilder {
         exclusions.put(path, POI_EXCLUSION);
         continue;
       }
-      extract(definitions, topConceptOf, commit, path, digest, bytes);
+      extract(definitions, topConceptOf, labelsByUri, commit, path, digest, bytes);
     }
     if (files.isEmpty() || definitions.isEmpty()) throw new IOException("Checkout has no OntoPiA definitions");
     // Materialize links from the selected definition's version, including links in separate files.
     var sorted = definitions.values().stream().map(Sourced::definition)
+        .map(d -> withLabels(d, labelsByUri.get(d.uri())))
         .map(definition -> withTopConceptOf(definition, topConceptOf))
         .sorted(Comparator.comparing(Definition::uri).thenComparing(Definition::type)).toList();
     return new Build(commit, OffsetDateTime.parse(date).toString(), files, exclusions, sorted);
@@ -208,7 +210,25 @@ public final class OntopiaSnapshotBuilder {
     return (JSON.writeValueAsString(value) + "\n").getBytes(StandardCharsets.UTF_8);
   }
 
+  private static void mergeLabels(Map<String, List<String>> target, Map<String, List<String>> source) {
+    source.forEach((language, values) -> {
+      var list = target.computeIfAbsent(language, ignored -> new ArrayList<>());
+      for (var value : values) if (!list.contains(value)) list.add(value);
+    });
+  }
+
+  private static Definition withLabels(Definition d, Map<String, List<String>> labels) {
+    if (labels == null || labels.equals(d.labels())) return d;
+    // Consumers take the first value per language. Keep the selected source first.
+    var merged = new TreeMap<String, List<String>>();
+    mergeLabels(merged, d.labels());
+    mergeLabels(merged, labels);
+    return new Definition(d.uri(), d.type(), merged, d.comments(), d.ontology(), d.sourceFile(),
+        d.fileSha256(), d.rdf(), d.ontologyRdf());
+  }
+
   private static void extract(Map<Key, Sourced> definitions, Map<VersionedConcept, Set<String>> topConceptOf,
+                              Map<String, Map<String, List<String>>> labelsByUri,
                               String commit, String path, String digest, byte[] bytes) throws IOException {
     var model = ModelFactory.createDefaultModel();
     try {
@@ -229,14 +249,18 @@ public final class OntopiaSnapshotBuilder {
       var schemes = model.listSubjectsWithProperty(RDF.type, SKOS.ConceptScheme).toList().stream()
           .filter(Resource::isURIResource).map(Resource::getURI).sorted().toList();
       var ownerMetadata = new HashMap<String, List<String>>();
-      for (var subject : model.listSubjectsWithProperty(RDF.type).toList()) {
+      // Annotation files need not repeat rdf:type. Collect once per subject per file.
+      for (var subject : model.listSubjects().toList()) {
         if (!subject.isURIResource() || !admits(subject.getURI())) continue;
+        var labels = texts(subject, LABELS);
+        if (!labels.isEmpty()) {
+          mergeLabels(labelsByUri.computeIfAbsent(subject.getURI(), ignored -> new TreeMap<>()), labels);
+        }
         var kinds = kinds(subject);
         if (kinds.isEmpty()) continue;
         String uri = subject.getURI();
         String ontology = ontology(subject, ontologies, schemes);
         boolean declaresOwner = ontology != null && (ontologies.contains(ontology) || schemes.contains(ontology));
-        var labels = texts(subject, LABELS);
         var comments = texts(subject, COMMENTS);
         String rdf = block(subject);
         String companion = ontologyMetadata(model, subject, ontology, ownerMetadata);
