@@ -188,7 +188,7 @@ public final class RowModelRemote {
       java.util.function.Supplier<RowModelPins.Pin> current = () ->
           pins.verification(tenant, profileId, version, id, profile, release, authority, collection);
       var pin = current.get();
-      CodelistEvidenceReader.verify(evidence, pin, release.view());
+      CodelistEvidenceReader.verify(request, pin, release.view());
       claim = sessions.healthy(claim);
       var active = claim;
       boolean replay = "DONE".equals(active.state());

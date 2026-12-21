@@ -74,7 +74,7 @@ final class CodelistSessions {
       if ("DONE".equals(c.state())) return c;
       if ("BLOCKED".equals(c.state())) throw new RowModelRemote.Stale();
       if (now.isBefore(c.next())) throw new RowModelGateway.Unavailable(Duration.between(now, c.next()));
-      // OPEN admits only a read-only owner/catalog health check. A restart is not a recovery signal.
+      // OPEN admits only recovery probes. A restart is not a recovery signal.
       boolean probe = c.attempts() >= 128 || !now.isBefore(c.deadline()) || "OPEN".equals(c.state());
       db.update("""
           update ouf_sem.codelist_session set state=?, attempts=attempts+?, cumulative=cumulative+?,
@@ -89,6 +89,21 @@ final class CodelistSessions {
     if (!"OPEN".equals(c.state())) return c;
     return tx.execute(status -> {
       if (!current(c.tenant(), c.operation()).equals(c)) throw new RowModelRemote.Stale();
+      // Authority, catalog and owner pin were just checked by executeVerification.
+      String reason = db.queryForObject("""
+          select reason from ouf_sem.codelist_session where tenant_id=? and operation=? and session_no=?
+          """, String.class, c.tenant(), c.operation(), c.session());
+      // Older sessions recorded exception names. Require the store probe for unclassified causes too.
+      if (!"PIN".equals(reason) && !"CATALOG".equals(reason) && !"AUTHORITY".equals(reason)) {
+        Boolean ready = db.queryForObject("""
+            select current_setting('transaction_read_only') = 'off' and not pg_is_in_recovery()
+            from ouf_sem.codelist_session s
+            left join ouf_sem.codelist_evaluation e using (tenant_id,operation)
+            left join ouf_sem.codelist_receipt r using (tenant_id,operation)
+            where s.tenant_id=? and s.operation=? and s.state='OPEN'
+            """, Boolean.class, c.tenant(), c.operation());
+        if (!Boolean.TRUE.equals(ready)) throw new RowModelGateway.Unavailable(Duration.ofHours(1));
+      }
       db.update("""
           update ouf_sem.codelist_session set state='RENEWED' where tenant_id=? and operation=? and session_no=?
           """, c.tenant(), c.operation(), c.session());
@@ -142,14 +157,33 @@ final class CodelistSessions {
     });
   }
 
+  private static boolean transientDatabase(RuntimeException failure) {
+    if (!RowModelFailure.temporaryDatabase(failure)) return false;
+    boolean transientCause = false;
+    var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+    for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause()) {
+      if (cause instanceof org.springframework.dao.TransientDataAccessException
+          || cause instanceof java.sql.SQLTransientException
+          || cause instanceof org.springframework.transaction.TransactionTimedOutException)
+        transientCause = true;
+      if (cause instanceof java.sql.SQLException sql && sql.getSQLState() != null) {
+        switch (sql.getSQLState()) {
+          case "08000", "08001", "08003", "08006", "40001", "40P01", "55P03",
+               "57P01", "57P02", "57P03", "53300" -> transientCause = true;
+          default -> { return false; }
+        }
+      }
+    }
+    return transientCause;
+  }
+
   RuntimeException failed(Claim c, RuntimeException failure) {
     if ("DONE".equals(c.state())) return failure;
     Duration hint = switch (failure) {
       case RowModelGateway.Unavailable e -> e.retryAfter;
       case RowModelCatalog.Temporary e -> Duration.ofSeconds(e.retrySeconds());
       case RowModelRemote.NotPermitted e -> Objects.requireNonNullElse(e.retryAfter, Duration.ZERO);
-      case org.springframework.dao.TransientDataAccessException e -> Duration.ZERO;
-      default -> null;
+      default -> transientDatabase(failure) ? Duration.ZERO : null;
     };
     var now = clock.instant();
     var wait = RowModelFailure.backoff(c.attempts());
@@ -157,10 +191,17 @@ final class CodelistSessions {
     boolean exhausted = c.attempts() >= 128 || !now.plus(wait).isBefore(c.deadline()) || "OPEN".equals(c.state());
     if ("OPEN".equals(c.state()) && wait.toSeconds() < 3600) wait = Duration.ofHours(1);
     String state = hint == null ? "BLOCKED" : exhausted ? "OPEN" : "PAUSED";
+    String reason = switch (failure) {
+      case RowModelGateway.Unavailable e -> "PIN";
+      case RowModelCatalog.Temporary e -> "CATALOG";
+      case RowModelRemote.NotPermitted e -> "AUTHORITY";
+      default -> hint == null ? failure.getClass().getSimpleName() : "DATABASE";
+    };
     db.update("""
-        update ouf_sem.codelist_session set state=?,next_at=?,reason=?
+        update ouf_sem.codelist_session set state=?,next_at=?,
+        reason=case when state='OPEN' and ?='OPEN' then coalesce(reason,?) else ? end
         where tenant_id=? and operation=? and session_no=? and fence=? and state in ('RUNNING','OPEN')
-        """, state, Timestamp.from(now.plus(wait)), failure.getClass().getSimpleName(),
+        """, state, Timestamp.from(now.plus(wait)), state, reason, reason,
         c.tenant(), c.operation(), c.session(), c.fence());
     if (hint == null) db.update("""
         delete from ouf_sem.codelist_pending p using ouf_sem.codelist_session s

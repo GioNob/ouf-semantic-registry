@@ -48,7 +48,7 @@ class CodelistPersistenceRuntimeTest {
     owner.putObject("unitProfileRef").put("profileId", id.toString()).put("profileVersion", 1)
         .put("unitRef", "table:0").put("schemaHash", e.get("schemaHash").asText());
     owner.putArray("extensions").add(CODELIST);
-    owner.putArray("evidenceHashes").add(hash(e));
+    owner.putArray("evidenceHashes").add(CodelistEvidenceReader.attestation(proposal, e));
     owner.putArray("contracts").add(V2).add("ouf.mapping-bundle.v1").add("ouf.lot-outcome.v1");
     owner.putArray("sharedLists");
     owner.putArray("points");
@@ -91,6 +91,42 @@ class CodelistPersistenceRuntimeTest {
         Integer.class,tenant).intValue());
     assertNull(new RowModelProofs(db).sessions().due(tenant));
     verify(builder,times(1)).page(0,3,null,null,null);
+  }
+
+  @Test void transientDatabaseFailuresKeepInputAndCheckpoint() {
+    var store = restart(0);
+    for (RuntimeException error : List.of(
+        new org.springframework.jdbc.CannotGetJdbcConnectionException("connection", new java.sql.SQLException("lost", "08006")),
+        new org.springframework.transaction.CannotCreateTransactionException("begin", new java.sql.SQLTransientConnectionException()))) {
+      String operation = error.getClass().getSimpleName();
+      var claim = store.reserve(tenant, operation, "source", new byte[]{1});
+      var result = JSON.createObjectNode();
+      result.putObject("summary");
+      store.evaluate(claim, "binding", () -> result);
+      assertInstanceOf(RowModelGateway.Unavailable.class, store.failed(claim, error));
+      var resumed = restart(10);
+      assertArrayEquals(new byte[]{1}, resumed.due(tenant).sealed());
+      var next = resumed.reserve(tenant, operation);
+      assertEquals(result, resumed.evaluate(next, "binding", () -> fail("lost checkpoint")));
+      resumed.complete(next, () -> {});
+    }
+  }
+
+  @Test void exhaustedDatabaseIncidentRequiresSuccessfulDatabaseProbe() {
+    var store = restart(0);
+    var claim = store.reserve(tenant, "db");
+    store.failed(claim, new org.springframework.dao.TransientDataAccessResourceException("offline"));
+    var unavailable = spy(db);
+    doThrow(new org.springframework.dao.TransientDataAccessResourceException("offline"))
+        .when(unavailable).queryForObject(contains("codelist_evaluation"), eq(Boolean.class), eq(tenant), eq("db"));
+    var expired = new CodelistSessions(unavailable, Clock.fixed(start.plusSeconds(86400), ZoneOffset.UTC));
+    var open = expired.reserve(tenant, "db");
+    assertThrows(org.springframework.dao.TransientDataAccessResourceException.class, () -> expired.healthy(open));
+    expired.failed(open, new RowModelGateway.Unavailable(Duration.ZERO));
+    assertEquals("DATABASE", db.queryForObject("select reason from ouf_sem.codelist_session where tenant_id=?", String.class, tenant));
+    assertEquals("OPEN", db.queryForObject("select state from ouf_sem.codelist_session where tenant_id=?", String.class, tenant));
+    var recovered = restart(90000);
+    assertEquals(2, recovered.healthy(recovered.reserve(tenant, "db")).session());
   }
 
   @Test void V28V29V30RestartBackoffRevocationAndNewSessionOnlyAfterRecovery() {

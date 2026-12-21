@@ -38,7 +38,17 @@ final class CodelistEvidenceReader {
     return value.matches("[a-f0-9]{64}") ? "sha256:" + value : value;
   }
 
-  static void verify(JsonNode evidence, RowModelPins.Pin pin, RowModelCatalog.View view) {
+  static String attestation(JsonNode proposal, JsonNode evidence) {
+    var binding = JSON.createObjectNode().put("evidenceHash", hash(evidence));
+    for (String key : List.of("node", "field", "dependsOn", "validity"))
+      binding.set(key, proposal.get(key));
+    if (proposal.path("match").has("descriptionField"))
+      binding.set("descriptionField", proposal.at("/match/descriptionField"));
+    return hash(binding);
+  }
+
+  static void verify(JsonNode request, RowModelPins.Pin pin, RowModelCatalog.View view) {
+    var evidence = request.path("evidence");
     var source = pin.source();
     boolean csv = "table:0".equals(source.unitRef());
     if (!source.sourceId().equals(evidence.path("sourceId").textValue())
@@ -50,6 +60,7 @@ final class CodelistEvidenceReader {
     if (pin.version() != evidence.path("pinVersion").asLong()
         || !view.catalog().hash().equals(evidence.path("catalogHash").textValue())
         || !generation(view).equals(evidence.path("generation").textValue())) throw new RowModelRemote.Stale();
-    if (!strings(pin.evidenceHashes()).contains(hash(evidence))) throw new SecurityException();
+    if (!strings(pin.evidenceHashes()).contains(attestation(request.path("proposal"), evidence)))
+      throw new SecurityException();
   }
 }

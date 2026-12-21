@@ -73,28 +73,39 @@ class CodelistVerificationTest {
   }
 
   @Test void V01V03V28V40OwnerEvidenceAndLivePinAreMandatory() throws Exception {
-    for (int n : List.of(1,11)) {
+    for (int n : List.of(1,6,11)) {
       var v = vector(n);
       var e = v.get("evidence");
       var source = new RowModelNegotiation.Source(e.get("sourceId").asText(), UUID.randomUUID(), 1,
-          n == 1 ? "table:0" : "collection:0", e.get("schemaHash").asText(), e.get("profileHash").asText(),
+          n == 11 ? "collection:0" : "table:0", e.get("schemaHash").asText(), e.get("profileHash").asText(),
           List.of(V2,"ouf.mapping-bundle.v1","ouf.lot-outcome.v1"), List.of(), List.of(), List.of());
       var pin = new RowModelPins.Pin(source, "pin", UUID.fromString(e.get("practiceRef").asText()), null,
-          null, 1, JSON.createArrayNode().add(hash(e)));
+          null, 1, JSON.createArrayNode().add(CodelistEvidenceReader.attestation(v.get("proposal"), e)));
       var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("1", UUID.randomUUID(),
           e.get("catalogHash").asText()), e.get("generation").asText());
-      CodelistEvidenceReader.verify(e, pin, view);
       var request = JSON.createObjectNode().put("sourceId", source.sourceId()).put("contract", CODELIST)
           .put("profileVersion", 1).put("profileId", source.profileId().toString());
       request.putArray("extensions").add(CODELIST);
       request.set("proposal", v.get("proposal"));
       request.set("evidence", e);
       CodelistEvidenceReader.validateRequest(request, e.get("tenant").asText());
+      CodelistEvidenceReader.verify(request, pin, view);
+      var changedClock = request.deepCopy();
+      ((ObjectNode) changedClock.at("/proposal/validity")).put("clock", "FIELD_DATE").put("field", "f4");
+      ((ObjectNode) changedClock.get("proposal")).withArray("dependsOn").add("f4");
+      assertThrows(SecurityException.class, () -> CodelistEvidenceReader.verify(changedClock, pin, view));
+      if (n == 6) {
+        var changed = request.deepCopy();
+        ((ObjectNode) changed.at("/proposal/match")).put("descriptionField", "f2");
+        ((ObjectNode) changed.get("proposal")).putArray("dependsOn").add("f2");
+        CodelistEvidenceReader.validateRequest(changed, e.get("tenant").asText());
+        assertThrows(SecurityException.class, () -> CodelistEvidenceReader.verify(changed, pin, view));
+      }
       assertThrows(SecurityException.class, () -> CodelistEvidenceReader.validateRequest(request, "other"));
-      assertThrows(RowModelRemote.Stale.class, () -> CodelistEvidenceReader.verify(e, pin,
+      assertThrows(RowModelRemote.Stale.class, () -> CodelistEvidenceReader.verify(request, pin,
           new RowModelCatalog.View(view.catalog(), "changed")));
       ((ObjectNode) e.at("/observations/0")).put("frequency", 2);
-      assertThrows(SecurityException.class, () -> CodelistEvidenceReader.verify(e, pin, view));
+      assertThrows(SecurityException.class, () -> CodelistEvidenceReader.verify(request, pin, view));
     }
   }
 
