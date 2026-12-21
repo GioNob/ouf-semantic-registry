@@ -205,7 +205,7 @@ a8f462909ba8d869b6dadd13bcafb3a63e4ef2884c92fa173ba34cb60cf9f69d  src/main/java/
 2fe598057cbea4229b714cc8bc22e4b049bc23bdb7404f439d77f2f5db0e51b6  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelPins.java
 aaab01fcbde1914ba0f714452fc7f70c5f3f4e36c4442e88f3e131ca13602afc  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelProfile.java
 d038c81ff023761d279d59ed9eba9f30d1ffdc76fa4c1570a532c79d629ed5f9  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelProofs.java
-9a2ce7f3d4396f51991d4e10bd1d1bebe2695b7d93a4b2ce7e7effae5dd8559c  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelRemote.java
+71002396ad65626d65e5e195e91247262653e8ec84843382d4742b8b4e6e26e4  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelRemote.java
 3204b99d1478b38c4fd9511b29e138a120f9ad0cffef7018d60ba3a82680de9b  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelRemoteConfiguration.java
 ff799be1b5d220001e0a23fc95e5982e22291cb633c30eb1a3b16d002e01fb37  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelRemoteProperties.java
 aaa62869bfae95804bad65794a198226d182ff966a2989ab36bca92bc4d86ec1  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelRules.java
