@@ -517,7 +517,7 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     assertThat(current.view().catalog().publicationSetId()).isEqualTo(set);
     assertThat(replica.poll().pins().epoch()).isEqualTo(current.pins().epoch());
     var filter = new PublishedBatchSearch.Filter(PublishedBatchSearch.ArtifactType.CLASS, NS, null, null);
-    var intents = List.of(new PublishedBatchSearch.Intent("csv", "Astrolabio", List.of("it"), filter));
+    var intents = List.of(new PublishedBatchSearch.Intent("csv", PublishedBatchSearch.normalize("Astrolabio"), List.of("it"), filter));
     assertThat(search.search(intents, 5, ignored -> true, set).results().getFirst().hits())
         .extracting(PublishedBatchSearch.Hit::semanticId).contains(NS+"Astrolabio");
   }
