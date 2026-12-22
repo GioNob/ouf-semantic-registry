@@ -102,18 +102,48 @@ public class ReviewBatchObservation {
     }
     return out;
   }
+  // Read the members once, then look up everything else by its own single-column key. Joining through
+  // review_batch_readiness lets PostgreSQL probe the members again by review_batch_id alone when statistics
+  // come from small batches: one scan of the whole collection for every member. OFFSET 0 keeps each lookup
+  // parameterized. The reason must stay equal to the view's: ReviewBatchPlans.sameAsView compares them.
+  static final String ITEMS_SQL="""
+        select m.revision_id,m.position,coalesce(cast(s.resubmission_readiness->m.revision_id::text->>'rowVersion' as bigint),
+          i.row_version) row_version,m.expected_row_version,m.validation_run_id,
+        coalesce(m.submitted_content->>'semantic_id',i.semantic_id) semantic_id,
+        coalesce(m.submitted_content->>'artifact_type',i.artifact_type) artifact_type,
+        m.request_id,
+        m.outcome,m.comment,m.publication_set_id,m.submitted_content->>'semantic_version' semantic_version,
+        case when s.resubmitted_from is null then i.reason else s.resubmission_readiness->m.revision_id::text->>'reason' end reason
+        from (select * from ouf_sem.review_batch_item where review_batch_id=:id offset 0) m
+        join ouf_sem.review_batch b on b.review_batch_id=m.review_batch_id
+        cross join lateral (
+          select r.row_version,a.semantic_id,a.artifact_type,
+          case when r.lifecycle_status<>'DRAFT' and not (b.state='UNDER_REVIEW' and b.expires_at<=transaction_timestamp()
+                and r.lifecycle_status='UNDER_REVIEW' and c.status='OPEN') then 'NOT_DRAFT'
+               when not m.live and exists(select from ouf_sem.review_batch_item other
+                 join ouf_sem.review_batch owner using(review_batch_id)
+                 where other.revision_id=m.revision_id and other.live and
+                  (owner.state<>'COLLECTING' or owner.tenant_id<>b.tenant_id or owner.principal_id<>b.principal_id))
+                 then 'NOT_DRAFT'
+               when r.row_version<>m.expected_row_version then 'ROW_VERSION_CHANGED'
+               when v.status<>'PASS' or v.error_count<>0 or v.revision_id<>r.revision_id or v.validated_row_version<>r.row_version
+                 or v.validated_content_hash<>encode(public.digest(convert_to(r.label_json::text||r.description_json::text||
+                   r.definition_json::text,'UTF8'),'sha256'),'hex') then 'VALIDATION_NOT_CURRENT'
+               when exists(select from ouf_sem.semantic_dependency d where d.source_revision_id=r.revision_id and not exists
+                 (select from ouf_sem.semantic_artifact t where t.semantic_id=d.target_semantic_id)) then 'UNRESOLVED_DEPENDENCY'
+          end reason
+          from ouf_sem.artifact_revision r join ouf_sem.semantic_artifact a on a.artifact_id=r.artifact_id
+          join ouf_sem.validation_run v on v.validation_run_id=m.validation_run_id
+          left join ouf_sem.approval_challenge c on c.challenge_id=m.challenge_id
+          where r.revision_id=m.revision_id
+          offset 0
+        ) i
+        left join ouf_sem.review_batch s on s.resubmitted_from=m.review_batch_id
+        order by m.position,m.added_at,m.revision_id
+        """;
+
   private List<Map<String,Object>> items(UUID batch,String state) {
-    return db.sql("""
-        select revision_id,position,coalesce(cast(s.resubmission_readiness->i.revision_id::text->>'rowVersion' as bigint),
-          i.row_version) row_version,expected_row_version,validation_run_id,
-        coalesce(submitted_content->>'semantic_id',semantic_id) semantic_id,
-        coalesce(submitted_content->>'artifact_type',artifact_type) artifact_type,
-        request_id,
-        outcome,comment,i.publication_set_id,submitted_content->>'semantic_version' semantic_version,
-        case when s.resubmitted_from is null then i.reason else s.resubmission_readiness->i.revision_id::text->>'reason' end reason
-        from ouf_sem.review_batch_readiness i left join ouf_sem.review_batch s on s.resubmitted_from=i.review_batch_id
-        where i.review_batch_id=:id order by position,added_at,revision_id
-        """).param("id",batch).query((rs,n)->{
+    return db.sql(ITEMS_SQL).param("id",batch).query((rs,n)->{
           Map<String,Object> item=new LinkedHashMap<>();
           if(rs.getObject("position")!=null) item.put("position",rs.getInt("position"));
           item.put("revisionId",rs.getObject("revision_id"));

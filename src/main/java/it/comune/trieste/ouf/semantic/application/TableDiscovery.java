@@ -64,6 +64,16 @@ public final class TableDiscovery {
   }
 
   public record Transform(String id, Integer version, JsonNode args) {
+    boolean typed() {
+      if (!CsvReaderProofs.reader(id)) {
+        RowModelJson.require(!args.has("proofHash"), CsvReaderProofs.CONTEXT);
+        return false;
+      }
+      RowModelJson.require(version == 1 && args.size() == 1
+          && args.path("proofHash").asText().matches("sha256:[0-9a-f]{64}"), CsvReaderProofs.CONTEXT);
+      return true;
+    }
+
     public Transform {
       text(id);
       require(version != null && version >= 1 && args != null && args.isObject());

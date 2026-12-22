@@ -55,6 +55,7 @@ expected.add('src/main/resources/db/migration/V39__unattended_recovery.sql')
 expected.add('src/main/resources/db/migration/V40__mirror_revision_snapshots.sql')
 expected.add('src/main/resources/db/migration/V41__codelist_verification.sql')
 expected.add('src/main/resources/db/migration/V42__discovery_probe_and_csv_delivery.sql')
+expected.add('src/main/resources/db/migration/V43__csv_reader_proofs.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
 versions = sorted(int(Path(p).name[1:].split('__', 1)[0]) for p in actual)
 if actual != expected or versions != list(range(1, len(expected) + 1)):

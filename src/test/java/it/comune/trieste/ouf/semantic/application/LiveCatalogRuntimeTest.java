@@ -127,6 +127,43 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
         Integer.class, scope, selected.pinHash())).isEqualTo(4);
   }
 
+  @Test @org.springframework.transaction.annotation.Transactional
+  void twoPathsToTheSameTermAreTwoAssessments() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Percorsi/");
+    var set = publish(new CreateArtifact(ns+"Corpo", "CLASS", ns, "Corpo", "owner", "authority", "1.0.0",
+        Map.of("it", "Corpo"), Map.of()));
+    var dir = temp.resolve("percorsi");
+    RowModelMirror.load(dir, (LiveCatalogTest.TURTLE + """
+        x:ripresaCon a owl:ObjectProperty ; rdfs:label "Ripresa con"@it ; rdfs:isDefinedBy x: ;
+          rdfs:domain x:Occultazione ; rdfs:range x:Strumento ; rdfs:comment "Collega il passaggio alla ripresa."@it .
+        """).replace(NS, ns));
+    var ontology = new TableOntology(new OntopiaMirrorProvider(RowModelMirror.settings(dir)));
+    var pins = mock(RowModelPins.class);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("v1", set, "sha256:"+ANALYSIS), ontology.generation());
+    var profile = new Profile(key(), 1, "table:0", "b".repeat(64), "d".repeat(64));
+    when(pins.live()).thenReturn(true);
+    when(pins.discovery(TENANT, profile, ANALYSIS))
+        .thenReturn(new RowModelPins.Selection(view, ontology, "sha256:"+"9".repeat(64)));
+    when(pins.current(TENANT)).thenReturn(view);
+    var target = new TargetProfile(0, "row", DataType.INTEGER, 3L, 0L, null);
+    var fields = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(target);
+    fields.remove("valueClassRef");
+    var context = new AssessContext(profile, ANALYSIS, ns+"Occultazione", hash(fields).substring(7), target, null, null);
+    var candidate = adoption.capture(ontology.csvCandidate(ns+"focale", "PROPERTY"),
+        SemanticDiscoveryDelegation.jobSubject(HUMAN, json), Instant.now().plusSeconds(600));
+    discovery.configure(tx.getTransactionManager(), Optional.of(pins));
+    var receipts = new HashSet<UUID>();
+    for (int round = 0; round < 2; round++)
+      for (var link : List.of("osservataCon", "ripresaCon")) {
+        var fit = discovery.assess(HUMAN, AUTH, () -> AUTH, new AssessRequest(ANALYSIS, 1L, candidate, new Target(0, "row",
+            List.of(ns+link, ns+"focale"), new Transform("IDENTITY", 1, JSON.createObjectNode()))), context);
+        assertThat(fit.verdict()).isEqualTo(Verdict.FIT);
+        assertThat(fit.terms()).extracting(AssessedTerm::semanticId).contains(ns+link);
+        receipts.add(fit.assessRef());
+      }
+    assertThat(receipts).hasSize(2); // One receipt per path, and a repeated request finds its own.
+  }
+
   private static CreateArtifact term(String ns, String type, String name, Map<String,Object> definition) {
     return new CreateArtifact(ns+name, type, ns, name, "owner", "authority", "1.0.0", Map.of("it", name), definition);
   }

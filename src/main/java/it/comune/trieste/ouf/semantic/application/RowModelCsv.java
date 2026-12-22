@@ -14,8 +14,14 @@ final class RowModelCsv {
   /** Only called on a negotiated, owner-pinned basis, after collecting the entire CSV. */
   static RowModelAssessmentService.Receipt assessLocal(ObjectNode basis, RowModelCatalog.Release release,
       Map<String, List<String>> columns, RowModelCodelist codes) {
+    return assessPinned(basis, release, columns, codes, null, Map.of());
+  }
+
+  static RowModelAssessmentService.Receipt assessPinned(ObjectNode basis, RowModelCatalog.Release release,
+      Map<String,List<String>> columns, RowModelCodelist codes, CsvReaderProofs proofs,
+      Map<String,CsvReaderBinding.Selection> selections) {
     require(!basis.has("result") && V2.equals(basis.path("contract").textValue())
-        && RowModelLocalKey.present(basis.path("plan")), "ROW_MODEL_NEGOTIATION");
+        && (proofs != null || RowModelLocalKey.present(basis.path("plan"))), "ROW_MODEL_NEGOTIATION");
     validate(basis, true, codes.negotiated());
     var manifest = read(release.manifest());
     var catalog = basis.get("catalog");
@@ -27,6 +33,7 @@ final class RowModelCsv {
         && catalog.get("version").equals(manifest.get("version")), "CATALOG_HASH");
     var binding = RowModelAssessmentService.binding(basis);
     var profile = new RowModelProfile(basis, columns);
+    if (proofs != null) profile.verifyReaders(proofs, selections);
     codes.verify(basis, profile);
     var evaluator = release.evaluator();
     var result = new RowModelRules(evaluator.second(), profile, manifest).evaluate(binding);
@@ -110,7 +117,12 @@ final class RowModelCsv {
       var next = response.get("nextOffset");
       offset += size;
       if (next.isNull()) {
-        require(!cached, "CSV_CURSOR");
+        if (claim.typed()) {
+          require(offset == profile.rowCount, CsvReaderProofs.MISMATCH);
+          if (!cached) store.append(claim, cursor, offset, raw);
+          else require(page+1 == claim.cursor().pages() && offset == claim.cursor().offset()
+              && bytes == claim.cursor().bytes(), "CSV_CURSOR");
+        } else require(!cached, "CSV_CURSOR");
         return offset == profile.rowCount ? result : Map.of();
       }
       require(size > 0 && offset < profile.rowCount && next.isIntegralNumber() && next.asLong() == offset, "CSV_OFFSET");

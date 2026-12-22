@@ -13,9 +13,17 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 /** Onboarding owns the head. The local high-water mark cannot authorize a read. */
 public final class RowModelPins {
-  public record Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash) {}
+  public record Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash, CsvReaderProofs proofs) {
+    public Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash) {
+      this(view, ontology, pinHash, null);
+    }
+  }
   record Pin(RowModelNegotiation.Source source, String digest, UUID practice, UUID asset, String fileHash,
-      long version, JsonNode evidenceHashes) {
+      long version, JsonNode evidenceHashes, CsvReaderProofs proofs) {
+    Pin(RowModelNegotiation.Source source, String digest, UUID practice, UUID asset, String fileHash,
+        long version, JsonNode evidenceHashes) {
+      this(source, digest, practice, asset, fileHash, version, evidenceHashes, null);
+    }
     Pin(RowModelNegotiation.Source source, String digest, UUID practice, UUID asset, String fileHash) {
       this(source, digest, practice, asset, fileHash, 0, null);
     }
@@ -27,6 +35,7 @@ public final class RowModelPins {
   private final JdbcTemplate db;
   private final Clock clock;
   private final RowModelLimits limits;
+  private final boolean readers;
 
   RowModelPins(String tenant, RowModelCatalog catalog, RowModelGateway gateway, JdbcTemplate db, Clock clock) {
     this(tenant, catalog, gateway, db, clock, RowModelLimits.CONTRACT);
@@ -34,6 +43,12 @@ public final class RowModelPins {
 
   RowModelPins(String tenant, RowModelCatalog catalog, RowModelGateway gateway, JdbcTemplate db, Clock clock,
       RowModelLimits limits) {
+    this(tenant, catalog, gateway, db, clock, limits, false);
+  }
+
+  RowModelPins(String tenant, RowModelCatalog catalog, RowModelGateway gateway, JdbcTemplate db, Clock clock,
+      RowModelLimits limits, boolean readers) {
+    this.readers = readers;
     this.limits = limits;
     this.tenant = tenant;
     this.catalog = catalog;
@@ -58,6 +73,19 @@ public final class RowModelPins {
     return catalog.snapshot().view();
   }
 
+  JsonNode receipt(UUID id, String hash) {
+    var rows = db.queryForList("""
+        select binding::text from ouf_sem.discovery_assessment a
+        join ouf_sem.csv_reader_practice p on p.pin_hash=a.binding->>'pinHash'
+          and p.batch_id=a.analysis_id and p.scope_ref=a.scope_ref
+          and p.batch_id=a.binding #>> '{request,analysisId}'
+          and to_jsonb(p.expected_revision)=a.binding #> '{request,expectedRevision}'
+        where assess_ref=? and binding_hash=? and verdict='FIT' and binding->>'rules'=?
+        """, String.class, id, hash, CsvReaderProofs.RULES);
+    require(rows.size() == 1, CsvReaderProofs.BINDING);
+    return read(rows.getFirst().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  }
+
   void requireHead(String digest) {
     var rows = db.queryForList("""
         select pin_hash from ouf_sem.row_model_pin_locator where tenant_id=? and pin_hash=? for share
@@ -78,7 +106,7 @@ public final class RowModelPins {
           || !source.unitRef().equals(profile.unitRef())) throw new SecurityException();
     });
     if (release != catalog.snapshot()) throw new RowModelRemote.Stale();
-    return new Selection(release.view(), release.evaluator().table(), pin.digest());
+    return new Selection(release.view(), release.evaluator().table(), pin.digest(), pin.proofs());
   }
 
   Pin model(ObjectNode command, RowModelCatalog.Release release, RowModelRemote.Authority authority) {
@@ -92,6 +120,7 @@ public final class RowModelPins {
       if (!pin.practice().toString().equals(command.path("practiceRef").textValue())
           || !pin.fileHash().equals(basis.at("/source/observed/fileHash").textValue())) throw new SecurityException();
       new RowModelNegotiation(true, List.of(pin.source())).check(basis);
+      if (pin.proofs() != null) pin.proofs().checkSource(basis.path("source"));
       authority.requireDraft(pin.source().sourceId());
     });
   }
@@ -145,6 +174,8 @@ public final class RowModelPins {
     // Onboarding adds the frozen column-access policy only to practices created with it.
     boolean governed = pin.has("accessPolicyRef");
     String digest = hash(pin);
+    boolean typed = pin.has("typedColumns") || pin.has("readerProofs");
+    require(!typed || readers && !collection, "CSV_TYPED_NOT_NEGOTIATED");
     boolean codes = pin.has("extensions");
     if (codes) {
       require(JSON.createArrayNode().add(CODELIST).equals(pin.get("extensions"))
@@ -152,7 +183,7 @@ public final class RowModelPins {
           "CODELIST_PIN");
       if (!pin.has("classifications")) pin.putArray("classifications");
     }
-    require(pin.size() == (governed ? 17 : 16) + (codes ? 3 : 0) - (collection ? 2 : 0)
+    require(pin.size() == (governed ? 17 : 16) + (typed ? 2 : 0) + (codes ? 3 : 0) - (collection ? 2 : 0)
         && (!governed || RowModelLocalKey.POLICY.equals(pin.get("accessPolicyRef").textValue())) && ref.isObject() && ref.size() == 4
         && profile.toString().equals(ref.path("profileId").textValue())
         && ref.path("profileVersion").isIntegralNumber() && ref.get("profileVersion").longValue() == version
@@ -180,7 +211,7 @@ public final class RowModelPins {
     }
     new RowModelNegotiation(true, List.of(source)).source(source.sourceId(), source.profileHash());
     var candidate = new Pin(source, digest, practice, asset, pin.path("fileHash").textValue(),
-        serial.longValue(), pin.get("evidenceHashes"));
+        serial.longValue(), pin.get("evidenceHashes"), typed ? CsvReaderProofs.from(pin, limits) : null);
     // Discovery seeds the first codelist selector before VERIFYING. Never seed from another release.
     boolean active = "ACTIVE".equals(pin.get("state").textValue());
     if (active && (!JSON.valueToTree(release.view().catalog()).equals(pin.get("catalog"))

@@ -25,6 +25,7 @@ public final class RowModelRemote {
   public interface Authority {
     void require(String sourceRef);
     default void requireDraft(String sourceRef) { require(sourceRef); }
+    default DiscoveryAssessmentService.AuthorityGeneration generation() { return null; }
     default PrincipalContext actor() { return null; }
   }
 
@@ -53,6 +54,15 @@ public final class RowModelRemote {
     this.proofs = proofs;
     this.catalog = catalog;
     this.gateway = gateway;
+  }
+
+  public long readerEpoch(Authority authority, boolean assessment) {
+    if (!negotiation.csvReaderProofsV1() || pins == null) throw new SecurityException();
+    authority.require(null);
+    var release = catalog.snapshot();
+    if (assessment && !csv.readerCapacity()) return 0;
+    authority.require(null);
+    return release == catalog.snapshot() ? release.revision().epoch() : 0;
   }
 
   public RowModelCatalog.View catalog(Authority authority) {
@@ -280,6 +290,8 @@ public final class RowModelRemote {
     var release = catalog.snapshot();
     if (!JSON.valueToTree(release.view().catalog()).equals(basis.get("catalog"))) throw new Stale();
     if (dynamic) return review(command, basis, release, authority);
+    if (second && "CSV".equals(basis.at("/source/mode").asText()))
+      for (var item : basis.path("evidence")) require(!CsvReaderBinding.MARKER.equals(item.path("id").asText()), CsvReaderProofs.BINDING);
     var head = indexed ? pins.verification(tenant, source.profileId(), source.profileVersion(), sourceRef,
         source.profileHash(), release, authority, true) : null;
     if (indexed && !head.practice().toString().equals(command.get("practiceRef").asText())) throw new Stale();
@@ -363,7 +375,9 @@ public final class RowModelRemote {
   }
 
   // What is being verified. Permissions are not part of it: every step checks the live ones.
-  private String intent(String basisHash, RowModelCatalog.Release release, int pageSize) {
+  private String intent(String basisHash, RowModelCatalog.Release release, int pageSize, RowModelPins.Pin pin) {
+    if (pin.proofs() != null) return CsvReaderRecovery.PREFIX + hash(JSON.createArrayNode().add(basisHash)
+        .add(release.view().generation()).add(pageSize).add(pin.digest()).add(pin.proofs().digest()));
     return RowModelCsvStore.intent(JSON.createArrayNode().add(basisHash)
         .add(release.view().generation()).add(pageSize));
   }
@@ -375,15 +389,21 @@ public final class RowModelRemote {
     int pageSize = pins.pageSize(draft.rowCount, draft.columns.size());
     var pin = pins.model(command, release, authority);
     if (extended(basis) && pin.evidenceHashes() == null) throw new SecurityException();
+    var generation = pin.proofs() == null ? null : authority.generation();
+    var selections = CsvReaderBinding.bind(draft, pin, pins::receipt, generation,
+        pin.proofs() == null ? null : release.evaluator().table().generation());
     var review = identity(command, basis, pin);
     Runnable fence = () -> {
       if (release != catalog.snapshot()) throw new Stale();
       pins.requireHead(pin.digest());
       authority.requireDraft(pin.source().sourceId());
+      if (generation != null && !generation.equals(authority.generation())) throw new Stale();
     };
     fence.run();
-    var progress = csv.admit(basis.get("tenant").textValue(), review,
-        intent(binding.basisHash(), release, pageSize), basis.at("/plan/change"));
+    var intent = intent(binding.basisHash(), release, pageSize, pin);
+    var tenant = basis.get("tenant").textValue();
+    var progress = selections.isEmpty() ? csv.admit(tenant, review, intent, basis.at("/plan/change"))
+        : csv.admit(tenant, review, intent, basis.at("/plan/change"), UUID.fromString(command.get("analysisId").textValue()));
     if (progress.phase() == RowModelCsvStore.Phase.ACKED) {
       fence.run();
       return read(progress.receipt().getBytes(UTF_8));
@@ -398,7 +418,9 @@ public final class RowModelRemote {
         codes.attestations(draft);
         var columns = RowModelCsv.evidence(gateway, command, binding.profileHash(), draft, fence, csv, claim, pageSize);
         fence.run();
-        var evaluation = draft.localKey
+        var evaluation = pin.proofs() != null
+            ? RowModelCsv.assessPinned(basis, release, columns, codes, pin.proofs(), selections)
+            : draft.localKey
             ? RowModelCsv.assessLocal(basis, release, columns, codes)
             : release.evaluator().assess(canonical(basis).getBytes(UTF_8), release.manifest(), columns, codes);
         body = callback(command, basis, release, evaluation);
@@ -411,7 +433,8 @@ public final class RowModelRemote {
 
   void deliverPending(java.util.function.Function<PrincipalContext, Authority> authorize) {
     if (!negotiation.v2Enabled() || pins == null) return;
-    var pending = csv.due(negotiation.codelistV1Enabled());
+    var pending = negotiation.csvReaderProofsV1() ? csv.due(negotiation.codelistV1Enabled(), true)
+        : csv.due(negotiation.codelistV1Enabled());
     if (pending == null) return;
     csv.attempt(pending.claim(), () -> deliver(pending.claim(), pending.review(), pending.body(),
         authorize.apply(pending.actor()), catalog.snapshot()));
@@ -432,12 +455,17 @@ public final class RowModelRemote {
     access(basis, true);
     var draft = new RowModelProfile(basis, Map.of());
     var pageSize = pins.pageSize(draft.rowCount, draft.columns.size());
+    var current = pins.model(command, release, authority);
+    var policy = current.proofs() == null ? null : authority.generation();
+    if (current.proofs() != null) CsvReaderBinding.bind(draft, current, pins::receipt, policy,
+        release.evaluator().table().generation());
     if (!generation.equals(release.view().generation()) || !JSON.valueToTree(release.view().catalog()).equals(basis.get("catalog"))
-        || !claim.inherited() && !claim.pin().equals(intent(review.basis(), release, pageSize))
-        || !review.equals(identity(command, basis, pins.model(command, release, authority)))) throw new Stale();
+        || !claim.inherited() && !claim.pin().equals(intent(review.basis(), release, pageSize, current))
+        || !review.equals(identity(command, basis, current))) throw new Stale();
     Runnable fence = () -> {
       if (release != catalog.snapshot()) throw new Stale();
       pins.requireHead(review.pin());
+      if (policy != null && !policy.equals(authority.generation())) throw new Stale();
       authority.requireDraft(source);
     };
     fence.run();

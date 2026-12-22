@@ -51,7 +51,7 @@ class RowModelRecoveryTest {
     })).isInstanceOfSatisfying(it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable.class,
         wait -> assertThat(wait.retryAfter).isBetween(Duration.ofSeconds(15), Duration.ofSeconds(18)));
     verify(db).update(contains("state='PAUSED'"), any(), eq("scope"), eq("pin"), eq(claim.session()),
-        eq(2), any());
+        eq(2), eq(java.sql.Timestamp.from(claim.deadline())), any());
     verify(db, never()).update(contains("delete"), any(Object[].class));
   }
 

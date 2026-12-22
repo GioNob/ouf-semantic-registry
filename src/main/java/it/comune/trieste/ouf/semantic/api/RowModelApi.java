@@ -41,6 +41,12 @@ public final class RowModelApi implements RowModelDatabaseErrors {
     this.settings = settings;
   }
 
+  RowModelRemote.Authority probeAuthority(HttpServletRequest request, boolean assessment) {
+    var authority = authorize(request, READ);
+    if (assessment && assessments.availablePermits() == 0) throw new Busy();
+    return authority;
+  }
+
   private RowModelRemote.Authority authorize(HttpServletRequest request, String capability) {
     if (v2 && request.getHeader("Idempotency-Key") != null) throw new IllegalArgumentException();
     var owner = OwnerAuthorization.bind(request);
@@ -54,6 +60,9 @@ public final class RowModelApi implements RowModelDatabaseErrors {
       requirePeer(request);
     }
     return new RowModelRemote.Authority() {
+      @Override public DiscoveryAssessmentService.AuthorityGeneration generation() {
+        return TableDiscoveryDelegation.active(request);
+      }
       @Override public PrincipalContext actor() { return actor; }
 
       @Override public void requireDraft(String sourceRef) {
@@ -115,6 +124,11 @@ public final class RowModelApi implements RowModelDatabaseErrors {
         || !settings.tenant().equals(actor.tenantId()) || !actor.scopes().equals(java.util.Set.of(ASSESS)))
       throw new SecurityException();
     return new RowModelRemote.Authority() {
+      @Override public DiscoveryAssessmentService.AuthorityGeneration generation() {
+        var policy = runtime.currentSnapshot();
+        return new DiscoveryAssessmentService.AuthorityGeneration(policy.bundle().bundleId(),
+            policy.bundle().version(), policy.sha256());
+      }
       @Override public void requireDraft(String sourceRef) {
         requireSourceGrant(live(runtime), actor, draftResource(actor, sourceRef), true);
       }

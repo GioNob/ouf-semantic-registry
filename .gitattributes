@@ -1,3 +1,7 @@
+src/main/resources/ouf.codelist.v1/** text eol=lf
+contracts/ouf.codelist.v1/** text eol=lf
+contracts/ouf.csv-reader-proofs.v1/** text eol=lf
+src/test/resources/discovery/typed-r1.json text eol=lf
 contracts/ouf-value-types-v1.json -text
 contracts/ouf-value-maps-v1.json -text
 contracts/ouf.row-model.v1/** -text

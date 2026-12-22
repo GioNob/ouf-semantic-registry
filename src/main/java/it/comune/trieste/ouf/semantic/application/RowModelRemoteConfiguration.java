@@ -95,12 +95,12 @@ public class RowModelRemoteConfiguration {
   @Bean
   @ConditionalOnProperty(name = "ouf.semantic.row-model.v2-enabled", havingValue = "true")
   RowModelPins rowModelPins(RowModelRemoteProperties settings, RowModelCatalog catalog, RowModelGateway gateway,
-      JdbcTemplate db, @Value("${ouf.semantic.row-model.csv.max-rows:10000}") int rows,
+      JdbcTemplate db, RowModelNegotiation negotiation, @Value("${ouf.semantic.row-model.csv.max-rows:10000}") int rows,
       @Value("${ouf.semantic.row-model.csv.max-columns:512}") int columns,
       @Value("${ouf.semantic.row-model.csv.max-cells:2000000}") int cells,
       @Value("${ouf.semantic.row-model.csv.page-rows:512}") int pageRows) {
     return new RowModelPins(settings.tenant(), catalog, gateway, db, Clock.systemUTC(),
-        new RowModelLimits(rows, columns, cells, pageRows));
+        new RowModelLimits(rows, columns, cells, pageRows), negotiation.csvReaderProofsV1());
   }
 
   @Bean RowModelRemote rowModelRemote(RowModelCatalog catalog, RowModelGateway gateway,
@@ -177,6 +177,7 @@ public class RowModelRemoteConfiguration {
         stopped.set(outbox.stopped());
         if (negotiation.v2Enabled()) {
           csv.expire();
+          if (negotiation.csvReaderProofsV1()) csv.readers.poll(gateway, catalog);
           csvPaused.set(csv.paused());
           csvStopped.set(csv.stopped());
         }

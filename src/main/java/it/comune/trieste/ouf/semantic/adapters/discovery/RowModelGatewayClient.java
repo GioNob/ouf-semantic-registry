@@ -14,7 +14,11 @@ import org.springframework.transaction.TransactionException;
 public final class RowModelGatewayClient implements RowModelGateway {
   /** Code-only failure of our own identity, retried by the caller. Never carry issuer content or credentials. */
   public static final class CredentialFailure extends RuntimeException {
-    private CredentialFailure(String code) { super(code); }
+    public final String route;
+    private CredentialFailure(String code, String route) {
+      super(code);
+      this.route = route;
+    }
   }
 
   private final RowModelRemoteProperties config;
@@ -80,7 +84,47 @@ public final class RowModelGatewayClient implements RowModelGateway {
     }
   }
 
+  @Override public boolean readerProbe(String scope, String cause) {
+    record Route(URI uri, ClientCredentialsTokenSource tokens) {}
+    var route = switch (cause) {
+      case "EVIDENCE" -> new Route(config.attestUri().resolve("csv-evidence"), evidence);
+      case "ATTEST" -> new Route(config.attestUri(), attest);
+      case "PIN" -> new Route(config.attestUri().resolve("pin"), pin);
+      default -> throw new Rejected();
+    };
+    var request = HttpRequest.newBuilder(route.uri()).timeout(Duration.ofSeconds(5))
+        .header("OUF-Ready-Scope", scope).header("OUF-Ready-Cause", cause)
+        .header("Cache-Control", "no-cache").method("HEAD", HttpRequest.BodyPublishers.noBody()).build();
+    try {
+      // The mTLS HEAD alone cannot demonstrate recovery of the OAuth issuer.
+      // Isolate this check from the token cache of every business operation.
+      route.tokens().get(System.nanoTime() + Duration.ofSeconds(5).toNanos(), true,
+          "probe:" + java.util.UUID.randomUUID(), true);
+      var response = BoundedResponseBody.send(http, request, 1024);
+      requireCertificate(response);
+      var headers = response.headers();
+      return response.statusCode() == 204
+          && headers.allValues("OUF-Ready-Scope").equals(java.util.List.of(scope))
+          && headers.allValues("OUF-Ready-Cause").equals(java.util.List.of(cause))
+          && headers.allValues("OUF-Ready-Profile").equals(java.util.List.of("ouf.csv-reader-proofs.v1"))
+          && headers.allValues("OUF-Ready-Epoch").size() == 1
+          && headers.firstValueAsLong("OUF-Ready-Epoch").orElse(0) > 0;
+    } catch (InterruptedException stopped) {
+      Thread.currentThread().interrupt();
+      return false;
+    } catch (Exception unavailable) { return false; }
+  }
+
   private byte[] exchange(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable, Runnable check) {
+    try {
+      return dispatch(destination, tokens, body, durable, check);
+    } catch (Unavailable failure) {
+      if (tokens == evidence || tokens == invalidate) throw failure;
+      throw new Unavailable(failure.retryAfter, failure.getMessage(), route(tokens));
+    }
+  }
+
+  private byte[] dispatch(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable, Runnable check) {
     boolean receipt = tokens != invalidate;
     if (v2 && body != null && body.length > (tokens == attest ? 2 * 1024 * 1024 : 65536)) throw new Rejected();
     try {
@@ -112,7 +156,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
       }
       if (response.statusCode() == 401) {
         tokens.discard();
-        throw new CredentialFailure("GATEWAY_TOKEN_REJECTED");
+        throw new CredentialFailure("GATEWAY_TOKEN_REJECTED", route(tokens));
       }
       if (v2 && tokens == invalidate && response.statusCode() == 200) throw new Rejected();
       return accept(response, receipt, tokens == evidence);
@@ -134,7 +178,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
         switch (decision.code()) {
           case "GATEWAY_CREDENTIAL_FILE_INVALID", "GATEWAY_TOKEN_INVALID", "GATEWAY_TOKEN_REJECTED",
               "GATEWAY_TOKEN_UNAVAILABLE", "GATEWAY_AUTH_CONFIGURATION_INVALID", "GATEWAY_AUTH_REQUIRED" ->
-              throw new CredentialFailure(decision.code());
+              throw new CredentialFailure(decision.code(), route(tokens));
         }
       }
       if (v2 && tokens == evidence && "PROVIDER_RESPONSE_TOO_LARGE".equals(decision.code()))
@@ -143,6 +187,10 @@ public final class RowModelGatewayClient implements RowModelGateway {
       // TLS and unrecognized transport failures included: nothing was refused.
       throw new Unavailable(decision.retryAfter(), decision.code());
     }
+  }
+
+  private String route(ClientCredentialsTokenSource tokens) {
+    return tokens == attest ? "ATTEST" : tokens == pin ? "PIN" : "EVIDENCE";
   }
 
   // The recipient refused this content. Any other answer describes its present condition: authorization and

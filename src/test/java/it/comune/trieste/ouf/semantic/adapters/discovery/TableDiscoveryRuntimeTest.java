@@ -120,6 +120,48 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
 
   @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
 
+  @Test void typedAndTextualReceiptsAreDistinctAndReconciled() throws Exception {
+    var member = importProperty("int");
+    UUID set = publish(member.revision(),key());
+    var pins = org.mockito.Mockito.mock(RowModelPins.class);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("release",set,"sha256:"+CATALOG),ontology.generation());
+    var vector = json.readTree(Files.readAllBytes(java.nio.file.Path.of("contracts/ouf.csv-reader-proofs.v1/01.json")));
+    var selected = DiscoveryFixtures.typed(view,ontology,"sha256:"+OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8)),
+        vector.get("transport"));
+    var profile = new Profile(key(),1,"table:0",PROFILE.schemaHash(),PROFILE.profileDigest());
+    org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(selected);
+    org.mockito.Mockito.when(pins.current(ACTOR.tenantId())).thenReturn(view);
+    var dynamic = new DiscoveryAssessmentService(db,json,new ReviewBatchProperties(true,10,
+        java.time.Duration.ofHours(1),1024),ontology,rdf);
+    dynamic.configure(transactions,Optional.of(pins));
+    var batch = OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    var candidate = new CandidateRef(null,null,member.revision());
+    var receipts = new ArrayList<Assessment>();
+    for (String id : List.of("IDENTITY","INTEGER_V1")) {
+      boolean typed = id.equals("INTEGER_V1");
+      var args = json.createObjectNode();
+      if (typed) args.set("proofHash",vector.get("proofHash"));
+      var request = new AssessRequest(batch,1L,candidate,new Target(0,ROW_CLASS,List.of(member.iri()),new Transform(id,1,args)));
+      var type = typed ? DataType.INTEGER : DataType.STRING;
+      var target = new TargetProfile(0,ROW_CLASS,type,3L,0L,null);
+      var fields = new TreeMap<String,Object>(Map.of("ordinal",0,"subjectRef",ROW_CLASS,"dataType",type,
+          "nonNullCount",3,"invalidCount",0));
+      var context = new AssessContext(profile,CATALOG,ROW_CLASS,OntopiaSnapshot.sha256(json.writeValueAsBytes(fields)),target,null,null);
+      var receipt = dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context);
+      assertThat(dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context)).isEqualTo(receipt);
+      if (typed) {
+        assertThat(db.sql("select expected_revision from ouf_sem.csv_reader_practice where pin_hash=:pin")
+            .param("pin",selected.pinHash()).query(Long.class).single()).isEqualTo(1L);
+        var foreign = new AssessRequest(batch,2L,candidate,request.target());
+        assertThatThrownBy(() -> dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,foreign,context)).hasMessage(STALE);
+      }
+      receipts.add(receipt);
+    }
+    assertThat(receipts.getLast().verdict()).isEqualTo(Verdict.FIT);
+    assertThat(receipts.getFirst().bindingHash()).isNotEqualTo(receipts.getLast().bindingHash());
+    assertThat(receipts.getFirst().assessRef()).isNotEqualTo(receipts.getLast().assessRef());
+  }
+
   @Test void manifestMembershipAndStableAssessmentUnderContention() throws Exception {
     var member = importProperty();
     var other = importProperty();
@@ -326,15 +368,17 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
 
   private record ImportedProperty(UUID revision, String iri) {}
 
-  private ImportedProperty importProperty() {
+  private ImportedProperty importProperty() { return importProperty("string"); }
+
+  private ImportedProperty importProperty(String datatype) {
     String namespace = "https://example.test/imported/";
     String local = "property-" + key();
     String iri = namespace + local;
     byte[] turtle = """
         <%s> a <http://www.w3.org/2002/07/owl#DatatypeProperty> ;
           <http://www.w3.org/2000/01/rdf-schema#domain> <%s> ;
-          <http://www.w3.org/2000/01/rdf-schema#range> <http://www.w3.org/2001/XMLSchema#string> .
-        """.formatted(iri, ROW_CLASS).getBytes(StandardCharsets.UTF_8);
+          <http://www.w3.org/2000/01/rdf-schema#range> <http://www.w3.org/2001/XMLSchema#%s> .
+        """.formatted(iri, ROW_CLASS, datatype).getBytes(StandardCharsets.UTF_8);
     var draft = interchange.importDraft(iri, "PROPERTY", namespace, local, "owner", "authority", "1.0.0",
         "text/turtle", turtle, ACTOR.subjectId());
     return new ImportedProperty(labelImportedFixture(draft), iri);
