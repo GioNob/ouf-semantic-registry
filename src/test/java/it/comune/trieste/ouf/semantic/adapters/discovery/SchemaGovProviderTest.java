@@ -20,6 +20,35 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class SchemaGovProviderTest {
+  @Test void incidentRequiresTheFailedRouteOrAllConfiguredProbeRoutes(){
+    var provider=new SchemaGovFetchFixture(1).provider;
+    assertThat(provider.requiredRoutes(Route.search)).containsExactly(Route.search);
+    assertThat(provider.requiredRoutes(Route.fetch)).containsExactly(Route.fetch);
+    assertThat(provider.requiredRoutes(null)).containsExactlyInAnyOrder(Route.search,Route.fetch);
+    var cfg=new SchemaGovProperties(true,URI.create("https://gateway.invalid"),"/search","/fetch",
+        Duration.ofSeconds(1),Duration.ofSeconds(2),8192,1,1,Duration.ofSeconds(1),3,Duration.ofSeconds(30),
+        List.of(TEST_NAMESPACE));
+    var restricted=new SchemaGovProvider(cfg,mock(BoundedGatewayClient.class),new ObjectMapper(),Clock.systemUTC());
+    assertThat(restricted.requiredRoutes(null)).containsExactly(Route.search);
+  }
+
+  @Test void onlySuccessfulOperationsCountEvenWhenTheLastGetIsDenied(){
+    var completed=java.util.EnumSet.noneOf(Route.class);
+    var traffic=new it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic(){
+      public void succeeded(Route route){completed.add(route);}
+    };
+    new SchemaGovFetchFixture(1).provider.searchWithNamespaceFilter(property,traffic);
+    assertThat(completed).containsExactly(Route.search);
+    completed.clear();
+    var denied=new SchemaGovFetchFixture(1,REMOTE_DENIAL);
+    denied.reject(REMOTE_DENIAL,"PROVIDER_HTTP_404");
+    denied.provider.searchWithNamespaceFilter(property,traffic);
+    assertThat(completed).containsExactly(Route.search);
+    var healthy=new SchemaGovFetchFixture(1,VALID);
+    healthy.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+    healthy.provider.searchWithNamespaceFilter(property,traffic);
+    assertThat(completed).containsExactly(Route.search,Route.fetch);
+  }
   @Test void knownRouteProbesUseOneExchangeEach(){
     var rows=new ObjectMapper().createArrayNode();
     rows.addObject().putObject("ok").put("value","1");

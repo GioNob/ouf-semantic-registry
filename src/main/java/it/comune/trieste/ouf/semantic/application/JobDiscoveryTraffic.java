@@ -25,6 +25,10 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
   private final String provider;
   private ProviderFailurePolicy.Decision optionalFailure;
   private Route operation;
+  private final java.util.EnumSet<Route> successes=java.util.EnumSet.noneOf(Route.class);
+
+  @Override public void succeeded(Route route){successes.add(route);}
+  boolean covers(java.util.Set<Route> required){return successes.containsAll(required);}
 
   @Override public void operation(Route route){operation=route;}
   Route operation(){return operation;}

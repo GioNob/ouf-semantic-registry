@@ -12,6 +12,7 @@ public interface SemanticDiscoveryProvider {
   interface HealthProbe {
     void probe(Instant deadline);
     default void probe(Instant deadline,DiscoveryTraffic.Route route){probe(deadline);}
+    default void probe(Instant deadline,DiscoveryTraffic.Route route,DiscoveryTraffic traffic){probe(deadline,route);}
   }
   String providerId();
   /** Stable, non-secret effective parameters used only as frame digest input. */

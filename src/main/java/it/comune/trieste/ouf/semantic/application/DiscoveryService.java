@@ -446,8 +446,13 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
       if(probe==null)continue;
       ProviderFailurePolicy.Decision result;
       try{
-        health.probe(java.time.Instant.now().plus(recovery.backoffCap()).minusMillis(100),probe.route());
+        var traffic=new ProbeDiscoveryTraffic(db,transactions,capacity,frame,generation,provider.providerId(),
+            probe,recovery.slotRetry());
+        health.probe(java.time.Instant.now().plus(recovery.backoffCap()).minusMillis(100),probe.route(),traffic);
         result=null;
+      }catch(ProbeDiscoveryTraffic.Deferred | JobDiscoveryTraffic.Stale | JobDiscoveryTraffic.ProfileDrift ignored){
+        // Local capacity says nothing about the provider: keep the incident code, so probes stay due.
+        return;
       }catch(RuntimeException failure){
         result=ProviderFailurePolicy.exception(failure);
       }
@@ -564,7 +569,9 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
       var checkpoint=last?null:checkpoint(plan,fallback?step:null);
       transition(lease,()->{
         if(local && !fallback)DiscoveryRecovery.started(db,recovery,lease,true);
-        finishProvider(lease,reading.optionalFailure());
+        if(reading.optionalFailure()!=null || !(provider instanceof SchemaGovProvider gateway)
+            || !machine.releaseUnproven(lease,route->traffic.covers(gateway.requiredRoutes(route))))
+          finishProvider(lease,reading.optionalFailure());
         if(reading.optionalFailure()!=null)machine.recordFailureRoute(lease,traffic.operation());
         machine.release(job);
         if(last)publish(job,plan.completed());
