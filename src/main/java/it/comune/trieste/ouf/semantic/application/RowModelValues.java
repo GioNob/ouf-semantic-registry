@@ -97,6 +97,8 @@ final class RowModelValues {
       return null;
     }
     var cells = profile.values.get(field);
+    if (profile.typed.containsKey(field) && rows.stream().noneMatch(i -> present(cells.get(i), reader)))
+      throw new Violation("VALUE_EVIDENCE_MISSING", field);
     var parts = key ? new Object[cells.size()] : null;
     for (int row = rows.nextSetBit(0); row >= 0; row = rows.nextSetBit(row + 1)) {
       String raw = cells.get(row);
@@ -222,7 +224,10 @@ final class RowModelValues {
       if (!bad.isEmpty()) throw new Violation("TARGET_VALUES_INVALID",
           field + " " + bad + ": Classe, percorso o valori incompatibili nelle righe indicate.");
     }
-    for (String range : ranges) {
+    var selection = profile.typed.get(field);
+    if (selection != null) {
+      if (!ranges.equals(Set.of(selection.range()))) throw new Violation("CSV_READER_BINDING_MISMATCH", field);
+    } else for (String range : ranges) {
       if (!AssessmentRules.acceptsLiteral(actual, AssessmentRules.expectedLiteral(actual, range, profile.v2)))
         throw new Violation("RANGE_TYPE_INCOMPATIBLE", field + " " + range);
     }

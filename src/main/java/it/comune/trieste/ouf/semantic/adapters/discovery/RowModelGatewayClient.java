@@ -80,7 +80,42 @@ public final class RowModelGatewayClient implements RowModelGateway {
     }
   }
 
+  @Override public boolean readerProbe(String scope, String cause) {
+    var uri = switch (cause) {
+      case "EVIDENCE" -> config.attestUri().resolve("csv-evidence");
+      case "ATTEST" -> config.attestUri();
+      case "PIN" -> config.attestUri().resolve("pin");
+      default -> throw new Rejected();
+    };
+    var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5))
+        .header("OUF-Ready-Scope", scope).header("OUF-Ready-Cause", cause)
+        .header("Cache-Control", "no-cache").method("HEAD", HttpRequest.BodyPublishers.noBody()).build();
+    try {
+      var response = BoundedResponseBody.send(http, request, 1024);
+      requireCertificate(response);
+      var headers = response.headers();
+      return response.statusCode() == 204
+          && headers.allValues("OUF-Ready-Scope").equals(java.util.List.of(scope))
+          && headers.allValues("OUF-Ready-Cause").equals(java.util.List.of(cause))
+          && headers.allValues("OUF-Ready-Profile").equals(java.util.List.of("ouf.csv-reader-proofs.v1"))
+          && headers.allValues("OUF-Ready-Epoch").size() == 1
+          && headers.firstValueAsLong("OUF-Ready-Epoch").orElse(0) > 0;
+    } catch (InterruptedException stopped) {
+      Thread.currentThread().interrupt();
+      return false;
+    } catch (Exception unavailable) { return false; }
+  }
+
   private byte[] exchange(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable, Runnable check) {
+    try {
+      return dispatch(destination, tokens, body, durable, check);
+    } catch (Unavailable failure) {
+      if (tokens == evidence || tokens == invalidate) throw failure;
+      throw new Unavailable(failure.retryAfter, failure.getMessage(), tokens == attest ? "ATTEST" : "PIN");
+    }
+  }
+
+  private byte[] dispatch(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable, Runnable check) {
     boolean receipt = tokens != invalidate;
     if (v2 && body != null && body.length > (tokens == attest ? 2 * 1024 * 1024 : 65536)) throw new Rejected();
     try {

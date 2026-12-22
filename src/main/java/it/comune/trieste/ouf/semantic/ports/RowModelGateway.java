@@ -5,6 +5,7 @@ import java.time.Duration;
 /** Only owner callbacks. No route allows a caller-selected destination or scope. */
 public interface RowModelGateway {
   default byte[] pin(java.util.UUID profileId, int profileVersion) { throw new Rejected(); }
+  default boolean readerProbe(String scope, String cause) { return false; }
   byte[] csvEvidence(byte[] body);
   byte[] attest(byte[] body);
   void catalogChanged(byte[] body);
@@ -27,10 +28,15 @@ public interface RowModelGateway {
 
   final class Unavailable extends RuntimeException {
     public final Duration retryAfter;
+    public final String route;
     public Unavailable(Duration retryAfter) { this(retryAfter, null); }
     /** The code is safe to log, never issuer or recipient content. */
     public Unavailable(Duration retryAfter, String code) {
+      this(retryAfter, code, "EVIDENCE");
+    }
+    public Unavailable(Duration retryAfter, String code, String route) {
       super(code);
+      this.route = route;
       this.retryAfter = retryAfter;
     }
   }

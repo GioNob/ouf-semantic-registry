@@ -33,6 +33,7 @@ final class RowModelCsvStore {
   private final SecretKey key;
   private final Clock clock;
   private final String destination;
+  final CsvReaderRecovery readers;
 
   RowModelCsvStore(JdbcTemplate db, TransactionTemplate tx, SecretKey key, Clock clock) {
     this(db, tx, key, clock, "");
@@ -40,6 +41,7 @@ final class RowModelCsvStore {
 
   RowModelCsvStore(JdbcTemplate db, TransactionTemplate tx, SecretKey key, Clock clock, String destination) {
     this.destination = destination;
+    readers = new CsvReaderRecovery(db, tx, clock, destination);
     this.db = db;
     this.tx = tx;
     this.key = key;
@@ -48,6 +50,7 @@ final class RowModelCsvStore {
 
   record Cursor(int pages, long offset, int bytes) {}
   record Claim(String scope, String pin, UUID session, int attempt, Instant deadline, Cursor cursor) {
+    boolean typed() { return pin.startsWith(CsvReaderRecovery.PREFIX); }
     boolean bare() { return pin.startsWith("sha256:"); }
     boolean inherited() { return pin.startsWith(INHERITED); }
     // The intent the pages and the callback were sealed with.
@@ -108,10 +111,15 @@ final class RowModelCsvStore {
     return claim;
   }
 
+  boolean readerCapacity() {
+    requireKey();
+    return db.queryForObject("select count(*) from ouf_sem.row_model_csv_checkpoint where " + Checkpoint.WORKING,
+        Integer.class, Timestamp.from(clock.instant().plus(Duration.ofMinutes(15)))) < 32;
+  }
+
   private Claim reserve(Stored stored, String scope, String pin) {
     if (stored != null) return reclaim(stored, pin, true);
-    if (db.queryForObject("select count(*) from ouf_sem.row_model_csv_checkpoint where " + Checkpoint.WORKING,
-        Integer.class, Timestamp.from(clock.instant().plus(Duration.ofMinutes(15)))) >= 32) throw new RowModelGateway.Unavailable(Duration.ofSeconds(60));
+    if (!readerCapacity()) throw new RowModelGateway.Unavailable(Duration.ofSeconds(60));
     var start = clock.instant();
     var deadline = start.plus(WINDOW);
     UUID session = UUID.randomUUID();
@@ -120,6 +128,8 @@ final class RowModelCsvStore {
         values (?,?,?,'READING',1,?,?)
         """, scope, pin, session, Timestamp.from(start.plusSeconds(LEASE)), Timestamp.from(deadline)) != 1)
       throw new RowModelRemote.Stale();
+    if (pin.startsWith(CsvReaderRecovery.PREFIX))
+      db.update("update ouf_sem.row_model_csv_checkpoint set reader_destination=? where scope_hash=?", destination, scope);
     return new Claim(scope, pin, session, 1, deadline, new Cursor(0, 0, 0));
   }
 
@@ -136,6 +146,11 @@ final class RowModelCsvStore {
     }
     if (start.isBefore(row.next))
       throw new RowModelGateway.Unavailable(Duration.between(start, row.next));
+    boolean renewed = old.typed() && row.state == Checkpoint.EXHAUSTED &&
+        Boolean.TRUE.equals(db.queryForObject("select reader_ready from ouf_sem.row_model_csv_checkpoint where scope_hash=?",
+            Boolean.class, scope));
+    if (old.typed() && !renewed && (row.state == Checkpoint.EXHAUSTED || CsvReaderRecovery.exhausted(old, start)))
+      throw new RowModelGateway.Unavailable(Duration.ofHours(1));
     // Check custody before taking over a prefix. A mismatched replica must not
     // consume an attempt or cause the original worker's encrypted pages to be erased.
     var callbacks = db.queryForList("""
@@ -156,18 +171,19 @@ final class RowModelCsvStore {
       }
     }
     // A stop erased the pages of a reading, and the prefix of another intent cannot be trusted.
-    boolean restart = !sealed && (!row.state.active() || !old.pin.equals(pin));
+    boolean restart = !old.typed() && !sealed && (!row.state.active() || !old.pin.equals(pin));
     if (!sealed && !restart && old.cursor.pages > 0) java.util.Arrays.fill(unseal(old, 0), (byte) 0);
     // The window bounds the counter, not the verification. The new one keeps the slowest pace reached.
     boolean renew = old.attempt >= ATTEMPTS || !start.isBefore(old.deadline);
-    int attempt = (renew ? Math.min(old.attempt, RowModelFailure.DELAYS.length) : old.attempt) + 1;
-    var deadline = renew ? start.plus(WINDOW) : old.deadline;
+    int attempt = renewed ? 1 : (renew ? Math.min(old.attempt, RowModelFailure.DELAYS.length) : old.attempt) + 1;
+    var deadline = renew || renewed ? start.plus(WINDOW) : old.deadline;
     var session = restart ? UUID.randomUUID() : old.session;
     var cursor = restart ? new Cursor(0, 0, 0) : old.cursor;
     String next = !sealed ? pin : old.bare() ? INHERITED + old.pin : old.pin;
     if (restart) db.update("delete from ouf_sem.row_model_csv_page where scope_hash=?", scope);
     db.update("""
-        update ouf_sem.row_model_csv_checkpoint set state='READING',database_failure=false,snapshot_hash=?,session_id=?,
+        update ouf_sem.row_model_csv_checkpoint set state='READING',reader_ready=false,database_failure=false,
+          reader_claim=case when snapshot_hash like 'csv-reader-v1:%' then gen_random_uuid() end,snapshot_hash=?,session_id=?,
           attempt=?,next_at=?,deadline=?,page_count=?,next_offset=?,byte_count=? where scope_hash=?
         """, next, session, attempt, Timestamp.from(start.plusSeconds(LEASE)), Timestamp.from(deadline),
         cursor.pages, cursor.offset, cursor.bytes, scope);
@@ -176,10 +192,12 @@ final class RowModelCsvStore {
 
   Delivery due() { return due(true); }
 
-  Delivery due(boolean codelists) {
+  Delivery due(boolean codelists) { return due(codelists, false); }
+
+  Delivery due(boolean codelists, boolean typed) {
     // Bound legacy classification per tick. Commit each skip before looking for another lease.
     for (int scanned = 0; scanned < 32; scanned++) {
-      var result = tx.execute(status -> poll(codelists));
+      var result = tx.execute(status -> poll(codelists, typed));
       if (result == null) return null;
       if (!result.skipped()) return result.delivery();
     }
@@ -188,14 +206,16 @@ final class RowModelCsvStore {
 
   private record Poll(Delivery delivery, boolean skipped) {}
 
-  private Poll poll(boolean codelists) {
+  private Poll poll(boolean codelists, boolean typed) {
     var rows = db.query("""
         select c.* from ouf_sem.row_model_csv_checkpoint c
         join ouf_sem.row_model_csv_review r using(scope_hash)
         where r.state='SENDING' and r.destination_hash=? and c.next_at<=? and (c.state<>'BLOCKED' or c.%s)
           and (? or not c.requires_codelist)
+          and (c.snapshot_hash not like 'csv-reader-v1:%%' or (? and
+            (c.reader_ready or c.state<>'EXHAUSTED' and c.attempt<128 and c.deadline>?)))
         order by c.next_at,c.scope_hash limit 1 for update of c skip locked
-        """.formatted(BARE), this::stored, destination, now(), codelists);
+        """.formatted(BARE), this::stored, destination, now(), codelists, typed, now());
     if (rows.isEmpty()) return null;
     var row = rows.getFirst();
     try {
@@ -265,6 +285,7 @@ final class RowModelCsvStore {
     // Only the head can create a result. From SEAL onwards Onboarding
     // deduplicates the original bytes by practice, expected version and digest.
     if (phase == Phase.SENDING) {
+      if (claim.typed() && !review.equals(head(review.practice))) throw new RowModelRemote.Stale();
       if (!Boolean.TRUE.equals(db.queryForObject("""
           select exists(select 1 from ouf_sem.row_model_csv_review
             where scope_hash=? and practice_hash=? and expected_version=? and revision=?
@@ -295,6 +316,10 @@ final class RowModelCsvStore {
   }
 
   Progress admit(String tenant, Review review, String intent, com.fasterxml.jackson.databind.JsonNode change) {
+    return admit(tenant, review, intent, change, null);
+  }
+
+  Progress admit(String tenant, Review review, String intent, com.fasterxml.jackson.databind.JsonNode change, UUID model) {
     requireKey();
     var progress = tx.execute(status -> {
       // Same lock order as SEAL. ACK holds the checkpoint until its deletion commits.
@@ -305,7 +330,15 @@ final class RowModelCsvStore {
           """, Long.class, tenant, review.pin);
       if (serials.size() != 1) throw new RowModelRemote.Stale();
       long serial = serials.getFirst();
+      if (model != null && db.update("""
+          update ouf_sem.csv_reader_practice set analysis_id=? where pin_hash=?
+            and (analysis_id is null or analysis_id=?)
+          """, model, review.pin, model) != 1) throw new RowModelRemote.Stale();
       var last = head(review.practice);
+      if (last != null && !last.equals(review) && db.queryForObject("""
+          select exists(select 1 from ouf_sem.row_model_csv_checkpoint
+          where scope_hash=? and snapshot_hash like 'csv-reader-v1:%' and state in ('PAUSED','EXHAUSTED','READING'))
+          """, Boolean.class, last.scope)) throw new RowModelRemote.Stale();
       boolean replay = review.equals(last);
       if (replay) {
         var receipts = db.queryForList("""
@@ -370,16 +403,18 @@ final class RowModelCsvStore {
   }
 
   private static final String OWNED = """
-       where scope_hash=? and snapshot_hash=? and session_id=? and attempt=? and state='READING' and next_at>?
+       where scope_hash=? and snapshot_hash=? and session_id=? and attempt=? and deadline=? and state='READING' and next_at>?
       """;
 
   private void update(Claim claim, String assignment, Object value) {
     var time = now();
     if (db.update("update ouf_sem.row_model_csv_checkpoint set " + assignment + " " + OWNED,
-        value, claim.scope, claim.pin, claim.session, claim.attempt, time) != 1) throw new RowModelRemote.Stale();
+        value, claim.scope, claim.pin, claim.session, claim.attempt, Timestamp.from(claim.deadline), time) != 1) throw new RowModelRemote.Stale();
   }
 
   void check(Claim claim) {
+    if (claim.typed() && !clock.instant().isBefore(claim.deadline))
+      throw new RowModelGateway.Unavailable(Duration.ZERO, "WINDOW_ENDED");
     update(claim, "next_at=?", Timestamp.from(clock.instant().plusSeconds(LEASE)));
   }
 
@@ -443,7 +478,7 @@ final class RowModelCsvStore {
           byte_count=byte_count+?,next_at=?
           """ + OWNED + " and page_count=? and next_offset=? and byte_count=?",
           next, page.length, Timestamp.from(clock.instant().plusSeconds(LEASE)), claim.scope, claim.pin,
-          claim.session, claim.attempt, time, before.pages, before.offset, before.bytes) != 1)
+          claim.session, claim.attempt, Timestamp.from(claim.deadline), time, before.pages, before.offset, before.bytes) != 1)
         throw new RowModelRemote.Stale();
       db.update("insert into ouf_sem.row_model_csv_page(scope_hash,page_index,sealed) values(?,?,?)",
           claim.scope, before.pages, sealed);
@@ -453,13 +488,25 @@ final class RowModelCsvStore {
   void complete(Claim claim) {
     var time = now();
     if (db.update("delete from ouf_sem.row_model_csv_checkpoint " + OWNED,
-        claim.scope, claim.pin, claim.session, claim.attempt, time) != 1) throw new RowModelRemote.Stale();
+        claim.scope, claim.pin, claim.session, claim.attempt, Timestamp.from(claim.deadline), time) != 1) throw new RowModelRemote.Stale();
   }
 
   <T> T attempt(Claim claim, java.util.function.Supplier<T> work) {
     try {
       return work.get();
     } catch (RuntimeException failure) {
+      if (claim.typed()) {
+        String dependency = CsvReaderRecovery.dependency(failure);
+        if (dependency == null) {
+          block(claim);
+          throw failure;
+        }
+        var delay = RowModelFailure.backoff(claim.attempt);
+        var requested = RowModelFailure.retryAfter(failure);
+        if (requested != null && requested.compareTo(delay) > 0) delay = requested;
+        readers.pause(claim, dependency, delay);
+        throw new RowModelGateway.Unavailable(delay);
+      }
       var delay = RowModelFailure.retryAfter(failure);
       if (delay != null) {
         var wait = pause(claim, delay);
@@ -485,6 +532,8 @@ final class RowModelCsvStore {
     // RECONCILE retains the encrypted callback, prefix and incident budget.
     db.update("""
         delete from ouf_sem.row_model_csv_page where scope_hash=? and not exists
+        (select 1 from ouf_sem.row_model_csv_checkpoint c where c.scope_hash=row_model_csv_page.scope_hash
+            and c.snapshot_hash like 'csv-reader-v1:%') and not exists
         (select 1 from ouf_sem.row_model_csv_review where scope_hash=? and state='SENDING')
         """, scope, scope);
   }
@@ -515,7 +564,7 @@ final class RowModelCsvStore {
     var time = now();
     tx.executeWithoutResult(status -> db.queryForList("""
         select scope_hash from ouf_sem.row_model_csv_checkpoint c
-        where %s and deadline<=? and next_at<=? and not exists (select 1 from ouf_sem.row_model_csv_review r
+        where %s and snapshot_hash not like 'csv-reader-v1:%%' and deadline<=? and next_at<=? and not exists (select 1 from ouf_sem.row_model_csv_review r
           where r.scope_hash=c.scope_hash and r.state='SENDING' and r.destination_hash=?) for update skip locked
         """.formatted(Checkpoint.ACTIVE), String.class, time, time, destination)
         .forEach(scope -> stop(scope, Checkpoint.EXHAUSTED)));

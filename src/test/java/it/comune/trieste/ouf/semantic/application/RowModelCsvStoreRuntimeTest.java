@@ -36,6 +36,7 @@ class RowModelCsvStoreRuntimeTest {
   }
 
   @AfterEach void cleanup() {
+    db.update("delete from ouf_sem.csv_reader_window where scope_hash=?", scope);
     db.update("delete from ouf_sem.row_model_pin_locator where tenant_id=?", scope);
     db.update("delete from ouf_sem.row_model_csv_review where practice_hash=?", scope);
     db.update("delete from ouf_sem.row_model_csv_checkpoint where scope_hash=?", scope);
@@ -50,6 +51,56 @@ class RowModelCsvStoreRuntimeTest {
         select state || '/' || attempt || '/' || (select count(*) from ouf_sem.row_model_csv_page p
         where p.scope_hash=c.scope_hash) from ouf_sem.row_model_csv_checkpoint c where scope_hash=?
         """, String.class, scope);
+  }
+
+  @Test void typedWindowRequiresSameCauseAndKeepsTheEncryptedPrefix() {
+    var gateway = org.mockito.Mockito.mock(RowModelGateway.class);
+    String intent = CsvReaderRecovery.PREFIX+"snapshot";
+    var store = restart(0);
+    var first = store.open(scope,intent);
+    store.append(first,first.cursor(),1,page);
+    assertThatThrownBy(() -> store.attempt(first, () -> {
+      throw new RowModelGateway.Unavailable(Duration.ofHours(25),"HTTP_503","EVIDENCE");
+    })).isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThat(state()).isEqualTo("EXHAUSTED/1/1");
+    restart(86401).readers.poll(gateway,null);
+    org.mockito.Mockito.verifyNoInteractions(gateway);
+    var due = restart(90000);
+    due.readers.poll(gateway,null);
+    org.mockito.Mockito.verify(gateway).readerProbe(scope,"EVIDENCE");
+    assertThatThrownBy(() -> due.open(scope,intent)).isInstanceOf(RowModelGateway.Unavailable.class);
+    org.mockito.Mockito.when(gateway.readerProbe(scope,"EVIDENCE")).thenReturn(true);
+    restart(93599).readers.poll(gateway,null);
+    org.mockito.Mockito.verify(gateway).readerProbe(scope,"EVIDENCE");
+    var recovered = restart(93600);
+    recovered.readers.poll(gateway,null);
+    var next = recovered.open(scope,intent);
+    assertThat(next.attempt()).isOne();
+    assertThat(next.deadline()).isAfter(first.deadline());
+    assertThat(recovered.load(next,0)).isEqualTo(page);
+    assertThatThrownBy(() -> recovered.open(scope,intent)).isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThatThrownBy(() -> recovered.check(first)).isInstanceOf(RuntimeException.class);
+    assertThat(db.queryForObject("select sum(attempts) from ouf_sem.csv_reader_window where scope_hash=? and recovered_at is not null",
+        Integer.class,scope)).isOne();
+    recovered.block(next);
+    assertThat(state()).isEqualTo("BLOCKED/1/1");
+    assertThatThrownBy(() -> restart(200000).open(scope,intent)).isInstanceOf(RowModelRemote.Stale.class);
+  }
+
+  @Test void typedAttemptLimitCannotBeResetByRestart() {
+    String intent = CsvReaderRecovery.PREFIX+"snapshot";
+    restart(0).open(scope,intent);
+    assertThatThrownBy(() -> db.update("update ouf_sem.row_model_csv_checkpoint set attempt=2 where scope_hash=?",scope))
+        .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+    db.update("update ouf_sem.row_model_csv_checkpoint set attempt=127,reader_claim=gen_random_uuid() where scope_hash=?",scope);
+    var last = restart(31);
+    var claim = last.open(scope,intent);
+    assertThat(claim.attempt()).isEqualTo(128);
+    assertThatThrownBy(() -> last.attempt(claim, () -> {
+      throw new RowModelGateway.Unavailable(Duration.ZERO,"HTTP_503","ATTEST");
+    })).isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThatThrownBy(() -> restart(3000).open(scope,intent)).isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThat(state()).isEqualTo("EXHAUSTED/128/0");
   }
 
   @Test void postgresStatementTimeoutResumesTheSameSessionAfterRollback() {

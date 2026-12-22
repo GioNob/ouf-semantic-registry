@@ -151,6 +151,8 @@ final class RowModelRules {
     String phase = map ? "VALUES" : "FIELDS";
     var errors = values.errors(field, leaf, terminal ? subjects : null);
     for (var error : errors) fail(error, phase, fields);
+    if (terminal && errors.isEmpty() && profile.typed.containsKey(field))
+      pass("CSV_READER_PROVEN", "VALUES", fields, proofs);
     if (terminal && errors.isEmpty()) pass(map ? "VOCABULARY_MEMBERSHIP" : "TERMINAL_RANGE", phase, fields, proofs);
   }
 
