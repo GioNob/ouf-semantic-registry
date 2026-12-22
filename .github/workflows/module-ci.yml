@@ -178,6 +178,29 @@ jobs:
       - name: Inspect image as non-root
         run: |
           test "$(docker image inspect "ouf-semantic-registry:$GITHUB_SHA" --format '{{.Config.User}}')" = "10001:10001"
+      - name: Scan exact production image including unfixed HIGH CRITICAL UNKNOWN
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: ouf-semantic-registry:${{ github.sha }}
+          format: json
+          output: target/trivy-image.json
+          list-all-pkgs: true
+          scanners: vuln
+          severity: HIGH,CRITICAL,UNKNOWN
+          ignore-unfixed: false
+          exit-code: 1
+      - name: Report blocking vulnerabilities
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          report = pathlib.Path('target/trivy-image.json')
+          if report.is_file():
+              for result in json.loads(report.read_text()).get('Results') or []:
+                  for v in result.get('Vulnerabilities') or []:
+                      print(v['Severity'], v['VulnerabilityID'], v['PkgName'],
+                            v['InstalledVersion'], '->', v.get('FixedVersion') or 'nessuna correzione')
+          PY
       - name: Package the candidate for the predecessor-return job
         env:
           OUF_REVIEWED_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
