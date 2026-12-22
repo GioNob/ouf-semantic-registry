@@ -12,6 +12,33 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class CodelistPinClientTest {
+  @Test void issuerFailureBeforePin(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+    var endpoint = URI.create("https://gateway.invalid/api/internal/v2/onboarding/row-model/");
+    var secret = java.nio.file.Files.writeString(dir.resolve("credential"),"fixture");
+    if (secret.getFileSystem().supportedFileAttributeViews().contains("posix"))
+      java.nio.file.Files.setPosixFilePermissions(secret,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    var settings = new RowModelRemoteProperties("tenant","owner",dir,dir,endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"),endpoint.resolve("token"),"service",secret);
+    var gateway = new RowModelGatewayClient(settings,new ObjectMapper(),true);
+    HttpResponse<byte[]> response = mock(HttpResponse.class);
+    when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("7200")),(k,v)->true));
+    try (var http = mockStatic(BoundedResponseBody.class)) {
+      http.when(() -> BoundedResponseBody.send(any(),any(),eq(32768))).thenReturn(response);
+      org.junit.jupiter.api.function.Executable pin = () -> gateway.verificationPin(UUID.randomUUID(),1,()->{},null);
+      for (int status : List.of(507,599,429)) {
+        when(response.statusCode()).thenReturn(status);
+        assertEquals(7200,assertThrows(RowModelGateway.Unavailable.class,pin).retryAfter.getSeconds());
+      }
+      when(response.statusCode()).thenReturn(401);
+      assertThrows(RowModelGatewayClient.CredentialFailure.class,pin);
+      http.when(() -> BoundedResponseBody.send(any(),any(),eq(32768))).thenThrow(new java.net.SocketException());
+      assertThrows(RowModelGateway.Unavailable.class,pin);
+      http.when(() -> BoundedResponseBody.send(any(),any(),eq(32768)))
+          .thenThrow(new java.util.concurrent.ExecutionException(new java.io.IOException()));
+      assertThrows(RowModelGateway.Unavailable.class,pin);
+    }
+  }
+
   @Test void exactQueryAndReply() throws Exception {
     var json = new ObjectMapper();
     var endpoint = URI.create("https://gateway.invalid/api/internal/v2/onboarding/row-model/");
@@ -21,7 +48,7 @@ class CodelistPinClientTest {
     Map<ClientCredentialsTokenSource,String> scopes = new IdentityHashMap<>();
     try (var tokens = mockConstruction(ClientCredentialsTokenSource.class, (source, context) -> {
         scopes.put(source,((GatewayOAuthProperties)context.arguments().getFirst()).scope());
-        when(source.get(anyLong(),anyBoolean(),anyString(),anyBoolean())).thenReturn("fixture");
+        when(source.get(anyLong(),anyBoolean(),anyString(),anyBoolean(),eq(true))).thenReturn("fixture");
       });
          var http = mockStatic(BoundedResponseBody.class)) {
       var gateway = new RowModelGatewayClient(settings,json,true);

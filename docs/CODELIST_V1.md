@@ -38,6 +38,10 @@ Limiti locali di 8 richieste pendenti per fonte, 64 per tenant, 2 MiB per richie
 
 * `exchange.schema.json:10515,10669,10839` ammette profileVersion fino a 9007199254740991, mentre il selettore del pin a riga 9513 si ferma a 2147483647. Uniformare i tre ingressi al massimo del selettore. Semantic rifiuta i valori non rileggibili prima della prenotazione.
 
-Per D-174 Semantic sospende il PIN dei vocabolari su ogni 5xx, conserva la richiesta e rispetta un Retry-After valido. La ripresa attende anche una policy IAM assente o scaduta. Un diniego esplicito chiude la pratica.
+Per D-174 il PIN dei vocabolari e il rinnovo del suo token condividono la classificazione di 408, 429 e ogni 5xx. Semantic rispetta Retry-After valido. Se l'emittente rifiuta la credenziale, il chiamante riceve ancora l'errore e la sessione conserva il pendente con motivo CREDENTIAL. La ripresa rilegge la credenziale entro il budget della sessione. RowModelFailure.exchangeRetry distingue le attese dai rifiuti definitivi.
+
+Sulle rotte dello scambio, una policy IAM assente o scaduta produce 503 anche prima della prenotazione. Un diniego esplicito produce 403. Se la prima registrazione CSV fallisce prima di lasciare una traccia, HEAD verifica comunque identit?, certificato e permesso sull'ambito. Senza una fonte risolvibile pu? attestare solo la capacit? del tenant e la disponibilit? del catalogo e del database. La sonda non registra fonti e non autorizza VERIFY, che ricontrolla i limiti per fonte.
+
+Il controllo dell'artefatto evidence comprende l'involucro JSON canonico e usa lo stesso limite di 64 MiB prima della prenotazione, al deposito e alla lettura. CodelistExchangeTest verifica 8.192 osservazioni per 2.335.024 byte. Il limite di 2 MiB vale per la singola richiesta in ingresso.
 
 Le prove di modulo comprendono CodelistExchangeTest, CodelistExchangeApiTest, CodelistPinClientTest, CodelistIndexTest e CodelistVerificationTest. CodelistPersistenceRuntimeTest richiede PostgreSQL e verifica anche la ripresa su nuova istanza, i conflitti di pagina e il deposito collegato alla ricevuta.

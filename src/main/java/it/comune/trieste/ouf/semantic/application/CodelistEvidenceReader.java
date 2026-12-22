@@ -35,7 +35,11 @@ final class CodelistEvidenceReader {
           + request.get("observations").size() <= request.get("observationCount").intValue(), "CODELIST_PAGE");
     }
     validateCode(proposal, "proposal");
-    if (!page) validateCode(evidence, "evidence");
+    if (!page) {
+      validateCode(evidence, "evidence");
+      // The assembled document can exceed the wire limit of a single VERIFY page.
+      CodelistExchangeStore.result("evidence", hash(evidence), evidence);
+    }
     dependencies(proposal, strings(proposal.path("dependsOn")));
     if (!tenant.equals(evidence.path("tenant").textValue()) || !proposal.path("field").equals(evidence.get("field"))
         || !request.path("sourceId").equals(evidence.get("sourceId"))) throw new SecurityException();

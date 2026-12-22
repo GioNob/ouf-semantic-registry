@@ -46,6 +46,10 @@ final class CodelistExchangeApi implements RowModelDatabaseErrors {
         .header("OUF-Ready-Epoch",Long.toString(epoch)).build();
   }
 
+  @ExceptionHandler(RowModelRemote.PolicyUnavailable.class)
+  ResponseEntity<Void> policy(HttpServletRequest request, RowModelRemote.PolicyUnavailable failure) {
+    return api.policy(request,failure);
+  }
   @ExceptionHandler(SecurityException.class)
   ResponseEntity<Void> denied() { return api.denied(); }
   @ExceptionHandler({IllegalArgumentException.class, IOException.class})

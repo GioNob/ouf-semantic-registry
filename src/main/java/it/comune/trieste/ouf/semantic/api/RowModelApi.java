@@ -50,10 +50,19 @@ public final class RowModelApi implements RowModelDatabaseErrors {
     return authority;
   }
 
+  private PrincipalContext principal(HttpServletRequest request) {
+    try {
+      return OwnerAuthorization.bind(request).principal();
+    } catch (SecurityException failure) {
+      if (codes && CodelistExchangeFilter.exchangeRoute(request)
+          && RowModelFailure.policyMissing(failure)) throw new RowModelRemote.PolicyUnavailable();
+      throw failure;
+    }
+  }
+
   private RowModelRemote.Authority authorize(HttpServletRequest request, String capability) {
     if (v2 && request.getHeader("Idempotency-Key") != null) throw new IllegalArgumentException();
-    var owner = OwnerAuthorization.bind(request);
-    var actor = owner.principal();
+    var actor = principal(request);
     if (actor.actorType() != PrincipalContext.ActorType.SERVICE
         || !settings.onboardingClient().equals(actor.servicePrincipalId())
         || !settings.tenant().equals(actor.tenantId()) || !actor.scopes().contains(capability))
@@ -87,9 +96,11 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   }
 
   // Always the policy in force, not the one of the request: an unrelated change must not matter, a missing grant must.
-  private static AuthorizationPolicy.PolicyBundle live(HttpServletRequest request) {
-    if (!(request.getServletContext().getAttribute(ServletAuthorization.RUNTIME) instanceof LocalAuthorization runtime))
+  private AuthorizationPolicy.PolicyBundle live(HttpServletRequest request) {
+    if (!(request.getServletContext().getAttribute(ServletAuthorization.RUNTIME) instanceof LocalAuthorization runtime)) {
+      if (codes && CodelistExchangeFilter.exchangeRoute(request)) throw new RowModelRemote.PolicyUnavailable();
       throw new SecurityException();
+    }
     return live(runtime);
   }
 
@@ -207,7 +218,7 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   ObjectNode reader(HttpServletRequest request, boolean artifact) throws IOException {
     if (codes && request.getHeader("Idempotency-Key") != null) throw new IllegalArgumentException();
     var capability = artifact ? ARTIFACT : READ;
-    var actor = OwnerAuthorization.bind(request).principal();
+    var actor = principal(request);
     if (!v2 || actor.actorType() != PrincipalContext.ActorType.SERVICE
         || !settings.tenant().equals(actor.tenantId()) || !actor.scopes().equals(java.util.Set.of(capability))
         || codes && settings.onboardingClient().equals(actor.servicePrincipalId())
@@ -275,6 +286,11 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   ResponseEntity<Void> busy() { return ResponseEntity.status(429).build(); }
   @ExceptionHandler(SecurityException.class)
   ResponseEntity<Void> denied() { return ResponseEntity.status(403).build(); }
+  @ExceptionHandler(RowModelRemote.PolicyUnavailable.class)
+  ResponseEntity<Void> policy(HttpServletRequest request, RowModelRemote.PolicyUnavailable failure) {
+    return codes && CodelistExchangeFilter.exchangeRoute(request)
+        ? ResponseEntity.status(503).header("Retry-After","5").build() : waiting(failure);
+  }
   @ExceptionHandler(RowModelRemote.NotPermitted.class)
   ResponseEntity<Void> waiting(RowModelRemote.NotPermitted missing) {
     var response = ResponseEntity.status(403);

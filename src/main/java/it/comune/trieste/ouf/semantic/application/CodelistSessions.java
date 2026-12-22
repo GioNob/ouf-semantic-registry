@@ -47,9 +47,11 @@ final class CodelistSessions {
           ',"ouf.semantic.row-model.assess/codelist:' || h || '"]','UTF8')),'hex')=?
           """, String.class, tenant, tenant, scope);
     }
-    if (sources.size() != 1 || !scope.equals(CodelistExchangeStore.scope(tenant,sources.getFirst())))
+    // HEAD is already authorized for this exact scope. A failed first CSV registration
+    // leaves no reverse mapping. Probe capacity only, never create a binding or admit work.
+    String source = sources.isEmpty() ? null : sources.getFirst();
+    if (source != null && (sources.size() != 1 || !scope.equals(CodelistExchangeStore.scope(tenant,source))))
       throw new SecurityException();
-    String source = sources.getFirst();
     boolean unknown = "SOURCE_OUTCOME_UNKNOWN".equals(cause);
     Boolean ready = db.queryForObject("""
         select not pg_is_in_recovery() and current_setting('transaction_read_only')='off'
@@ -204,50 +206,17 @@ final class CodelistSessions {
     });
   }
 
-  private static boolean transientDatabase(RuntimeException failure) {
-    if (!RowModelFailure.temporaryDatabase(failure)) return false;
-    boolean transientCause = false;
-    var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
-    for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause()) {
-      if (cause instanceof org.springframework.dao.TransientDataAccessException
-          || cause instanceof java.sql.SQLTransientException
-          || cause instanceof org.springframework.transaction.TransactionTimedOutException)
-        transientCause = true;
-      if (cause instanceof java.sql.SQLException sql && sql.getSQLState() != null) {
-        switch (sql.getSQLState()) {
-          case "08000", "08001", "08003", "08006", "40001", "40P01", "55P03",
-               "57P01", "57P02", "57P03", "53300" -> transientCause = true;
-          default -> { return false; }
-        }
-      }
-    }
-    return transientCause;
-  }
-
   RuntimeException failed(Claim c, RuntimeException failure) {
     if ("DONE".equals(c.state())) return failure;
-    Duration hint = switch (failure) {
-      case RowModelGateway.Unavailable e -> e.retryAfter;
-      case RowModelCatalog.Temporary e -> Duration.ofSeconds(e.retrySeconds());
-      case RowModelRemote.PolicyUnavailable e -> Duration.ZERO;
-      case RowModelRemote.NotPermitted e -> e.retryAfter;
-      default -> transientDatabase(failure) ? Duration.ZERO : null;
-    };
+    var retry = RowModelFailure.exchangeRetry(failure);
+    Duration hint = retry == null ? null : retry.after();
     var now = clock.instant();
     var wait = RowModelFailure.backoff(c.attempts());
     if (hint != null && hint.compareTo(wait) > 0) wait = hint;
     boolean exhausted = c.attempts() >= 128 || !now.plus(wait).isBefore(c.deadline()) || "OPEN".equals(c.state());
     if ("OPEN".equals(c.state()) && wait.toSeconds() < 3600) wait = Duration.ofHours(1);
     String state = hint == null ? "BLOCKED" : exhausted ? "OPEN" : "PAUSED";
-    String reason = switch (failure) {
-      case RowModelGateway.Unavailable e -> "STORE_FULL".equals(e.getMessage()) ? "STORE_FULL"
-          : "HTTP_429".equals(e.getMessage()) ? "SOURCE_RATE_LIMITED"
-          : "OUTCOME_UNKNOWN".equals(e.getMessage()) || "INTERRUPTED".equals(e.getMessage())
-              ? "SOURCE_OUTCOME_UNKNOWN" : "PIN";
-      case RowModelCatalog.Temporary e -> "CATALOG";
-      case RowModelRemote.NotPermitted e -> "AUTHORITY";
-      default -> hint == null ? failure.getClass().getSimpleName() : "DATABASE";
-    };
+    String reason = retry == null ? failure.getClass().getSimpleName() : retry.dependency();
     db.update("""
         update ouf_sem.codelist_session set state=?,next_at=?,
         reason=case when state='OPEN' and ?='OPEN' then coalesce(reason,?) else ? end
@@ -259,7 +228,8 @@ final class CodelistSessions {
         where s.tenant_id=p.tenant_id and s.operation=p.operation and s.state='BLOCKED'
         and p.tenant_id=? and p.operation=?
         """, c.tenant(), c.operation());
-    return hint == null ? failure : new RowModelGateway.Unavailable(wait,
+    // Keep the issuer refusal observable through the existing credential error handler.
+    return hint == null || "CREDENTIAL".equals(reason) ? failure : new RowModelGateway.Unavailable(wait,
         "SOURCE_RATE_LIMITED".equals(reason) ? "HTTP_429" : null);
   }
 }

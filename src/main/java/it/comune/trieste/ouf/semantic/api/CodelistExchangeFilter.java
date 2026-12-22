@@ -17,7 +17,11 @@ final class CodelistExchangeFilter extends OncePerRequestFilter {
       BASE + "codelist/index", BASE + "codelist/artifact");
 
   @Override protected boolean shouldNotFilter(HttpServletRequest request) {
-    return !PATHS.contains(request.getRequestURI().substring(request.getContextPath().length()));
+    return !exchangeRoute(request);
+  }
+
+  static boolean exchangeRoute(HttpServletRequest request) {
+    return PATHS.contains(request.getRequestURI().substring(request.getContextPath().length()));
   }
 
   @Override protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)

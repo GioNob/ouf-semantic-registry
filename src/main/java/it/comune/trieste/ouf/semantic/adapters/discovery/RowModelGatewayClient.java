@@ -70,15 +70,9 @@ public final class RowModelGatewayClient implements RowModelGateway {
   static byte[] acceptPin(HttpResponse<byte[]> response) {
     int status = response.statusCode();
     var headers = response.headers();
-    // D-174 extends only verification PIN to every server error.
-    if (status == 408 || status == 429 || status >= 500 && status < 600) {
-      var hints = headers.allValues("Retry-After");
-      Duration wait = Duration.ZERO;
-      if (hints.size() == 1 && hints.getFirst().matches("[1-9][0-9]{0,11}")) {
-        wait = Duration.ofSeconds(Long.parseLong(hints.getFirst()));
-      }
-      throw new Unavailable(wait, "HTTP_" + status, "PIN");
-    }
+    var decision = ProviderFailurePolicy.verification(status,headers,Clock.systemUTC());
+    if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT)
+      throw new Unavailable(decision.retryAfter(), "HTTP_" + status, "PIN");
     if (status != 200 || !headers.allValues("Cache-Control").equals(java.util.List.of("no-store"))
         || headers.allValues("Content-Type").size() != 1 || headers.firstValue("Content-Encoding").isPresent())
       throw new Rejected();
@@ -166,8 +160,9 @@ public final class RowModelGatewayClient implements RowModelGateway {
         selector = tokens == pin ? destination.getRawQuery() : json.readTree(body).required("practiceRef").textValue();
         if (selector == null || selector.isBlank()) throw new Rejected();
       }
-      String token = tokens.get(System.nanoTime() + Duration.ofSeconds(5).toNanos(),
-          v2 || !receipt || tokens == evidence, selector, durable);
+      long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+      String token = verification ? tokens.get(deadline,true,selector,durable,true)
+          : tokens.get(deadline,v2 || !receipt || tokens == evidence, selector, durable);
       var builder = HttpRequest.newBuilder(destination).timeout(Duration.ofSeconds(5))
           .header("Accept", "application/json").header("Authorization", "Bearer " + token);
       if (body == null) builder.GET();

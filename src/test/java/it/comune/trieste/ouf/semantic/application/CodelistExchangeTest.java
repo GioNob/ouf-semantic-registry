@@ -40,6 +40,12 @@ public class CodelistExchangeTest {
     verify(db).update(contains("update ouf_sem.codelist_session"),eq("PAUSED"),any(),eq("PAUSED"),
         eq("AUTHORITY"),eq("AUTHORITY"),eq("tenant-a"),eq("verify"),eq(1L),eq(2L));
     verify(db,never()).update(contains("delete"),any(Object[].class));
+    var rejected = mock(it.comune.trieste.ouf.semantic.adapters.discovery.RowModelGatewayClient.CredentialFailure.class);
+    when(rejected.getMessage()).thenReturn("GATEWAY_TOKEN_REJECTED");
+    assertSame(rejected,sessions.failed(claim,rejected));
+    verify(db).update(contains("update ouf_sem.codelist_session"),eq("PAUSED"),any(),eq("PAUSED"),
+        eq("CREDENTIAL"),eq("CREDENTIAL"),eq("tenant-a"),eq("verify"),eq(1L),eq(2L));
+    verify(db,never()).update(contains("delete"),any(Object[].class));
     var denial = new SecurityException();
     assertSame(denial,sessions.failed(claim,denial));
   }
@@ -59,6 +65,45 @@ public class CodelistExchangeTest {
 
   public static String probeScope(JsonNode request) {
     return CodelistExchangeStore.scope("tenant-a",hash(request.get("sourceId")));
+  }
+
+  @Test void assembledEvidenceCheckedBeforeReservation() throws Exception {
+    var full = body("VERIFY_FINAL");
+    var evidence = (ObjectNode)full.remove("context");
+    full.remove(List.of("evidenceHash","observationCount"));
+    full.set("evidence",evidence);
+    var items = evidence.putArray("observations");
+    body("VERIFY_PAGE").get("observations").forEach(items::add);
+    for (int i=0; i<8190; i++)
+      items.addObject().put("original"," ".repeat(128+i%128)+"X-A"+" ".repeat(i/128))
+          .put("frequency",1).put("referenceDate","2026-03-01");
+    String digest = hash(evidence);
+    var artifact = CodelistExchangeStore.result("evidence",digest,evidence);
+    int bytes = JSON.writeValueAsBytes(artifact).length;
+    assertEquals(2335024,bytes);
+    assertTrue(bytes <= read(Files.readAllBytes(ROOT.resolve("routes.json")))
+        .at("/routes/ARTIFACT_I_evidence/responseBytes").intValue());
+    try (var store = mockStatic(CodelistExchangeStore.class,CALLS_REAL_METHODS)) {
+      CodelistEvidenceReader.validateRequest(full,evidence.get("tenant").asText());
+      store.verify(() -> CodelistExchangeStore.result(eq("evidence"),eq(digest),any()));
+    }
+  }
+
+  @Test void firstCsvProbeAfterRegistrationOutage() {
+    var db = mock(JdbcTemplate.class);
+    when(db.getDataSource()).thenReturn(mock(javax.sql.DataSource.class));
+    var sessions = new CodelistSessions(db,Clock.systemUTC());
+    var config = new RowModelNegotiation(true,List.of(),false,true,List.of(),true);
+    var source = hash(body("VERIFY_FINAL").get("sourceId"));
+    when(db.update(contains("insert into ouf_sem.codelist_scope"),any(Object[].class)))
+        .thenThrow(new org.springframework.jdbc.CannotGetJdbcConnectionException("offline"));
+    assertThrows(org.springframework.jdbc.CannotGetJdbcConnectionException.class,
+        () -> sessions.remember("tenant-a",source));
+    when(db.queryForObject(contains("pg_is_in_recovery"),eq(Boolean.class),any(Object[].class))).thenReturn(false,true);
+    when(db.queryForObject(contains("nextval"),eq(Long.class))).thenReturn(7L);
+    var scope = CodelistExchangeStore.scope("tenant-a",source);
+    assertEquals(0,sessions.epoch("tenant-a",scope,"SOURCE_UNAVAILABLE",config));
+    assertEquals(7,sessions.epoch("tenant-a",scope,"SOURCE_UNAVAILABLE",config));
   }
 
   @Test void mixed() {

@@ -73,8 +73,11 @@ class CodelistPersistenceRuntimeTest {
     var release = new RowModelCatalog.Release(null, view, null, evaluator);
     when(catalog.snapshot()).thenReturn(release);
     var gateway = mock(RowModelGateway.class);
+    var rejected = mock(it.comune.trieste.ouf.semantic.adapters.discovery.RowModelGatewayClient.CredentialFailure.class);
+    when(rejected.getMessage()).thenReturn("GATEWAY_TOKEN_REJECTED");
     when(gateway.verificationPin(eq(id),eq(1),any(Runnable.class),isNull()))
         .thenThrow(new RowModelGateway.Unavailable(Duration.ofHours(2),"HTTP_429","PIN"))
+        .thenThrow(rejected)
         .thenThrow(new RowModelGateway.Unavailable(Duration.ofHours(2),"HTTP_507","PIN"))
         .thenReturn(canonical(owner).getBytes(java.nio.charset.StandardCharsets.UTF_8));
     var key = javax.crypto.KeyGenerator.getInstance("AES").generateKey();
@@ -89,6 +92,10 @@ class CodelistPersistenceRuntimeTest {
         actor -> ref -> { throw new RowModelRemote.PolicyUnavailable(); }));
     assertEquals("PAUSED",db.queryForObject(
         "select state from ouf_sem.codelist_session where tenant_id=? and reason='AUTHORITY'",String.class,tenant));
+    db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",tenant);
+    assertSame(rejected,assertThrows(RuntimeException.class, () -> reopen.get().resumeVerification(tenant, actor -> ref -> {})));
+    assertEquals("PAUSED",db.queryForObject(
+        "select state from ouf_sem.codelist_session where tenant_id=? and reason='CREDENTIAL'",String.class,tenant));
     db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",tenant);
     var retry = assertThrows(RowModelGateway.Unavailable.class,
         () -> reopen.get().resumeVerification(tenant, actor -> ref -> {}));
@@ -289,7 +296,9 @@ class CodelistPersistenceRuntimeTest {
     first.remember(tenant,source);
     long before = first.epoch(tenant,scope,"SOURCE_RATE_LIMITED",config);
     assertTrue(before > 0);
-    assertThrows(SecurityException.class, () -> first.epoch(tenant,hash(JSON.createArrayNode()),"SOURCE_UNAVAILABLE",config));
+    // No registration or locator survived the first outage. Only the API authorizes HEAD.
+    assertTrue(first.epoch(tenant,CodelistExchangeStore.scope(tenant,hash(JSON.valueToTree("csv"))),
+        "SOURCE_UNAVAILABLE",config) > before);
     var claim = first.reserve(tenant,"pressure",source,new byte[]{1});
     first.failed(claim,new RowModelGateway.Unavailable(Duration.ofHours(2),"HTTP_429","PIN"));
     assertEquals(0,restart(7199).epoch(tenant,scope,"SOURCE_RATE_LIMITED",config));

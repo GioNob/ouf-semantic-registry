@@ -12,7 +12,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 /** Page and artifact writes join the fenced completion transaction. No network I/O here. */
 final class CodelistExchangeStore {
-  private static final int LIMIT = 64 * 1024 * 1024;
+  private static final int ARTIFACT_BYTES = 64 * 1024 * 1024;
   private final JdbcTemplate db;
   private final RowModelCsvStore vault;
 
@@ -163,7 +163,7 @@ final class CodelistExchangeStore {
     var result = JSON.createObjectNode().put("kind",kind).put("digest",digest);
     result.set("content",content);
     exchange(result, "artifactResult");
-    if (canonical(result).getBytes(UTF_8).length > LIMIT) throw new RowModelRemote.TooLarge();
+    if (canonical(result).getBytes(UTF_8).length > ARTIFACT_BYTES) throw new RowModelRemote.TooLarge();
     return result;
   }
 

@@ -36,6 +36,17 @@ public final class ProviderFailurePolicy {
       "PROVIDER_RETRY_AFTER_INVALID", "PROVIDER_HTTP_429_RETRY_AFTER_INVALID", "ONTOPIA_SNAPSHOT_REJECTED",
       OntopiaSnapshot.REBUILD_REQUIRED, "PROVIDER_REQUEST_REJECTED", "PROVIDER_UNKNOWN");
 
+  // D-174 applies to both legs of a verification PIN, including token renewal.
+  static Decision verification(int status, java.net.http.HttpHeaders headers, Clock clock) {
+    if (status != 408 && status != 429 && (status < 500 || status >= 600))
+      return blocked("PROVIDER_HTTP_" + status);
+    var hints = headers.allValues("Retry-After");
+    String hint = hints.size() == 1 ? hints.getFirst() : null;
+    if (hint != null && hint.matches("[0-9]+") && !hint.matches("[1-9][0-9]{0,11}")) hint = null;
+    var delay = http(503,hint,clock).retryAfter();
+    return new Decision(Kind.TRANSIENT,"PROVIDER_HTTP_" + status,delay);
+  }
+
   public static Decision http(int status, String retryAfter, Clock clock) {
     if(status<100 || status>599)return blocked("PROVIDER_UNKNOWN");
     boolean transientStatus=status==408 || status==429 || status==500 || status==502 || status==503 || status==504;
@@ -57,6 +68,12 @@ public final class ProviderFailurePolicy {
     }
     // The persistent scheduler decides exhaustion against its original budget.
     return new Decision(transientStatus?Kind.TRANSIENT:Kind.BLOCKED,"PROVIDER_HTTP_"+status,delay);
+  }
+
+  // Called only around the issuer HTTP send. Credential files and JSON parsing are outside this boundary.
+  static boolean issuerNetworkFailure(Throwable failure) {
+    var cause = failure instanceof ExecutionException ? failure.getCause() : failure;
+    return cause instanceof java.io.IOException && "PROVIDER_UNKNOWN".equals(exception(failure).code());
   }
 
   // Only for the HTTP exchange with a durable budget, never file or JSON decoding.

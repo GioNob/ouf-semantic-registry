@@ -22,6 +22,7 @@ class CodelistExchangeApiTest {
       .addFilters(new CodelistExchangeFilter())
       .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter()).build();
 
+  private boolean missingPolicy, expiredPolicy;
   private ObjectNode send(String actor, JsonNode q) throws Exception {
     var request = org.springframework.test.web.servlet.request.MockMvcRequestBuilders
         .request(org.springframework.http.HttpMethod.valueOf(q.path("method").asText()),q.path("path").asText());
@@ -29,6 +30,12 @@ class CodelistExchangeApiTest {
     if (!q.get("body").isNull()) request.content(json.writeValueAsBytes(q.get("body")));
     var response = mvc.perform(request.with(req -> {
       TestAuthorization.bind(req,actor,"SERVICE",Set.of(q.get("scope").asText()));
+      if (missingPolicy) req.getServletContext().removeAttribute(ServletAuthorization.RUNTIME);
+      if (expiredPolicy) {
+        var runtime = mock(LocalAuthorization.class);
+        when(runtime.currentSnapshot()).thenThrow(new SecurityException("STALE_POLICY_BUNDLE"));
+        req.getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);
+      }
       req.setSecure(true);
       req.setAttribute("jakarta.servlet.request.X509Certificate",
           new java.security.cert.X509Certificate[]{mock(java.security.cert.X509Certificate.class)});
@@ -41,6 +48,24 @@ class CodelistExchangeApiTest {
     if (bytes.length == 0) message.putNull("body");
     else message.set("body",json.readTree(bytes));
     return message;
+  }
+
+  @Test void missingPolicyIsNotDenial() throws Exception {
+    when(settings.onboardingClient()).thenReturn("O");
+    when(settings.tenant()).thenReturn("tenant-a");
+    assertEquals(403,send("other",V.at("/READY_VERIFY/request")).path("status").asInt());
+    missingPolicy = true;
+    for (String id : List.of("VERIFY","READY_VERIFY","PAGE_I","ARTIFACT_I_evidence"))
+      assertEquals(503,send(id.endsWith("I") || id.startsWith("ARTIFACT") ? "I" : "O",
+          V.get(id).get("request")).path("status").asInt(),id);
+    missingPolicy = false;
+    expiredPolicy = true;
+    assertEquals(503,send("O",V.at("/READY_VERIFY/request")).path("status").asInt());
+    assertEquals(503,send("O",V.at("/VERIFY/request")).path("status").asInt());
+    var assess = (ObjectNode)V.at("/VERIFY/request").deepCopy();
+    assess.put("path",assess.path("path").asText().replace("/codelist","/assess"));
+    assertEquals(403,send("O",assess).path("status").asInt());
+    verifyNoInteractions(remote);
   }
 
   @Test void ownerAndReaderRoutes() throws Exception {
