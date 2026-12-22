@@ -158,26 +158,19 @@ Il commit di pubblicazione comprende candidati, conteggi ed evento univoco.
 
 ### Copia OntoPiA rifiutata
 
-Nel frame ACTIVE il worker controlla prima del claim al massimo una dipendenza
-ONTOPIA_MIRROR in BLOCKED con incidente OPEN per ONTOPIA_SNAPSHOT_REJECTED.
-La prenotazione condivisa usa generazione, retry_not_before e backoff-cap
-(15 minuti di default) dall'ultima osservazione. Vale anche a coda vuota e
-dopo un riavvio. Una nuova ricerca non può aggirarla. Una copia ancora errata
-o assente lascia aperto lo stesso incidente, senza nuovi tentativi di ricerca
-né avvisi ripetuti dal verificatore.
+Il processo mantiene per tutta la sua vita l'identità della copia rilevata
+all'avvio. Con ONTOPIA_SNAPSHOT_REJECTED la dipendenza resta BLOCKED e
+l'incidente resta OPEN anche dopo il backoff. Le nuove richieste dello stesso
+soggetto non consumano tentativi. Per sostituire la copia occorre riavviare
+Semantic e seguire il normale cambio di frame se cambia il digest.
 
-Fuori transazione il worker verifica manifest e artefatto locali. Se il caricamento
-iniziale era fallito ricostruisce anche l'indice con il pin configurato. Solo
-una verifica riuscita, nello stesso frame e con prenotazione valida, risolve
-l'incidente e rende HEALTHY la dipendenza. Il job fallito resta terminale.
-Le altre repliche verificano la propria copia prima della prima lettura ammessa
-se conservano ancora il rifiuto. Il catalogo row-model mantiene i suoi pin.
-
-Con lo stesso pin riparato il riavvio riconosce anche il digest iniziale che
-registrava il rifiuto, a parità di tutta la configurazione. Il checkpoint
-continua a identificare l'indice effettivamente letto. Un pin diverso o il
-ritorno a un pin precedente segue il normale cambio di frame. Dopo l'attivazione
-il controllo locale riprende automaticamente, senza rinnovo HUMAN.
+Prima del claim, anche a coda vuota, il worker del frame ACTIVE usa lo stato
+d'avvio senza rileggere i file. Con copia verificata, assente o disabilitata,
+una sola istruzione transazionale risolve questi incidenti per tutti i soggetti
+e riporta le dipendenze a HEALTHY. Solo la replica che trova ancora il blocco
+incrementa la generazione. I job falliti restano terminali e la riapertura
+non consuma tentativi. Con copia assente MIRROR_THEN_NATIONAL consente alle
+nuove richieste di proseguire sul nazionale.
 
 ## Ordine e proprietà
 

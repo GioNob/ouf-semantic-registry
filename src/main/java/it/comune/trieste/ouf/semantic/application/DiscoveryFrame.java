@@ -13,14 +13,12 @@ final class DiscoveryFrame {
   }
 
   private final JdbcClient db;
-  private volatile String digest;
-  private final String rejectedDigest;
+  private final String digest;
   private final AtomicReference<Long> boundGeneration=new AtomicReference<>();
 
-  DiscoveryFrame(JdbcClient db,String digest,String rejectedDigest){
+  DiscoveryFrame(JdbcClient db,String digest){
     this.db=db;
     this.digest=digest;
-    this.rejectedDigest=rejectedDigest;
   }
 
   String digest(){return digest;}
@@ -47,18 +45,9 @@ final class DiscoveryFrame {
     bootstrap();
     // A control-only successor may inspect the outgoing frame before activation.
     db.sql("""
-        select generation,configuration_digest from ouf_sem.discovery_frame
-        where configuration_digest in (?,?) and state in ('ACTIVE','DRAINING') for share
-        """).param(digest).param(rejectedDigest).query((rs,n)->{
-          bindRestored(rs.getString(2));
-          return rs.getLong(1);
-        }).optional().ifPresent(g->boundGeneration.compareAndSet(null,g));
-  }
-
-  // Restart after an in-place repair. The alternate digest differs only in the
-  // original rejection of the same configured pin. Never rewrite the DB frame.
-  private void bindRestored(String current){
-    if(boundGeneration.get()==null && rejectedDigest.equals(current))digest=current;
+        select generation from ouf_sem.discovery_frame
+        where configuration_digest=? and state in ('ACTIVE','DRAINING') for share
+        """).param(digest).query(Long.class).optional().ifPresent(g->boundGeneration.compareAndSet(null,g));
   }
 
   // The caller holds this shared fence through INSERT or through claim + registration.
@@ -72,7 +61,6 @@ final class DiscoveryFrame {
         select ouf_sem.discovery_frame_state(f),generation,urgent,configuration_digest
         from ouf_sem.discovery_frame f for share
         """).query((rs,n)->{
-          if("ACTIVE".equals(rs.getString(1)) || "DRAINING".equals(rs.getString(1)))bindRestored(rs.getString(4));
           var gate=new Gate(State.valueOf(rs.getString(1)),rs.getLong(2),rs.getBoolean(3),digest.equals(rs.getString(4)));
           if(gate.state()==State.DRAINED || gate.state()==State.DRAIN_FAILED && !gate.urgent())return gate;
           String current=rs.getString(4);

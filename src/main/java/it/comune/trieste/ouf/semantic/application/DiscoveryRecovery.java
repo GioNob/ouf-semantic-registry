@@ -380,24 +380,23 @@ final class DiscoveryRecovery {
 
   // Suspended -> reserved until retry_not_before -> suspended or healthy.
   // A crash consumes the interval. No request or recovery budget is reopened by a failed probe.
-  Probe reserveProbe(String provider,boolean mirror){
+  Probe reserveProbe(String provider){
     return db.sql("""
         with candidate as (
           select d.dependency_id from ouf_sem.discovery_dependency d
           join ouf_sem.discovery_incident i on i.incident_id=d.incident_id
           where d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
             and d.active_request is null and d.busy_until is null and i.state='OPEN'
-            and ((:mirror and d.state='BLOCKED' and i.code='ONTOPIA_SNAPSHOT_REJECTED')
-              or (not :mirror and i.code in ('PROVIDER_HTTP_408','PROVIDER_HTTP_429','PROVIDER_HTTP_500','PROVIDER_HTTP_502',
+            and i.code in ('PROVIDER_HTTP_408','PROVIDER_HTTP_429','PROVIDER_HTTP_500','PROVIDER_HTTP_502',
               'PROVIDER_HTTP_503','PROVIDER_HTTP_504','PROVIDER_TIMEOUT','PROVIDER_UNAVAILABLE',
-              'PROVIDER_HTTP_401','PROVIDER_HTTP_403','GATEWAY_TOKEN_INVALID')))
+              'PROVIDER_HTTP_401','PROVIDER_HTTP_403','GATEWAY_TOKEN_INVALID')
             and %s<=clock_timestamp()
           order by i.last_seen_at,d.dependency_id limit 1 for update of d skip locked
         )
         update ouf_sem.discovery_dependency d set generation=generation+1,
           retry_not_before=clock_timestamp()+make_interval(secs=>:cap)
         from candidate c where c.dependency_id=d.dependency_id returning d.incident_id,d.generation
-        """.formatted(PROBE_AT)).param("provider",provider).param("mirror",mirror).param("cap",policy.backoffCap().getSeconds())
+        """.formatted(PROBE_AT)).param("provider",provider).param("cap",policy.backoffCap().getSeconds())
         .query((rs,n)->new Probe(rs.getObject(1,UUID.class),rs.getLong(2))).optional().orElse(null);
   }
 
@@ -423,6 +422,23 @@ final class DiscoveryRecovery {
         where incident_id=:id and state='OPEN'
         """).param("ok",healthy).param("code",code).param("id",probe.incident()).update()!=1)
       throw new IllegalStateException(INVALID);
+  }
+
+  void resolveMirrorRejections(){
+    db.sql("""
+        with reopened as (
+          update ouf_sem.discovery_dependency d set state='HEALTHY',generation=d.generation+1,attempts=0,
+            budget_deadline=null,recovery_budget_seconds=null,recovery_attempt_limit=null,
+            next_attempt_at=null,retry_not_before=null,request_generation=null,incident_id=null
+          from ouf_sem.discovery_incident i
+          where d.provider_id='ONTOPIA_MIRROR' and d.state='BLOCKED'
+            and d.active_request is null and d.busy_until is null
+            and i.incident_id=d.incident_id and i.state='OPEN' and i.code='ONTOPIA_SNAPSHOT_REJECTED'
+          returning i.incident_id
+        )
+        update ouf_sem.discovery_incident set state='RESOLVED',resolved_at=clock_timestamp()
+        where incident_id in (select incident_id from reopened) and state='OPEN'
+        """).update();
   }
 
   private void probeSuspended(Job job,String provider){

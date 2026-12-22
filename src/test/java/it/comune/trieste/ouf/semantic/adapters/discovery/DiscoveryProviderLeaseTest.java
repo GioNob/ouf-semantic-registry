@@ -623,59 +623,58 @@ class DiscoveryProviderLeaseTest {
 
   private DiscoveryService mirrorWorker(Path directory,String pin){
     var mirror=OntopiaMirrorProviderTest.provider(directory,pin,OntopiaSnapshot.ONTO);
-    return new DiscoveryService(db,List.of(mirror),new SafeRdfParser(),json,tx,null,DiscoverySourcePolicy.MIRROR_ONLY);
+    return new DiscoveryService(db,List.of(mirror,new SchemaGovProvider(config,json)),new SafeRdfParser(),json,tx);
   }
 
-  @Test void unchangedRejectionStaysClosedUntilLocalRepair(@org.junit.jupiter.api.io.TempDir Path temp) throws Exception {
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void restartResolvesRejectionsOnceForAllSubjects(boolean missing,@org.junit.jupiter.api.io.TempDir Path temp) throws Exception {
+    server.createContext("/search",x->respond(x,true,false,200));
+    server.createContext("/fetch",x->respond(x,false,false,200));
     var directory=temp.resolve("mirror");
     OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
     var pin=OntopiaMirrorProviderTest.manifestPin(directory);
     var artifact=directory.resolve(OntopiaSnapshot.ARTIFACT);
     byte[] valid=Files.readAllBytes(artifact);
     Files.writeString(artifact,"invalid");
-    var service=mirrorWorker(directory,pin);
-    var peer=mirrorWorker(directory,pin);
-    UUID failed=queue(service,"mirror");
-    assertThat(service.executeOne()).isOne();
+    var rejected=mirrorWorker(directory,pin);
+    UUID failed=queue(rejected,"mirror");
+    assertThat(rejected.executeOne()).isOne();
     assertThat(state(failed)).isEqualTo("FAILED");
     advance(901);
-    queue(service,"mirror");
-    service.executeOne();
-    long generation=count("select generation from ouf_sem.discovery_dependency");
-    for(int i=0;i<5;i++)service.executeOne();
-    assertThat(count("select generation from ouf_sem.discovery_dependency where state='BLOCKED'")).isEqualTo(generation);
+    var stillRejected=mirrorWorker(directory,pin);
+    queue(stillRejected,"mirror");
+    stillRejected.executeOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_incident where state='OPEN' and code='ONTOPIA_SNAPSHOT_REJECTED'")).isOne();
     assertThat(count("select count(*) from ouf_sem.discovery_attempt")).isOne();
-    assertThat(count("select count(*) from ouf_sem.discovery_incident where state='OPEN'")).isOne();
+    queue(rejected,"other");
+    rejected.executeOne();
     Files.write(artifact,valid);
     advance(901);
-    assertThat(service.executeOne()).isZero();
-    assertThat(count("select count(*) from ouf_sem.discovery_dependency where state='HEALTHY'")).isOne();
-    assertThat(count("select count(*) from ouf_sem.discovery_incident where state='RESOLVED'")).isOne();
-    var next=peer.request("CLASS","comune",List.of("it"),"mirror");
-    assertThat(peer.executeOne()).isOne();
-    assertThat(state(next)).isEqualTo("SUCCEEDED");
-    assertThat(state(failed)).isEqualTo("FAILED");
-    var restarted=mirrorWorker(directory,pin);
-    restarted.initializeFrame();
-    assertThat(restarted.configurationDigest()).isEqualTo(service.configurationDigest());
-    assertThat(restarted.executeOne()).isZero();
-  }
-
-  @Test void activatedCorrectPinRecoversWithoutAnotherRequest(@org.junit.jupiter.api.io.TempDir Path temp) throws Exception {
-    var directory=temp.resolve("mirror");
-    OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
-    var rejected=mirrorWorker(directory,"0".repeat(64));
-    queue(rejected,"mirror");
     rejected.executeOne();
-    assertThat(count("select count(*) from ouf_sem.discovery_dependency where state='BLOCKED'")).isOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_dependency where state='BLOCKED'")).isEqualTo(2);
+    long generations=count("select sum(generation) from ouf_sem.discovery_dependency");
+    var path=missing?temp.resolve("absent"):directory;
+    var first=mirrorWorker(path,pin);
+    var second=mirrorWorker(path,pin);
+    first.initializeFrame();
+    assertThat(first.configurationDigest()).isNotEqualTo(rejected.configurationDigest());
     drain();
     rejected.executeOne();
-    var valid=mirrorWorker(directory,OntopiaMirrorProviderTest.manifestPin(directory));
-    assertThat(activate(valid.configurationDigest())).isTrue();
-    advance(901);
-    assertThat(valid.executeOne()).isZero();
-    assertThat(count("select count(*) from ouf_sem.discovery_dependency where state='HEALTHY'")).isOne();
-    assertThat(count("select count(*) from ouf_sem.discovery_attempt")).isOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_incident where state='OPEN'")).isEqualTo(2);
+    assertThat(activate(first.configurationDigest())).isTrue();
+    var start=new CyclicBarrier(2);
+    var one=pool.submit(()->{start.await(5,TimeUnit.SECONDS);return first.executeOne();});
+    var two=pool.submit(()->{start.await(5,TimeUnit.SECONDS);return second.executeOne();});
+    assertThat(one.get(10,TimeUnit.SECONDS)).isZero();
+    assertThat(two.get(10,TimeUnit.SECONDS)).isZero();
+    assertThat(count("select sum(generation) from ouf_sem.discovery_dependency where state='HEALTHY'")).isEqualTo(generations+2);
+    assertThat(count("select count(*) from ouf_sem.discovery_incident where state='RESOLVED'")).isEqualTo(2);
+    assertThat(count("select count(*) from ouf_sem.discovery_attempt")).isEqualTo(2);
+    var next=first.request("CLASS","comune",List.of("it"),"mirror");
+    assertThat(second.executeOne()).isOne();
+    assertThat(state(next)).isEqualTo("SUCCEEDED");
+    assertThat(searches).hasValue(missing?1:0);
+    assertThat(state(failed)).isEqualTo("FAILED");
   }
 
   @Test @DisplayName("SEM-55F-02 lost process, uncertain reservation and explicit reconciliation on the original job")

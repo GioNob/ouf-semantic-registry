@@ -14,10 +14,8 @@ import org.springframework.stereotype.Component;
 
 @Component
 @EnableConfigurationProperties(OntopiaMirrorProperties.class)
-public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider,
-    it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.HealthProbe {
+public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider {
   public static final String ID = "ONTOPIA_MIRROR";
-  public static final String REJECTED = "ONTOPIA_SNAPSHOT_REJECTED";
   public static final String SNAPSHOT_UNAVAILABLE = "ONTOPIA_SNAPSHOT_UNAVAILABLE";
   private static final String LINEAGE = "https://w3id.org/ouf/semantic/provenance#";
   private final OntopiaMirrorProperties config;
@@ -27,7 +25,6 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   private final String rejection;
   private final boolean unions;
   private final OntopiaHistoricalLabels.Sources labelSources;
-  private volatile OntopiaMirrorProvider restored;
 
   public record LabelEvidence(String value, String predicate, String sourceRef, String fileSha256) {}
 
@@ -53,10 +50,6 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   @org.springframework.beans.factory.annotation.Autowired
   public OntopiaMirrorProvider(OntopiaMirrorProperties config,
       @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
-    this(config, live, true);
-  }
-
-  private OntopiaMirrorProvider(OntopiaMirrorProperties config, boolean live, boolean report) {
     this.config = config;
     this.unions = live;
     OntopiaSnapshot.Verified verified = null;
@@ -73,16 +66,16 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
         try {
           sources = OntopiaHistoricalLabels.read(directory, verified);
         } catch (IOException | RuntimeException error) {
-          if (report) LoggerFactory.getLogger(OntopiaMirrorProvider.class).warn("ONTOPIA_HISTORICAL_LABEL_SOURCES_REJECTED");
+          LoggerFactory.getLogger(OntopiaMirrorProvider.class).warn("ONTOPIA_HISTORICAL_LABEL_SOURCES_REJECTED");
         }
         loaded = new OntopiaIndex(verified, sources.labels());
       } catch (OntopiaSnapshot.TopConceptRebuildRequired error) {
         rejected = OntopiaSnapshot.REBUILD_REQUIRED;
       } catch (IOException | RuntimeException error) {
-        rejected = REJECTED;
+        rejected = "ONTOPIA_SNAPSHOT_REJECTED";
       }
     }
-    if (report && rejected != null) LoggerFactory.getLogger(OntopiaMirrorProvider.class).warn("{}", rejected);
+    if (rejected != null) LoggerFactory.getLogger(OntopiaMirrorProvider.class).warn("{}", rejected);
     snapshot = verified;
     index = loaded;
     rejection = rejected;
@@ -91,42 +84,12 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
 
   @Override public String providerId() { return ID; }
   @Override public String configurationIdentity(){
-    if (REJECTED.equals(rejection)) return rejectedIdentity();
     return config.toString()+"|"+checkpointIdentity()+"|"+rejection;
   }
-  public String rejectedIdentity() { return config+"|null|"+REJECTED; }
-  public boolean verifiedAtStartup() { return index != null; }
   @Override public boolean enabled() { return config.enabled(); }
-
-  public boolean awaitingRepair() { return REJECTED.equals(rejection) && restored == null; }
-
-  @Override public void probe(Instant deadline) {
-    if (!Instant.now().isBefore(deadline) || !verifyDiscoverySnapshot() || !Instant.now().isBefore(deadline))
-      throw new BoundedGatewayClient.ProviderFailure(REJECTED);
-  }
-
-  /** Called outside the transaction, only after reserving a local health check. */
-  boolean verifyDiscoverySnapshot() {
-    if (!enabled() || missing) return false;
-    if (awaitingRepair()) {
-      var candidate = new OntopiaMirrorProvider(config, unions, false);
-      if (candidate.index == null) return false;
-      restored = candidate;
-      return true;
-    }
-    var current = restored == null ? this : restored;
-    if (current.index == null) return false;
-    try {
-      OntopiaSnapshot.verifyFiles(config.snapshotDirectory(), current.snapshot);
-      return true;
-    } catch (IOException | RuntimeException invalid) {
-      return false;
-    }
-  }
 
   /** Exact identity is independent of the namespace filter and discovery ranking. */
   public boolean containsIri(String iri) {
-    if (restored != null) return restored.containsIri(iri);
     if (!enabled() || !OntopiaSnapshot.admits(iri)) return false;
     if (rejection != null) throw new GovernanceService.Conflict(rejection);
     if (index == null) throw new RowModelCatalog.Unavailable();
@@ -153,14 +116,12 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
 
   /** Match a persisted candidate to the verified release before adding an assertion to its draft. */
   public LabelEvidence historicalLabel(String iri, String type, String source, String rdfHash, String companionHash) {
-    if (restored != null) return restored.historicalLabel(iri, type, source, rdfHash, companionHash);
     if (labelSources.labels().isEmpty()) return null;
     var entry = verifiedEntry(iri, type, source, rdfHash, companionHash);
     return entry == null ? null : historicalLabel(entry);
   }
 
   public boolean verifiesCandidate(String iri, String type, String source, String rdfHash, String companionHash) {
-    if (restored != null) return restored.verifiesCandidate(iri, type, source, rdfHash, companionHash);
     return verifiedEntry(iri, type, source, rdfHash, companionHash) != null;
   }
 
@@ -183,7 +144,6 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
 
   /** Discovery steps are reusable only with the same ranking and verified auxiliary inputs. */
   public String checkpointIdentity() {
-    if (restored != null) return restored.checkpointIdentity();
     var catalog = catalogIdentity();
     if (catalog == null || missing) return catalog;
     var identity = new StringBuilder("ontopia-discovery-ranking-v3\n").append(catalog)
@@ -193,7 +153,6 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   }
 
   @Override public FilteredResult searchWithNamespaceFilter(Query query) {
-    if (restored != null) return restored.searchWithNamespaceFilter(query);
     if (!enabled()) return new FilteredResult(new SearchResult(List.of(), 0), 0);
     checkDeadline(query);
     if (missing) return empty(SNAPSHOT_UNAVAILABLE, "La release locale OntoPiA non è disponibile.");
