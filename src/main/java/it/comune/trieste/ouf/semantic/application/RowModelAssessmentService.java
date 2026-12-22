@@ -82,7 +82,7 @@ public final class RowModelAssessmentService {
   Receipt assess(byte[] document, byte[] catalog, Map<String, List<String>> csvColumns, RowModelCodelist codes) {
     var model = read(document);
     require(V2.equals(model.path("contract").asText()) == (codes != null), "ROW_MODEL_NEGOTIATION");
-    validate(model);
+    validate(model, false, codes != null && codes.negotiated());
     var manifest = read(catalog);
     JsonNode pin = model.get("catalog");
     require(catalogHash.equals(hash(manifest)) && catalogHash.equals(pin.get("hash").textValue())

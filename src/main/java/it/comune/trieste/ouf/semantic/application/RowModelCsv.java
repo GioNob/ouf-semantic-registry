@@ -16,7 +16,7 @@ final class RowModelCsv {
       Map<String, List<String>> columns, RowModelCodelist codes) {
     require(!basis.has("result") && V2.equals(basis.path("contract").textValue())
         && RowModelLocalKey.present(basis.path("plan")), "ROW_MODEL_NEGOTIATION");
-    validate(basis, true);
+    validate(basis, true, codes.negotiated());
     var manifest = read(release.manifest());
     var catalog = basis.get("catalog");
     var digest = hash(manifest);

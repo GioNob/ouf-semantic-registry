@@ -50,6 +50,11 @@ final class RowModelValues {
     long total = 0;
     for (var entry : profile.maps.entrySet()) {
       var map = entry.getValue();
+      if ("INDEX_REF".equals(map.at("/definition/kind").textValue())) {
+        require(profile.leaves.values().stream().filter(l -> entry.getKey().equals(l.path("valueMapRef").textValue()))
+            .allMatch(RowModelJson::indexed), "CODELIST_REFERENCE");
+        continue;
+      }
       var codes = codes(map);
       total += canonical(map.get("definition")).getBytes(StandardCharsets.UTF_8).length;
       require(map.equals(published.get(entry.getKey())), "MAP_PIN");
@@ -80,6 +85,10 @@ final class RowModelValues {
   Object[] convertCsv(String field, BitSet rows, boolean key) {
     var leaf = profile.leaves.get(field);
     String reader = leaf.get("reader").asText();
+    if (indexed(leaf)) {
+      require(!key, "IDENTITY_INPUT");
+      return null;
+    }
     var type = output(reader);
     var codes = mappings.get(leaf.path("valueMapRef").textValue());
     if (type == UNKNOWN && codes == null) return null; // verify reports TRANSFORM_UNSUPPORTED
@@ -168,6 +177,10 @@ final class RowModelValues {
     String type = column.get("type").asText();
     if (invalid(field) && (leaf.has("valueMapRef") || leaf.has("constructor") || leaf.has("nativeList"))) return;
     String format = column.path("format").asText();
+    if (indexed(leaf)) {
+      for (var owner : subjects) index.controlled(property, owner, leaf.at("/codelist/rule/rangeIri").asText());
+      return;
+    }
     if (profile.schema) reader(field, type, format, reader);
     else {
       var values = profile.values.getOrDefault(field, List.of());

@@ -20,6 +20,19 @@ public final class RowModelCatalog {
     Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator) {
       this(pins, view, manifest, evaluator, pins);
     }
+    String verificationBinding(RowModelNegotiation config, com.fasterxml.jackson.databind.JsonNode proposal,
+        String pinHash) {
+      return hash(JSON.createArrayNode().add(pinHash).add(hash(JSON.valueToTree(vocabularies(config, proposal)))));
+    }
+
+    java.util.List<RowModelNegotiation.Vocabulary> vocabularies(RowModelNegotiation config,
+        com.fasterxml.jackson.databind.JsonNode proposal) {
+      if (config.vocabularies() == null) return java.util.List.of();
+      return config.vocabularies().stream().filter(v -> view.catalog().hash().equals(v.catalogHash())
+          && view.generation().equals(v.generation())
+          && proposal.path("propertyIri").asText().equals(v.propertyIri())
+          && proposal.path("rangeIri").asText().equals(v.rangeIri())).toList();
+    }
     Revision revision() { return new Revision(pins.epoch(), view); }
   }
   public static class Unavailable extends RuntimeException {}

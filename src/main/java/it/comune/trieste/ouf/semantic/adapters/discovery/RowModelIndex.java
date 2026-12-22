@@ -217,6 +217,17 @@ public final class RowModelIndex {
     return members;
   }
 
+  public void controlled(String property, Subject owner, String range) {
+    link(property, owner, Set.of(range), false);
+  }
+
+  public CodelistIndexBuilder builder(String iri, String range, String scheme, String branch) {
+    var members = vocabulary(iri, range, scheme, branch);
+    if (members.isEmpty()) throw new Violation("VOCABULARY_EMPTY", scheme);
+    return new CodelistIndexBuilder(new TreeSet<>(members.keySet()), key -> active("CONCEPT", key),
+        ontology, scheme);
+  }
+
   private boolean inBranch(OntopiaIndex.Entry entry, String scheme, String branch) {
     var queue = new ArrayDeque<String>();
     var seen = new HashSet<String>();

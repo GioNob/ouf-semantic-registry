@@ -109,7 +109,7 @@ final class RowModelCsvStore {
   }
 
   private Claim reserve(Stored stored, String scope, String pin) {
-    if (stored != null) return reclaim(stored, pin);
+    if (stored != null) return reclaim(stored, pin, true);
     if (db.queryForObject("select count(*) from ouf_sem.row_model_csv_checkpoint where " + Checkpoint.WORKING,
         Integer.class, Timestamp.from(clock.instant().plus(Duration.ofMinutes(15)))) >= 32) throw new RowModelGateway.Unavailable(Duration.ofSeconds(60));
     var start = clock.instant();
@@ -124,7 +124,7 @@ final class RowModelCsvStore {
   }
 
   // Called with this checkpoint locked, for both HTTP re-entry and autonomous delivery.
-  private Claim reclaim(Stored row, String pin) {
+  private Claim reclaim(Stored row, String pin, boolean codelists) {
     var old = row.claim;
     String scope = old.scope;
     var start = clock.instant();
@@ -142,7 +142,19 @@ final class RowModelCsvStore {
         select sealed from ouf_sem.row_model_csv_review where scope_hash=? and state='SENDING'
         """, byte[].class, scope);
     boolean sealed = !callbacks.isEmpty();
-    if (sealed) java.util.Arrays.fill(crypt(old, -1, callbacks.getFirst(), false), (byte) 0);
+    if (sealed) {
+      byte[] body = crypt(old, -1, callbacks.getFirst(), false);
+      try {
+        if (!codelists && RowModelJson.extended(RowModelJson.read(body).path("model"))) {
+          db.update("update ouf_sem.row_model_csv_checkpoint set requires_codelist=true where scope_hash=?", scope);
+          return null;
+        }
+      } catch (IllegalArgumentException malformed) {
+        throw new SecurityException();
+      } finally {
+        java.util.Arrays.fill(body, (byte) 0);
+      }
+    }
     // A stop erased the pages of a reading, and the prefix of another intent cannot be trusted.
     boolean restart = !sealed && (!row.state.active() || !old.pin.equals(pin));
     if (!sealed && !restart && old.cursor.pages > 0) java.util.Arrays.fill(unseal(old, 0), (byte) 0);
@@ -162,29 +174,42 @@ final class RowModelCsvStore {
     return new Claim(scope, next, session, attempt, deadline, cursor);
   }
 
-  Delivery due() {
-    return tx.execute(status -> {
-      var rows = db.query("""
-          select c.* from ouf_sem.row_model_csv_checkpoint c
-          join ouf_sem.row_model_csv_review r using(scope_hash)
-          where r.state='SENDING' and r.destination_hash=? and c.next_at<=? and (c.state<>'BLOCKED' or c.%s)
-          order by c.next_at,c.scope_hash limit 1 for update of c skip locked
-          """.formatted(BARE), this::stored, destination, now());
-      if (rows.isEmpty()) return null;
-      var row = rows.getFirst();
-      try {
-        var claim = reclaim(row, row.claim.pin);
-        if (claim == null) return null;
-        return delivery(claim);
-      } catch (SecurityException invalid) {
-        // Isolate an unauthenticatable payload instead of starving every later delivery.
-        db.update("""
-            update ouf_sem.row_model_csv_checkpoint set state='BLOCKED',database_failure=false,
-              snapshot_hash=case when %s then ?||snapshot_hash else snapshot_hash end where scope_hash=?
-            """.formatted(BARE), INHERITED, row.claim.scope);
-        return null;
-      }
-    });
+  Delivery due() { return due(true); }
+
+  Delivery due(boolean codelists) {
+    // Bound legacy classification per tick. Commit each skip before looking for another lease.
+    for (int scanned = 0; scanned < 32; scanned++) {
+      var result = tx.execute(status -> poll(codelists));
+      if (result == null) return null;
+      if (!result.skipped()) return result.delivery();
+    }
+    return null;
+  }
+
+  private record Poll(Delivery delivery, boolean skipped) {}
+
+  private Poll poll(boolean codelists) {
+    var rows = db.query("""
+        select c.* from ouf_sem.row_model_csv_checkpoint c
+        join ouf_sem.row_model_csv_review r using(scope_hash)
+        where r.state='SENDING' and r.destination_hash=? and c.next_at<=? and (c.state<>'BLOCKED' or c.%s)
+          and (? or not c.requires_codelist)
+        order by c.next_at,c.scope_hash limit 1 for update of c skip locked
+        """.formatted(BARE), this::stored, destination, now(), codelists);
+    if (rows.isEmpty()) return null;
+    var row = rows.getFirst();
+    try {
+      var claim = reclaim(row, row.claim.pin, codelists);
+      if (claim == null) return new Poll(null, true);
+      return new Poll(delivery(claim), false);
+    } catch (SecurityException invalid) {
+      // Isolate an unauthenticatable payload instead of starving every later delivery.
+      db.update("""
+          update ouf_sem.row_model_csv_checkpoint set state='BLOCKED',database_failure=false,
+            snapshot_hash=case when %s then ?||snapshot_hash else snapshot_hash end where scope_hash=?
+          """.formatted(BARE), INHERITED, row.claim.scope);
+      return null;
+    }
   }
 
   private Delivery delivery(Claim claim) {
@@ -371,7 +396,27 @@ final class RowModelCsvStore {
     return crypt(claim, page, sealed.getFirst(), false);
   }
 
+  record PendingVerification(byte[] request, PrincipalContext actor) {}
+
+  byte[] sealVerification(String operation, byte[] request, PrincipalContext actor) {
+    try {
+      return crypt("codelist-v1/" + operation, true,
+          ACTORS.writeValueAsBytes(new PendingVerification(request, actor)), true);
+    } catch (java.io.IOException invalid) { throw new SecurityException(); }
+  }
+
+  PendingVerification verification(String operation, byte[] sealed) {
+    try {
+      return ACTORS.readValue(crypt("codelist-v1/" + operation, true, sealed, false), PendingVerification.class);
+    } catch (java.io.IOException invalid) { throw new SecurityException(); }
+  }
+
   private byte[] crypt(Claim claim, int page, byte[] input, boolean encrypt) {
+    return crypt(claim.scope + "/" + claim.sealedPin() + "/" + claim.session + "/" + page,
+        page == -2, input, encrypt);
+  }
+
+  private byte[] crypt(String context, boolean bindDestination, byte[] input, boolean encrypt) {
     if (!encrypt && (input == null || input.length < 29)) throw new SecurityException();
     try {
       var nonce = new byte[12];
@@ -379,8 +424,8 @@ final class RowModelCsvStore {
       else ByteBuffer.wrap(input).get(nonce);
       var cipher = Cipher.getInstance("AES/GCM/NoPadding");
       cipher.init(encrypt ? Cipher.ENCRYPT_MODE : Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, nonce));
-      cipher.updateAAD((claim.scope + "/" + claim.sealedPin() + "/" + claim.session + "/" + page).getBytes(UTF_8));
-      if (page == -2) cipher.updateAAD(destination.getBytes(UTF_8));
+      cipher.updateAAD(context.getBytes(UTF_8));
+      if (bindDestination) cipher.updateAAD(destination.getBytes(UTF_8));
       if (!encrypt) return cipher.doFinal(input, nonce.length, input.length - nonce.length);
       var ciphertext = cipher.doFinal(input);
       return ByteBuffer.allocate(nonce.length + ciphertext.length).put(nonce).put(ciphertext).array();

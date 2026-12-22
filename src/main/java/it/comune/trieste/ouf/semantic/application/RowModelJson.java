@@ -28,6 +28,53 @@ final class RowModelJson {
     static final JsonNode BASIS = basis(MODEL);
   }
 
+  static final String CODELIST = "ouf.codelist.v1";
+  private static class Codes {
+    static final JsonNode ROOT = schema(CODELIST + "/" + V2 + ".codelist-v1");
+    static final JsonNode MODEL = ROOT.at("/oneOf/1");
+    static final JsonNode BASIS = basis(MODEL);
+    static final Map<String,JsonNode> SHAPES = new HashMap<>();
+    static {
+      for (String kind : List.of("proposal","evidence","receipt","index","summary"))
+        SHAPES.put(kind, schema(CODELIST + "/ouf.codelist." + kind + ".v1"));
+    }
+  }
+
+  static void validateCode(JsonNode value, String kind) {
+    var shape = Codes.SHAPES.get(kind);
+    require(violation(shape, value, shape, "$") == null, "CODELIST_SCHEMA");
+  }
+
+  static void validateCandidate(JsonNode candidate, JsonNode descriptor) {
+    var root = Codes.ROOT;
+    require(violation(root, candidate, root.at("/$defs/codelist"), "$") == null
+        && violation(root, descriptor, root.at("/$defs/valueMap"), "$") == null, "CODELIST_CANDIDATE");
+  }
+
+  static boolean indexed(JsonNode leaf) { return leaf.path("codelist").has("rule"); }
+
+  static boolean extended(JsonNode model) {
+    for (var leaf : model.at("/plan/leaves")) if (indexed(leaf)) return true;
+    return false;
+  }
+
+  static void validate(ObjectNode model, boolean local, boolean enabled) {
+    if (!extended(model)) {
+      validate(model, local);
+      return;
+    }
+    require(enabled && V2.equals(model.path("contract").textValue()), "CODELIST_NEGOTIATION");
+    if (RowModelLocalKey.requested(model)) {
+      require(local, "CSV_LOCAL_KEY_INVALID");
+      RowModelLocalKey.check(model);
+    }
+    require(violation(Codes.ROOT, model, model.has("result") ? Codes.MODEL : Codes.BASIS, "$") == null,
+        "CODELIST_MODEL");
+    if (model.has("result"))
+      require(model.at("/result/binding").equals(JSON.valueToTree(RowModelAssessmentService.binding(model))),
+          "ROW_EXECUTION_PINS");
+  }
+
   private static class CsvKey {
     static final JsonNode ROOT = schema(V2 + ".csv-key-128");
     static final JsonNode MODEL = ROOT.at("/oneOf/1");
@@ -177,6 +224,9 @@ final class RowModelJson {
         || v.longValue() > s.path("maximum").asLong(Long.MAX_VALUE))) return path + ":bounds";
     if (v.isObject()) {
       if (v.size() < s.path("minProperties").asInt()) return path + ":minProperties";
+      for (var dependency : s.path("dependentRequired").properties())
+        if (v.has(dependency.getKey())) for (var key : dependency.getValue())
+          if (!v.has(key.asText())) return path + ":dependency";
       for (var k : s.path("required")) if (!v.has(k.asText())) return path + ":required";
       for (var entry : v.properties()) {
         String key = entry.getKey();

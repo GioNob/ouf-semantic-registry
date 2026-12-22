@@ -111,6 +111,27 @@ public class RowModelRemoteConfiguration {
 
   @Bean(destroyMethod = "close")
   @ConditionalOnProperty(name = "ouf.semantic.row-model.v2-enabled", havingValue = "true")
+  @ConditionalOnProperty(name = "ouf.semantic.row-model.codelist-v1-enabled", havingValue = "true")
+  AutoCloseable codelistRecovery(RowModelRemote remote, RowModelRemoteProperties settings,
+      it.comune.trieste.ouf.authorization.LocalAuthorization runtime, MeterRegistry metrics, JdbcTemplate db) {
+    var worker = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("codelist-recovery").factory());
+    var failures = metrics.counter("ouf.semantic.row.model.codelist.recovery.errors");
+    var open = metrics.gauge("ouf.semantic.row.model.codelist.open", new AtomicInteger());
+    worker.scheduleWithFixedDelay(() -> {
+      try {
+        open.set(db.queryForObject("select count(*) from ouf_sem.codelist_session where tenant_id=? and state='OPEN'",
+            Integer.class, settings.tenant()));
+        remote.resumeVerification(settings.tenant(),
+            actor -> it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime, settings, actor));
+      } catch (RuntimeException failure) {
+        failures.increment();
+      }
+    }, 0, 5, TimeUnit.SECONDS);
+    return worker::shutdownNow;
+  }
+
+  @Bean(destroyMethod = "close")
+  @ConditionalOnProperty(name = "ouf.semantic.row-model.v2-enabled", havingValue = "true")
   AutoCloseable rowModelDelivery(RowModelRemote remote, RowModelRemoteProperties settings,
       it.comune.trieste.ouf.authorization.LocalAuthorization runtime, MeterRegistry metrics) {
     var worker = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("row-model-delivery").factory());

@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
+import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Route;
 import java.net.URI;
 import java.time.*;
 import java.util.List;
@@ -19,6 +20,59 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class SchemaGovProviderTest {
+  @Test void incidentRequiresTheFailedRouteOrAllConfiguredProbeRoutes(){
+    var provider=new SchemaGovFetchFixture(1).provider;
+    assertThat(provider.requiredRoutes(Route.search)).containsExactly(Route.search);
+    assertThat(provider.requiredRoutes(Route.fetch)).containsExactly(Route.fetch);
+    assertThat(provider.requiredRoutes(null)).containsExactlyInAnyOrder(Route.search,Route.fetch);
+    var cfg=new SchemaGovProperties(true,URI.create("https://gateway.invalid"),"/search","/fetch",
+        Duration.ofSeconds(1),Duration.ofSeconds(2),8192,1,1,Duration.ofSeconds(1),3,Duration.ofSeconds(30),
+        List.of(TEST_NAMESPACE));
+    var restricted=new SchemaGovProvider(cfg,mock(BoundedGatewayClient.class),new ObjectMapper(),Clock.systemUTC());
+    assertThat(restricted.requiredRoutes(null)).containsExactly(Route.search);
+  }
+
+  @Test void onlySuccessfulOperationsCountEvenWhenTheLastGetIsDenied(){
+    var completed=java.util.EnumSet.noneOf(Route.class);
+    var traffic=new it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic(){
+      public void succeeded(Route route){completed.add(route);}
+    };
+    new SchemaGovFetchFixture(1).provider.searchWithNamespaceFilter(property,traffic);
+    assertThat(completed).containsExactly(Route.search);
+    completed.clear();
+    var denied=new SchemaGovFetchFixture(1,REMOTE_DENIAL);
+    denied.reject(REMOTE_DENIAL,"PROVIDER_HTTP_404");
+    denied.provider.searchWithNamespaceFilter(property,traffic);
+    assertThat(completed).containsExactly(Route.search);
+    var healthy=new SchemaGovFetchFixture(1,VALID);
+    healthy.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+    healthy.provider.searchWithNamespaceFilter(property,traffic);
+    assertThat(completed).containsExactly(Route.search,Route.fetch);
+  }
+  @Test void knownRouteProbesUseOneExchangeEach(){
+    var rows=new ObjectMapper().createArrayNode();
+    rows.addObject().putObject("ok").put("value","1");
+    var gateway=new SchemaGovFetchFixture(1,rows);
+    gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+    gateway.provider.probe(Instant.now().plusSeconds(5),Route.fetch);
+    gateway.verifySearches(0);
+    gateway.verifyFetches(VALID,1);
+    gateway.provider.probe(Instant.now().plusSeconds(5),Route.search);
+    gateway.verifySearches(1);
+    gateway.verifyFetches(VALID,1);
+  }
+
+  @Test void legacyProbeCannotClearAnOutageWithOnlySparqlHealthy(){
+    var rows=new ObjectMapper().createArrayNode();
+    rows.addObject().putObject("ok").put("value","1");
+    var gateway=new SchemaGovFetchFixture(1,rows);
+    gateway.reject(VALID,"PROVIDER_HTTP_503");
+    assertThatThrownBy(()->gateway.provider.probe(Instant.now().plusSeconds(5)))
+        .hasMessage("PROVIDER_HTTP_503");
+    gateway.verifySearches(1);
+    gateway.verifyFetches(VALID,1);
+  }
+
   static final String THEATRE_INTENT = "Classe OntoPiA per rappresentare un teatro o luogo di spettacolo pubblico "
       + "del Comune (sede culturale con indirizzo e capienza).";
   private final Query property=new Query("PROPERTY","latitudine",List.of("it"));

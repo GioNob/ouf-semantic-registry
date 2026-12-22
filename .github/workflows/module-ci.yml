@@ -65,15 +65,17 @@ jobs:
         -Daether.transport.http.retryHandler.intervalMax=3600000
         -Daether.transport.http.retryHandler.serviceUnavailable=429,503
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Test predecessor publication and retrieval offline
+        run: python3 scripts/predecessor-return/test_predecessor.py
       - name: Test Maven Central configuration
         run: node --test scripts/test-maven-central.mjs
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: GioNob/ouf-api-gateway
           ref: 09c431be83a5d25ce4cc76d33aafea0ed1523702
           path: .pairwise/gateway
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: GioNob/ouf-api-gateway
           ref: ace683b1019f79adaace86796b67e463b93ec12e
@@ -82,7 +84,7 @@ jobs:
         # Both exporters run under the current fixture's pinned dependencies;
         # do not install conflicting historical versions into the same interpreter.
         run: python3 -m pip install -r .pairwise/gateway/requirements-dev.txt
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
           distribution: temurin
           java-version: "21"
@@ -127,7 +129,7 @@ jobs:
           sha256sum application.jar > SHA256SUMS
       - name: Transfer the verified application within this CI run
         id: transfer-application
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: semantic-registry-tested-application-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/tested-application/
@@ -136,7 +138,7 @@ jobs:
           if-no-files-found: error
       - name: Upload test and build evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: semantic-registry-java21-postgresql17-${{ github.run_id }}
           if-no-files-found: warn
@@ -155,10 +157,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
       - name: Retrieve the verified application
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.java21-postgresql17.outputs.application-artifact }}
           merge-multiple: true
@@ -176,6 +178,29 @@ jobs:
       - name: Inspect image as non-root
         run: |
           test "$(docker image inspect "ouf-semantic-registry:$GITHUB_SHA" --format '{{.Config.User}}')" = "10001:10001"
+      - name: Scan exact production image including unfixed HIGH CRITICAL UNKNOWN
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: ouf-semantic-registry:${{ github.sha }}
+          format: json
+          output: target/trivy-image.json
+          list-all-pkgs: true
+          scanners: vuln
+          severity: HIGH,CRITICAL,UNKNOWN
+          ignore-unfixed: false
+          exit-code: 1
+      - name: Report blocking vulnerabilities
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          report = pathlib.Path('target/trivy-image.json')
+          if report.is_file():
+              for result in json.loads(report.read_text()).get('Results') or []:
+                  for v in result.get('Vulnerabilities') or []:
+                      print(v['Severity'], v['VulnerabilityID'], v['PkgName'],
+                            v['InstalledVersion'], '->', v.get('FixedVersion') or 'nessuna correzione')
+          PY
       - name: Package the candidate for the predecessor-return job
         env:
           OUF_REVIEWED_SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -256,7 +281,7 @@ jobs:
           PYIMAGE
       - name: Transfer the candidate within this CI run
         id: transfer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: semantic-registry-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/governed-image/
@@ -280,7 +305,7 @@ jobs:
       PREDECESSOR_IMAGE_ID: ${{ inputs.predecessor_image_id || 'sha256:d77278efa0844a640aa017b897a827edfe3817e7dc53f23e3c5611b62c556820' }}
       PREDECESSOR_DEPLOYED_IMAGE_ID: ${{ (inputs.predecessor_run || '49035049021') == '49035049021' && 'sha256:dd208755780e4038da2fb234288ee0bce0508901a153220b428bb5b818a9ae89' || inputs.predecessor_run == '46394630601' && 'sha256:c204472a477d8f09893ffb88c45176938929b52a9d8e894720e23f69c0ebfa65' || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -290,43 +315,13 @@ jobs:
             echo "::error::D-080 requires the reviewed commit, governed artifact run and installed Docker image ID."
             exit 1
           }
-      - name: Retrieve and verify the governed predecessor ZIP
+      - name: Retrieve the pinned predecessor (Actions fallback only on main pushes and dispatch)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          name="semantic-registry-governed-image-$PREDECESSOR_RUN"
-          asset="$name.zip"
-          scratch="$(mktemp -d)"
-          trap 'rm -f -- "$scratch/$asset"; rmdir -- "$scratch"' EXIT
-          api="repos/$GITHUB_REPOSITORY/actions"
-          if [[ "$PREDECESSOR_RUN" == 49035049021 ]]; then
-            artifact=16642018991
-            sha=d0fd4b2cf118efe8607f9e68ddccac41ec8afb50ea7994f1b7eb5b324f74e194
-          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PREDECESSOR_RUN" == 46394630601 ]]; then
-            # D-130 is available only by explicit selection of the historical run.
-            sha=4bfdfa6d6e7e088856b71b7a349a63ab305047d3c66ec6d32c260e6e3dc8fa02
-            gh release download predecessor/semantic-ffa8169 --repo "$GITHUB_REPOSITORY" \
-              --pattern "$asset" --dir "$scratch"
-          else
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
-            metadata="$(gh api "$api/runs/$PREDECESSOR_RUN/artifacts?name=$name" |
-              jq -e --arg name "$name" 'select(.total_count == 1) | .artifacts[0] | select(.name == $name and .expired == false)')"
-            artifact="$(jq -er '.id' <<<"$metadata")"
-            sha="$(jq -er '.digest | ltrimstr("sha256:")' <<<"$metadata")"
-          fi
-          if [[ -n "${artifact:-}" ]]; then
-            [[ "$artifact" =~ ^[1-9][0-9]*$ ]]
-            gh api "$api/artifacts/$artifact/zip" > "$scratch/$asset"
-          fi
-          [[ "$sha" =~ ^[a-f0-9]{64}$ ]]
-          printf '%s  %s\n' "$sha" "$asset" | (cd "$scratch" && sha256sum --check --strict)
-          mkdir -p target
-          mkdir target/predecessor
-          unzip -q "$scratch/$asset" -d target/predecessor
-          echo "- Predecessor ZIP $asset, artifact ${artifact:-D-130}, SHA-256 $sha" >> "$GITHUB_STEP_SUMMARY"
+          PREDECESSOR_ZIP_SHA256: ${{ env.PREDECESSOR_RUN == '49035049021' && 'd0fd4b2cf118efe8607f9e68ddccac41ec8afb50ea7994f1b7eb5b324f74e194' || env.PREDECESSOR_RUN == '46394630601' && '4bfdfa6d6e7e088856b71b7a349a63ab305047d3c66ec6d32c260e6e3dc8fa02' || '' }}
+        run: python3 scripts/predecessor-return/predecessor.py retrieve
       - name: Retrieve the candidate built by container-smoke
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.container-smoke.outputs.candidate-artifact }}
           merge-multiple: true
@@ -334,8 +329,8 @@ jobs:
       - name: Exercise both release images on one PostgreSQL database
         run: bash scripts/predecessor-return/run.sh
       - name: Upload tested image without publishing a release
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: semantic-registry-governed-image-${{ github.run_id }}
           path: target/governed-image/

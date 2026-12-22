@@ -21,6 +21,11 @@ FROM scratch AS packaged-app
 COPY --from=build /build/target/semantic-registry-*.jar /application.jar
 
 FROM eclipse-temurin:21-jre
+# Security updates published after the base image, as the Alpine modules do with apk upgrade.
+RUN sed -i -E 's#http://(archive|security)\.ubuntu\.com/#https://\1.ubuntu.com/#g' /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get -o Acquire::Retries=3 update --error-on=any \
+ && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin ouf
 # The base-image Pebble supervisor is unused by the explicit Java ENTRYPOINT.
 # Remove its separately reported Go executable from this new candidate only.

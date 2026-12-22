@@ -28,11 +28,15 @@ import org.springframework.transaction.support.TransactionTemplate;
 @SpringBootTest(properties={"ouf.authorization.ths.public-origin=https://ths.example.org","ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false","OUF_SEM_REVIEW_BATCH_ENABLED=true","ouf.semantic.review-batch.max-collecting-items=4096"})
 @org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 @org.springframework.test.annotation.DirtiesContext
+@org.junit.jupiter.api.Timeout(value=90,unit=java.util.concurrent.TimeUnit.SECONDS,threadMode=org.junit.jupiter.api.Timeout.ThreadMode.SAME_THREAD)
 class ReviewBatchRuntimeTest {
   private static final IsolatedSemanticDatabase DATABASE=new IsolatedSemanticDatabase();
   @org.springframework.test.context.DynamicPropertySource
   static void dedicatedDatabase(org.springframework.test.context.DynamicPropertyRegistry properties) throws Exception {
     DATABASE.register(properties);
+    // Interrupting the JUnit thread alone cannot cancel a PostgreSQL lock wait.
+    properties.add("spring.datasource.hikari.connection-init-sql",
+        ()->"set lock_timeout='10s'; set statement_timeout='30s'");
   }
   @org.junit.jupiter.api.AfterAll static void releaseDatabase(@Autowired javax.sql.DataSource source) throws Exception {
     DATABASE.release(source);
