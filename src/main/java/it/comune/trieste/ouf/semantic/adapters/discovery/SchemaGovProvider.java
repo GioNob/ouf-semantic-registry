@@ -27,7 +27,26 @@ import org.springframework.stereotype.Component;
 @EnableConfigurationProperties({SchemaGovProperties.class,GatewayOAuthProperties.class})
 public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider,
     it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.HealthProbe {
-  @Override public void probe(Instant deadline){
+  private static final String PROBE_RESOURCE="https://w3id.org/italia/onto/CLV/lat";
+
+  @Override public void probe(Instant deadline){probe(deadline,null);}
+
+  @Override public void probe(Instant deadline,DiscoveryTraffic.Route route){
+    // An installation that never admits the sample can only prove the search route.
+    // A refusal here would keep the incident open forever.
+    boolean rdfProbe=cfg.admits(PROBE_RESOURCE);
+    if(route!=DiscoveryTraffic.Route.fetch || !rdfProbe)probeSearch(deadline);
+    if(route!=DiscoveryTraffic.Route.search && rdfProbe){
+      var rdf=fetch(PROBE_RESOURCE,deadline,DiscoveryTraffic.NONE);
+      var model=new SafeRdfParser().model(rdf.body(),rdf.mediaType());
+      try{
+        if(!model.containsResource(model.getResource(PROBE_RESOURCE)))
+          throw new BoundedGatewayClient.ProviderFailure("PROVIDER_REQUEST_REJECTED");
+      }finally{model.close();}
+    }
+  }
+
+  private void probeSearch(Instant deadline){
     var rows=new QueryCalls(deadline,DiscoveryTraffic.NONE).select("SELECT (1 AS ?ok) WHERE {} LIMIT 1");
     if(rows.size()!=1 || !"1".equals(rows.path(0).path("ok").path("value").asText()))
       throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
@@ -213,6 +232,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider,
       sent++;
       URI endpoint=underGateway(cfg.searchPath());
       String form="query="+enc(query)+"&format="+enc("application/sparql-results+json");
+      traffic.operation(DiscoveryTraffic.Route.search);
       var response=client.postForm(cfg.gatewayBaseUrl(),endpoint,form,timeout(deadline),cfg.maxResponseBytes(),JSON,traffic);
       try {
         JsonNode root=json.readTree(response.body());
@@ -267,6 +287,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider,
         && namespace.codePoints().noneMatch(Character::isISOControl) ? namespace : null;
   }
   private BoundedGatewayClient.Response fetch(String resource,Instant deadline,DiscoveryTraffic traffic){
+    traffic.operation(DiscoveryTraffic.Route.fetch);
     return client.get(cfg.gatewayBaseUrl(),underGateway(cfg.fetchPath()+"?uri="+enc(resource)),
         timeout(deadline),cfg.maxResponseBytes(),RDF,traffic,resource);
   }

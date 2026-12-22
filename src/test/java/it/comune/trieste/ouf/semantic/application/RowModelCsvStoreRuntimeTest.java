@@ -207,6 +207,38 @@ class RowModelCsvStoreRuntimeTest {
     }
   }
 
+  @Test void disabledCodelistsLeaveSealedCallbackAndBudgetUntouched() {
+    var store = restart(0);
+    var review = new RowModelCsvStore.Review(scope, 2, 1, "first", scope, "pin", "identity");
+    var claim = store.admit(scope, review, "intent", RowModelJson.JSON.missingNode()).claim();
+    byte[] body = """
+        {"model":{"plan":{"leaves":[{"codelist":{"rule":"test"}}]}}}
+        """.getBytes(UTF_8);
+    store.sending(claim, review, body);
+    String snapshot = "select (to_jsonb(c)-'requires_codelist')::text from ouf_sem.row_model_csv_checkpoint c where scope_hash=?";
+    var before = db.queryForObject(snapshot, String.class, scope);
+    var remote = new RowModelRemote(null, null, new RowModelNegotiation(true, java.util.List.of()),
+        null, restart(31), org.mockito.Mockito.mock(RowModelPins.class));
+    remote.deliverPending(actor -> { throw new AssertionError("disabled callback claimed"); });
+    assertThat(db.queryForObject(snapshot, String.class, scope)).isEqualTo(before);
+    assertThat(restart(32).due(false)).isNull();
+    String next = scope + "-next";
+    try {
+      var ordinary = new RowModelCsvStore.Review(scope, 5, 2, "second", next, "pin", "identity");
+      var change = RowModelJson.JSON.createObjectNode().put("previousRevision", 1).put("previousBasisHash", "first");
+      var second = store.admit(scope, ordinary, "intent-2", change).claim();
+      store.sending(second, ordinary, "{\"model\":{}}".getBytes(UTF_8));
+      var delivery = restart(33).due(false);
+      assertThat(delivery.review()).isEqualTo(ordinary);
+      restart(33).acknowledge(delivery.claim(), ordinary, "{}");
+    } finally {
+      db.update("delete from ouf_sem.row_model_csv_checkpoint where scope_hash=?", next);
+    }
+    var resumed = restart(34).due(true);
+    assertThat(resumed.body()).isEqualTo(body);
+    assertThat(resumed.claim().attempt()).isEqualTo(2);
+  }
+
   @Test void concurrentSendersShareTheLeaseAndCrashBudgetAndFenceTheLateReceipt() throws Exception {
     var store = restart(0);
     var review = new RowModelCsvStore.Review(scope, 2, 1, "first", scope, "pin", "identity");

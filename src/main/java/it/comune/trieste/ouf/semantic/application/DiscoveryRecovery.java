@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.semantic.application;
 
 import java.time.OffsetDateTime;
+import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Route;
 import java.util.*;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
@@ -376,14 +377,24 @@ final class DiscoveryRecovery {
         else greatest(d.retry_not_before,i.last_seen_at+make_interval(secs=>:cap)) end
       """;
 
-  record Probe(UUID incident,long generation) {}
+  // Same transaction as finish_owner_dependency, while the dependency is still locked.
+  void recordFailureRoute(Lease lease,Route route){
+    db.sql("""
+        update ouf_sem.discovery_incident i set failed_route=?
+        from ouf_sem.discovery_attempt a where a.incident_id=i.incident_id and i.state='OPEN'
+          and a.request_id=? and a.provider_id=? and a.generation=? and a.request_generation=?
+        """).param(route==null?null:route.name()).param(lease.job().id()).param(lease.provider())
+        .param(lease.token()).param(lease.job().generation()).update();
+  }
+
+  record Probe(UUID incident,long generation,Route route) {}
 
   // Suspended -> reserved until retry_not_before -> suspended or healthy.
   // A crash consumes the interval. No request or recovery budget is reopened by a failed probe.
   Probe reserveProbe(String provider){
     return db.sql("""
         with candidate as (
-          select d.dependency_id from ouf_sem.discovery_dependency d
+          select d.dependency_id,i.failed_route from ouf_sem.discovery_dependency d
           join ouf_sem.discovery_incident i on i.incident_id=d.incident_id
           where d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
             and d.active_request is null and d.busy_until is null and i.state='OPEN'
@@ -395,9 +406,10 @@ final class DiscoveryRecovery {
         )
         update ouf_sem.discovery_dependency d set generation=generation+1,
           retry_not_before=clock_timestamp()+make_interval(secs=>:cap)
-        from candidate c where c.dependency_id=d.dependency_id returning d.incident_id,d.generation
+        from candidate c where c.dependency_id=d.dependency_id returning d.incident_id,d.generation,c.failed_route
         """.formatted(PROBE_AT)).param("provider",provider).param("cap",policy.backoffCap().getSeconds())
-        .query((rs,n)->new Probe(rs.getObject(1,UUID.class),rs.getLong(2))).optional().orElse(null);
+        .query((rs,n)->new Probe(rs.getObject(1,UUID.class),rs.getLong(2),
+            rs.getString(3)==null?null:Route.valueOf(rs.getString(3)))).optional().orElse(null);
   }
 
   void finishProbe(Probe probe,String code,long delay){

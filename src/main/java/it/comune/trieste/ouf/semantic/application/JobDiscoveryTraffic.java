@@ -24,6 +24,10 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
   private final long generation, token;
   private final String provider;
   private ProviderFailurePolicy.Decision optionalFailure;
+  private Route operation;
+
+  @Override public void operation(Route route){operation=route;}
+  Route operation(){return operation;}
 
   JobDiscoveryTraffic(JdbcClient db, TransactionTemplate transactions, ProviderCapacityProfile profile,
       DiscoveryRecoveryPolicy recovery,DiscoveryRecovery.Lease lease) {

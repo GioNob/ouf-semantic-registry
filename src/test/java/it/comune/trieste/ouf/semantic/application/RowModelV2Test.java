@@ -1074,7 +1074,7 @@ class RowModelV2Test {
     var saved = pending.get();
     verify(csv).pause(saved.claim(), delay);
     var restart = dynamic(pins, resumed);
-    when(csv.due()).thenReturn(saved);
+    when(csv.due(false)).thenReturn(saved);
     if (revoked) {
       assertThatThrownBy(() -> restart.deliverPending(actor -> id -> { throw new SecurityException(); }))
           .isInstanceOf(SecurityException.class);

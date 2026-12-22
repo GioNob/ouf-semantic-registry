@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
+import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Route;
 import java.net.URI;
 import java.time.*;
 import java.util.List;
@@ -19,6 +20,30 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class SchemaGovProviderTest {
+  @Test void knownRouteProbesUseOneExchangeEach(){
+    var rows=new ObjectMapper().createArrayNode();
+    rows.addObject().putObject("ok").put("value","1");
+    var gateway=new SchemaGovFetchFixture(1,rows);
+    gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+    gateway.provider.probe(Instant.now().plusSeconds(5),Route.fetch);
+    gateway.verifySearches(0);
+    gateway.verifyFetches(VALID,1);
+    gateway.provider.probe(Instant.now().plusSeconds(5),Route.search);
+    gateway.verifySearches(1);
+    gateway.verifyFetches(VALID,1);
+  }
+
+  @Test void legacyProbeCannotClearAnOutageWithOnlySparqlHealthy(){
+    var rows=new ObjectMapper().createArrayNode();
+    rows.addObject().putObject("ok").put("value","1");
+    var gateway=new SchemaGovFetchFixture(1,rows);
+    gateway.reject(VALID,"PROVIDER_HTTP_503");
+    assertThatThrownBy(()->gateway.provider.probe(Instant.now().plusSeconds(5)))
+        .hasMessage("PROVIDER_HTTP_503");
+    gateway.verifySearches(1);
+    gateway.verifyFetches(VALID,1);
+  }
+
   static final String THEATRE_INTENT = "Classe OntoPiA per rappresentare un teatro o luogo di spettacolo pubblico "
       + "del Comune (sede culturale con indirizzo e capienza).";
   private final Query property=new Query("PROPERTY","latitudine",List.of("it"));
