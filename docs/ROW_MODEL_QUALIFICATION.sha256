@@ -35,7 +35,7 @@ b517f3090c5a75790488c6d98dc0573178958e02b951f8d5968791d00b6774be  src/main/java/
 035b1cbb95ca866c16153a3fc50b3a12c133d873b96f880b67067a69f8d66df9  src/main/java/it/comune/trieste/ouf/semantic/application/CandidateAdoptionService.java
 1078d72492e87b8d180811ae75162190dc2a33cc8a6f40b99422b7b849fb46d9  src/main/java/it/comune/trieste/ouf/semantic/application/ChangeGovernanceService.java
 7ace4bed4ac8c565ba9c24c4e434cd6ec5b43d794120c04ed8f96753d22eb851  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryAssessmentService.java
-47763574eab14c58c50b10380ace0fede16b829baa18c192cb1433407ad09b0b  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryService.java
+d97c355835a942f050888d57fd9626256ceb53c0b6b393ec60577c6493568030  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryService.java
 a84e6b39effd05072de318edf98d635b4e2be3296375fcce94918bddd7529cc8  src/main/java/it/comune/trieste/ouf/semantic/application/GovernanceService.java
 a35f5d6b9f5a26e899dfecb115082c10175d121eefd981243014abccba742ab9  src/main/java/it/comune/trieste/ouf/semantic/application/InterchangeService.java
 a03738d45f26373f23473b87ff4f3453db8e579d4bb98883f068d666b30f1253  src/main/java/it/comune/trieste/ouf/semantic/application/JsonbRows.java

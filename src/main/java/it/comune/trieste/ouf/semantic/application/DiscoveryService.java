@@ -446,7 +446,8 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
             probe,recovery.slotRetry());
         health.probe(java.time.Instant.now().plus(recovery.backoffCap()).minusMillis(100),probe.route(),traffic);
         result=null;
-      }catch(ProbeDiscoveryTraffic.Deferred | JobDiscoveryTraffic.Stale ignored){
+      }catch(ProbeDiscoveryTraffic.Deferred | JobDiscoveryTraffic.Stale | JobDiscoveryTraffic.ProfileDrift ignored){
+        // Local capacity says nothing about the provider: keep the incident code, so probes stay due.
         return;
       }catch(RuntimeException failure){
         result=ProviderFailurePolicy.exception(failure);

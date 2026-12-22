@@ -1219,6 +1219,12 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     assertThat(first.executeOne()).isZero();
     outage.verifySearches(legacy?2:1);
     outage.verifyFetches(VALID,legacy?1:2);
+    // The predecessor admits and an operator can resume only this suspended state.
+    assertThat(db.sql("""
+        select d.state='PAUSED_EXHAUSTED' and ouf_sem.discovery_operator_recoverable(d.state,i.code)
+        from ouf_sem.discovery_dependency d join ouf_sem.discovery_incident i using(incident_id)
+        where d.scope_subject=?
+        """).param(actor).query(Boolean.class).single()).isTrue();
     if(!legacy){
       assertThat(first.executeOne()).isZero();
       outage.verifyFetches(VALID,2);

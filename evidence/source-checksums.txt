@@ -172,8 +172,8 @@ ba498d81756fa03a53204d110072d94b53c4ac90eb0d72ffab8767eaafdce9d4  src/main/java/
 36f8aa1e791d852fde17f0963beaa3560f2a6a0c3a6c8832753438a6468d9555  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryFrame.java
 beaab1c45135975908e88e22df4501e8b6bb52cc70fb41283b2a20559302b1ac  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryJobService.java
 070cf82357f2b49a8a50008ee5ec99289c33c1565c752b428903d9334580529c  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryOperations.java
-8a1b65e361a32c1a86dee3c8f8bc8d677e0ea529fc052ba09900ef16c3700e92  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryRecovery.java
-47763574eab14c58c50b10380ace0fede16b829baa18c192cb1433407ad09b0b  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryService.java
+d58391f00a708bf7b904b954e11748331d05d81c2074784216e3c6c6006e5f6b  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryRecovery.java
+d97c355835a942f050888d57fd9626256ceb53c0b6b393ec60577c6493568030  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryService.java
 f93f3eb2706573a22cf3ab91780d483ac437776120b59030fb27695163ca354c  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoverySourcePolicy.java
 6a52d828f470a3cd8dc63454fab82f00c158f5ef349bb024e515ea576436ae38  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryTrafficMeters.java
 d3b77edfaf079b9ede8ecabf96ddda87c6de7fba6a1b44825b878f1e6fff3e01  src/main/java/it/comune/trieste/ouf/semantic/application/DiscoveryWorker.java

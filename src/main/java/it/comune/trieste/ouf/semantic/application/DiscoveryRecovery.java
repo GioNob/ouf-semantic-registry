@@ -450,7 +450,10 @@ final class DiscoveryRecovery {
     boolean healthy=code==null;
     int changed=db.sql("""
         update ouf_sem.discovery_dependency set
-          state=case when :ok then 'HEALTHY' when state='RETRY_WAIT' then 'BLOCKED' else state end,
+          state=case when :ok then 'HEALTHY'
+            when state='RETRY_WAIT' and ouf_sem.discovery_operator_recoverable('PAUSED_EXHAUSTED',:code)
+              then 'PAUSED_EXHAUSTED'
+            when state='RETRY_WAIT' then 'BLOCKED' else state end,
           attempts=case when :ok then 0 else attempts end,
           budget_deadline=case when not :ok then budget_deadline end,
           recovery_budget_seconds=case when not :ok then recovery_budget_seconds end,
@@ -460,7 +463,7 @@ final class DiscoveryRecovery {
         where incident_id=:id and generation=:generation and active_request is null
           and (state in ('BLOCKED','PAUSED_EXHAUSTED') or (state='RETRY_WAIT' and next_attempt_at is null))
           and retry_not_before>clock_timestamp()
-        """).param("ok",healthy).param("delay",delay).param("id",probe.incident())
+        """).param("ok",healthy).param("code",code).param("delay",delay).param("id",probe.incident())
         .param("generation",probe.generation()).update();
     if(changed==1 && db.sql("""
         update ouf_sem.discovery_incident set last_seen_at=clock_timestamp(),code=coalesce(:code,code),
