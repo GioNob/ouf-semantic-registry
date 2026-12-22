@@ -75,7 +75,10 @@ class ReviewBatchRuntimeTest {
   }
   private UUID add(String ctx,Item item){return command(key(),"ADD",ctx,null,item);}
   private void submit(String ctx,UUID batch){assertThat(command(key(),"SUBMIT",ctx,batch,null)).isEqualTo(batch);}
-  private Map<String,Object> read(UUID batch){return observations.read(tenant,actor,null,batch,0,null);}
+  private Map<String,Object> read(UUID batch){
+    ReviewBatchPlans.sameAsView(db,batch);
+    return observations.read(tenant,actor,null,batch,0,null);
+  }
   @SuppressWarnings("unchecked")
   private List<Map<String,Object>> rows(Map<String,Object> result){return (List<Map<String,Object>>)result.get("items");}
   private ReviewBatchGovernance.Decision decision(UUID batch,String... outcomes){
@@ -846,6 +849,17 @@ class ReviewBatchRuntimeTest {
       db.sql("set local enable_hashjoin=off").update();
       db.sql("set local enable_mergejoin=off").update();
       ReviewBatchPlans.compare(db,batch,"nested-loops");
+    });
+  }
+
+  @Test void maximumCollectionAfterManySmallOnes() {
+    // Statistics learned from one-item collections estimate one row for every index led by review_batch_id.
+    for(int i=0;i<600;i++) seedCollection(context(),1);
+    ReviewBatchPlans.analyze(db);
+    new TransactionTemplate(transactions).executeWithoutResult(status->{
+      UUID id=seedCollection(context(),4096);
+      ReviewBatchPlans.compare(db,id,"small-collections");
+      ReviewBatchPlans.compareGeneric(db,id);
     });
   }
 
