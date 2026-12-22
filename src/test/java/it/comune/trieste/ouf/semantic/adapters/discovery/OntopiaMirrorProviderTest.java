@@ -99,6 +99,23 @@ class OntopiaMirrorProviderTest {
         });
   }
 
+  @Test void repairedFilesRequireRestart() throws IOException {
+    var directory = temp.resolve("repair");
+    OntopiaSnapshotBuilder.write(fixture(), directory);
+    String pin = manifestPin(directory);
+    var artifact = directory.resolve(OntopiaSnapshot.ARTIFACT);
+    var valid = Files.readAllBytes(artifact);
+    Files.writeString(artifact, "invalid");
+    var mirror = provider(directory, pin, CLV);
+    var identity = mirror.configurationIdentity();
+    Files.write(artifact, valid);
+    var query = new Query("CLASS", "comune", List.of("it"));
+    assertThatThrownBy(() -> mirror.search(query)).hasMessage("ONTOPIA_SNAPSHOT_REJECTED");
+    assertThat(mirror.configurationIdentity()).isEqualTo(identity);
+    assertThat(mirror.checkpointIdentity()).isNull();
+    assertThat(provider(directory, pin, CLV).search(query)).hasSize(1);
+  }
+
   @Test void rejectsAlteredArtifactAndManifestPin() throws IOException {
     var directory = temp.resolve("snap");
     OntopiaSnapshotBuilder.write(fixture(), directory);

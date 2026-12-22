@@ -474,6 +474,23 @@ final class DiscoveryRecovery {
       throw new IllegalStateException(INVALID);
   }
 
+  void resolveMirrorRejections(){
+    db.sql("""
+        with reopened as (
+          update ouf_sem.discovery_dependency d set state='HEALTHY',generation=d.generation+1,attempts=0,
+            budget_deadline=null,recovery_budget_seconds=null,recovery_attempt_limit=null,
+            next_attempt_at=null,retry_not_before=null,request_generation=null,incident_id=null
+          from ouf_sem.discovery_incident i
+          where d.provider_id='ONTOPIA_MIRROR' and d.state='BLOCKED'
+            and d.active_request is null and d.busy_until is null
+            and i.incident_id=d.incident_id and i.state='OPEN' and i.code='ONTOPIA_SNAPSHOT_REJECTED'
+          returning i.incident_id
+        )
+        update ouf_sem.discovery_incident set state='RESOLVED',resolved_at=clock_timestamp()
+        where incident_id in (select incident_id from reopened) and state='OPEN'
+        """).update();
+  }
+
   private void probeSuspended(Job job,String provider){
     db.sql("""
         update ouf_sem.discovery_dependency d set state='HEALTHY',generation=d.generation+1,attempts=0,
@@ -483,7 +500,7 @@ final class DiscoveryRecovery {
         where d.scope_subject=:actor and d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
           and d.active_request is null and (d.busy_until is null or d.busy_until<=clock_timestamp())
           and i.incident_id=d.incident_id and i.state='OPEN'
-          and i.code not in ('VETO','REVOKED','CONTENT_CHANGED','CONSENT_EXPIRED')
+          and i.code not in ('VETO','REVOKED','CONTENT_CHANGED','CONSENT_EXPIRED','ONTOPIA_SNAPSHOT_REJECTED')
           and %s<=clock_timestamp()
         """.formatted(PROBE_AT)).param("actor",job.actor()).param("provider",provider)
         .param("cap",policy.backoffCap().getSeconds()).update();

@@ -33,6 +33,7 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
   private static final String NO_CANDIDATE="NO_CREDIBLE_CANDIDATE";
   private final DiscoveryRecovery machine;
   private final DiscoveryFrame frame;
+  private final boolean mirrorRejected;
   private final ProviderCapacityProfile capacity;
   private final TransactionTemplate transactions;
   private final DiscoverySourcePolicy sourcePolicy;
@@ -75,6 +76,9 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     this.db=db;this.providers=List.copyOf(providers);this.parser=parser;this.json=json;
     this.machine=new DiscoveryRecovery(db,recovery,workerVersion);
     this.transactions=transactions;this.sourcePolicy=sourcePolicy;
+    // A missing snapshot has an explicit checkpoint identity and permits fallback.
+    mirrorRejected=providers.stream().anyMatch(p->p instanceof OntopiaMirrorProvider mirror
+        && mirror.enabled() && mirror.checkpointIdentity()==null);
     var inventory=providers.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId))
         .map(p->List.of(p.providerId(),p.enabled(),p.configurationIdentity())).toList();
     frame=new DiscoveryFrame(db,DiscoveryJobService.hash(write(List.of("discovery-frame-v1",
@@ -476,6 +480,8 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     try{
       var initial=transactions.execute(tx->{
         var gate=frame.start();
+        frame.retireExecutions();
+        if(gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && !mirrorRejected)machine.resolveMirrorRejections();
         if(gate.runnable())db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
         return gate;
       });
