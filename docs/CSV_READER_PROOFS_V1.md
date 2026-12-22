@@ -1,21 +1,31 @@
 # D-175 · Colonne CSV tipizzate in Semantic
 
-## Attivazione e identità
+## Configurazione
 
-`ouf.semantic.row-model.csv-reader-proofs-v1` è disattivata per difetto. Richiede il percorso remoto v2 con pin dinamico. La tupla storica resta invariata. L'apertura della pratica spetta a Onboarding. La coorte deve mantenere il supporto per tutta la durata delle pratiche attive. Il pin tecnico autenticato contiene il marcatore `typedColumns` e il documento S in `readerProofs`. La verifica usa H del modello di riga. I due schemaHash mantengono significati distinti.
+`ouf.semantic.row-model.csv-reader-proofs-v1` è disattivata per difetto. L'attivazione richiede il percorso remoto v2 con pin dinamico. Onboarding apre la pratica e invia il pin autenticato con il marcatore `typedColumns` e il documento di trasporto in `readerProofs`. La configurazione storica conserva i propri formati e le proprie impronte.
 
-Gateway deve convalidare l'assess JSON v2. MCP invia la trasformazione versione 1 con il solo proofHash e il profilo a cinque campi. La risposta conserva bindingHash in esadecimale. Nell'evidenza assessment-N del piano va aggiunto il prefisso `sha256:` come atteso da Onboarding. La decisione riguarda un solo intervallo letterale esatto. I gruppi non riducono la popolazione della prova.
+Gateway convalida la richiesta assess JSON v2. MCP invia `INTEGER_V1` o `DATE_ISO_V1`, versione 1, con il solo argomento `proofHash`. Il profilo contiene `ordinal`, `subjectRef`, `dataType`, `nonNullCount` e `invalidCount`. La risposta esprime `bindingHash` in esadecimale. L'evidenza `assessment-N` nel piano usa il prefisso `sha256:`.
 
-V43 lega al digest del pin, comprensivo di tenant e pratica, lo scope e il batch MCP del primo assess tipizzato delegato. L'ammissione R1 registra separatamente l'UUID del modello trasmesso dal servizio Onboarding. Il binding PostgreSQL identifica la revisione MCP che ha prodotto la ricevuta. La revisione del modello entra nella verifica della successione delle basi. Il pin tecnico di wt-230 non espone il batch né la revisione della bozza. Il confronto indipendente con la tabella privata row_csv_binding resta a carico di Onboarding. Il controllo della scadenza per nuove adozioni rimane in requireFit. La lettura R1 della ricevuta storica non rinnova la scadenza e non autorizza adozioni.
+## Ricevute e revisioni
 
-## Ripresa e ritorno al predecessore
+Il primo assess tipizzato associa al digest del pin l'ambito delegato, il batch MCP (`analysisId` discovery) e la sua `expectedRevision` intera. Le ricevute tipizzate del piano devono corrispondere tutte a questa associazione. L'ammissione R1 registra separatamente l'UUID del modello inviato da Onboarding. La successione delle basi usa `basis.revision`, indipendente dalla revisione MCP.
 
-Dopo l'ammissione il checkpoint include l'intento tipizzato, la posizione e le pagine cifrate, compresa l'ultima. Onboarding ripresenta lo stesso comando durante la lettura. Semantic riconcilia la consegna del corpo sigillato tramite la deduplicazione Onboarding per pratica, versione e digest. Le chiamate che precedono l'ammissione restano nel budget del chiamante. Il limite è 128 tentativi o 24 ore. La tabella csv_reader_window conserva i tentativi delle finestre esaurite. Sommarli al contatore della finestra corrente solo dopo la sua riapertura. Una sonda positiva abilita una sola nuova finestra. Il controllo di proprietà usa anche la scadenza per distinguere tentativi omonimi fra finestre. L'identità crittografica delle pagine resta stabile.
+R1 controlla il lettore, la proprietà e il singolo intervallo letterale su tutta la colonna, prima della selezione dei gruppi. La lettura della ricevuta conserva la scadenza originale. Ogni nuova adozione richiede il controllo di validità in `requireFit`.
 
-Per le chiamate esterne serve HEAD mTLS sulla rotta interessata con risposta 204, OUF-Ready-Profile uguale a ouf.csv-reader-proofs.v1, eco di OUF-Ready-Scope e OUF-Ready-Cause ed epoca positiva OUF-Ready-Epoch. Le cause verso Onboarding sono PIN, EVIDENCE e ATTEST. Per le sonde entranti su catalog e assess Gateway deve delegare al workload Onboarding la capacità di lettura. Nessuna sonda sostituisce i grant delle operazioni successive.
+## Ripresa
 
-Prima di un ritorno disabilitare le nuove aperture a monte e drenare o isolare le lavorazioni tipizzate. Conservare V43 e le chiavi. Il trigger respinge le riacquisizioni e le scadenze del predecessore. Evitare che worker precedenti selezionino ripetutamente il primo callback sospeso. Non è stato eseguito alcun cambio di testa R3.
+Semantic conserva intento, posizione, pagine cifrate e tentativi. Onboarding ripresenta lo stesso comando durante la lettura. La consegna usa il corpo sigillato e la deduplicazione per pratica, versione e digest. Le chiamate precedenti all'ammissione rientrano nel budget del chiamante.
 
-## Qualifica locale
+| Stato del lettore | Transizione |
+|---|---|
+| `READING` | Un guasto temporaneo o sconosciuto porta a `PAUSED`. Un rifiuto definitivo porta a `BLOCKED`. |
+| `PAUSED` | Alla scadenza dell'attesa il lavoro riprende dalla posizione salvata con una nuova verifica delle autorizzazioni. |
+| `EXHAUSTED` | Al limite di 128 tentativi o 24 ore la finestra si chiude. Una sonda verifica la dipendenza al massimo una volta all'ora. |
+| `READY` | Una sonda positiva abilita una sola nuova finestra. La sessione di cifratura resta la stessa. |
+| `SUPERSEDED` | L'ammissione di una revisione successiva valida chiude il checkpoint precedente anche durante una sospensione. Pagine, ricevute e storico rimangono disponibili. |
 
-I vettori Onboarding si verificano con `node contracts/ouf.csv-reader-proofs.v1/verify.mjs`. La fixture sintetica `src/test/resources/discovery/typed-r1.json` fissa il modello R1, le regole e S. Il riferimento assess è simulato. Le prove locali coprono lettori, evidenze, intervalli, profilo, compatibilità e sonde. TableDiscoveryRuntimeTest e RowModelCsvStoreRuntimeTest richiedono PostgreSQL. Restano da qualificare la migrazione, il ritorno reale, le sonde fra servizi, la saturazione e la correlazione degli incidenti tra pratiche distinte. Nessuna prova locale qualifica la catena distribuita.
+Le attese crescono da 5 a 15, 60, 300 e 900 secondi con jitter fino al 20%. Semantic rispetta `Retry-After`. Per le sonde esterne Semantic verifica prima che l'emittente OAuth rilasci un token per la rotta interessata, poi invia una richiesta HEAD mTLS. La risposta 204 riporta `OUF-Ready-Profile` uguale a `ouf.csv-reader-proofs.v1`, ripete `OUF-Ready-Scope` e `OUF-Ready-Cause` e fornisce un valore positivo di `OUF-Ready-Epoch`. Le cause verso Onboarding sono `PIN`, `EVIDENCE` e `ATTEST`. Per le sonde entranti su catalog e assess Gateway delega al servizio Onboarding la capacità di lettura.
+
+## Ritorno al predecessore
+
+Disabilitare le nuove aperture tipizzate a monte e conservare V43 e le chiavi. La colonna `reader_state` mantiene lo stato dei lettori. La colonna storica `state` vale `BLOCKED` per tutta la loro durata. Il predecessore seleziona solo lavori ordinari per consegna e scadenza. La vista `ouf_sem.row_model_csv_status` espone lo stato effettivo. Dopo il ripristino di una versione compatibile, la riattivazione usa i checkpoint conservati.

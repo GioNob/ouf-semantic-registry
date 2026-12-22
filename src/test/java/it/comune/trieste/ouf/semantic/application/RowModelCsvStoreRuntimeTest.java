@@ -48,9 +48,127 @@ class RowModelCsvStoreRuntimeTest {
 
   private String state() {
     return db.queryForObject("""
-        select state || '/' || attempt || '/' || (select count(*) from ouf_sem.row_model_csv_page p
+        select coalesce(reader_state,state) || '/' || attempt || '/' || (select count(*) from ouf_sem.row_model_csv_page p
         where p.scope_hash=c.scope_hash) from ouf_sem.row_model_csv_checkpoint c where scope_hash=?
         """, String.class, scope);
+  }
+
+  // Frozen from 0d1cdbf, RowModelCsvStore.poll and expire, including their lock clauses.
+  private static final String OLD_POLL = """
+      select c.* from ouf_sem.row_model_csv_checkpoint c
+      join ouf_sem.row_model_csv_review r using(scope_hash)
+      where r.state='SENDING' and r.destination_hash=? and c.next_at<=? and (c.state<>'BLOCKED' or c.%s)
+        and (? or not c.requires_codelist)
+      order by c.next_at,c.scope_hash limit 1 for update of c skip locked
+      """.formatted("snapshot_hash like 'sha256:%'");
+  private static final String OLD_EXPIRE = """
+      select scope_hash from ouf_sem.row_model_csv_checkpoint c
+      where %s and deadline<=? and next_at<=? and not exists (select 1 from ouf_sem.row_model_csv_review r
+        where r.scope_hash=c.scope_hash and r.state='SENDING' and r.destination_hash=?) for update skip locked
+      """.formatted("state in ('READING','PAUSED')");
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void predecessorCanDrainAndExpireOrdinaryWorkOnV43() {
+    var time = java.sql.Timestamp.from(start.plusSeconds(90000));
+    for (boolean typed : new boolean[]{true, false}) {
+      var store = new RowModelCsvStore(db,tx,key,Clock.fixed(start.plusSeconds(typed ? 0 : 1), ZoneOffset.UTC),scope);
+      var intent = typed ? CsvReaderRecovery.PREFIX + "intent" : "v2:intent";
+      var id = scope + typed;
+      var review = new RowModelCsvStore.Review(id, 2, 1, "basis", id, "pin", "identity");
+      var claim = store.admit(scope,review,intent,RowModelJson.JSON.missingNode()).claim();
+      store.sending(claim,review,"{}".getBytes(UTF_8));
+      var reading = store.open(id+"-reading",intent);
+      store.append(reading,reading.cursor(),1,page);
+    }
+    tx.executeWithoutResult(status -> {
+      var selected = db.query(OLD_POLL, (rs,i) -> rs.getString("scope_hash"),scope,time,true);
+      assertThat(selected).containsExactly(scope+"false");
+      db.update("update ouf_sem.row_model_csv_checkpoint set next_at=? where scope_hash=?",
+          java.sql.Timestamp.from(time.toInstant().plusSeconds(30)), selected.getFirst());
+      assertThat(db.queryForList(OLD_POLL,scope,time,true)).isEmpty();
+      var expired = db.queryForList(OLD_EXPIRE,String.class,time,time,scope);
+      assertThat(expired).contains(scope+"false-reading").doesNotContain(scope+"true-reading",scope+"true");
+      for (String id : expired) db.update("""
+          update ouf_sem.row_model_csv_checkpoint set state=? where scope_hash=? and state in ('READING','PAUSED')
+          """, "EXHAUSTED",id);
+    });
+    assertThat(db.queryForObject("select state from ouf_sem.row_model_csv_checkpoint where scope_hash=?",
+        String.class,scope+"false-reading")).isEqualTo("EXHAUSTED");
+    var current = new RowModelCsvStore(db,tx,key,Clock.fixed(start.plusSeconds(60),ZoneOffset.UTC),scope);
+    assertThat(current.due(true,false)).isNull();
+    assertThat(current.due(true,true).claim().scope()).isEqualTo(scope+"true");
+    assertThat(current.load(current.open(scope+"true-reading",CsvReaderRecovery.PREFIX+"intent"),0)).isEqualTo(page);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"READING","PAUSED","EXHAUSTED","READY","SENDING"})
+  void newRevisionSupersedesTypedWorkWithoutOldReplay(String phase) {
+    var previous = new RowModelCsvStore.Review(scope,2,1,"first",scope,"pin","identity");
+    var next = new RowModelCsvStore.Review(scope,4,2,"second",scope+"-new","live","identity");
+    var change = RowModelJson.JSON.missingNode();
+    var first = restart(0);
+    var old = first.admit(scope,previous,CsvReaderRecovery.PREFIX+"old",change).claim();
+    first.append(old,old.cursor(),1,page);
+    if (phase.equals("SENDING")) first.sending(old,previous,page);
+    boolean exhausted = phase.equals("EXHAUSTED") || phase.equals("READY");
+    if (phase.equals("PAUSED") || exhausted) {
+      assertThatThrownBy(() -> first.attempt(old, () -> {
+        throw new RowModelGateway.Unavailable(Duration.ofHours(exhausted ? 25 : 2),"PROVIDER_HTTP_503","PIN");
+      })).isInstanceOf(RowModelGateway.Unavailable.class);
+    }
+    if (phase.equals("READY")) {
+      var gateway = org.mockito.Mockito.mock(RowModelGateway.class);
+      org.mockito.Mockito.when(gateway.readerProbe(scope,"PIN")).thenReturn(true);
+      restart(90000).readers.poll(gateway,null);
+    }
+    assertThat(state()).isEqualTo((phase.equals("SENDING") ? "READING" : phase)+"/1/1");
+    var current = restart(phase.equals("READY") ? 90001 : 1);
+    try {
+      var claim = current.admit(scope,next,CsvReaderRecovery.PREFIX+"new",change).claim();
+      current.check(claim);
+      assertThat(state()).isEqualTo("SUPERSEDED/1/1");
+      assertThat(db.queryForObject("select phase from ouf_sem.row_model_csv_status where scope_hash=?",
+          String.class,scope)).isEqualTo("SUPERSEDED");
+      assertThatThrownBy(() -> first.check(old)).isInstanceOf(RowModelRemote.Stale.class);
+      assertThatThrownBy(() -> first.beforeSend(old,previous)).isInstanceOf(RowModelRemote.Stale.class);
+      assertThatThrownBy(() -> current.admit(scope,previous,CsvReaderRecovery.PREFIX+"old",change))
+          .isInstanceOf(RowModelRemote.Stale.class);
+      var gateway = org.mockito.Mockito.mock(RowModelGateway.class);
+      restart(exhausted ? 90001 : 7300).readers.poll(gateway,null);
+      org.mockito.Mockito.verifyNoInteractions(gateway);
+      if (exhausted) assertThat(db.queryForObject("""
+          select attempts from ouf_sem.csv_reader_window where scope_hash=? and (superseded_at is not null or recovered_at is not null)
+          """,Integer.class,scope)).isOne();
+    } finally {
+      db.update("delete from ouf_sem.row_model_csv_checkpoint where scope_hash=?",next.scope());
+    }
+  }
+
+  @Test void latePositiveProbeCannotReopenSupersededWork() {
+    var old = new RowModelCsvStore.Review(scope,2,1,"first",scope,"pin","identity");
+    var next = new RowModelCsvStore.Review(scope,4,2,"second",scope+"-new","live","identity");
+    var change = RowModelJson.JSON.missingNode();
+    var first = restart(0);
+    var claim = first.admit(scope,old,CsvReaderRecovery.PREFIX+"old",change).claim();
+    first.readers.pause(claim,"ATTEST",Duration.ofHours(25));
+    var current = restart(90000);
+    var gateway = org.mockito.Mockito.mock(RowModelGateway.class);
+    org.mockito.Mockito.when(gateway.readerProbe(scope,"ATTEST")).thenAnswer(call -> {
+      assertThat(org.springframework.transaction.support.TransactionSynchronizationManager
+          .isActualTransactionActive()).isFalse();
+      current.admit(scope,next,CsvReaderRecovery.PREFIX+"new",change);
+      return true;
+    });
+    try {
+      assertThatThrownBy(() -> current.readers.poll(gateway,null)).isInstanceOf(RowModelRemote.Stale.class);
+      assertThat(state()).isEqualTo("SUPERSEDED/1/0");
+      assertThat(db.queryForObject("""
+          select count(*) from ouf_sem.csv_reader_window
+          where scope_hash=? and superseded_at is not null and recovered_at is null
+          """,Integer.class,scope)).isOne();
+    } finally {
+      db.update("delete from ouf_sem.row_model_csv_checkpoint where scope_hash=?",next.scope());
+    }
   }
 
   @Test void typedWindowRequiresSameCauseAndKeepsTheEncryptedPrefix() {
@@ -90,9 +208,9 @@ class RowModelCsvStoreRuntimeTest {
   @Test void typedAttemptLimitCannotBeResetByRestart() {
     String intent = CsvReaderRecovery.PREFIX+"snapshot";
     restart(0).open(scope,intent);
-    assertThatThrownBy(() -> db.update("update ouf_sem.row_model_csv_checkpoint set attempt=2 where scope_hash=?",scope))
+    assertThatThrownBy(() -> db.update("update ouf_sem.row_model_csv_checkpoint set state='READING' where scope_hash=?",scope))
         .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
-    db.update("update ouf_sem.row_model_csv_checkpoint set attempt=127,reader_claim=gen_random_uuid() where scope_hash=?",scope);
+    db.update("update ouf_sem.row_model_csv_checkpoint set attempt=127 where scope_hash=?",scope);
     var last = restart(31);
     var claim = last.open(scope,intent);
     assertThat(claim.attempt()).isEqualTo(128);

@@ -26,17 +26,27 @@ final class CsvReaderRecovery {
     return claim.attempt() >= 128 || !next.isBefore(claim.deadline());
   }
 
-  static String dependency(RuntimeException failure) {
-    if (failure instanceof RowModelCatalog.Temporary) return "CATALOG";
-    if (failure instanceof org.springframework.dao.TransientDataAccessException
-        || failure instanceof org.springframework.jdbc.CannotGetJdbcConnectionException) return "DATABASE";
-    if (failure instanceof RowModelGateway.Unavailable unavailable) {
-      if ("WINDOW_ENDED".equals(unavailable.getMessage())) return "DATABASE";
-      String code = unavailable.getMessage();
-      if (code == null || code.matches("HTTP_(408|425|429|500|502|503|504)|INTERRUPTED|PROVIDER_(TIMEOUT|UNAVAILABLE|IO_ERROR)"))
-        return unavailable.route;
+  RowModelCsvStore.Checkpoint lockState(String scope) {
+    var states = db.queryForList("""
+        select reader_state from ouf_sem.row_model_csv_checkpoint
+        where scope_hash=? and reader_state is not null for update
+        """, String.class, scope);
+    return states.isEmpty() ? null : RowModelCsvStore.Checkpoint.valueOf(states.getFirst());
+  }
+
+  // Called in the successor admission transaction, after identity and lineage checks.
+  void supersede(String scope, RowModelCsvStore.Checkpoint previous) {
+    if (previous == RowModelCsvStore.Checkpoint.SUPERSEDED) throw new RowModelRemote.Stale();
+    if (db.update("""
+        update ouf_sem.row_model_csv_checkpoint set reader_state='SUPERSEDED',reader_probe=null
+        where scope_hash=? and reader_state=?
+        """, scope, previous.name()) != 1) throw new RowModelRemote.Stale();
+    if (previous == RowModelCsvStore.Checkpoint.EXHAUSTED) {
+      if (db.update("""
+          update ouf_sem.csv_reader_window set superseded_at=?
+          where scope_hash=? and superseded_at is null and recovered_at is null
+          """, Timestamp.from(clock.instant()), scope) != 1) throw new RowModelRemote.Stale();
     }
-    return null;
   }
 
   void pause(RowModelCsvStore.Claim claim, String dependency, Duration delay) {
@@ -45,8 +55,8 @@ final class CsvReaderRecovery {
     boolean stop = exhausted(claim, next);
     tx.executeWithoutResult(status -> {
       if (db.update("""
-          update ouf_sem.row_model_csv_checkpoint set state=?,next_at=?,reader_claim=gen_random_uuid(),reader_dependency=?,reader_destination=?
-          where scope_hash=? and snapshot_hash=? and session_id=? and attempt=? and deadline=? and state='READING'
+          update ouf_sem.row_model_csv_checkpoint set reader_state=?,next_at=?,reader_dependency=?,reader_destination=?
+          where scope_hash=? and snapshot_hash=? and session_id=? and attempt=? and deadline=? and reader_state='READING'
             and next_at>?
           """, stop ? "EXHAUSTED" : "PAUSED", Timestamp.from(next), dependency, destination, claim.scope(),
           claim.pin(), claim.session(), claim.attempt(), Timestamp.from(claim.deadline()), Timestamp.from(now)) != 1)
@@ -70,9 +80,9 @@ final class CsvReaderRecovery {
       var now = clock.instant();
       var rows = db.query("""
           select scope_hash,coalesce(reader_dependency,'DATABASE') from ouf_sem.row_model_csv_checkpoint
-          where snapshot_hash like 'csv-reader-v1:%' and reader_destination=? and next_at<=?
-            and (state='EXHAUSTED' or state in ('PAUSED','READING') and (attempt>=128 or deadline<=?))
-            and not reader_ready order by next_at,scope_hash limit 1 for update skip locked
+          where reader_destination=? and next_at<=?
+            and (reader_state='EXHAUSTED' or reader_state in ('PAUSED','READING') and (attempt>=128 or deadline<=?))
+          order by next_at,scope_hash limit 1 for update skip locked
           """, (rs,i) -> new Probe(rs.getString(1),rs.getString(2),UUID.randomUUID()),
           destination, Timestamp.from(now), Timestamp.from(now));
       if (rows.isEmpty()) return null;
@@ -80,10 +90,10 @@ final class CsvReaderRecovery {
       db.update("""
           insert into ouf_sem.csv_reader_window(scope_hash,session_id,deadline,dependency,attempts,exhausted_at)
           select scope_hash,session_id,deadline,?,attempt,? from ouf_sem.row_model_csv_checkpoint
-          where scope_hash=? and state<>'EXHAUSTED'
+          where scope_hash=? and reader_state<>'EXHAUSTED'
           """, p.cause, Timestamp.from(now), p.scope);
       db.update("""
-          update ouf_sem.row_model_csv_checkpoint set state='EXHAUSTED',reader_claim=gen_random_uuid(),reader_probe=?,next_at=? where scope_hash=?
+          update ouf_sem.row_model_csv_checkpoint set reader_state='EXHAUSTED',reader_probe=?,next_at=? where scope_hash=?
           """, p.token, Timestamp.from(now.plusSeconds(3600)), p.scope);
       return p;
     });
@@ -98,11 +108,11 @@ final class CsvReaderRecovery {
     tx.executeWithoutResult(status -> {
       var now = Timestamp.from(clock.instant());
       if (db.update("""
-          update ouf_sem.row_model_csv_checkpoint set reader_ready=true,reader_probe=null,next_at=?
-          where scope_hash=? and reader_probe=? and state='EXHAUSTED' and next_at>?
+          update ouf_sem.row_model_csv_checkpoint set reader_state='READY',reader_probe=null,next_at=?
+          where scope_hash=? and reader_probe=? and reader_state='EXHAUSTED' and next_at>?
           """, now, probe.scope, probe.token, now) != 1) throw new RowModelRemote.Stale();
       if (db.update("""
-          update ouf_sem.csv_reader_window set recovered_at=? where scope_hash=? and recovered_at is null
+          update ouf_sem.csv_reader_window set recovered_at=? where scope_hash=? and recovered_at is null and superseded_at is null
           """, now, probe.scope) != 1) throw new RowModelRemote.Stale();
     });
   }

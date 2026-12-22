@@ -81,6 +81,35 @@ class RowModelGatewayClientTest {
     }
   }
 
+  @Test void issuerOutagePreservesRouteAndDelayAndCannotPassTheProbe(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
+    var file = java.nio.file.Files.writeString(temp.resolve("fixture"), "synthetic");
+    if (java.nio.file.Files.getFileStore(file).supportsFileAttributeView("posix"))
+      java.nio.file.Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", file);
+    HttpResponse<byte[]> down = mock(HttpResponse.class);
+    when(down.statusCode()).thenReturn(503);
+    when(down.headers()).thenReturn(java.net.http.HttpHeaders.of(
+        java.util.Map.of("Retry-After", java.util.List.of("120")), (k,v) -> true));
+    try (var http = mockStatic(BoundedResponseBody.class)) {
+      http.when(() -> BoundedResponseBody.send(any(), any(), eq(32768))).thenReturn(down);
+      var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+      assertThatThrownBy(() -> gateway.attest("{\"practiceRef\":\"fixture\"}".getBytes(),
+          () -> fail("dispatch while issuer unavailable")))
+          .isInstanceOfSatisfying(RowModelGateway.Unavailable.class, failure -> {
+            assertThat(failure.getMessage()).isEqualTo("PROVIDER_HTTP_503");
+            assertThat(failure.route).isEqualTo("ATTEST");
+            assertThat(failure.retryAfter).isEqualTo(java.time.Duration.ofSeconds(120));
+          });
+      assertThat(gateway.readerProbe("scope", "ATTEST")).isFalse();
+      http.verify(() -> BoundedResponseBody.send(any(), any(), eq(32768)), times(2));
+      http.verifyNoMoreInteractions();
+    }
+  }
+
   private static Throwable oversizedResponse() {
     var body = BoundedResponseBody.handler(32768).apply(null);
     var subscription = mock(java.util.concurrent.Flow.Subscription.class);

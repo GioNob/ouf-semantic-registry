@@ -149,6 +149,12 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
       var context = new AssessContext(profile,CATALOG,ROW_CLASS,OntopiaSnapshot.sha256(json.writeValueAsBytes(fields)),target,null,null);
       var receipt = dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context);
       assertThat(dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context)).isEqualTo(receipt);
+      if (typed) {
+        assertThat(db.sql("select expected_revision from ouf_sem.csv_reader_practice where pin_hash=:pin")
+            .param("pin",selected.pinHash()).query(Long.class).single()).isEqualTo(1L);
+        var foreign = new AssessRequest(batch,2L,candidate,request.target());
+        assertThatThrownBy(() -> dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,foreign,context)).hasMessage(STALE);
+      }
       receipts.add(receipt);
     }
     assertThat(receipts.getLast().verdict()).isEqualTo(Verdict.FIT);

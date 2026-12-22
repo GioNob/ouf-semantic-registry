@@ -302,11 +302,12 @@ public class DiscoveryAssessmentService {
         request.expectedRevision(), request.target().ordinal(), request.candidate()));
     if (CsvReaderProofs.RULES.equals(binding.rules())) {
       if (db.sql("""
-          insert into ouf_sem.csv_reader_practice as p(pin_hash,scope_ref,batch_id)
-          values (:pin,:scope,:batch) on conflict (pin_hash) do update set batch_id=p.batch_id
+          insert into ouf_sem.csv_reader_practice as p(pin_hash,scope_ref,batch_id,expected_revision)
+          values (:pin,:scope,:batch,:revision) on conflict (pin_hash) do update set batch_id=p.batch_id
           where p.scope_ref=excluded.scope_ref and p.batch_id=excluded.batch_id
+            and p.expected_revision=excluded.expected_revision
           """).param("pin", binding.pinHash()).param("scope", binding.scope())
-          .param("batch", request.analysisId()).update() != 1) throw stale();
+          .param("batch", request.analysisId()).param("revision", request.expectedRevision()).update() != 1) throw stale();
       identity.add(request.target().transform());
       identity.add(request.target().path());
       if (!pins.live()) identity.addAll(List.of(binding.rules(), binding.pinHash()));

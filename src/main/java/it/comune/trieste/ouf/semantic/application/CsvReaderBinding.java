@@ -10,6 +10,15 @@ import java.util.*;
 final class CsvReaderBinding {
   static final String MARKER = "csv-typed-v1";
   record Selection(int ordinal, String range, String field, String reader) {}
+  private record Batch(String analysisId, long expectedRevision) {
+    static Batch from(JsonNode request) {
+      var id = request.path("analysisId");
+      var revision = request.path("expectedRevision");
+      require(id.isTextual() && id.textValue().matches("[a-f0-9]{64}")
+          && revision.isIntegralNumber() && revision.canConvertToLong() && revision.longValue() >= 0, BINDING);
+      return new Batch(id.textValue(), revision.longValue());
+    }
+  }
   interface Receipts { JsonNode load(UUID id, String hash); }
 
   static Map<String,Selection> bind(RowModelProfile profile, RowModelPins.Pin pin, Receipts receipts,
@@ -30,7 +39,7 @@ final class CsvReaderBinding {
     var keys = new HashSet<>(profile.keys);
     for (var node : profile.nodes.values()) for (var step : node.path("path")) keys.addAll(strings(step.path("key")));
     var result = new LinkedHashMap<String,Selection>();
-    var batch = new HashSet<String>();
+    Batch batch = null;
     var used = new HashSet<String>();
     for (int i = 0; i < profile.header.size(); i++) {
       String field = profile.header.get(i);
@@ -63,8 +72,9 @@ final class CsvReaderBinding {
       var request = binding.path("request");
       var assessed = request.path("target");
       var path = path(profile, target);
-      batch.add(request.path("analysisId").asText());
-      require(batch.size() == 1 && request.path("analysisId").asText().matches("[a-f0-9]{64}")
+      var assessedBatch = Batch.from(request);
+      if (batch == null) batch = assessedBatch;
+      require(batch.equals(assessedBatch)
           && RULES.equals(binding.path("rules").textValue()) && pin.digest().equals(binding.path("pinHash").textValue())
           && authority != null && canonical(JSON.valueToTree(authority)).equals(canonical(binding.path("authority")))
           && generation.equals(binding.path("mirrorGeneration").textValue())

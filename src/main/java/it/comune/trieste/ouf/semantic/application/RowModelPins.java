@@ -78,6 +78,8 @@ public final class RowModelPins {
         select binding::text from ouf_sem.discovery_assessment a
         join ouf_sem.csv_reader_practice p on p.pin_hash=a.binding->>'pinHash'
           and p.batch_id=a.analysis_id and p.scope_ref=a.scope_ref
+          and p.batch_id=a.binding #>> '{request,analysisId}'
+          and to_jsonb(p.expected_revision)=a.binding #> '{request,expectedRevision}'
         where assess_ref=? and binding_hash=? and verdict='FIT' and binding->>'rules'=?
         """, String.class, id, hash, CsvReaderProofs.RULES);
     require(rows.size() == 1, CsvReaderProofs.BINDING);
