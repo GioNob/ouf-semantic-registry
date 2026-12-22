@@ -13,12 +13,14 @@ final class DiscoveryFrame {
   }
 
   private final JdbcClient db;
-  private final String digest;
+  private volatile String digest;
+  private final String rejectedDigest;
   private final AtomicReference<Long> boundGeneration=new AtomicReference<>();
 
-  DiscoveryFrame(JdbcClient db,String digest){
+  DiscoveryFrame(JdbcClient db,String digest,String rejectedDigest){
     this.db=db;
     this.digest=digest;
+    this.rejectedDigest=rejectedDigest;
   }
 
   String digest(){return digest;}
@@ -41,12 +43,22 @@ final class DiscoveryFrame {
   }
 
   void initialize(){
+    retireExecutions();
     bootstrap();
     // A control-only successor may inspect the outgoing frame before activation.
     db.sql("""
-        select generation from ouf_sem.discovery_frame
-        where configuration_digest=? and state in ('ACTIVE','DRAINING') for share
-        """).param(digest).query(Long.class).optional().ifPresent(g->boundGeneration.compareAndSet(null,g));
+        select generation,configuration_digest from ouf_sem.discovery_frame
+        where configuration_digest in (?,?) and state in ('ACTIVE','DRAINING') for share
+        """).param(digest).param(rejectedDigest).query((rs,n)->{
+          bindRestored(rs.getString(2));
+          return rs.getLong(1);
+        }).optional().ifPresent(g->boundGeneration.compareAndSet(null,g));
+  }
+
+  // Restart after an in-place repair. The alternate digest differs only in the
+  // original rejection of the same configured pin. Never rewrite the DB frame.
+  private void bindRestored(String current){
+    if(boundGeneration.get()==null && rejectedDigest.equals(current))digest=current;
   }
 
   // The caller holds this shared fence through INSERT or through claim + registration.
@@ -60,6 +72,7 @@ final class DiscoveryFrame {
         select ouf_sem.discovery_frame_state(f),generation,urgent,configuration_digest
         from ouf_sem.discovery_frame f for share
         """).query((rs,n)->{
+          if("ACTIVE".equals(rs.getString(1)) || "DRAINING".equals(rs.getString(1)))bindRestored(rs.getString(4));
           var gate=new Gate(State.valueOf(rs.getString(1)),rs.getLong(2),rs.getBoolean(3),digest.equals(rs.getString(4)));
           if(gate.state()==State.DRAINED || gate.state()==State.DRAIN_FAILED && !gate.urgent())return gate;
           String current=rs.getString(4);
@@ -94,6 +107,24 @@ final class DiscoveryFrame {
   void stopped(UUID execution){
     db.sql("delete from ouf_sem.discovery_execution where execution_id=? and stopped_by_decision is null")
         .param(execution).update();
+  }
+
+  // The job row serializes this proof with claim, cancellation and completion.
+  // Never infer expiry from the age of the marker, or touch archived evidence.
+  void retireExecutions(){
+    db.sql("""
+        with retired as (
+          select x.execution_id from ouf_sem.discovery_execution x
+          join ouf_sem.discovery_request r using(request_id)
+          where x.stopped_by_decision is null and (
+            x.worker_generation<r.worker_generation or
+            (x.worker_generation=r.worker_generation and
+              (r.lease_until<=clock_timestamp() or (r.lease_until is null and r.state<>'RUNNING'))))
+          order by x.execution_id limit 64 for update of r,x skip locked
+        )
+        delete from ouf_sem.discovery_execution x using retired
+        where x.execution_id=retired.execution_id and x.stopped_by_decision is null
+        """).update();
   }
 
   // Recheck under an exclusive fence in a fresh statement, after all competing

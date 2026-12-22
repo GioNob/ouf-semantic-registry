@@ -380,23 +380,24 @@ final class DiscoveryRecovery {
 
   // Suspended -> reserved until retry_not_before -> suspended or healthy.
   // A crash consumes the interval. No request or recovery budget is reopened by a failed probe.
-  Probe reserveProbe(String provider){
+  Probe reserveProbe(String provider,boolean mirror){
     return db.sql("""
         with candidate as (
           select d.dependency_id from ouf_sem.discovery_dependency d
           join ouf_sem.discovery_incident i on i.incident_id=d.incident_id
           where d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
             and d.active_request is null and d.busy_until is null and i.state='OPEN'
-            and i.code in ('PROVIDER_HTTP_408','PROVIDER_HTTP_429','PROVIDER_HTTP_500','PROVIDER_HTTP_502',
+            and ((:mirror and d.state='BLOCKED' and i.code='ONTOPIA_SNAPSHOT_REJECTED')
+              or (not :mirror and i.code in ('PROVIDER_HTTP_408','PROVIDER_HTTP_429','PROVIDER_HTTP_500','PROVIDER_HTTP_502',
               'PROVIDER_HTTP_503','PROVIDER_HTTP_504','PROVIDER_TIMEOUT','PROVIDER_UNAVAILABLE',
-              'PROVIDER_HTTP_401','PROVIDER_HTTP_403','GATEWAY_TOKEN_INVALID')
+              'PROVIDER_HTTP_401','PROVIDER_HTTP_403','GATEWAY_TOKEN_INVALID')))
             and %s<=clock_timestamp()
           order by i.last_seen_at,d.dependency_id limit 1 for update of d skip locked
         )
         update ouf_sem.discovery_dependency d set generation=generation+1,
           retry_not_before=clock_timestamp()+make_interval(secs=>:cap)
         from candidate c where c.dependency_id=d.dependency_id returning d.incident_id,d.generation
-        """.formatted(PROBE_AT)).param("provider",provider).param("cap",policy.backoffCap().getSeconds())
+        """.formatted(PROBE_AT)).param("provider",provider).param("mirror",mirror).param("cap",policy.backoffCap().getSeconds())
         .query((rs,n)->new Probe(rs.getObject(1,UUID.class),rs.getLong(2))).optional().orElse(null);
   }
 
@@ -433,7 +434,7 @@ final class DiscoveryRecovery {
         where d.scope_subject=:actor and d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
           and d.active_request is null and (d.busy_until is null or d.busy_until<=clock_timestamp())
           and i.incident_id=d.incident_id and i.state='OPEN'
-          and i.code not in ('VETO','REVOKED','CONTENT_CHANGED','CONSENT_EXPIRED')
+          and i.code not in ('VETO','REVOKED','CONTENT_CHANGED','CONSENT_EXPIRED','ONTOPIA_SNAPSHOT_REJECTED')
           and %s<=clock_timestamp()
         """.formatted(PROBE_AT)).param("actor",job.actor()).param("provider",provider)
         .param("cap",policy.backoffCap().getSeconds()).update();

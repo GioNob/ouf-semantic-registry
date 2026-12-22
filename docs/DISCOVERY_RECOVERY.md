@@ -65,7 +65,17 @@ prima di decidere, senza reiterare il cambio o modificare la scadenza.
    congela anche i produttori storici. Restano leggibili stato e replay idempotenti.
 2. Lasciare il poller del frame uscente in funzione. Durante `DRAINING` smaltisce i job
    con i budget originali. Le esecuzioni si registrano nel commit del claim e si
-   deregistrano all'uscita. Una registrazione orfana impedisce la certificazione.
+   deregistrano all'uscita. All'avvio e a ogni ciclo il servizio ritira fino a 64
+   registrazioni orfane sotto lock del job e della registrazione con SKIP LOCKED.
+   Conta la titolarità del job in PostgreSQL. Una generazione superata, una lease
+   scaduta o un job uscito da RUNNING senza lease provano che quell'esecuzione
+   non può più pubblicare. L'età della riga non conta. Una replica lenta con
+   lease valida mantiene la propria registrazione. Restano anche le righe archiviate
+   con stopped_by_decision e i casi ambigui come RUNNING senza lease.
+   Il ritiro non certifica l'arresto fisico del processo e non modifica slot,
+   tentativi, checkpoint o budget. Il claim e la manutenzione riconciliano il
+   job interrotto con le regole ordinarie. Per il ritorno urgente resta necessaria
+   la prova di arresto descritta sotto.
    Prima di certificare, il controllo acquisisce il lock esclusivo del frame e verifica
    l'assenza di job PENDING o RUNNING, lease, esecuzioni, owner, dipendenze attive,
    tentativi non chiusi, attese di slot e slot RESERVED, IN_FLIGHT o UNCERTAIN.
@@ -145,6 +155,29 @@ L'astensione locale salva `mirrorResidual` e prosegue verso il nazionale.
 Un risultato locale definitivo esclude solo il ripiego nazionale.
 La ripresa controlla il digest JSONB dei passi e l'identità del mirror.
 Il commit di pubblicazione comprende candidati, conteggi ed evento univoco.
+
+### Copia OntoPiA rifiutata
+
+Nel frame ACTIVE il worker controlla prima del claim al massimo una dipendenza
+ONTOPIA_MIRROR in BLOCKED con incidente OPEN per ONTOPIA_SNAPSHOT_REJECTED.
+La prenotazione condivisa usa generazione, retry_not_before e backoff-cap
+(15 minuti di default) dall'ultima osservazione. Vale anche a coda vuota e
+dopo un riavvio. Una nuova ricerca non può aggirarla. Una copia ancora errata
+o assente lascia aperto lo stesso incidente, senza nuovi tentativi di ricerca
+né avvisi ripetuti dal verificatore.
+
+Fuori transazione il worker verifica manifest e artefatto locali. Se il caricamento
+iniziale era fallito ricostruisce anche l'indice con il pin configurato. Solo
+una verifica riuscita, nello stesso frame e con prenotazione valida, risolve
+l'incidente e rende HEALTHY la dipendenza. Il job fallito resta terminale.
+Le altre repliche verificano la propria copia prima della prima lettura ammessa
+se conservano ancora il rifiuto. Il catalogo row-model mantiene i suoi pin.
+
+Con lo stesso pin riparato il riavvio riconosce anche il digest iniziale che
+registrava il rifiuto, a parità di tutta la configurazione. Il checkpoint
+continua a identificare l'indice effettivamente letto. Un pin diverso o il
+ritorno a un pin precedente segue il normale cambio di frame. Dopo l'attivazione
+il controllo locale riprende automaticamente, senza rinnovo HUMAN.
 
 ## Ordine e proprietà
 

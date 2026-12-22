@@ -75,10 +75,15 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     this.db=db;this.providers=List.copyOf(providers);this.parser=parser;this.json=json;
     this.machine=new DiscoveryRecovery(db,recovery,workerVersion);
     this.transactions=transactions;this.sourcePolicy=sourcePolicy;
-    var inventory=providers.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId))
-        .map(p->List.of(p.providerId(),p.enabled(),p.configurationIdentity())).toList();
-    frame=new DiscoveryFrame(db,DiscoveryJobService.hash(write(List.of("discovery-frame-v1",
-        frameId,Objects.toString(workerVersion,""),sourcePolicy.name(),capacity.toString(),recovery.toString(),inventory))));
+    var ordered=providers.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId)).toList();
+    java.util.function.Function<Boolean,String> digest=priorRejection->{
+      var inventory=ordered.stream().map(p->List.of(p.providerId(),p.enabled(),
+          priorRejection && p instanceof OntopiaMirrorProvider mirror && mirror.verifiedAtStartup()
+              ? mirror.rejectedIdentity() : p.configurationIdentity())).toList();
+      return DiscoveryJobService.hash(write(List.of("discovery-frame-v1",
+          frameId,Objects.toString(workerVersion,""),sourcePolicy.name(),capacity.toString(),recovery.toString(),inventory)));
+    };
+    frame=new DiscoveryFrame(db,digest.apply(false),digest.apply(true));
   }
 
   @Override public void afterSingletonsInstantiated(){initializeFrame();}
@@ -92,7 +97,8 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
   record ActiveRecovery(String digest,long generation,DiscoveryRecoveryPolicy policy) {}
 
   ActiveRecovery activeRecovery(){
-    return new ActiveRecovery(frame.digest(),requireActiveFrame(),recovery);
+    long generation=requireActiveFrame();
+    return new ActiveRecovery(frame.digest(),generation,recovery);
   }
 
   DiscoveryRecoveryPolicy recoveryPolicy(){return recovery;}
@@ -127,8 +133,8 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     var enabled=enabledProviders(providers);
     if(enabled.isEmpty())throw new ProviderUnavailable();
     var policy=new LinkedHashMap<String,Object>();
-    policy.put("frameDigest",frame.digest());
     policy.put("frameGeneration",requireActiveFrame());
+    policy.put("frameDigest",frame.digest());
     if(context.present())policy.put("discoveryContext",context);
     policy.put("admittedProviderIds",enabled.stream().map(SemanticDiscoveryProvider::providerId).toList());
     return policy;
@@ -431,13 +437,14 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     return new Run(machine.admit(job,phase(plan),resume),plan);
   }
 
-  private void probeIdle(long generation){
+  private void probeSuspended(long generation,boolean local){
     for(var provider:enabledProviders(providers)){
-      if(!(provider instanceof SemanticDiscoveryProvider.HealthProbe health))continue;
+      if(!(provider instanceof SemanticDiscoveryProvider.HealthProbe health)
+          || local!=(provider instanceof OntopiaMirrorProvider))continue;
       var probe=transactions.execute(tx->{
         var gate=frame.enter();
         return gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && gate.generation()==generation
-            ? machine.reserveProbe(provider.providerId()) : null;
+            ? machine.reserveProbe(provider.providerId(),local) : null;
       });
       if(probe==null)continue;
       ProviderFailurePolicy.Decision result;
@@ -471,6 +478,7 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     try{
       var initial=transactions.execute(tx->{
         var gate=frame.start();
+        frame.retireExecutions();
         if(gate.runnable())db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
         return gate;
       });
@@ -481,6 +489,7 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
       }
       transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.retireOne();});
       transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.expireOne();});
+      if(initial.state()==DiscoveryFrame.State.ACTIVE)probeSuspended(initial.generation(),true);
       Run run=transactions.execute(tx->{
         var gate=frame.enter();
         if(!gate.runnable())return null;
@@ -491,7 +500,7 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
       if(run==null){
         if(initial.state()==DiscoveryFrame.State.ACTIVE){
           transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.reconcileDeferred();});
-          probeIdle(initial.generation());
+          probeSuspended(initial.generation(),false);
         }else{
           transactions.executeWithoutResult(tx->frame.progress(machine,initial.generation()));
         }
@@ -616,6 +625,14 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     var query=new SemanticDiscoveryProvider.Query(row.get("requested_artifact_type").toString(),row.get("intent").toString(),
         languages(row.get("preferred_languages")),started.plusMillis(remaining),discoveryContext(row.get("provider_policy")));
     var traffic=new JobDiscoveryTraffic(db,transactions,capacity,recovery,lease);
+    // Another replica may have resolved the incident. Only an admitted
+    // search on that scope can reach this point, never a blocked request.
+    if(provider instanceof OntopiaMirrorProvider mirror && mirror.awaitingRepair()
+        && db.sql("""
+            select exists(select from ouf_sem.discovery_incident
+              where scope_subject=? and provider_id=? and state='RESOLVED' and code='ONTOPIA_SNAPSHOT_REJECTED')
+            """).param(job.actor()).param(lease.provider()).query(Boolean.class).single())
+      mirror.probe(query.deadline());
     var response=provider instanceof NamespaceFilteredDiscoveryProvider filtered
         ?filtered.searchWithNamespaceFilter(query,traffic)
         :new NamespaceFilteredDiscoveryProvider.FilteredResult(provider.searchWithExclusions(query),0);

@@ -99,6 +99,26 @@ class OntopiaMirrorProviderTest {
         });
   }
 
+  @Test void localCheckPublishesOnlyTheRepairedPinnedIndex() throws IOException {
+    var directory = temp.resolve("repair");
+    OntopiaSnapshotBuilder.write(fixture(), directory);
+    String pin = manifestPin(directory);
+    var artifact = directory.resolve(OntopiaSnapshot.ARTIFACT);
+    var valid = Files.readAllBytes(artifact);
+    Files.writeString(artifact, "invalid");
+    var mirror = provider(directory, pin, CLV);
+    var identity = mirror.configurationIdentity();
+    assertThat(mirror.verifyDiscoverySnapshot()).isFalse();
+    assertThat(mirror.checkpointIdentity()).isNull();
+    Files.write(artifact, valid);
+    assertThat(mirror.verifyDiscoverySnapshot()).isTrue();
+    assertThat(mirror.configurationIdentity()).isEqualTo(identity);
+    assertThat(mirror.checkpointIdentity()).isEqualTo(provider(directory, pin, CLV).checkpointIdentity());
+    assertThat(mirror.search(new Query("CLASS", "comune", List.of("it")))).hasSize(1);
+    Files.writeString(artifact, "invalid again");
+    assertThat(mirror.verifyDiscoverySnapshot()).isFalse();
+  }
+
   @Test void rejectsAlteredArtifactAndManifestPin() throws IOException {
     var directory = temp.resolve("snap");
     OntopiaSnapshotBuilder.write(fixture(), directory);
