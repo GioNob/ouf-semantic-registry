@@ -213,6 +213,12 @@ class CodelistPersistenceRuntimeTest {
     assertNull(restart(259199).due(tenant));
     assertThrows(RowModelGateway.Unavailable.class, () -> restart(259199).reserve(tenant,"verify"));
     assertNotNull(restart(259200).due(tenant));
+    // The issuer answers again but the owner is down: back to the hourly probe, even after another crash.
+    restart(259200).failed(restart(259200).reserve(tenant,"verify"),new RowModelGateway.Unavailable(Duration.ZERO));
+    assertNotEquals("CREDENTIAL",db.queryForObject(
+        "select reason from ouf_sem.codelist_session where tenant_id=?",String.class,tenant));
+    restart(262800).reserve(tenant,"verify");
+    assertNotNull(restart(266400).due(tenant));
   }
 
   @Test void V30AttemptLimitAndSingleIncident() {

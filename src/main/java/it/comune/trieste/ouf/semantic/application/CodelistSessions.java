@@ -221,7 +221,7 @@ final class CodelistSessions {
     String reason = retry == null ? failure.getClass().getSimpleName() : retry.dependency();
     db.update("""
         update ouf_sem.codelist_session set state=?,next_at=?,
-        reason=case when state='OPEN' and ?='OPEN' and reason is not null and ? <> 'CREDENTIAL'
+        reason=case when state='OPEN' and ?='OPEN' and reason <> 'CREDENTIAL' and ? <> 'CREDENTIAL'
                     then reason else ? end
         where tenant_id=? and operation=? and session_no=? and fence=? and state in ('RUNNING','OPEN')
         """, state, Timestamp.from(now.plus(wait)), state, reason, reason,
