@@ -311,6 +311,9 @@ public class DiscoveryAssessmentService {
       identity.add(request.target().transform());
       identity.add(request.target().path());
       if (!pins.live()) identity.addAll(List.of(binding.rules(), binding.pinHash()));
+    } else if (request.target().path().size() > 1) {
+      // Two routes may reach the same term: each is its own question. Keys of a direct property stay as they were.
+      identity.add(request.target().path());
     }
     if (pins.live()) {
       identity.add(binding.pinHash());
