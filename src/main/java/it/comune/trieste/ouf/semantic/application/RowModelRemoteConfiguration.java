@@ -100,7 +100,7 @@ public class RowModelRemoteConfiguration {
       @Value("${ouf.semantic.row-model.csv.max-cells:2000000}") int cells,
       @Value("${ouf.semantic.row-model.csv.page-rows:512}") int pageRows) {
     return new RowModelPins(settings.tenant(), catalog, gateway, db, Clock.systemUTC(),
-        new RowModelLimits(rows, columns, cells, pageRows), negotiation.csvReaderProofsV1());
+        new RowModelLimits(rows, columns, cells, pageRows), negotiation.csvReaderProofsV1(), negotiation.codelistV1Enabled());
   }
 
   @Bean RowModelRemote rowModelRemote(RowModelCatalog catalog, RowModelGateway gateway,

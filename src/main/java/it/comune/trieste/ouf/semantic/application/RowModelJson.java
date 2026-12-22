@@ -40,6 +40,16 @@ final class RowModelJson {
     }
   }
 
+  private static class Exchange {
+    static final JsonNode ROOT = schema("exchange");
+  }
+
+  static void exchange(JsonNode value, String kind) {
+    var root = Exchange.ROOT;
+    var rule = root.path("$defs").required(kind);
+    require(violation(root, value, rule, "$") == null, "CODELIST_EXCHANGE_" + kind);
+  }
+
   static void validateCode(JsonNode value, String kind) {
     var shape = Codes.SHAPES.get(kind);
     require(violation(shape, value, shape, "$") == null, "CODELIST_SCHEMA");

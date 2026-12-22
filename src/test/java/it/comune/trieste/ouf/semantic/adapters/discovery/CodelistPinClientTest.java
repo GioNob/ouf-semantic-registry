@@ -1,0 +1,106 @@
+package it.comune.trieste.ouf.semantic.adapters.discovery;
+
+import static it.comune.trieste.ouf.semantic.application.CodelistExchangeTest.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.*;
+import it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties;
+import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
+import java.net.URI;
+import java.net.http.*;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+
+class CodelistPinClientTest {
+  @Test void exactQueryAndReply() throws Exception {
+    var json = new ObjectMapper();
+    var endpoint = URI.create("https://gateway.invalid/api/internal/v2/onboarding/row-model/");
+    var dir = java.nio.file.Path.of(".").toAbsolutePath();
+    var settings = new RowModelRemoteProperties("tenant","owner",dir,dir,endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"),endpoint.resolve("token"),"service",dir);
+    Map<ClientCredentialsTokenSource,String> scopes = new IdentityHashMap<>();
+    try (var tokens = mockConstruction(ClientCredentialsTokenSource.class, (source, context) -> {
+        scopes.put(source,((GatewayOAuthProperties)context.arguments().getFirst()).scope());
+        when(source.get(anyLong(),anyBoolean(),anyString(),anyBoolean())).thenReturn("fixture");
+      });
+         var http = mockStatic(BoundedResponseBody.class)) {
+      var gateway = new RowModelGatewayClient(settings,json,true);
+      for (String id : List.of("PIN_CSV","PIN_API","PIN_CSV_MIXED")) {
+        var vector = V.get(id);
+        var verify = V.at("/" + switch (id) {
+          case "PIN_CSV" -> "VERIFY_FINAL";
+          case "PIN_API" -> "VERIFY";
+          default -> "VERIFY_MIXED";
+        } + "/request/body");
+        var group = verify.has("practiceRef") ? new RowModelGateway.Selectors(
+            UUID.fromString(verify.path("practiceRef").asText()),verify.path("batchId").asText(),
+            UUID.fromString(verify.path("analysisId").asText()),verify.path("expectedRevision").intValue()) : null;
+        HttpResponse<byte[]> response = mock(HttpResponse.class);
+        var tls = mock(javax.net.ssl.SSLSession.class);
+        var cert = mock(java.security.cert.X509Certificate.class);
+        when(tls.getLocalCertificates()).thenReturn(new java.security.cert.Certificate[]{cert});
+        when(response.sslSession()).thenReturn(Optional.of(tls));
+        when(response.statusCode()).thenReturn(200);
+        when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Cache-Control",List.of("no-store"),
+            "Content-Type",List.of("application/json")), (k,v) -> true));
+        when(response.body()).thenReturn(json.writeValueAsBytes(vector.at("/response/body")));
+        var captured = new java.util.concurrent.atomic.AtomicReference<HttpRequest>();
+        http.when(() -> BoundedResponseBody.send(any(),any(),eq(2097152))).thenAnswer(call -> {
+          captured.set(call.getArgument(1)); return response;
+        });
+        var bytes = gateway.verificationPin(UUID.fromString(verify.get("profileId").asText()),
+            verify.get("profileVersion").intValue(), () -> {},group);
+        assertEquals(vector.at("/response/body"),json.readTree(bytes));
+        var request = captured.get();
+        assertEquals("GET",request.method());
+        assertEquals(vector.at("/request/path").asText(),request.uri().getPath());
+        assertTrue(request.headers().allValues("Idempotency-Key").isEmpty());
+        assertTrue(request.bodyPublisher().isEmpty());
+        var issued = scopes.keySet().stream().filter(token -> !mockingDetails(token).getInvocations().isEmpty()).toList();
+        assertEquals(1,issued.size());
+        var normalized = json.createObjectNode().put("scope",scopes.get(issued.getFirst()))
+            .put("method",request.method()).put("path",request.uri().getPath()).putNull("body");
+        normalized.putObject("headers");
+        var query = normalized.putObject("query");
+        for (String pair : request.uri().getRawQuery().split("&")) {
+          var fields = pair.split("=");
+          assertFalse(query.has(fields[0]));
+          if (Set.of("expectedRevision","profileVersion").contains(fields[0])) query.put(fields[0],Integer.parseInt(fields[1]));
+          else query.put(fields[0],fields[1]);
+        }
+        assertEquals(vector.get("request"),normalized);
+        assertEquals(vector.at("/request/query").toString(),query.toString());
+        for (var change : vector.get("reject")) {
+          String path = change.get("path").asText();
+          if (path.startsWith("/request")) assertNotEquals(mutate(vector,change).get("request"),normalized);
+          if (path.equals("/response/status")) {
+            when(response.statusCode()).thenReturn(change.get("set").intValue());
+            assertThrows(RowModelGateway.Rejected.class, () -> RowModelGatewayClient.acceptPin(response));
+          }
+        }
+      }
+    }
+  }
+
+  @Test void boundedTransientSetAndPressure() throws Exception {
+    HttpResponse<byte[]> response = mock(HttpResponse.class);
+    when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After", List.of("7200")), (k,v)->true));
+    var routes = new ObjectMapper().readTree(java.nio.file.Path.of("contracts/ouf.codelist-exchange.v1/routes.json").toFile());
+    for (var code : routes.get("transient")) {
+      int status = code.intValue();
+      when(response.statusCode()).thenReturn(status);
+      var paused = assertThrows(RowModelGateway.Unavailable.class, () -> RowModelGatewayClient.acceptPin(response));
+      assertEquals(7200,paused.retryAfter.getSeconds());
+      assertEquals("HTTP_" + status,paused.getMessage());
+    }
+    for (int status : List.of(202,401,403,404,409,410,501,507)) {
+      when(response.statusCode()).thenReturn(status);
+      assertThrows(RowModelGateway.Rejected.class, () -> RowModelGatewayClient.acceptPin(response));
+    }
+    when(response.statusCode()).thenReturn(429);
+    for (var bad : List.of(List.of("0"),List.of("60","120"),List.of("date"))) {
+      when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",bad),(k,v)->true));
+      assertThrows(RowModelGateway.Rejected.class, () -> RowModelGatewayClient.acceptPin(response));
+    }
+  }
+}

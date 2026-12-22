@@ -19,15 +19,23 @@ final class CodelistEvidenceReader {
   }
 
   static void validateRequest(ObjectNode request, String tenant) {
-    require(request.size() == 7 && CODELIST.equals(request.path("contract").textValue())
-        && JSON.createArrayNode().add(CODELIST).equals(request.get("extensions"))
-        && request.path("profileVersion").isIntegralNumber() && request.path("profileVersion").canConvertToInt()
-        && request.path("profileVersion").asInt() > 0, "CODELIST_REQUEST");
-    RowModelRemote.uuid(request.path("profileId"));
+    boolean page = request.has("context");
+    exchange(request, page ? request.has("offset") ? "chunk" : "finalize" : "verify");
+    require(request.path("profileVersion").canConvertToInt(), "CODELIST_PROFILE_VERSION");
     var proposal = request.path("proposal");
-    var evidence = request.path("evidence");
+    var evidence = request.path(page ? "context" : "evidence");
+    if (request.has("practiceRef")) {
+      require(request.get("practiceRef").equals(evidence.get("practiceRef"))
+          && request.get("analysisId").equals(evidence.get("analysisId")), "CODELIST_SELECTORS");
+    }
+    if (request.has("offset")) {
+      var unsigned = request.deepCopy();
+      var digest = unsigned.remove("pageHash");
+      require(hash(unsigned).equals(digest.textValue()) && request.get("offset").intValue()
+          + request.get("observations").size() <= request.get("observationCount").intValue(), "CODELIST_PAGE");
+    }
     validateCode(proposal, "proposal");
-    validateCode(evidence, "evidence");
+    if (!page) validateCode(evidence, "evidence");
     dependencies(proposal, strings(proposal.path("dependsOn")));
     if (!tenant.equals(evidence.path("tenant").textValue()) || !proposal.path("field").equals(evidence.get("field"))
         || !request.path("sourceId").equals(evidence.get("sourceId"))) throw new SecurityException();
@@ -39,7 +47,11 @@ final class CodelistEvidenceReader {
   }
 
   static String attestation(JsonNode proposal, JsonNode evidence) {
-    var binding = JSON.createObjectNode().put("evidenceHash", hash(evidence));
+    return attestation(proposal, hash(evidence));
+  }
+
+  static String attestation(JsonNode proposal, String evidenceHash) {
+    var binding = JSON.createObjectNode().put("evidenceHash", evidenceHash);
     for (String key : List.of("node", "field", "dependsOn", "validity"))
       binding.set(key, proposal.get(key));
     if (proposal.path("match").has("descriptionField"))
@@ -48,7 +60,7 @@ final class CodelistEvidenceReader {
   }
 
   static void verify(JsonNode request, RowModelPins.Pin pin, RowModelCatalog.View view) {
-    var evidence = request.path("evidence");
+    var evidence = request.path(request.has("context") ? "context" : "evidence");
     var source = pin.source();
     boolean csv = "table:0".equals(source.unitRef());
     if (!source.sourceId().equals(evidence.path("sourceId").textValue())
@@ -56,11 +68,14 @@ final class CodelistEvidenceReader {
         || !source.schemaHash().equals(evidence.path("schemaHash").textValue())
         || !pin.practice().toString().equals(evidence.path("practiceRef").textValue())
         || !(csv ? "CSV_FILE" : "FIRST_API_LOT").equals(evidence.path("basis").textValue())
+        || csv && pin.fileHash() != null && !pin.fileHash().equals(evidence.path("inputHash").textValue())
+        || request.has("practiceRef") != (pin.proofs() != null)
         || pin.evidenceHashes() == null) throw new SecurityException();
+    if (!strings(pin.evidenceHashes()).contains(attestation(request.path("proposal"),
+        request.has("context") ? request.get("evidenceHash").asText() : hash(evidence))))
+      throw new SecurityException();
     if (pin.version() != evidence.path("pinVersion").asLong()
         || !view.catalog().hash().equals(evidence.path("catalogHash").textValue())
-        || !generation(view).equals(evidence.path("generation").textValue())) throw new RowModelRemote.Stale();
-    if (!strings(pin.evidenceHashes()).contains(attestation(request.path("proposal"), evidence)))
-      throw new SecurityException();
+        || !generation(view).equals(evidence.path("generation").textValue())) throw new RowModelRemote.StaleEvidence();
   }
 }

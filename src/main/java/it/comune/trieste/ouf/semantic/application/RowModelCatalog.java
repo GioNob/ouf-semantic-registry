@@ -14,6 +14,13 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class RowModelCatalog {
   public record Catalog(String version, UUID publicationSetId, String hash) {}
   public record View(Catalog catalog, String generation) {}
+  public record ExchangeView(Catalog catalog, String generation, java.util.List<String> extensions) {}
+  static ExchangeView exchangeView(View view) {
+    var result = new ExchangeView(view.catalog(), CodelistEvidenceReader.generation(view), java.util.List.of(CODELIST));
+    exchange(JSON.valueToTree(result), "release");
+    return result;
+  }
+
   record Pins(long epoch, String catalogHash, String mirrorManifestSha256) {}
   record Revision(long epoch, View view) {}
   record Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator, Pins installed) {

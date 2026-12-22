@@ -29,7 +29,7 @@ class CodelistPersistenceRuntimeTest {
 
   @AfterEach void cleanup() {
     db.update("delete from ouf_sem.row_model_pin_locator where tenant_id=?", tenant);
-    for (String table : List.of("receipt","evaluation","session","pending","page","index"))
+    for (String table : List.of("artifact","chunk","upload","scope","receipt","evaluation","session","pending","page","index"))
       db.update("delete from ouf_sem.codelist_" + table + " where tenant_id=?", tenant);
   }
 
@@ -50,6 +50,7 @@ class CodelistPersistenceRuntimeTest {
     owner.putArray("extensions").add(CODELIST);
     owner.putArray("evidenceHashes").add(CodelistEvidenceReader.attestation(proposal, e));
     owner.putArray("contracts").add(V2).add("ouf.mapping-bundle.v1").add("ouf.lot-outcome.v1");
+    owner.putArray("classifications");
     owner.putArray("sharedLists");
     owner.putArray("points");
     var request = JSON.createObjectNode().put("contract", CODELIST).put("profileId", id.toString())
@@ -72,7 +73,7 @@ class CodelistPersistenceRuntimeTest {
     var release = new RowModelCatalog.Release(null, view, null, evaluator);
     when(catalog.snapshot()).thenReturn(release);
     var gateway = mock(RowModelGateway.class);
-    when(gateway.pin(eq(id),eq(1),any(Runnable.class),eq(true)))
+    when(gateway.verificationPin(eq(id),eq(1),any(Runnable.class),isNull()))
         .thenThrow(new RowModelGateway.Unavailable(Duration.ofHours(2)))
         .thenReturn(canonical(owner).getBytes(java.nio.charset.StandardCharsets.UTF_8));
     var key = javax.crypto.KeyGenerator.getInstance("AES").generateKey();
@@ -91,6 +92,22 @@ class CodelistPersistenceRuntimeTest {
         Integer.class,tenant).intValue());
     assertNull(new RowModelProofs(db).sessions().due(tenant));
     verify(builder,times(1)).page(0,3,null,null,null);
+    for (String kind : List.of("receipt","evidence")) {
+      var content = kind.equals("receipt") ? replay.get("receipt") : e;
+      var query = JSON.createObjectNode().put("tenant",tenant).put("kind",kind).put("digest",hash(content));
+      query.set("generation",e.get("generation"));
+      query.set("sourceId",e.get("sourceId"));
+      query.putArray("extensions").add(CODELIST);
+      var artifact = reopen.get().artifact(JSON.writeValueAsBytes(query),tenant, ref -> assertEquals(hash(content),ref));
+      assertEquals(canonical(content),canonical(artifact.get("content")));
+      query.put("generation","urn:wrong");
+      assertThrows(RowModelRemote.Stale.class, () -> reopen.get().artifact(JSON.writeValueAsBytes(query),tenant,ref -> {}));
+    }
+    var vocab = replay.at("/candidate/rule/vocabulary");
+    var pages = new CodelistIndexStore(db);
+    String ref = vocab.path("indexRef").asText(), digest = vocab.path("indexHash").asText();
+    assertEquals(3,pages.verifiedPage(tenant,ref,digest,-1).path("conceptCount").asInt());
+    assertEquals(3,pages.verifiedPage(tenant,ref,digest,0).path("concepts").size());
   }
 
   @Test void transientDatabaseFailuresKeepInputAndCheckpoint() {
@@ -192,13 +209,13 @@ class CodelistPersistenceRuntimeTest {
     var first = JSON.createArrayNode();
     for (int i = 0; i < 256; i++) {
       ObjectNode concept = sample.deepCopy();
-      first.add(concept.put("iri", sample.get("iri").asText() + "-" + i));
+      first.add(concept.put("iri", sample.get("iri").asText() + "-" + String.format("%03d",i)));
     }
     var builder = mock(CodelistIndexBuilder.class);
     when(builder.size()).thenReturn(257);
     when(builder.page(0,256,null,null,null)).thenReturn(first);
     when(builder.page(256,257,null,null,null)).thenThrow(new RowModelRemote.Stale())
-        .thenReturn(JSON.createArrayNode().add(sample));
+        .thenReturn(JSON.createArrayNode().add(((ObjectNode)sample.deepCopy()).put("iri",sample.get("iri").asText()+"-256")));
     var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("1",UUID.randomUUID(),"hash"),"g");
     var v = new RowModelNegotiation.Vocabulary("hash","g","p","r",sample.at("/branches/0").asText(),
         "1", UUID.randomUUID(),null,null,null,null,null,null);
@@ -211,5 +228,74 @@ class CodelistPersistenceRuntimeTest {
     assertEquals(257, store.manifest(tenant,ref,hash(index)).path("conceptCount").asInt());
     db.update("update ouf_sem.codelist_page set page_hash='broken' where tenant_id=?",tenant);
     assertThrows(IllegalArgumentException.class, () -> store.readPage(tenant,ref,hash(index),0));
+  }
+
+  @Test void sealedMixedPagesAreAtomicAndBoundAcrossRestart() throws Exception {
+    var key = javax.crypto.KeyGenerator.getInstance("AES").generateKey();
+    java.util.function.Supplier<CodelistExchangeStore> reopen = () ->
+        new CodelistExchangeStore(db,new RowModelCsvStore(db,null,key,Clock.systemUTC()));
+    var tx = new org.springframework.transaction.support.TransactionTemplate(
+        new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource()));
+    var page = CodelistExchangeTest.body("VERIFY_PAGE_MIXED");
+    var finish = CodelistExchangeTest.body("VERIFY_FINAL_MIXED");
+    ((ObjectNode)page.get("context")).put("tenant",tenant);
+    ((ObjectNode)finish.get("context")).put("tenant",tenant);
+    var full = CodelistExchangeTest.body("VERIFY_MIXED");
+    ((ObjectNode)full.get("evidence")).put("tenant",tenant);
+    for (var message : List.of(page,finish)) message.put("evidenceHash",hash(full.get("evidence")));
+    var second = page.deepCopy().put("offset",1);
+    second.withArray("observations").remove(0);
+    page.withArray("observations").remove(1);
+    for (var item : List.of(page,second)) {
+      item.remove("pageHash");
+      item.put("pageHash",hash(item));
+      CodelistEvidenceReader.validateRequest(item,tenant);
+    }
+    assertThrows(RowModelRemote.Stale.class, () -> tx.executeWithoutResult(s -> reopen.get().append(tenant,second,false)));
+    tx.executeWithoutResult(s -> { reopen.get().append(tenant,page,false); s.setRollbackOnly(); });
+    assertThrows(RowModelRemote.Stale.class, () -> reopen.get().append(tenant,page,true));
+    tx.executeWithoutResult(s -> reopen.get().append(tenant,page,false));
+    reopen.get().append(tenant,page,true);
+    assertThrows(RowModelRemote.Stale.class, () -> reopen.get().assemble(tenant,finish));
+    assertThrows(RowModelRemote.Stale.class, () -> tx.executeWithoutResult(s ->
+        reopen.get().append(tenant,second.deepCopy().put("expectedRevision",18),false)));
+    assertThrows(RowModelRemote.Stale.class, () -> tx.executeWithoutResult(s ->
+        reopen.get().append(tenant,second.deepCopy().put("offset",0),false)));
+    tx.executeWithoutResult(s -> reopen.get().append(tenant,second,false));
+    assertEquals(full,reopen.get().assemble(tenant,finish));
+    assertThrows(RowModelRemote.Stale.class, () ->
+        reopen.get().assemble(tenant,finish.deepCopy().put("batchId","b".repeat(64))));
+    db.update("update ouf_sem.codelist_chunk set sealed=? where tenant_id=?",new byte[128],tenant);
+    assertThrows(SecurityException.class, () -> reopen.get().assemble(tenant,finish));
+  }
+
+  @Test void pressureUnknownOutcomeAndCurrentScopeAfterCrash() {
+    var config = new RowModelNegotiation(true,List.of(),false,true,List.of());
+    String source = hash(JSON.valueToTree("src1"));
+    String scope = CodelistExchangeStore.scope(tenant,source);
+    var first = restart(0);
+    first.remember(tenant,source);
+    long before = first.epoch(tenant,scope,"SOURCE_RATE_LIMITED",config);
+    assertTrue(before > 0);
+    assertThrows(SecurityException.class, () -> first.epoch(tenant,hash(JSON.createArrayNode()),"SOURCE_UNAVAILABLE",config));
+    var claim = first.reserve(tenant,"pressure",source,new byte[]{1});
+    first.failed(claim,new RowModelGateway.Unavailable(Duration.ofHours(2),"HTTP_429","PIN"));
+    assertEquals(0,restart(7199).epoch(tenant,scope,"SOURCE_RATE_LIMITED",config));
+    assertThrows(RowModelGateway.Unavailable.class, () -> restart(7199).reserve(tenant,"pressure"));
+    var lost = restart(7200).reserve(tenant,"pressure");
+    assertEquals(2,lost.attempts());
+    var resumed = restart(86401);
+    var probe = resumed.reserve(tenant,"pressure");
+    assertEquals("OPEN",probe.state());
+    assertEquals("SOURCE_OUTCOME_UNKNOWN",db.queryForObject(
+        "select reason from ouf_sem.codelist_session where tenant_id=?",String.class,tenant));
+    resumed.failed(probe,new RowModelGateway.Unavailable(Duration.ofHours(2),"HTTP_429","PIN"));
+    assertThrows(RowModelGateway.Unavailable.class, () -> restart(93600).reserve(tenant,"pressure"));
+    var next = restart(93601);
+    var renewed = next.healthy(next.reserve(tenant,"pressure"));
+    assertEquals(3,renewed.cumulative());
+    assertThrows(RowModelRemote.Stale.class, () -> next.complete(lost, () -> fail("late")));
+    next.complete(renewed, () -> {});
+    assertTrue(next.epoch(tenant,scope,"SOURCE_OUTCOME_UNKNOWN",config) > before);
   }
 }

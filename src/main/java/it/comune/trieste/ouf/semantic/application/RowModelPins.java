@@ -35,7 +35,7 @@ public final class RowModelPins {
   private final JdbcTemplate db;
   private final Clock clock;
   private final RowModelLimits limits;
-  private final boolean readers;
+  private final boolean readers, exchangeEnabled;
 
   RowModelPins(String tenant, RowModelCatalog catalog, RowModelGateway gateway, JdbcTemplate db, Clock clock) {
     this(tenant, catalog, gateway, db, clock, RowModelLimits.CONTRACT);
@@ -48,6 +48,12 @@ public final class RowModelPins {
 
   RowModelPins(String tenant, RowModelCatalog catalog, RowModelGateway gateway, JdbcTemplate db, Clock clock,
       RowModelLimits limits, boolean readers) {
+    this(tenant, catalog, gateway, db, clock, limits, readers, false);
+  }
+
+  RowModelPins(String tenant, RowModelCatalog catalog, RowModelGateway gateway, JdbcTemplate db, Clock clock,
+      RowModelLimits limits, boolean readers, boolean exchangeEnabled) {
+    this.exchangeEnabled = exchangeEnabled;
     this.readers = readers;
     this.limits = limits;
     this.tenant = tenant;
@@ -109,20 +115,54 @@ public final class RowModelPins {
     return new Selection(release.view(), release.evaluator().table(), pin.digest(), pin.proofs());
   }
 
+  record Membership(RowModelGateway.Selectors group, Map<String,String> attestations) {
+    void check(Pin pin) {
+      if (pin.evidenceHashes() == null || !strings(pin.evidenceHashes()).containsAll(attestations.values()))
+        throw new SecurityException();
+    }
+  }
+
+  Membership membership(ObjectNode command) {
+    var values = new HashMap<String,String>();
+    RowModelGateway.Selectors group = null;
+    for (var leaf : command.at("/basis/plan/leaves")) if (indexed(leaf)) {
+      var ref = leaf.at("/codelist/verification");
+      var entries = db.query("""
+          select attestation,batch_id,expected_revision from ouf_sem.codelist_receipt
+          where tenant_id=? and assessment_ref=? and receipt_hash=? and receipt->>'practiceRef'=?
+            and receipt->>'analysisId'=? and receipt->>'sourceId'=? and attestation is not null
+          """, (rs,i) -> new Membership(rs.getString(2) == null ? null :
+              new RowModelGateway.Selectors(UUID.fromString(uuid(command.path("practiceRef"))), rs.getString(2),
+                  UUID.fromString(uuid(command.path("analysisId"))), rs.getInt(3)),
+              Map.of(ref.path("assessmentRef").asText(),rs.getString(1))),
+          tenant, UUID.fromString(uuid(ref.path("assessmentRef"))), ref.path("receiptHash").textValue(),
+          command.path("practiceRef").asText(), command.path("analysisId").asText(),
+          command.at("/basis/source/sourceId").asText());
+      if (entries.size() != 1) throw new SecurityException();
+      var entry = entries.getFirst();
+      if (!values.isEmpty() && !Objects.equals(group, entry.group())) throw new SecurityException();
+      group = entry.group();
+      values.putAll(entry.attestations());
+    }
+    return new Membership(group, values);
+  }
+
   Pin model(ObjectNode command, RowModelCatalog.Release release, RowModelRemote.Authority authority) {
     var basis = command.path("basis");
     tenant(basis.path("tenant").textValue());
     var ref = basis.at("/source/unitProfileRef");
     require(ref.path("profileVersion").canConvertToInt(), "PROFILE_VERSION");
+    var links = exchangeEnabled && extended(basis) ? membership(command) : null;
     // Onboarding persists the assess command before dispatch, including HTTP re-entry after PAUSED.
     return fetch(UUID.fromString(uuid(ref.path("profileId"))), ref.get("profileVersion").intValue(), release, true,
         () -> authority.requireDraft(basis.at("/source/sourceId").textValue()), pin -> {
       if (!pin.practice().toString().equals(command.path("practiceRef").textValue())
           || !pin.fileHash().equals(basis.at("/source/observed/fileHash").textValue())) throw new SecurityException();
+      if (links != null) links.check(pin);
       new RowModelNegotiation(true, List.of(pin.source())).check(basis);
       if (pin.proofs() != null) pin.proofs().checkSource(basis.path("source"));
       authority.requireDraft(pin.source().sourceId());
-    });
+    }, false, links != null, links == null ? null : links.group());
   }
 
   Pin codelist(String actual, String sourceId, String profileHash, RowModelCatalog.Release release,
@@ -144,6 +184,13 @@ public final class RowModelPins {
 
   Pin verification(String actual, UUID profile, int version, String id, String hash, RowModelCatalog.Release release,
       RowModelRemote.Authority authority, boolean collection) {
+    return verification(actual, profile, version, id, hash, release, authority, collection, null);
+  }
+
+  Pin verification(String actual, UUID profile, int version, String id, String hash, RowModelCatalog.Release release,
+      RowModelRemote.Authority authority, boolean collection, ObjectNode request) {
+    var selectors = selectors(request);
+    if (selectors != null && (collection || !readers)) throw new SecurityException();
     tenant(actual);
     Runnable check = () -> {
       if (collection) authority.require(id);
@@ -153,18 +200,41 @@ public final class RowModelPins {
       if (!id.equals(pin.source().sourceId()) || !hash.equals(pin.source().profileHash())
           || collection != "collection:0".equals(pin.source().unitRef()) || pin.evidenceHashes() == null)
         throw new SecurityException();
+      if (request != null) CodelistEvidenceReader.verify(request, pin, release.view());
       check.run();
-    }, collection);
+    }, collection, true, selectors);
+  }
+
+  static RowModelGateway.Selectors selectors(ObjectNode request) {
+    if (request == null || !request.has("practiceRef")) return null;
+    return new RowModelGateway.Selectors(UUID.fromString(uuid(request.path("practiceRef"))),
+        request.path("batchId").textValue(), UUID.fromString(uuid(request.path("analysisId"))),
+        request.path("expectedRevision").intValue());
+  }
+
+  static String stableDigest(ObjectNode pin) {
+    var stable = pin.deepCopy();
+    var hashes = stable.remove("evidenceHashes");
+    require(hashes != null && hashes.isArray() && hashes.size() <= 4096, "CODELIST_HASHES");
+    String previous = "";
+    for (var item : hashes) {
+      require(item.isTextual() && item.textValue().matches("sha256:[0-9a-f]{64}")
+          && previous.compareTo(item.textValue()) < 0, "CODELIST_HASH_ORDER");
+      previous = item.textValue();
+    }
+    return hash(stable);
   }
 
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify) {
-    return fetch(profile, version, release, durable, admission, verify, false);
+    return fetch(profile, version, release, durable, admission, verify, false, false, null);
   }
 
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
-      java.util.function.Consumer<Pin> verify, boolean collection) {
-    byte[] raw = gateway.pin(profile, version, admission, durable);
+      java.util.function.Consumer<Pin> verify, boolean collection, boolean technical,
+      RowModelGateway.Selectors selectors) {
+    byte[] raw = technical ? gateway.verificationPin(profile, version, admission, selectors)
+        : gateway.pin(profile, version, admission, durable);
     if (raw == null || raw.length == 0) throw new RowModelGateway.Rejected();
     if (raw.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
     var pin = read(raw);
@@ -173,7 +243,12 @@ public final class RowModelPins {
     var serial = pin.path("version");
     // Onboarding adds the frozen column-access policy only to practices created with it.
     boolean governed = pin.has("accessPolicyRef");
-    String digest = hash(pin);
+    if (technical) {
+      exchange(pin, collection ? "pinApi" : "pinCsv");
+      require((selectors != null) == pin.has("typedColumns"), "CODELIST_TYPED_PIN");
+    }
+    boolean negotiated = technical || exchangeEnabled && pin.has("extensions");
+    String digest = negotiated ? stableDigest(pin) : hash(pin);
     boolean typed = pin.has("typedColumns") || pin.has("readerProofs");
     require(!typed || readers && !collection, "CSV_TYPED_NOT_NEGOTIATED");
     boolean codes = pin.has("extensions");
@@ -215,7 +290,8 @@ public final class RowModelPins {
     // Discovery seeds the first codelist selector before VERIFYING. Never seed from another release.
     boolean active = "ACTIVE".equals(pin.get("state").textValue());
     if (active && (!JSON.valueToTree(release.view().catalog()).equals(pin.get("catalog"))
-        || !release.view().generation().equals(pin.path("generation").textValue()))) throw new RowModelRemote.Stale();
+        || !(negotiated ? CodelistEvidenceReader.generation(release.view()) : release.view().generation())
+            .equals(pin.path("generation").textValue()))) throw new RowModelRemote.Stale();
     verify.accept(candidate);
     // Persist revocations too. A late ACTIVE response must never move the head back.
     if (db.update("""
@@ -226,8 +302,9 @@ public final class RowModelPins {
           set pin_version=excluded.pin_version,pin_hash=excluded.pin_hash
         where h.source_id=excluded.source_id and h.profile_hash=excluded.profile_hash
           and h.practice_ref=excluded.practice_ref and (h.pin_version<excluded.pin_version
-          or (h.pin_version=excluded.pin_version and h.pin_hash=excluded.pin_hash))
-        """, tenant, source.sourceId(), source.profileHash(), profile, version, practice, serial.longValue(), digest) != 1)
+          or (h.pin_version=excluded.pin_version and (h.pin_hash=excluded.pin_hash or h.pin_hash=?)))
+        """, tenant, source.sourceId(), source.profileHash(), profile, version, practice, serial.longValue(), digest,
+        negotiated ? hash(pin) : digest) != 1)
       throw new RowModelRemote.Stale();
     if (!active) throw new SecurityException();
     return candidate;

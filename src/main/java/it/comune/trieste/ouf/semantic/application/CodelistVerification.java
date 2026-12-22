@@ -12,12 +12,7 @@ final class CodelistVerification {
     var proposal = request.get("proposal");
     var evidence = request.get("evidence");
     var choices = release.vocabularies(config, proposal);
-    if (choices.size() > 1) {
-      var result = abstain(evidence, "AMBIGUOUS_SCHEME");
-      var alternatives = result.putArray("alternatives");
-      choices.stream().map(RowModelNegotiation.Vocabulary::schemeIri).distinct().sorted().forEach(alternatives::add);
-      return result;
-    }
+    if (choices.size() > 1) return abstain(evidence, "AMBIGUOUS_SCHEME");
     if (choices.isEmpty() || !proposal.get("schemeIri").asText().equals(choices.getFirst().schemeIri()))
       return abstain(evidence, "INCOMPATIBLE");
     var v = choices.getFirst();
@@ -51,7 +46,7 @@ final class CodelistVerification {
     return result;
   }
 
-  private static ObjectNode abstain(JsonNode evidence, String status) {
+  static ObjectNode abstain(JsonNode evidence, String status) {
     // The frozen receipt requires H(rule). No executable rule exists for this abstention.
     var result = JSON.createObjectNode();
     result.set("summary", CodelistReceipt.compute(evidence, null, UUID.randomUUID(), null, status));
