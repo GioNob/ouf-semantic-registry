@@ -105,8 +105,15 @@ def publish(repo, run, commit, tag, path, data, entry):
     print("CONSERVATO", tag, path.name, checksum)
 
 
-def retrieve(repo, run, tag, path, data, entry):
+def retrieve(repo, run, tag, path):
     pin = os.getenv("PREDECESSOR_ZIP_SHA256", "")
+    event = os.getenv("GITHUB_EVENT_NAME")
+    if event == "workflow_dispatch" or (event == "push" and os.getenv("GITHUB_REF") == "refs/heads/main"):
+        data, entry = release(repo, tag, path.name)
+    else:
+        require(pin, "Missing pinned predecessor ZIP checksum")
+        extract(path, download(repo, tag, path), pin)
+        return
     if entry is None:
         checksum, _ = actions_zip(repo, run, path)
     else:
@@ -118,6 +125,10 @@ def retrieve(repo, run, tag, path, data, entry):
             require(expected == "sha256:" + checksum, "Release ZIP digest mismatch")
         if notes:
             require(notes == [checksum], "Release notes checksum mismatch")
+    extract(path, checksum, pin)
+
+
+def extract(path, checksum, pin):
     require(not pin or checksum == pin, "Pinned predecessor ZIP mismatch")
     destination = Path("target/predecessor")
     destination.mkdir(parents=True, exist_ok=True)
@@ -139,11 +150,11 @@ def main(mode):
     tag = "predecessor/semantic-" + commit[:7]
     with TemporaryDirectory() as work:
         path = Path(work) / f"semantic-registry-governed-image-{run}.zip"
-        data, entry = release(repo, tag, path.name)
         if mode == "publish":
+            data, entry = release(repo, tag, path.name)
             publish(repo, run, commit, tag, path, data, entry)
         else:
-            retrieve(repo, run, tag, path, data, entry)
+            retrieve(repo, run, tag, path)
 
 
 if __name__ == "__main__":

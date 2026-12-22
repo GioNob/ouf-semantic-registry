@@ -65,17 +65,17 @@ jobs:
         -Daether.transport.http.retryHandler.intervalMax=3600000
         -Daether.transport.http.retryHandler.serviceUnavailable=429,503
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Test predecessor publication and retrieval offline
         run: python3 scripts/predecessor-return/test_predecessor.py
       - name: Test Maven Central configuration
         run: node --test scripts/test-maven-central.mjs
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: GioNob/ouf-api-gateway
           ref: 09c431be83a5d25ce4cc76d33aafea0ed1523702
           path: .pairwise/gateway
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: GioNob/ouf-api-gateway
           ref: ace683b1019f79adaace86796b67e463b93ec12e
@@ -84,7 +84,7 @@ jobs:
         # Both exporters run under the current fixture's pinned dependencies;
         # do not install conflicting historical versions into the same interpreter.
         run: python3 -m pip install -r .pairwise/gateway/requirements-dev.txt
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
           distribution: temurin
           java-version: "21"
@@ -129,7 +129,7 @@ jobs:
           sha256sum application.jar > SHA256SUMS
       - name: Transfer the verified application within this CI run
         id: transfer-application
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: semantic-registry-tested-application-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/tested-application/
@@ -138,7 +138,7 @@ jobs:
           if-no-files-found: error
       - name: Upload test and build evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: semantic-registry-java21-postgresql17-${{ github.run_id }}
           if-no-files-found: warn
@@ -157,10 +157,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
       - name: Retrieve the verified application
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.java21-postgresql17.outputs.application-artifact }}
           merge-multiple: true
@@ -258,7 +258,7 @@ jobs:
           PYIMAGE
       - name: Transfer the candidate within this CI run
         id: transfer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: semantic-registry-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/governed-image/
@@ -285,7 +285,7 @@ jobs:
       PREDECESSOR_IMAGE_ID: ${{ inputs.predecessor_image_id || 'sha256:6fdacf8def465ee7188b636c4c74967cfe5de7d19f143d18395c6b7648dba025' }}
       PREDECESSOR_DEPLOYED_IMAGE_ID: ${{ (inputs.predecessor_run || '46394630601') == '46394630601' && 'sha256:c204472a477d8f09893ffb88c45176938929b52a9d8e894720e23f69c0ebfa65' || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -295,13 +295,13 @@ jobs:
             echo "::error::D-080 requires the reviewed commit, governed artifact run and installed Docker image ID."
             exit 1
           }
-      - name: Retrieve the predecessor from D-130 or Actions if absent
+      - name: Retrieve the pinned predecessor (Actions fallback only on main pushes and dispatch)
         env:
           GH_TOKEN: ${{ github.token }}
           PREDECESSOR_ZIP_SHA256: ${{ env.PREDECESSOR_RUN == '46394630601' && '4bfdfa6d6e7e088856b71b7a349a63ab305047d3c66ec6d32c260e6e3dc8fa02' || '' }}
         run: python3 scripts/predecessor-return/predecessor.py retrieve
       - name: Retrieve the candidate built by container-smoke
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.container-smoke.outputs.candidate-artifact }}
           merge-multiple: true

@@ -24,6 +24,7 @@ class PredecessorTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
         self.enterContext(patch.dict(os.environ, dict(
+            GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main",
             GITHUB_REPOSITORY=REPO, SOURCE_RUN="42", SOURCE_SHA=SHA, SOURCE_ATTEMPT="1",
             PREDECESSOR_RUN="42", PREDECESSOR_COMMIT=SHA, PREDECESSOR_ZIP_SHA256="")))
         self.enterContext(patch.object(subprocess, "run", self.gh))
@@ -81,6 +82,8 @@ class PredecessorTest(unittest.TestCase):
             self.asset = args[4].read_bytes()
             self.data["assets"].append(dict(name=NAME + ".zip", state="uploaded"))
         elif command == "download":
+            if self.asset is None:
+                raise subprocess.CalledProcessError(1, args)
             filename = args[args.index("--pattern")+1]
             (args[args.index("--dir")+1] / filename).write_bytes(b"bad" if self.corrupt else self.asset)
         else:
@@ -127,7 +130,25 @@ class PredecessorTest(unittest.TestCase):
             predecessor.main("retrieve")
         self.assertFalse(any("/actions/" in c for c in self.calls))
 
-    def test_only_absence_allows_fallback(self):
+    def test_pr_requires_direct_pinned_download(self):
+        os.environ.update(GITHUB_EVENT_NAME="pull_request", PREDECESSOR_ZIP_SHA256=self.checksum)
+        with self.assertRaises(subprocess.CalledProcessError):
+            predecessor.main("retrieve")
+        self.asset = b"bad"
+        with self.assertRaisesRegex(SystemExit, "Pinned"):
+            predecessor.main("retrieve")
+        self.assertFalse(Path("target/predecessor").exists())
+        self.asset = self.raw
+        predecessor.main("retrieve")
+        self.assertEqual(self.calls, ["download"] * 3)
+        self.assertEqual(Path("target/predecessor/image.tar.gz").read_bytes(), b"image")
+
+    def test_dispatch_allows_fallback_off_main(self):
+        os.environ.update(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/topic")
+        predecessor.main("retrieve")
+        self.assertTrue(self.calls[-1].endswith("/88/zip"))
+
+    def test_main_only_absence_allows_fallback(self):
         self.status = 403
         with self.assertRaises(subprocess.CalledProcessError):
             predecessor.main("retrieve")
