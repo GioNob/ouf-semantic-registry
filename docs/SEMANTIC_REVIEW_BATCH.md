@@ -55,9 +55,16 @@ Confrontare `Plan Rows` con `Actual Rows` sulla selezione del lotto. Cercare
 un nodo che esamina migliaia di righe per ciascuna delle 4096 iterazioni,
 anche tra le righe scartate dal filtro di join. `maxVisits` stima il massimo
 per nodo moltiplicando le righe restituite e scartate per `Actual Loops`.
-Controllare anche tempi, buffer e JIT. La nuova lettura correla la vista V26
-sulla chiave primaria completa della voce. Verificare il costo delle ricerche
-puntuali anche con statistiche aggiornate. La fase `nested-loops` esclude hash
+Controllare anche tempi, buffer e JIT.
+
+La causa riprodotta è una statistica raccolta su molti lotti di una voce: ogni
+indice guidato da `review_batch_id` sembra restituire una riga, e una lettura che
+passa dalla vista V26 può rileggere tutto il lotto per ogni voce (16 777 216
+confronti). La lettura attuale legge le voci una volta e cerca revisione, termine,
+convalida e sfida con la rispettiva chiave primaria. Ripete quindi le regole di
+prontezza della vista: `ReviewBatchPlans.sameAsView` confronta i due risultati a
+ogni lettura delle prove, e una modifica alla vista va riportata in `ITEMS_SQL`.
+La prova `maximumCollectionAfterManySmallOnes` conserva il caso. La fase `nested-loops` esclude hash
 e merge join solo nella transazione di prova. Da sola non identifica il piano
 della CI.
 

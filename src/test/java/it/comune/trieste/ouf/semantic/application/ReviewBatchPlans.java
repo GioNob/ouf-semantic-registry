@@ -33,6 +33,12 @@ public final class ReviewBatchPlans {
         """).update();
   }
 
+  /** The projection repeats the view's readiness rules: any difference is a defect of one of the two. */
+  public static void sameAsView(JdbcClient db,UUID id) {
+    assertThat(db.sql(ReviewBatchObservation.ITEMS_SQL).param("id",id).query().listOfRows())
+        .isEqualTo(db.sql(ORIGINAL).param("id",id).query().listOfRows());
+  }
+
   public static void compare(JdbcClient db,UUID id,String phase) {
     if(DIAGNOSTICS) measure(phase,"ae92f13",explain(db,id,ORIGINAL));
     measure(phase,"current",explain(db,id,ReviewBatchObservation.ITEMS_SQL));
