@@ -70,7 +70,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
   static byte[] acceptPin(HttpResponse<byte[]> response) {
     int status = response.statusCode();
     var headers = response.headers();
-    var decision = ProviderFailurePolicy.verification(status,headers,Clock.systemUTC());
+    var decision = ProviderFailurePolicy.verification(status,headers);
     if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT)
       throw new Unavailable(decision.retryAfter(), "HTTP_" + status, "PIN");
     if (status != 200 || !headers.allValues("Cache-Control").equals(java.util.List.of("no-store"))

@@ -25,12 +25,19 @@ class CodelistPinClientTest {
     try (var http = mockStatic(BoundedResponseBody.class)) {
       http.when(() -> BoundedResponseBody.send(any(),any(),eq(32768))).thenReturn(response);
       org.junit.jupiter.api.function.Executable pin = () -> gateway.verificationPin(UUID.randomUUID(),1,()->{},null);
-      for (int status : List.of(507,599,429)) {
+      for (int status : List.of(507,599,429,408)) {
         when(response.statusCode()).thenReturn(status);
         assertEquals(7200,assertThrows(RowModelGateway.Unavailable.class,pin).retryAfter.getSeconds());
       }
-      when(response.statusCode()).thenReturn(401);
-      assertThrows(RowModelGatewayClient.CredentialFailure.class,pin);
+      for (int status : List.of(401,410)) {
+        when(response.statusCode()).thenReturn(status);
+        assertEquals("GATEWAY_TOKEN_REJECTED",assertThrows(RowModelGatewayClient.CredentialFailure.class,pin).getMessage());
+      }
+      when(response.statusCode()).thenReturn(503);
+      for (var bad : invalidDelays()) {
+        when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",bad),(k,v)->true));
+        assertEquals(java.time.Duration.ZERO,assertThrows(RowModelGateway.Unavailable.class,pin).retryAfter);
+      }
       http.when(() -> BoundedResponseBody.send(any(),any(),eq(32768))).thenThrow(new java.net.SocketException());
       assertThrows(RowModelGateway.Unavailable.class,pin);
       http.when(() -> BoundedResponseBody.send(any(),any(),eq(32768)))
@@ -129,11 +136,21 @@ class CodelistPinClientTest {
       when(response.statusCode()).thenReturn(status);
       assertThrows(RowModelGateway.Rejected.class, () -> RowModelGatewayClient.acceptPin(response));
     }
-    when(response.statusCode()).thenReturn(507);
-    for (var bad : List.of(List.<String>of(),List.of("0"),List.of("60","120"),List.of("date"),List.of("9".repeat(30)))) {
+    when(response.statusCode()).thenReturn(503);
+    for (int seconds : List.of(1,86400)) {
+      when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of(Integer.toString(seconds))),(k,v)->true));
+      assertEquals(seconds,assertThrows(RowModelGateway.Unavailable.class,
+          () -> RowModelGatewayClient.acceptPin(response)).retryAfter.getSeconds());
+    }
+    for (var bad : invalidDelays()) {
       when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",bad),(k,v)->true));
       var paused = assertThrows(RowModelGateway.Unavailable.class, () -> RowModelGatewayClient.acceptPin(response));
       assertEquals(java.time.Duration.ZERO,paused.retryAfter);
     }
+  }
+
+  private static List<List<String>> invalidDelays() {
+    return List.of(List.of(),List.of("0"),List.of("60","120"),List.of("date"),List.of("9".repeat(30)),
+        List.of("Fri, 01 Jan 2100 00:00:00 GMT"),List.of("86401"));
   }
 }

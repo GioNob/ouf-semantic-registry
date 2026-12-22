@@ -32,7 +32,8 @@ public class CodelistExchangeTest {
     var worker = it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime,settings,actor);
     var db = mock(JdbcTemplate.class);
     when(db.getDataSource()).thenReturn(mock(javax.sql.DataSource.class));
-    var sessions = new CodelistSessions(db,Clock.systemUTC());
+    var clock = Clock.fixed(Instant.parse("2026-12-01T00:00:00Z"),ZoneOffset.UTC);
+    var sessions = new CodelistSessions(db,clock);
     var claim = new CodelistSessions.Claim("tenant-a","verify",1,2,2,2,Instant.MAX,"RUNNING",Instant.MAX);
     var failure = assertThrows(SecurityException.class, () -> worker.requireDraft("csv"));
     var wait = assertInstanceOf(RowModelGateway.Unavailable.class,sessions.failed(claim,failure));
@@ -42,8 +43,13 @@ public class CodelistExchangeTest {
     verify(db,never()).update(contains("delete"),any(Object[].class));
     var rejected = mock(it.comune.trieste.ouf.semantic.adapters.discovery.RowModelGatewayClient.CredentialFailure.class);
     when(rejected.getMessage()).thenReturn("GATEWAY_TOKEN_REJECTED");
-    assertSame(rejected,sessions.failed(claim,rejected));
-    verify(db).update(contains("update ouf_sem.codelist_session"),eq("PAUSED"),any(),eq("PAUSED"),
+    for (String state : List.of("RUNNING","OPEN")) {
+      var attempt = new CodelistSessions.Claim("tenant-a","verify",1,2,2,2,
+          clock.instant().plusSeconds(3600),state,Instant.MAX);
+      assertSame(rejected,sessions.failed(attempt,rejected));
+    }
+    verify(db,times(2)).update(contains("update ouf_sem.codelist_session"),eq("OPEN"),
+        eq(java.sql.Timestamp.from(clock.instant().plusSeconds(86400))),eq("OPEN"),
         eq("CREDENTIAL"),eq("CREDENTIAL"),eq("tenant-a"),eq("verify"),eq(1L),eq(2L));
     verify(db,never()).update(contains("delete"),any(Object[].class));
     var denial = new SecurityException();

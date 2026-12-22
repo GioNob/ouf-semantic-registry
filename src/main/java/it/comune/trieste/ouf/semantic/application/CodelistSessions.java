@@ -122,9 +122,11 @@ final class CodelistSessions {
       db.update("""
           update ouf_sem.codelist_session set state=?, attempts=attempts+?, cumulative=cumulative+?,
           reason=case when state='RUNNING' then 'SOURCE_OUTCOME_UNKNOWN' else reason end,
-          fence=fence+1, next_at=? where tenant_id=? and operation=? and session_no=?
+          fence=fence+1, next_at=case when reason='CREDENTIAL' then ?::timestamptz else ?::timestamptz end
+          where tenant_id=? and operation=? and session_no=?
           """, probe ? "OPEN" : "RUNNING", probe ? 0 : 1, probe ? 0 : 1,
-          Timestamp.from(now.plusSeconds(probe ? 3600 : 300)), tenant, operation, c.session());
+          // Reserve the daily issuer probe before I/O, even if the worker dies before failed().
+          Timestamp.from(now.plus(Duration.ofDays(1))), Timestamp.from(now.plusSeconds(probe ? 3600 : 300)), tenant, operation, c.session());
       return current(tenant, operation);
     });
   }
@@ -219,7 +221,8 @@ final class CodelistSessions {
     String reason = retry == null ? failure.getClass().getSimpleName() : retry.dependency();
     db.update("""
         update ouf_sem.codelist_session set state=?,next_at=?,
-        reason=case when state='OPEN' and ?='OPEN' then coalesce(reason,?) else ? end
+        reason=case when state='OPEN' and ?='OPEN' and reason is not null and ? <> 'CREDENTIAL'
+                    then reason else ? end
         where tenant_id=? and operation=? and session_no=? and fence=? and state in ('RUNNING','OPEN')
         """, state, Timestamp.from(now.plus(wait)), state, reason, reason,
         c.tenant(), c.operation(), c.session(), c.fence());

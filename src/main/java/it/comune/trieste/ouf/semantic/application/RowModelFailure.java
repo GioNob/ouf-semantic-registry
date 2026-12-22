@@ -108,7 +108,7 @@ public final class RowModelFailure {
       case RowModelRemote.PolicyUnavailable e -> new Retry("AUTHORITY",Duration.ZERO);
       case RowModelRemote.NotPermitted e -> e.retryAfter == null ? null : new Retry("AUTHORITY",e.retryAfter);
       case RowModelGatewayClient.CredentialFailure e ->
-          "GATEWAY_TOKEN_REJECTED".equals(e.getMessage()) ? new Retry("CREDENTIAL",Duration.ZERO) : null;
+          "GATEWAY_TOKEN_REJECTED".equals(e.getMessage()) ? new Retry("CREDENTIAL",Duration.ofDays(1)) : null;
       case SecurityException denied -> null;
       case RowModelGateway.Rejected rejected -> null;
       case RowModelRemote.Stale stale -> null;

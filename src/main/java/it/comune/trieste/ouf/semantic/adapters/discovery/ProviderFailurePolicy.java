@@ -37,13 +37,15 @@ public final class ProviderFailurePolicy {
       OntopiaSnapshot.REBUILD_REQUIRED, "PROVIDER_REQUEST_REJECTED", "PROVIDER_UNKNOWN");
 
   // D-174 applies to both legs of a verification PIN, including token renewal.
-  static Decision verification(int status, java.net.http.HttpHeaders headers, Clock clock) {
+  static Decision verification(int status, java.net.http.HttpHeaders headers) {
     if (status != 408 && status != 429 && (status < 500 || status >= 600))
       return blocked("PROVIDER_HTTP_" + status);
     var hints = headers.allValues("Retry-After");
-    String hint = hints.size() == 1 ? hints.getFirst() : null;
-    if (hint != null && hint.matches("[0-9]+") && !hint.matches("[1-9][0-9]{0,11}")) hint = null;
-    var delay = http(503,hint,clock).retryAfter();
+    Duration delay = Duration.ZERO;
+    if (hints.size() == 1 && hints.getFirst().matches("[1-9][0-9]{0,4}")) {
+      int seconds = Integer.parseInt(hints.getFirst());
+      if (seconds <= 86400) delay = Duration.ofSeconds(seconds);
+    }
     return new Decision(Kind.TRANSIENT,"PROVIDER_HTTP_" + status,delay);
   }
 

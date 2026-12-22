@@ -9,6 +9,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class ProviderFailurePolicyTest {
+  @Test void nationalProviderStillHonorsHttpDates() {
+    var clock = Clock.fixed(java.time.Instant.parse("2099-12-31T23:59:00Z"),java.time.ZoneOffset.UTC);
+    assertThat(ProviderFailurePolicy.http(503,"Fri, 01 Jan 2100 00:00:00 GMT",clock).retryAfter())
+        .isEqualTo(Duration.ofMinutes(1));
+  }
+
   @ParameterizedTest
   @CsvSource({"2147483647,2147483647", "2147483648,2147483648",
       "9223372036854775807,9223372036854775807", "9223372036854775808,9223372036854775807"})

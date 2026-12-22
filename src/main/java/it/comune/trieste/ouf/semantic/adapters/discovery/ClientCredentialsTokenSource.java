@@ -115,7 +115,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
       }
       if(response.statusCode()!=200){
         if(classifyIssuerFailures){
-          var decision=verification ? ProviderFailurePolicy.verification(response.statusCode(),response.headers(),clock)
+          var decision=verification ? ProviderFailurePolicy.verification(response.statusCode(),response.headers())
               : ProviderFailurePolicy.http(response.statusCode(),response.headers().firstValue("Retry-After").orElse(null),clock);
           if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)throw new ProviderFailure(decision);
         }

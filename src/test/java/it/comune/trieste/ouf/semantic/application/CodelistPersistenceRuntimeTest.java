@@ -94,8 +94,9 @@ class CodelistPersistenceRuntimeTest {
         "select state from ouf_sem.codelist_session where tenant_id=? and reason='AUTHORITY'",String.class,tenant));
     db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",tenant);
     assertSame(rejected,assertThrows(RuntimeException.class, () -> reopen.get().resumeVerification(tenant, actor -> ref -> {})));
-    assertEquals("PAUSED",db.queryForObject(
+    assertEquals("OPEN",db.queryForObject(
         "select state from ouf_sem.codelist_session where tenant_id=? and reason='CREDENTIAL'",String.class,tenant));
+    assertNull(new RowModelProofs(db).sessions().due(tenant));
     db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",tenant);
     var retry = assertThrows(RowModelGateway.Unavailable.class,
         () -> reopen.get().resumeVerification(tenant, actor -> ref -> {}));
@@ -192,6 +193,26 @@ class CodelistPersistenceRuntimeTest {
     assertThrows(RowModelGateway.Unavailable.class, () -> sessions.reserve(tenant,"a8","source",new byte[]{1}));
     assertEquals(1, sessions.reserve(tenant,"b","another",new byte[]{1}).attempts());
     assertThrows(RowModelGateway.Unavailable.class, () -> sessions.reserve(tenant,"a1","source",new byte[]{1}));
+  }
+
+  @Test void issuerRefusalDuringOpenProbeSurvivesRestart() {
+    var store = restart(0);
+    var first = store.reserve(tenant,"verify","source",new byte[]{1});
+    store.failed(first,new RowModelGateway.Unavailable(Duration.ofDays(1)));
+    var probe = restart(86400).reserve(tenant,"verify");
+    var rejected = mock(it.comune.trieste.ouf.semantic.adapters.discovery.RowModelGatewayClient.CredentialFailure.class);
+    when(rejected.getMessage()).thenReturn("GATEWAY_TOKEN_REJECTED");
+    restart(86400).failed(probe,rejected);
+    assertEquals("CREDENTIAL",db.queryForObject(
+        "select reason from ouf_sem.codelist_session where tenant_id=?",String.class,tenant));
+    assertNull(restart(172799).due(tenant));
+    assertArrayEquals(new byte[]{1},restart(172800).due(tenant).sealed());
+    var daily = restart(172800).reserve(tenant,"verify");
+    assertEquals("OPEN",daily.state());
+    // Simulate a crash before recording the probe result.
+    assertNull(restart(259199).due(tenant));
+    assertThrows(RowModelGateway.Unavailable.class, () -> restart(259199).reserve(tenant,"verify"));
+    assertNotNull(restart(259200).due(tenant));
   }
 
   @Test void V30AttemptLimitAndSingleIncident() {
