@@ -1184,6 +1184,31 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
         """).param("minimum",minimum).param("r",request).query(Boolean.class).single()).isTrue();
   }
 
+  @Test void persistentRdfOutageSurvivesRestartAndIdleProbe(){
+    var gateway=new SchemaGovFetchFixture(1,VALID);
+    gateway.reject(VALID,"PROVIDER_HTTP_503");
+    var once=new DiscoveryRecoveryPolicy(recovery.budget(),1,recovery.backoffSteps(),recovery.backoffCap(),
+        0,recovery.workerLease(),recovery.slotRetry());
+    java.util.function.Supplier<DiscoveryService> restart=()->new DiscoveryService(db,List.of(gateway.provider),
+        parser,json,publicationTx,release,capacity,DiscoverySourcePolicy.MIRROR_THEN_NATIONAL,once);
+    var worker=restart.get();
+    queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    String incident="select state,failed_route from ouf_sem.discovery_incident where scope_subject=?";
+    assertThat(db.sql(incident).param(actor).query().singleRow())
+        .containsEntry("state","OPEN").containsEntry("failed_route","fetch");
+    db.sql("""
+        update ouf_sem.discovery_incident set first_seen_at=first_seen_at-interval '2 hours',
+          last_seen_at=last_seen_at-interval '2 hours' where scope_subject=?
+        """).param(actor).update();
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now() where scope_subject=?").param(actor).update();
+    assertThat(restart.get().executeOne()).isZero();
+    assertThat(db.sql(incident).param(actor).query().singleRow())
+        .containsEntry("state","OPEN").containsEntry("failed_route","fetch");
+    gateway.verifySearches(1);
+    gateway.verifyFetches(VALID,2);
+  }
+
   @Test void retryAfterBeyondBudgetPausesWithoutSchedulingAnotherAttempt(){
     var calls=new AtomicInteger();
     var provider=new SemanticDiscoveryProvider(){

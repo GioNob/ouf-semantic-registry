@@ -176,12 +176,43 @@ class RowModelRecoveryTest {
         .withUserConfiguration(RowModelRemoteConfiguration.class);
   }
 
+  @Test void disabledCodelistsNeverClaimAnUnfilteredDelivery() throws Exception {
+    var db = mock(JdbcTemplate.class);
+    var tx = new TransactionTemplate(mock(PlatformTransactionManager.class));
+    var csv = store(db, tx);
+    var review = new RowModelCsvStore.Review("practice", 3, 1, "basis", "scope", "pin", "identity");
+    var claim = new RowModelCsvStore.Claim("scope", "intent", UUID.randomUUID(), 1, Instant.now().plusSeconds(600),
+        new RowModelCsvStore.Cursor(0, 0, 0));
+    when(db.update(anyString(), any(Object[].class))).thenReturn(1);
+    when(db.query(contains("order by expected_version"), any(RowMapper.class), eq("practice"))).thenReturn(List.of(review));
+    csv.sending(claim, review, """
+        {"model":{"plan":{"leaves":[{"codelist":{"rule":"test"}}]}}}
+        """.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    var sealed = org.mockito.ArgumentCaptor.forClass(byte[].class);
+    verify(db).update(contains("sealed_actor="), eq("SENDING"), sealed.capture(), any(), any(), any(), eq("scope"), eq("READING"));
+    when(db.queryForList(contains("select sealed"), eq(byte[].class), eq("scope"))).thenReturn(List.<byte[]>of(sealed.getValue()));
+    var row = mock(java.sql.ResultSet.class);
+    when(row.getString("scope_hash")).thenReturn(claim.scope());
+    when(row.getString("snapshot_hash")).thenReturn(claim.pin());
+    when(row.getString("state")).thenReturn("READING");
+    when(row.getObject("session_id", UUID.class)).thenReturn(claim.session());
+    when(row.getTimestamp("deadline")).thenReturn(java.sql.Timestamp.from(claim.deadline()));
+    when(row.getTimestamp("next_at")).thenReturn(java.sql.Timestamp.from(Instant.EPOCH));
+    when(db.query(contains("skip locked"), any(RowMapper.class), any(Object[].class)))
+        .thenAnswer(call -> List.of(call.<RowMapper<?>>getArgument(1).mapRow(row, 0))).thenReturn(List.of());
+    var remote = new RowModelRemote(null, null, new RowModelNegotiation(true, List.of()), null, store(db, tx), mock(RowModelPins.class));
+    remote.deliverPending(actor -> { throw new AssertionError("disabled callback claimed"); });
+    verify(db, never()).update(contains("attempt=?,"), any(Object[].class));
+    verify(db, never()).update(contains("state='BLOCKED'"), any(Object[].class));
+    verify(db).update(contains("requires_codelist=true"), eq("scope"));
+  }
+
   @Test void autonomousDeliveryChecksTheStoreWithoutAnOwnerRequest() {
     var csv = mock(RowModelCsvStore.class);
     var remote = new RowModelRemote(mock(RowModelCatalog.class), mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class),
         new RowModelNegotiation(true, List.of()), null, csv, mock(RowModelPins.class));
     remote.deliverPending(actor -> id -> fail("no pending delivery"));
-    verify(csv).due();
+    verify(csv).due(false);
   }
 
   @Test void reconciledPublicationHasOnlyB4FieldsAndHistoricalPublicationKeepsMetadata() throws Exception {

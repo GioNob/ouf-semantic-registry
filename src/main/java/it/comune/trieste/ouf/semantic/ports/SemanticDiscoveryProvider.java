@@ -8,8 +8,11 @@ import java.util.Map;
 import java.util.Objects;
 
 public interface SemanticDiscoveryProvider {
-  /** Opt-in, one read-only exchange without user input or candidate publication. */
-  interface HealthProbe { void probe(Instant deadline); }
+  /** Read-only, without user input or publication. A missing route requires full coverage. */
+  interface HealthProbe {
+    void probe(Instant deadline);
+    default void probe(Instant deadline,DiscoveryTraffic.Route route){probe(deadline);}
+  }
   String providerId();
   /** Stable, non-secret effective parameters used only as frame digest input. */
   default String configurationIdentity(){return providerId();}
