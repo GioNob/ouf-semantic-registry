@@ -15,6 +15,7 @@ import org.springframework.transaction.TransactionException;
  */
 public final class RowModelFailure {
   static final int[] DELAYS = {5, 15, 60, 300, 900};
+  static final String UNKNOWN = "UNKNOWN_INTERNAL";
   private static final int MAX_CAUSES = 64;
   private static final Set<String> DEFINITIVE = Set.of(
       "CLIENT_CERTIFICATE_MISSING", "CLIENT_CERTIFICATE_INVALID", "PROVIDER_TLS_UNPROVEN",
@@ -97,7 +98,7 @@ public final class RowModelFailure {
       case it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Violation violation -> null;
       default -> {
         if (database(failure)) yield temporaryDatabase(failure) ? new Retry("DATABASE", Duration.ZERO) : null;
-        yield reader ? new Retry("EVIDENCE", Duration.ZERO) : null;
+        yield reader ? new Retry(UNKNOWN, Duration.ZERO) : null;
       }
     };
   }

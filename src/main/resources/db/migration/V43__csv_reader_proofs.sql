@@ -3,6 +3,7 @@
 alter table ouf_sem.row_model_csv_checkpoint
   add column reader_state text,
   add column reader_dependency text,
+  add column reader_daily boolean not null default false,
   add column reader_destination text,
   add column reader_probe uuid,
   add constraint csv_reader_queue check (

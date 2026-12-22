@@ -41,28 +41,32 @@ final class CsvReaderRecovery {
         update ouf_sem.row_model_csv_checkpoint set reader_state='SUPERSEDED',reader_probe=null
         where scope_hash=? and reader_state=?
         """, scope, previous.name()) != 1) throw new RowModelRemote.Stale();
-    if (previous == RowModelCsvStore.Checkpoint.EXHAUSTED) {
-      if (db.update("""
+    // A daily attempt can still have an open incident while READING or BLOCKED.
+    int retired = db.update("""
           update ouf_sem.csv_reader_window set superseded_at=?
           where scope_hash=? and superseded_at is null and recovered_at is null
-          """, Timestamp.from(clock.instant()), scope) != 1) throw new RowModelRemote.Stale();
-    }
+          """, Timestamp.from(clock.instant()), scope);
+    if (previous == RowModelCsvStore.Checkpoint.EXHAUSTED && retired != 1) throw new RowModelRemote.Stale();
   }
 
-  void pause(RowModelCsvStore.Claim claim, String dependency, Duration delay) {
+  Duration pause(RowModelCsvStore.Claim claim, String dependency, Duration delay) {
     var now = clock.instant();
-    var next = now.plus(delay);
-    boolean stop = exhausted(claim, next);
+    boolean stop = claim.daily() || exhausted(claim, now.plus(delay));
+    boolean daily = claim.daily() || stop && RowModelFailure.UNKNOWN.equals(dependency);
+    var wait = daily && delay.compareTo(Duration.ofDays(1)) < 0 ? Duration.ofDays(1) : delay;
+    var next = now.plus(wait);
     tx.executeWithoutResult(status -> {
       if (db.update("""
-          update ouf_sem.row_model_csv_checkpoint set reader_state=?,next_at=?,reader_dependency=?,reader_destination=?
+          update ouf_sem.row_model_csv_checkpoint set reader_state=?,next_at=?,reader_dependency=?,reader_destination=?,reader_daily=?
           where scope_hash=? and snapshot_hash=? and session_id=? and attempt=? and deadline=? and reader_state='READING'
             and next_at>?
-          """, stop ? "EXHAUSTED" : "PAUSED", Timestamp.from(next), dependency, destination, claim.scope(),
+          """, stop ? "EXHAUSTED" : "PAUSED", Timestamp.from(next), daily ? RowModelFailure.UNKNOWN : dependency,
+          destination, daily, claim.scope(),
           claim.pin(), claim.session(), claim.attempt(), Timestamp.from(claim.deadline()), Timestamp.from(now)) != 1)
         throw new RowModelRemote.Stale();
-      if (stop) record(claim, dependency);
+      if (stop && !claim.daily()) record(claim, dependency);
     });
+    return wait;
   }
 
   private void record(RowModelCsvStore.Claim claim, String dependency) {
@@ -80,7 +84,7 @@ final class CsvReaderRecovery {
       var now = clock.instant();
       var rows = db.query("""
           select scope_hash,coalesce(reader_dependency,'DATABASE') from ouf_sem.row_model_csv_checkpoint
-          where reader_destination=? and next_at<=?
+          where reader_destination=? and next_at<=? and not reader_daily
             and (reader_state='EXHAUSTED' or reader_state in ('PAUSED','READING') and (attempt>=128 or deadline<=?))
           order by next_at,scope_hash limit 1 for update skip locked
           """, (rs,i) -> new Probe(rs.getString(1),rs.getString(2),UUID.randomUUID()),
@@ -92,6 +96,14 @@ final class CsvReaderRecovery {
           select scope_hash,session_id,deadline,?,attempt,? from ouf_sem.row_model_csv_checkpoint
           where scope_hash=? and reader_state<>'EXHAUSTED'
           """, p.cause, Timestamp.from(now), p.scope);
+      // The window may expire during a pause or after a worker crash.
+      if (RowModelFailure.UNKNOWN.equals(p.cause)) {
+        db.update("""
+            update ouf_sem.row_model_csv_checkpoint set reader_state='EXHAUSTED',reader_daily=true,
+              reader_probe=null,next_at=? where scope_hash=?
+            """, Timestamp.from(now.plus(Duration.ofDays(1))), p.scope);
+        return null;
+      }
       db.update("""
           update ouf_sem.row_model_csv_checkpoint set reader_state='EXHAUSTED',reader_probe=?,next_at=? where scope_hash=?
           """, p.token, Timestamp.from(now.plusSeconds(3600)), p.scope);

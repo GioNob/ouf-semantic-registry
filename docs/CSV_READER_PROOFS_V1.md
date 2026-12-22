@@ -20,8 +20,8 @@ Semantic conserva intento, posizione, pagine cifrate e tentativi. Onboarding rip
 |---|---|
 | `READING` | Un guasto temporaneo o sconosciuto porta a `PAUSED`. Un rifiuto definitivo porta a `BLOCKED`. |
 | `PAUSED` | Alla scadenza dell'attesa il lavoro riprende dalla posizione salvata con una nuova verifica delle autorizzazioni. |
-| `EXHAUSTED` | Al limite di 128 tentativi o 24 ore la finestra si chiude. Una sonda verifica la dipendenza al massimo una volta all'ora. |
-| `READY` | Una sonda positiva abilita una sola nuova finestra. La sessione di cifratura resta la stessa. |
+| `EXHAUSTED` | Al limite di 128 tentativi o 24 ore la finestra si chiude. Per una causa nota si verifica la dipendenza al massimo una volta all'ora. Per `UNKNOWN_INTERNAL` si ritenta il lavoro al massimo una volta ogni 24 ore, senza sonde. La segnalazione resta aperta fino al primo successo. |
+| `READY` | Solo una sonda positiva della stessa causa nota abilita una nuova finestra. La sessione di cifratura resta la stessa. |
 | `SUPERSEDED` | L'ammissione di una revisione successiva valida chiude il checkpoint precedente anche durante una sospensione. Pagine, ricevute e storico rimangono disponibili. |
 
 Le attese crescono da 5 a 15, 60, 300 e 900 secondi con jitter fino al 20%. Semantic rispetta `Retry-After`. Per le sonde esterne Semantic verifica prima che l'emittente OAuth rilasci un token per la rotta interessata, poi invia una richiesta HEAD mTLS. La risposta 204 riporta `OUF-Ready-Profile` uguale a `ouf.csv-reader-proofs.v1`, ripete `OUF-Ready-Scope` e `OUF-Ready-Cause` e fornisce un valore positivo di `OUF-Ready-Epoch`. Le cause verso Onboarding sono `PIN`, `EVIDENCE` e `ATTEST`. Per le sonde entranti su catalog e assess Gateway delega al servizio Onboarding la capacità di lettura.

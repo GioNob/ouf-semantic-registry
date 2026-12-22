@@ -205,6 +205,42 @@ class RowModelCsvStoreRuntimeTest {
     assertThatThrownBy(() -> restart(200000).open(scope,intent)).isInstanceOf(RowModelRemote.Stale.class);
   }
 
+  @Test void unknownIncidentSurvivesPositiveProbesRestartsAndDailyFailuresUntilSuccess() {
+    var gateway = org.mockito.Mockito.mock(RowModelGateway.class);
+    org.mockito.Mockito.when(gateway.readerProbe(org.mockito.Mockito.anyString(),org.mockito.Mockito.anyString()))
+        .thenReturn(true);
+    String intent = CsvReaderRecovery.PREFIX+"snapshot";
+    restart(0).open(scope,intent);
+    db.update("update ouf_sem.row_model_csv_checkpoint set attempt=126 where scope_hash=?",scope);
+    long day = 86400;
+    for (long time : new long[]{31, 1200, 1200+day, 1200+2*day}) {
+      var current = restart(time);
+      current.readers.poll(gateway,null);
+      var claim = current.open(scope,intent);
+      assertThatThrownBy(() -> current.attempt(claim, () -> { throw new RuntimeException("private"); }))
+          .isInstanceOf(RowModelGateway.Unavailable.class);
+      if (time == 31) {
+        assertThat(state()).isEqualTo("PAUSED/127/0");
+        continue;
+      }
+      for (long offset : new long[]{3600,day-1}) {
+        var early = restart(time+offset);
+        early.readers.poll(gateway,null);
+        assertThatThrownBy(() -> early.open(scope,intent)).isInstanceOf(RowModelGateway.Unavailable.class);
+      }
+      assertThat(db.queryForObject("""
+          select count(*) from ouf_sem.csv_reader_window where scope_hash=? and dependency='UNKNOWN_INTERNAL'
+            and attempts=128 and recovered_at is null and superseded_at is null
+          """,Integer.class,scope)).isOne();
+    }
+    org.mockito.Mockito.verifyNoInteractions(gateway);
+    var recovered = restart(1200+3*day);
+    var success = recovered.open(scope,intent);
+    recovered.attempt(success, () -> { recovered.complete(success); return true; });
+    assertThat(db.queryForObject("select recovered_at from ouf_sem.csv_reader_window where scope_hash=?",
+        java.sql.Timestamp.class,scope).toInstant()).isEqualTo(start.plusSeconds(1200+3*day));
+  }
+
   @Test void typedAttemptLimitCannotBeResetByRestart() {
     String intent = CsvReaderRecovery.PREFIX+"snapshot";
     restart(0).open(scope,intent);
