@@ -370,7 +370,7 @@ final class DiscoveryRecovery {
   }
 
   // Idle probes and the next search share the same admission time. A search may start once the longest local wait has
-  // passed. Success closes the incident, another failure restarts the wait. Retry-After stays binding, except
+  // passed. Proven recovery closes the incident, another failure restarts the wait. Retry-After stays binding, except
   // an unrepresentable one, which would never end: that is checked once a day. No decision is recorded here.
   static final String PROBE_AT="""
       case when isfinite(d.retry_not_before) is false then i.last_seen_at+interval '24 hours'
@@ -389,6 +389,39 @@ final class DiscoveryRecovery {
 
   record Probe(UUID incident,long generation,Route route) {}
 
+  // Under the job and dependency fences: suspended -> ACTIVE -> HEALTHY only with
+  // route evidence. An unrelated success releases ACTIVE into immediately admissible
+  // RETRY_WAIT, leaving the incident and probe clock intact. Failure uses V28.
+  boolean releaseUnproven(Lease lease,java.util.function.Predicate<Route> covered){
+    var job=lease.job();
+    boolean incomplete=db.sql("""
+        select i.failed_route from ouf_sem.discovery_dependency d
+        join ouf_sem.discovery_incident i using(incident_id)
+        where d.active_request=? and d.request_generation=? and d.provider_id=? and d.generation=? and i.state='OPEN'
+        """).param(job.id()).param(job.generation()).param(lease.provider()).param(lease.token())
+        .query((rs,n)->!covered.test(rs.getString(1)==null?null:Route.valueOf(rs.getString(1)))).optional().orElse(false);
+    if(!incomplete)return false;
+    // Undo only the provisional dependency charge. The job and wire traffic are real.
+    int released=db.sql("""
+        with released as (
+          update ouf_sem.discovery_dependency set state='RETRY_WAIT',active_request=null,
+            request_generation=null,busy_until=null,next_attempt_at=null,
+            attempts=attempts-1,cumulative_attempts=cumulative_attempts-1,
+            budget_deadline=case when attempts>1 then budget_deadline end
+          where active_request=? and request_generation=? and provider_id=? and generation=?
+          returning scope_subject,provider_id,generation,incident_id
+        ), refunded as (
+          update ouf_sem.discovery_incident i set attempts=i.attempts-1
+          from released r where i.incident_id=r.incident_id
+        )
+        update ouf_sem.discovery_attempt a set completed_at=clock_timestamp(),outcome='SUCCESS'
+        from released r where (a.scope_subject,a.provider_id,a.generation)=(r.scope_subject,r.provider_id,r.generation)
+          and a.completed_at is null and a.code is null
+        """).param(job.id()).param(job.generation()).param(lease.provider()).param(lease.token()).update();
+    if(released!=1)throw new JobDiscoveryTraffic.Stale();
+    return true;
+  }
+
   // Suspended -> reserved until retry_not_before -> suspended or healthy.
   // A crash consumes the interval. No request or recovery budget is reopened by a failed probe.
   Probe reserveProbe(String provider){
@@ -396,7 +429,8 @@ final class DiscoveryRecovery {
         with candidate as (
           select d.dependency_id,i.failed_route from ouf_sem.discovery_dependency d
           join ouf_sem.discovery_incident i on i.incident_id=d.incident_id
-          where d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
+          where d.provider_id=:provider and (d.state in ('BLOCKED','PAUSED_EXHAUSTED')
+            or (d.state='RETRY_WAIT' and d.next_attempt_at is null))
             and d.active_request is null and d.busy_until is null and i.state='OPEN'
             and i.code in ('PROVIDER_HTTP_408','PROVIDER_HTTP_429','PROVIDER_HTTP_500','PROVIDER_HTTP_502',
               'PROVIDER_HTTP_503','PROVIDER_HTTP_504','PROVIDER_TIMEOUT','PROVIDER_UNAVAILABLE',
@@ -416,7 +450,7 @@ final class DiscoveryRecovery {
     boolean healthy=code==null;
     int changed=db.sql("""
         update ouf_sem.discovery_dependency set
-          state=case when :ok then 'HEALTHY' else state end,
+          state=case when :ok then 'HEALTHY' when state='RETRY_WAIT' then 'BLOCKED' else state end,
           attempts=case when :ok then 0 else attempts end,
           budget_deadline=case when not :ok then budget_deadline end,
           recovery_budget_seconds=case when not :ok then recovery_budget_seconds end,
@@ -424,7 +458,8 @@ final class DiscoveryRecovery {
           retry_not_before=case when not :ok then ouf_sem.discovery_retry_at(clock_timestamp(),:delay) end,
           incident_id=case when not :ok then incident_id end
         where incident_id=:id and generation=:generation and active_request is null
-          and state in ('BLOCKED','PAUSED_EXHAUSTED') and retry_not_before>clock_timestamp()
+          and (state in ('BLOCKED','PAUSED_EXHAUSTED') or (state='RETRY_WAIT' and next_attempt_at is null))
+          and retry_not_before>clock_timestamp()
         """).param("ok",healthy).param("delay",delay).param("id",probe.incident())
         .param("generation",probe.generation()).update();
     if(changed==1 && db.sql("""

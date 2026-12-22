@@ -1184,6 +1184,56 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
         """).param("minimum",minimum).param("r",request).query(Boolean.class).single()).isTrue();
   }
 
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void emptySearchPublishesWithoutSpendingOrResolvingRdfIncident(boolean legacy){
+    var outage=new SchemaGovFetchFixture(1,VALID);
+    outage.reject(VALID,"PROVIDER_HTTP_503");
+    var once=new DiscoveryRecoveryPolicy(recovery.budget(),1,recovery.backoffSteps(),recovery.backoffCap(),
+        0,recovery.workerLease(),recovery.slotRetry());
+    java.util.function.Function<SchemaGovFetchFixture,DiscoveryService> worker=g->new DiscoveryService(db,
+        List.of(g.provider),parser,json,publicationTx,release,capacity,DiscoverySourcePolicy.MIRROR_THEN_NATIONAL,once);
+    var first=worker.apply(outage);
+    queueProperty(first);
+    assertThat(first.executeOne()).isOne();
+    db.sql("""
+        update ouf_sem.discovery_incident set first_seen_at=first_seen_at-interval '2 hours',
+          last_seen_at=last_seen_at-interval '2 hours',failed_route=case when ? then null else failed_route end
+        where scope_subject=?
+        """).param(legacy).param(actor).update();
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now() where scope_subject=?").param(actor).update();
+    var empty=new SchemaGovFetchFixture(1);
+    var next=worker.apply(empty);
+    for(int i=0;i<2;i++){
+      var id=queueProperty(next);
+      assertThat(next.executeOne()).isOne();
+      assertThat(db.sql("select state from ouf_sem.discovery_request where request_id=?")
+          .param(id).query(String.class).single()).isEqualTo("SUCCEEDED");
+      assertThat(db.sql("""
+          select i.state='OPEN' and i.attempts=1 and d.cumulative_attempts=1
+            and d.busy_until is null and d.active_request is null
+          from ouf_sem.discovery_dependency d join ouf_sem.discovery_incident i using(incident_id)
+          where d.scope_subject=?
+          """).param(actor).query(Boolean.class).single()).isTrue();
+    }
+    empty.verifySearches(2);
+    assertThat(first.executeOne()).isZero();
+    outage.verifySearches(legacy?2:1);
+    outage.verifyFetches(VALID,legacy?1:2);
+    if(!legacy){
+      assertThat(first.executeOne()).isZero();
+      outage.verifyFetches(VALID,2);
+      db.sql("update ouf_sem.discovery_incident set last_seen_at=now()-interval '1 hour' where scope_subject=?")
+          .param(actor).update();
+      var restored=new SchemaGovFetchFixture(1,VALID);
+      restored.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+      var recovered=worker.apply(restored);
+      queueProperty(recovered);
+      assertThat(recovered.executeOne()).isOne();
+      assertThat(db.sql("select state from ouf_sem.discovery_incident where scope_subject=?")
+          .param(actor).query(String.class).single()).isEqualTo("RESOLVED");
+    }
+  }
+
   @Test void persistentRdfOutageSurvivesRestartAndIdleProbe(){
     var gateway=new SchemaGovFetchFixture(1,VALID);
     gateway.reject(VALID,"PROVIDER_HTTP_503");
