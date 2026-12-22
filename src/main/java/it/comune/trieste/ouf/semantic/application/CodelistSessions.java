@@ -229,6 +229,7 @@ final class CodelistSessions {
     Duration hint = switch (failure) {
       case RowModelGateway.Unavailable e -> e.retryAfter;
       case RowModelCatalog.Temporary e -> Duration.ofSeconds(e.retrySeconds());
+      case RowModelRemote.PolicyUnavailable e -> Duration.ZERO;
       case RowModelRemote.NotPermitted e -> e.retryAfter;
       default -> transientDatabase(failure) ? Duration.ZERO : null;
     };

@@ -70,12 +70,11 @@ public final class RowModelGatewayClient implements RowModelGateway {
   static byte[] acceptPin(HttpResponse<byte[]> response) {
     int status = response.statusCode();
     var headers = response.headers();
-    // The pinned exchange matrix includes HTTP 500. Only delta-seconds are valid on this route.
-    if (ProviderFailurePolicy.http(status, null, Clock.systemUTC()).kind() == ProviderFailurePolicy.Kind.TRANSIENT) {
+    // D-174 extends only verification PIN to every server error.
+    if (status == 408 || status == 429 || status >= 500 && status < 600) {
       var hints = headers.allValues("Retry-After");
       Duration wait = Duration.ZERO;
-      if (!hints.isEmpty()) {
-        if (hints.size() != 1 || !hints.getFirst().matches("[1-9][0-9]{0,11}")) throw new Rejected();
+      if (hints.size() == 1 && hints.getFirst().matches("[1-9][0-9]{0,11}")) {
         wait = Duration.ofSeconds(Long.parseLong(hints.getFirst()));
       }
       throw new Unavailable(wait, "HTTP_" + status, "PIN");

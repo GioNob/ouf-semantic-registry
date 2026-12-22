@@ -93,14 +93,20 @@ class CodelistPinClientTest {
       assertEquals(7200,paused.retryAfter.getSeconds());
       assertEquals("HTTP_" + status,paused.getMessage());
     }
-    for (int status : List.of(202,401,403,404,409,410,501,507)) {
+    for (int status = 500; status < 600; status++) {
+      when(response.statusCode()).thenReturn(status);
+      var paused = assertThrows(RowModelGateway.Unavailable.class, () -> RowModelGatewayClient.acceptPin(response));
+      assertEquals(7200,paused.retryAfter.getSeconds());
+    }
+    for (int status : List.of(202,401,403,404,409,410,600)) {
       when(response.statusCode()).thenReturn(status);
       assertThrows(RowModelGateway.Rejected.class, () -> RowModelGatewayClient.acceptPin(response));
     }
-    when(response.statusCode()).thenReturn(429);
-    for (var bad : List.of(List.of("0"),List.of("60","120"),List.of("date"))) {
+    when(response.statusCode()).thenReturn(507);
+    for (var bad : List.of(List.<String>of(),List.of("0"),List.of("60","120"),List.of("date"),List.of("9".repeat(30)))) {
       when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",bad),(k,v)->true));
-      assertThrows(RowModelGateway.Rejected.class, () -> RowModelGatewayClient.acceptPin(response));
+      var paused = assertThrows(RowModelGateway.Unavailable.class, () -> RowModelGatewayClient.acceptPin(response));
+      assertEquals(java.time.Duration.ZERO,paused.retryAfter);
     }
   }
 }

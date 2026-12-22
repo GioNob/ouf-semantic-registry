@@ -26,7 +26,7 @@ Configurare `index-readers` con i due client di servizio distinti da Onboarding,
 
 * `/index` richiede `ouf.semantic.row-model.read` sul riferimento dell'indice. L'ordinale −1 seleziona il manifesto. Verificare H(concepts) di ogni pagina in ordine IRI_UTF16 e H dell'indice ricostruito. Il manifesto viene sigillato dopo la ricostruzione e la lettura richiede una ricevuta collegata.
 * `/artifact` richiede `ouf.semantic.codelist.artifact.read` sul digest. Le chiavi comprendono tenant, fonte, generazione, tipo e digest. La transazione della ricevuta salva anche evidenza, ricevuta ed eventuale mappa locale cifrate. La lettura ricontrolla il candidato e H(content).
-* HEAD sulla rotta di verifica richiede l'identità di Onboarding autenticata dal Gateway e il solo scope `ouf.semantic.row-model.assess.probe` associato al certificato. Verificare sul banco il legame mTLS con il principal IAM. La sonda controlla catalogo, ambito della fonte, disponibilità del registro e capacità. Per SOURCE_OUTCOME_UNKNOWN considera anche una prenotazione rimasta RUNNING. Il 204 ripete ambito e causa con il profilo e un epoch crescente PostgreSQL. Non avvia verifiche.
+* HEAD sulla rotta di verifica richiede l'identità di Onboarding autenticata dal Gateway e il solo scope `ouf.semantic.row-model.assess.probe` associato al certificato. Verificare sul banco il legame mTLS con il principal IAM. Semantic registra l'ambito dopo la validazione della richiesta e dei grant, prima di controllare gli slot di verifica. Anche una prima richiesta CSV respinta per pressione può quindi usare HEAD senza locator. La sonda controlla catalogo, ambito della fonte, disponibilità del registro e capacità. Per SOURCE_OUTCOME_UNKNOWN considera anche una prenotazione rimasta RUNNING. Il 204 ripete ambito e causa con il profilo e un epoch crescente PostgreSQL. Non avvia verifiche.
 
 ## Ripresa e limiti
 
@@ -37,6 +37,7 @@ Limiti locali di 8 richieste pendenti per fonte, 64 per tenant, 2 MiB per richie
 ### Vincoli da riallineare con il proprietario
 
 * `exchange.schema.json:10515,10669,10839` ammette profileVersion fino a 9007199254740991, mentre il selettore del pin a riga 9513 si ferma a 2147483647. Uniformare i tre ingressi al massimo del selettore. Semantic rifiuta i valori non rileggibili prima della prenotazione.
-* `CONTRATTO.md:38,42` e `routes.json:5–11` autorizzano per i 5xx solo 500, 502, 503 e 504. Se si vogliono includere altri stati occorre aggiungerli esplicitamente alla matrice e ai vettori. Semantic mantiene l’elenco del proprietario. Un 500 sospende il lavoro e rispetta Retry-After.
+
+Per D-174 Semantic sospende il PIN dei vocabolari su ogni 5xx, conserva la richiesta e rispetta un Retry-After valido. La ripresa attende anche una policy IAM assente o scaduta. Un diniego esplicito chiude la pratica.
 
 Le prove di modulo comprendono CodelistExchangeTest, CodelistExchangeApiTest, CodelistPinClientTest, CodelistIndexTest e CodelistVerificationTest. CodelistPersistenceRuntimeTest richiede PostgreSQL e verifica anche la ripresa su nuova istanza, i conflitti di pagina e il deposito collegato alla ricevuta.

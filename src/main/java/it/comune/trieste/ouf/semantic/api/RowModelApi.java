@@ -97,7 +97,7 @@ public final class RowModelApi implements RowModelDatabaseErrors {
     try {
       return runtime.currentSnapshot().bundle();
     } catch (SecurityException stale) { // Nobody denied anything: the bundle is late.
-      throw new RowModelRemote.NotPermitted();
+      throw new RowModelRemote.PolicyUnavailable();
     }
   }
 
@@ -253,11 +253,15 @@ public final class RowModelApi implements RowModelDatabaseErrors {
 
   private ObjectNode evaluate(HttpServletRequest request, boolean codelist) throws IOException {
     var authority = authorize(request, ASSESS);
+    // Register the authorized source even when the first verification encounters pressure.
+    var prepared = codes && codelist ? remote.prepareCodelist(
+        request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1), settings.tenant(), authority) : null;
     if (!assessments.tryAcquire()) {
       if (codes && codelist) throw new RowModelGateway.Unavailable(java.time.Duration.ofSeconds(5), "HTTP_429");
       throw new Busy();
     }
     try {
+      if (prepared != null) return prepared.get();
       byte[] body = request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1);
       if (codelist) return remote.codelist(body, settings.tenant(), authority);
       return remote.assess(body, settings.tenant(), authority);

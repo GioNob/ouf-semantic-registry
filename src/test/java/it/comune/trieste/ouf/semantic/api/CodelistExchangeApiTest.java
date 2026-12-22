@@ -61,7 +61,10 @@ class CodelistExchangeApiTest {
       org.mockito.stubbing.Answer<ObjectNode> fixture = call -> receive(id,call.getArgument(0,byte[].class));
       when(remote.artifact(any(),anyString(),any())).thenAnswer(fixture);
       when(remote.indexPage(any(),anyString(),any())).thenAnswer(fixture);
-      when(remote.codelist(any(),anyString(),any())).thenAnswer(fixture);
+      when(remote.prepareCodelist(any(),anyString(),any())).thenAnswer(call -> {
+        var result = fixture.answer(call);
+        return (java.util.function.Supplier<ObjectNode>) () -> result;
+      });
       var actual = send(actor,q);
       assertEquals(expected,actual,id);
       for (var change : vector.get("reject")) {

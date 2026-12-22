@@ -16,11 +16,13 @@ public final class RowModelRemote {
   static final class StaleEvidence extends Stale {}
 
   /** The live permission is missing now. It can come back, unlike an explicit denial or a revoked pin. */
-  public static final class NotPermitted extends SecurityException {
+  public static sealed class NotPermitted extends SecurityException permits PolicyUnavailable {
     public final java.time.Duration retryAfter;
     public NotPermitted() { this(null); }
     NotPermitted(java.time.Duration retryAfter) { this.retryAfter = retryAfter; }
   }
+
+  public static final class PolicyUnavailable extends NotPermitted {}
 
   @FunctionalInterface
   public interface Authority {
@@ -159,7 +161,7 @@ public final class RowModelRemote {
     return result;
   }
 
-  private ObjectNode verify(ObjectNode request, String tenant, Authority authority) {
+  private java.util.function.Supplier<ObjectNode> prepareVerification(ObjectNode request, String tenant, Authority authority) {
     if (!negotiation.codelistV1Enabled() || pins == null) throw new SecurityException();
     CodelistEvidenceReader.validateRequest(request, tenant);
     var evidence = request.path(request.has("context") ? "context" : "evidence");
@@ -179,14 +181,18 @@ public final class RowModelRemote {
       if (!profileId.equals(installed.profileId()) || version != installed.profileVersion())
         throw new SecurityException();
     }
+    proofs.sessions().remember(tenant, hash(evidence.get("sourceId")));
+    return () -> reserveVerification(request, tenant, authority, authorize);
+  }
+
+  private ObjectNode reserveVerification(ObjectNode request, String tenant, Authority authority, Runnable authorize) {
     if (request.has("offset")) proofs.exchangeStore(csv).checkPrefix(tenant,request);
     var wire = request;
     if (request.has("context") && !request.has("offset")) request = proofs.exchangeStore(csv).assemble(tenant, request);
     String operation = hash(request);
     var sessions = proofs.sessions();
-    sessions.remember(tenant, hash(evidence.get("sourceId")));
     var sealed = csv.sealVerification(operation, canonical(wire).getBytes(UTF_8), authority.actor());
-    var claim = sessions.reserve(tenant, operation, hash(evidence.get("sourceId")), sealed);
+    var claim = sessions.reserve(tenant, operation, hash(request.get("sourceId")), sealed);
     try {
       return executeVerification(request, authority, claim);
     } catch (StaleEvidence stale) {
@@ -292,12 +298,20 @@ public final class RowModelRemote {
   }
 
   public ObjectNode codelist(byte[] input, String tenant, Authority authority) {
+    return prepareCodelist(input, tenant, authority).get();
+  }
+
+  public java.util.function.Supplier<ObjectNode> prepareCodelist(byte[] input, String tenant, Authority authority) {
     if (!negotiation.v2Enabled()) throw new SecurityException();
     if (input.length > LIMIT) throw new TooLarge();
     var request = read(input);
     if (request.has("contract") || request.has("proposal") || request.has("extensions")
         || negotiation.codelistV1Enabled() && request.has("context"))
-      return verify(request, tenant, authority);
+      return prepareVerification(request, tenant, authority);
+    return () -> legacyCodelist(request, tenant, authority);
+  }
+
+  private ObjectNode legacyCodelist(ObjectNode request, String tenant, Authority authority) {
     String id = request.path("sourceId").textValue(), profile = request.path("profileHash").textValue();
     if (id == null || id.isBlank() || profile == null) throw new SecurityException();
     boolean dynamic = pins != null && !negotiation.collection(id, profile);

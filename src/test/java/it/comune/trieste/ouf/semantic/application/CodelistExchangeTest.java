@@ -22,6 +22,45 @@ public class CodelistExchangeTest {
   }
   static ObjectNode body(String id) { return V.at("/" + id + "/request/body").deepCopy(); }
 
+  @Test void missingPolicyOnResumeKeepsPending() {
+    var settings = mock(RowModelRemoteProperties.class);
+    when(settings.tenant()).thenReturn("tenant-a");
+    when(settings.onboardingClient()).thenReturn("O");
+    var actor = it.comune.trieste.ouf.authorization.TestAuthorization.principal("O","SERVICE",
+        Set.of("ouf.semantic.row-model.assess")).context();
+    var runtime = new it.comune.trieste.ouf.authorization.LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
+    var worker = it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime,settings,actor);
+    var db = mock(JdbcTemplate.class);
+    when(db.getDataSource()).thenReturn(mock(javax.sql.DataSource.class));
+    var sessions = new CodelistSessions(db,Clock.systemUTC());
+    var claim = new CodelistSessions.Claim("tenant-a","verify",1,2,2,2,Instant.MAX,"RUNNING",Instant.MAX);
+    var failure = assertThrows(SecurityException.class, () -> worker.requireDraft("csv"));
+    var wait = assertInstanceOf(RowModelGateway.Unavailable.class,sessions.failed(claim,failure));
+    assertTrue(wait.retryAfter.toSeconds() >= 15);
+    verify(db).update(contains("update ouf_sem.codelist_session"),eq("PAUSED"),any(),eq("PAUSED"),
+        eq("AUTHORITY"),eq("AUTHORITY"),eq("tenant-a"),eq("verify"),eq(1L),eq(2L));
+    verify(db,never()).update(contains("delete"),any(Object[].class));
+    var denial = new SecurityException();
+    assertSame(denial,sessions.failed(claim,denial));
+  }
+
+  public static RowModelRemote pressureFixture(RowModelNegotiation config, Set<String> scopes) {
+    var proofs = mock(RowModelProofs.class);
+    var sessions = mock(CodelistSessions.class);
+    when(proofs.sessions()).thenReturn(sessions);
+    doAnswer(call -> scopes.add(CodelistExchangeStore.scope(call.getArgument(0),call.getArgument(1))))
+        .when(sessions).remember(anyString(),anyString());
+    when(sessions.epoch(eq("tenant-a"),anyString(),eq("SOURCE_RATE_LIMITED"),eq(config))).thenAnswer(call -> {
+      if (!scopes.contains(call.getArgument(1))) throw new SecurityException();
+      return 7L;
+    });
+    return new RowModelRemote(mock(RowModelCatalog.class),null,config,proofs,null,mock(RowModelPins.class));
+  }
+
+  public static String probeScope(JsonNode request) {
+    return CodelistExchangeStore.scope("tenant-a",hash(request.get("sourceId")));
+  }
+
   @Test void mixed() {
     var request = body("VERIFY_MIXED");
     String tenant = request.at("/evidence/tenant").asText();
@@ -40,7 +79,7 @@ public class CodelistExchangeTest {
 
   @Test void ownerManifestAndPackagedSchema() throws Exception {
     var manifest = ROOT.resolve("manifest.json");
-    assertEquals("sha256:233fcd70ab5ff6c949e9ca887c20d1a1e3980169a541691f2f54dc2d746115a4",sha(manifest));
+    assertEquals("sha256:ba978896482a2c03d95e5d71e7b6dc369fa671e106499ae298479be450e9243a",sha(manifest));
     for (var entry : read(Files.readAllBytes(manifest)).get("files").properties())
       assertEquals(entry.getValue().asText(),sha(ROOT.resolve(entry.getKey())));
     assertEquals(read(Files.readAllBytes(ROOT.resolve("routes.json"))).get("profileManifest").asText(),
