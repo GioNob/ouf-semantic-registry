@@ -102,18 +102,28 @@ public class ReviewBatchObservation {
     }
     return out;
   }
+  // Drive the view by the complete member key even when statistics miss a new, large batch.
+  // OFFSET 0 keeps PostgreSQL from flattening the parameterized lookup into the outer join.
+  static final String ITEMS_SQL="""
+        select m.revision_id,m.position,coalesce(cast(s.resubmission_readiness->m.revision_id::text->>'rowVersion' as bigint),
+          i.row_version) row_version,m.expected_row_version,m.validation_run_id,
+        coalesce(m.submitted_content->>'semantic_id',i.semantic_id) semantic_id,
+        coalesce(m.submitted_content->>'artifact_type',i.artifact_type) artifact_type,
+        m.request_id,
+        m.outcome,m.comment,m.publication_set_id,m.submitted_content->>'semantic_version' semantic_version,
+        case when s.resubmitted_from is null then i.reason else s.resubmission_readiness->m.revision_id::text->>'reason' end reason
+        from ouf_sem.review_batch_item m
+        cross join lateral (
+          select row_version,semantic_id,artifact_type,reason from ouf_sem.review_batch_readiness ready
+          where ready.review_batch_id=m.review_batch_id and ready.revision_id=m.revision_id
+          offset 0
+        ) i
+        left join ouf_sem.review_batch s on s.resubmitted_from=m.review_batch_id
+        where m.review_batch_id=:id order by m.position,m.added_at,m.revision_id
+        """;
+
   private List<Map<String,Object>> items(UUID batch,String state) {
-    return db.sql("""
-        select revision_id,position,coalesce(cast(s.resubmission_readiness->i.revision_id::text->>'rowVersion' as bigint),
-          i.row_version) row_version,expected_row_version,validation_run_id,
-        coalesce(submitted_content->>'semantic_id',semantic_id) semantic_id,
-        coalesce(submitted_content->>'artifact_type',artifact_type) artifact_type,
-        request_id,
-        outcome,comment,i.publication_set_id,submitted_content->>'semantic_version' semantic_version,
-        case when s.resubmitted_from is null then i.reason else s.resubmission_readiness->i.revision_id::text->>'reason' end reason
-        from ouf_sem.review_batch_readiness i left join ouf_sem.review_batch s on s.resubmitted_from=i.review_batch_id
-        where i.review_batch_id=:id order by position,added_at,revision_id
-        """).param("id",batch).query((rs,n)->{
+    return db.sql(ITEMS_SQL).param("id",batch).query((rs,n)->{
           Map<String,Object> item=new LinkedHashMap<>();
           if(rs.getObject("position")!=null) item.put("position",rs.getInt("position"));
           item.put("revisionId",rs.getObject("revision_id"));

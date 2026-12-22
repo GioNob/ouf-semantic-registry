@@ -825,6 +825,30 @@ class ReviewBatchRuntimeTest {
     assertThat(add(ctx,validate(source.revisionId(),2))).isEqualTo(batch);
   }
 
+  @Test void maximumCollectionReadPlans() {
+    // As in the full class, a different large collection is already visible to ANALYZE.
+    seedCollection(context(),4096);
+    var other=new TransactionTemplate(transactions);
+    other.setPropagationBehavior(TransactionTemplate.PROPAGATION_REQUIRES_NEW);
+    var tx=new TransactionTemplate(transactions);
+    UUID batch=tx.execute(status->{
+      UUID id=seedCollection(context(),4096);
+      ReviewBatchPlans.compare(db,id,"before-analyze");
+      other.executeWithoutResult(ignored->ReviewBatchPlans.analyze(db));
+      ReviewBatchPlans.compare(db,id,"invisible-to-analyze");
+      ReviewBatchPlans.compareGeneric(db,id);
+      return id;
+    });
+    ReviewBatchPlans.compare(db,batch,"committed-stale");
+    ReviewBatchPlans.analyze(db);
+    ReviewBatchPlans.compare(db,batch,"committed-current");
+    tx.executeWithoutResult(status->{
+      db.sql("set local enable_hashjoin=off").update();
+      db.sql("set local enable_mergejoin=off").update();
+      ReviewBatchPlans.compare(db,batch,"nested-loops");
+    });
+  }
+
   @Test @Transactional void databaseOrderAndOffPageVersionAtMaximumCollection() {
     String ctx=context();UUID batch=seedCollection(ctx,4096);
     var ids=db.sql("select revision_id from ouf_sem.review_batch_item where review_batch_id=:id order by revision_id")
