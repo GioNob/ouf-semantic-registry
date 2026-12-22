@@ -296,6 +296,8 @@ public class DiscoveryAssessmentService {
     var result = binding.result();
     var identity = new ArrayList<Object>(List.of(binding.scope(), request.analysisId(),
         request.expectedRevision(), request.target().ordinal(), request.candidate()));
+    // Two routes may reach the same term: each is its own question. Keys of a direct property stay as they were.
+    if (request.target().path().size() > 1) identity.add(request.target().path());
     if (pins.live()) {
       identity.add(binding.pinHash());
       // Never collide with an earlier receipt that proved the mirror definition instead.
