@@ -52,8 +52,32 @@ public class TableOntology {
   }
 
   public record Release(String ref, String sourceRef, String contentHash, String companionHash) {}
+  public record Vocabularies(Set<String> schemes, boolean valid) {
+    public static final Vocabularies ANY = new Vocabularies(Set.of(), true);
+    private static final Set<String> PREDICATES = Set.of("controlledVocabulary", "hasControlledVocabulary", "inScheme");
+
+    public static Vocabularies read(Resource term) {
+      var schemes = new HashSet<String>();
+      for (var statement : term.listProperties().toList()) {
+        if (!PREDICATES.contains(Objects.toString(statement.getPredicate().getLocalName(), ""))) continue;
+        if (!statement.getObject().isURIResource()) return new Vocabularies(Set.of(), false);
+        schemes.add(statement.getResource().getURI());
+      }
+      return schemes.isEmpty() ? ANY : new Vocabularies(Set.copyOf(schemes), true);
+    }
+
+    public boolean allows(String scheme) {
+      return valid && (schemes.isEmpty() || schemes.equals(Set.of(scheme)));
+    }
+  }
+
   public record Term(String iri, String type, Set<String> rdfTypes, ClassExpressions domain, ClassExpressions range,
-                     Release release) {
+                     Release release, Vocabularies vocabularies) {
+    public Term(String iri, String type, Set<String> rdfTypes, ClassExpressions domain, ClassExpressions range,
+                Release release) {
+      this(iri, type, rdfTypes, domain, range, release, Vocabularies.ANY);
+    }
+
     /** Named declarations only. A union is never one of these. */
     public Set<String> domains() { return domain.named(); }
     public Set<String> ranges() { return range.named(); }
@@ -157,7 +181,7 @@ public class TableOntology {
   public static Term assertedTerm(Model model, String ref, String type, Release release) {
     var subject = model.getResource(ref);
     return new Term(ref, type, iris(objects(subject, RDF.type)), ClassExpressions.read(subject, RDFS.domain),
-        ClassExpressions.read(subject, RDFS.range), release);
+        ClassExpressions.read(subject, RDFS.range), release, Vocabularies.read(subject));
   }
 
   public static Set<String> assertedParents(Model model, String ref) {

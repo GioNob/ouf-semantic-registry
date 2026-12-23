@@ -24,35 +24,39 @@ public final class RowModelCatalog {
 
   record Pins(long epoch, String catalogHash, String mirrorManifestSha256) {}
   record Revision(long epoch, View view) {}
-  record Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator, Pins installed) {
+  record Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator, Pins installed, LiveCatalog live) {
     Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator) {
-      this(pins, view, manifest, evaluator, pins);
+      this(pins, view, manifest, evaluator, pins, null);
     }
     String verificationBinding(RowModelNegotiation config, com.fasterxml.jackson.databind.JsonNode proposal,
         String pinHash) {
       return hash(JSON.createArrayNode().add(pinHash).add(hash(JSON.valueToTree(vocabularies(config, proposal)))));
     }
 
+    // VERIFY receives the proposal, reconciliation receives its published rule.
+    private static String scheme(com.fasterxml.jackson.databind.JsonNode proposal) {
+      return proposal.has("schemeIri") ? proposal.get("schemeIri").textValue()
+          : proposal.at("/vocabulary/schemeIri").textValue();
+    }
+
     List<RowModelNegotiation.Vocabulary> configuredVocabularies(RowModelNegotiation config,
         com.fasterxml.jackson.databind.JsonNode proposal) {
-      if (config.vocabularies() == null) return List.of();
-      return config.vocabularies().stream().filter(v -> view.catalog().hash().equals(v.catalogHash())
-          && view.generation().equals(v.generation())
-          && proposal.path("propertyIri").asText().equals(v.propertyIri())
-          && proposal.path("rangeIri").asText().equals(v.rangeIri())).toList();
+      String scheme = scheme(proposal);
+      return config.applicable(view, proposal.path("propertyIri").asText()).stream()
+          .filter(v -> !config.codelistV1Enabled() || java.util.Objects.equals(v.schemeIri(), scheme))
+          .filter(v -> proposal.path("rangeIri").asText().equals(v.rangeIri())).toList();
     }
 
     List<RowModelNegotiation.Vocabulary> vocabularies(RowModelNegotiation config,
         com.fasterxml.jackson.databind.JsonNode proposal) {
       var configured = configuredVocabularies(config, proposal);
-      if (!configured.isEmpty() || !config.codelistV1Enabled() || evaluator == null || !evaluator.live())
-        return configured;
-
-      // VERIFY receives the proposal, reconciliation receives its published rule.
-      String scheme = proposal.has("schemeIri") ? proposal.get("schemeIri").textValue()
-          : proposal.at("/vocabulary/schemeIri").textValue();
+      if (!config.codelistV1Enabled() || evaluator == null || !evaluator.live()) return configured;
+      String scheme = scheme(proposal);
       if (scheme == null) return List.of();
       String property = proposal.path("propertyIri").asText(), range = proposal.path("rangeIri").asText();
+      if (live != null && !live.vocabularies(view.catalog().publicationSetId(), property).allows(scheme))
+        return List.of();
+      if (!configured.isEmpty()) return configured;
       String catalog = view.catalog().hash();
       var key = JSON.createArrayNode().add(scheme).add(catalog).add(view.generation());
       UUID revision = UUID.nameUUIDFromBytes(canonical(key).getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -169,7 +173,7 @@ public final class RowModelCatalog {
     var evaluator = reuse != null && provider == reuse.evaluator().mirror()
         ? reuse.evaluator().rebind(pins.catalogHash()) : new RowModelAssessmentService(provider, pins.catalogHash(), live());
     var view = new View(new Catalog(version, id, pins.catalogHash()), evaluator.generation());
-    return new Release(pins, view, manifest, evaluator, installed);
+    return new Release(pins, view, manifest, evaluator, installed, live);
   }
 
   private static Unavailable classify(Exception error) {
@@ -229,7 +233,7 @@ public final class RowModelCatalog {
         continue;
       }
       var next = new Release(new Pins(revision.epoch(), catalog.hash(), base.mirrorManifestSha256()),
-          revision.view(), bytes, cached.evaluator().rebind(catalog.hash()), base);
+          revision.view(), bytes, cached.evaluator().rebind(catalog.hash()), base, live);
       if (state.compareAndSet(seen, new State(Phase.READY, next, Instant.EPOCH))) return next;
       var actual = state.get();
       if (actual.phase == Phase.READY && actual.release.revision().equals(revision)) return actual.release;

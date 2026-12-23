@@ -189,7 +189,7 @@ public final class RowModelIndex {
 
   public void nativeConcept(String iri, Subject owner) {
     var facts = ontology.facts(property(iri, true));
-    if (!facts.vocabularies().isEmpty() || facts.ranges().stream().noneMatch(r -> r.contains(SKOS.Concept.getURI())))
+    if (!facts.vocabularies().schemes().isEmpty() || facts.ranges().stream().noneMatch(r -> r.contains(SKOS.Concept.getURI())))
       throw new Violation("NATIVE_LIST_RANGE", iri);
     link(iri, owner, Set.of(SKOS.Concept.getURI()), false);
   }
@@ -200,7 +200,7 @@ public final class RowModelIndex {
 
   private OntopiaIndex.Entry scheme(String iri, RowModelOntology.Facts facts, String scheme) {
     var entry = active("VOCABULARY", scheme);
-    if (!facts.vocabularies().isEmpty() && !facts.vocabularies().equals(Set.of(scheme)))
+    if (!facts.vocabularies().allows(scheme))
       throw new Violation("VOCABULARY_CONSTRAINT", iri);
     return entry;
   }

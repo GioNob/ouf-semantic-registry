@@ -34,6 +34,15 @@ class CodelistDiscoveryTest {
   }
 
   private AssessmentRules.Result assess(String rdf, String row, boolean codes) {
+    return assess(rdf,row,codes,null);
+  }
+
+  private AssessmentRules.Result assess(String rdf, String row, boolean codes, TableOntology.Term published) {
+    return assess(rdf,row,codes,published,List.of());
+  }
+
+  private AssessmentRules.Result assess(String rdf, String row, boolean codes, TableOntology.Term published,
+      List<RowModelNegotiation.Vocabulary> configured) {
     var mirror = RowModelMirror.synthetic(rdf, "g");
     var ontology = new TableOntology(mirror, true);
     var profile = new Profile("profile",1,"table:0","b".repeat(64),"d".repeat(64));
@@ -42,9 +51,9 @@ class CodelistDiscoveryTest {
     var path = List.of(NS+"p");
     var request = new AssessRequest("analysis",1L,new CandidateRef(UUID.randomUUID(),UUID.randomUUID(),null),
         new Target(1,"row",path,new Transform("IDENTITY",1,JSON.createObjectNode())));
-    var term = ontology.property(NS+"p");
+    var term = published == null ? ontology.property(NS+"p") : published;
     var result = AssessmentRules.evaluate(ontology,request,context,term,true,null,
-        codes ? new RowModelIndex(mirror).forV2() : null);
+        codes ? new RowModelIndex(mirror).forV2() : null,configured);
     if (!codes) assertEquals(AssessmentRules.evaluate(ontology,request,context,term,true),result);
     if (result.verdict() == Verdict.FIT) {
       assertTrue(result.conditional());
@@ -53,6 +62,86 @@ class CodelistDiscoveryTest {
       assertFalse(result.evidence().stream().anyMatch(e -> e.code().equals("VERIFIED_OBJECT_VALUE_CLASS")));
     }
     return result;
+  }
+
+  private TableOntology.Term published(String constraint) {
+    var model = org.apache.jena.riot.RDFParser.fromString(RDF.replace("urn:ns:rdfs:",org.apache.jena.vocabulary.RDFS.getURI())
+        .replace("urn:ns:owl:",org.apache.jena.vocabulary.OWL.NS)
+        .replace("urn:ns:skos:",org.apache.jena.vocabulary.SKOS.Concept.getNameSpace()) + constraint)
+        .lang(org.apache.jena.riot.Lang.TURTLE).toModel();
+    try { return TableOntology.assertedTerm(model,NS+"p","PROPERTY",new TableOntology.Release("set","rev","hash",null)); }
+    finally { model.close(); }
+  }
+
+  @Test void publishedAndMirrorMustBothAdmitScheme() {
+    var mirror = RDF + ":p s:inScheme :s .";
+    for (String predicate : List.of("s:inScheme",":controlledVocabulary",":hasControlledVocabulary")) {
+      var term = published(":p " + predicate + " :otherScheme .");
+      assertEquals(List.of("OBJECT_RESOLUTION_REQUIRED"),assess(mirror,"row",true,term).gaps());
+      assertEquals(List.of("OBJECT_RESOLUTION_REQUIRED"),assess(mirror,"row",false,term).gaps());
+    }
+    var malformed = published(":p s:inScheme 42 .");
+    assertEquals(List.of("OBJECT_RESOLUTION_REQUIRED"),assess(mirror,"row",true,malformed).gaps());
+    assertEquals(List.of("OBJECT_RESOLUTION_REQUIRED"),assess(mirror,"row",false,malformed).gaps());
+    var both = RDF + ":b a s:ConceptScheme . :item s:inScheme :b .";
+    var result = assess(both,"row",true,published(":p s:inScheme :s ."));
+    var schemes = JSON.valueToTree(result.evidence().getLast().details()).path("schemes");
+    assertEquals(1,schemes.size());
+    assertEquals(NS+"s",schemes.get(0).path("schemeIri").asText());
+  }
+
+  @Test void verifyEnforcesPinnedPublicationForDerivedAndConfiguredSchemes() throws Exception {
+    var vector = CodelistVerificationTest.vector(1);
+    var base = release(vector);
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var live = new LiveCatalog(db,"tenant");
+    var bytes = "<urn:ouf:test:p> <http://www.w3.org/2004/02/skos/core#inScheme> <urn:ouf:test:otherScheme> ."
+        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var digest = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+    when(db.query(contains("revision_rdf_snapshot"),
+        org.mockito.ArgumentMatchers.<org.springframework.jdbc.core.ResultSetExtractor<TableOntology.Vocabularies>>any(),
+        eq(base.view().catalog().publicationSetId()),eq(NS+"p"))).thenAnswer(call -> {
+      var rows = mock(java.sql.ResultSet.class);
+      when(rows.next()).thenReturn(true,false);
+      when(rows.getBytes(1)).thenReturn(bytes);
+      when(rows.getString(2)).thenReturn("application/n-triples");
+      when(rows.getString(3)).thenReturn(digest);
+      org.springframework.jdbc.core.ResultSetExtractor<TableOntology.Vocabularies> read = call.getArgument(1);
+      return read.extractData(rows);
+    });
+    var release = new RowModelCatalog.Release(null,base.view(),null,base.evaluator(),null,live);
+    var proposal = vector.get("proposal");
+    var configured = new RowModelNegotiation(true,List.of(),false,true,base.vocabularies(ENABLED,proposal));
+    for (var config : List.of(ENABLED,configured)) {
+      assertEquals("INCOMPATIBLE",CodelistVerification.evaluate(vector,release,config,null,()->{})
+          .at("/summary/status").asText());
+      assertNotEquals(base.verificationBinding(config,proposal,"pin"),
+          release.verificationBinding(config,vector.at("/published/rule"),"pin"));
+    }
+  }
+
+  @Test void configuredSchemeSurvivesTruncationAndOtherSchemesRemainVerifiable() throws Exception {
+    var vector = CodelistVerificationTest.vector(1);
+    var view = release(vector).view();
+    var rdf = new StringBuilder(RDF);
+    for (int i=0;i<20;i++) rdf.append(":a"+i+" a s:ConceptScheme . :item s:inScheme :a"+i+" . ");
+    var mirror = RowModelMirror.synthetic(rdf.toString(),view.generation());
+    var release = new RowModelCatalog.Release(null,view,null,
+        new RowModelAssessmentService(mirror,view.catalog().hash(),true));
+    var v = new RowModelNegotiation.Vocabulary(view.catalog().hash(),view.generation(),NS+"p",NS+"range",
+        NS+"s","manual",UUID.randomUUID(),null,null,null,null,null,null);
+    var config = new RowModelNegotiation(true,List.of(),false,true,List.of(v));
+    var result = assess(rdf.toString(),"row",true,null,config.applicable(view,NS+"p"));
+    var details = JSON.valueToTree(result.evidence().getLast().details());
+    assertTrue(details.path("truncated").asBoolean());
+    assertEquals(20,details.path("schemes").size());
+    assertEquals(NS+"s",details.at("/schemes/0/schemeIri").asText());
+    var proposal = (ObjectNode) vector.get("proposal");
+    assertEquals(List.of(v),release.vocabularies(config,proposal));
+    for (var pair : details.path("schemes")) {
+      proposal.put("schemeIri",pair.path("schemeIri").asText());
+      assertEquals(pair.path("schemeIri").asText(),release.vocabularies(config,proposal).getFirst().schemeIri());
+    }
   }
 
   @Test void requiresOnlyObjectGapAndActiveCompatibleMembers() {
@@ -183,9 +272,8 @@ class CodelistDiscoveryTest {
     var override = new RowModelNegotiation.Vocabulary(v.catalogHash(),v.generation(),v.propertyIri(),v.rangeIri(),
         NS+"configured","manual",UUID.randomUUID(),null,null,null,null,null,null);
     var config = new RowModelNegotiation(true,List.of(),false,true,List.of(override));
-    assertEquals(List.of(override),release.vocabularies(config,proposal));
-    assertEquals("INCOMPATIBLE",CodelistVerification.evaluate(vector,release,config,null,()->{})
-        .at("/summary/status").asText());
+    assertEquals(options,release.vocabularies(config,proposal));
+    assertEquals(options,release.vocabularies(config,vector.at("/published/rule")));
     assertEquals("v7", v.edition());
     assertNull(v.branchIri());
     assertEquals(options, release(vector).vocabularies(ENABLED, proposal));

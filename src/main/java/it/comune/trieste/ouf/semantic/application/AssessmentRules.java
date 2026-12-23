@@ -91,6 +91,12 @@ public final class AssessmentRules {
 
   static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
                          boolean releaseAdmitted, CsvReaderProofs proofs, RowModelIndex index) {
+    return evaluate(ontology, request, context, candidate, releaseAdmitted, proofs, index, List.of());
+  }
+
+  static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
+                         boolean releaseAdmitted, CsvReaderProofs proofs, RowModelIndex index,
+                         List<RowModelNegotiation.Vocabulary> configured) {
     var rules = new AssessmentRules(ontology.live());
     if (request.target().transform().typed()) {
       if (proofs == null) throw new IllegalArgumentException(CsvReaderProofs.CONTEXT);
@@ -104,7 +110,16 @@ public final class AssessmentRules {
       var mirrored = ontology.property(candidate.iri());
       if (mirrored != null && candidate.domain().declarations().equals(mirrored.domain().declarations())
           && candidate.range().declarations().equals(mirrored.range().declarations())) {
-        var schemes = index.schemes(candidate.iri());
+        var schemes = index.schemes(candidate.iri()).stream()
+            .filter(s -> candidate.vocabularies().allows(s.schemeIri())).toList();
+        if (schemes.size() > 20 && !configured.isEmpty()) {
+          // Stable partition preserves the index order within each group.
+          record Pair(String scheme, String range) {}
+          var preferred = new HashSet<Pair>();
+          for (var v : configured) preferred.add(new Pair(v.schemeIri(), v.rangeIri()));
+          schemes = schemes.stream().sorted(Comparator.comparing(s ->
+              !preferred.contains(new Pair(s.schemeIri(), s.rangeIri())))).toList();
+        }
         if (!schemes.isEmpty()) {
           rules.gaps.remove("OBJECT_RESOLUTION_REQUIRED");
           rules.reasons.remove("OBJECT_RESOLUTION_REQUIRED");

@@ -4,6 +4,7 @@ import static it.comune.trieste.ouf.semantic.application.RowModelCatalog.*;
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Vocabularies;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 
@@ -15,6 +16,23 @@ final class LiveCatalog {
   LiveCatalog(JdbcTemplate db, String tenant) {
     this.db = db;
     this.tenant = tenant;
+  }
+
+  // The live manifest pins the set, while the immutable revision owns the RDF.
+  Vocabularies vocabularies(UUID set, String property) {
+    return db.query("""
+        select s.content_bytes,s.media_type,s.content_hash
+        from ouf_sem.semantic_publication_member m
+        join ouf_sem.revision_rdf_snapshot s using (revision_id)
+        where m.publication_set_id=? and m.semantic_id=?
+        """, rs -> {
+          if (!rs.next()) return Vocabularies.ANY;
+          var model = new PublishedRdfSnapshot().verifiedModel(rs.getBytes(1), rs.getString(2), rs.getString(3));
+          try {
+            if (rs.next()) throw new Unavailable();
+            return Vocabularies.read(model.getResource(property));
+          } finally { model.close(); }
+        }, set, property);
   }
 
   record Previous(long epoch, long baseEpoch, String baseHash, String mirror, UUID set, long number) {}

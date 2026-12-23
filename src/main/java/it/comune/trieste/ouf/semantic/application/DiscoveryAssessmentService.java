@@ -39,6 +39,8 @@ public class DiscoveryAssessmentService {
   private final RdfInterchangeCodec rdf;
 
   private RowModelPins pins;
+  @Autowired(required = false)
+  private RowModelNegotiation negotiation;
   private TransactionTemplate transactions;
 
   @Autowired
@@ -172,6 +174,10 @@ public class DiscoveryAssessmentService {
           if (member != null && member.rdfHash() == null) {
             published = member;
             term = publishedTerm(member);
+          } else if (member != null && selected.codelists() != null) {
+            // Keep the candidate's provenance, but enforce the same RDF constraints as termRef.
+            term = new Term(term.iri(), term.type(), term.rdfTypes(), term.domain(), term.range(), term.release(),
+                publishedTerm(member).vocabularies());
           }
         } catch (NoSuchElementException notActive) { inactive = true; }
       }
@@ -183,7 +189,9 @@ public class DiscoveryAssessmentService {
 
     var result = inactive ? new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, List.of(), INACTIVE, INACTIVE)
         : AssessmentRules.evaluate(ontology, request, context, term, admitted, selected == null ? null : selected.proofs(),
-            selected == null ? null : selected.codelists());
+            selected == null ? null : selected.codelists(),
+            selected == null || selected.codelists() == null || negotiation == null ? List.of()
+                : negotiation.applicable(selected.view(), term.iri()));
     List<CsvTerm> terms = List.of();
     if (selected != null && pins.live() && result.verdict() == Verdict.FIT) {
       terms = ontology.csvTerms(context.rowClassRef(), request.target().path(), context.targetProfile().valueClassRef(),
