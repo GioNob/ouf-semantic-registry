@@ -1,0 +1,159 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import it.comune.trieste.ouf.semantic.adapters.discovery.*;
+import java.nio.file.*;
+import java.util.*;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+
+class OntopiaReleaseTest {
+  static final String A = "https://w3id.org/italia/onto/Orbite/";
+  static final String B = A.replace("Orbite", "Museo");
+  static final String TTL = LiveCatalogTest.TURTLE + """
+      @prefix m: <https://w3id.org/italia/onto/Museo/> .
+      @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+      m: a owl:Ontology ; dct:publisher <https://example.test/museo> .
+      m:Opera a owl:Class ; rdfs:isDefinedBy m: .
+      m:elemento a skos:Concept .
+      m:elenco a skos:ConceptScheme .
+      m:strumento a owl:ObjectProperty ; rdfs:isDefinedBy m: ;
+        rdfs:domain owl:Thing ; rdfs:range x:Strumento .
+      m:inversa a owl:ObjectProperty ; owl:inverseOf m:strumento ; rdfs:isDefinedBy m: .
+      m:specifica a owl:ObjectProperty ; rdfs:subPropertyOf m:strumento ; rdfs:isDefinedBy m: .
+      m:alternativa a owl:ObjectProperty ; rdfs:isDefinedBy m: ;
+        rdfs:domain [ owl:unionOf (x:Occultazione m:Opera) ] ; rdfs:range owl:Thing .
+      m:orfana a owl:ObjectProperty ; rdfs:isDefinedBy m: ; rdfs:range owl:Thing .
+      m:ciclo a owl:ObjectProperty ; rdfs:isDefinedBy m: ; rdfs:subPropertyOf m:ciclo .
+      m:incompleta a owl:ObjectProperty ; rdfs:isDefinedBy m: ; rdfs:domain owl:Thing .
+      """;
+  @TempDir Path temp;
+
+  @Test void originalAndProvenDomainsOnly() throws Exception {
+    var provider = RowModelMirror.load(temp.resolve("first"), TTL);
+    var plan = OntopiaRelease.prepare(provider);
+    assertThat(plan).hasSize(12).doesNotContainKeys(B+"elemento", B+"elenco");
+    assertThat(plan.get(B+"orfana").reason()).isEqualTo("DOMAIN_MISSING");
+    assertThat(plan.get(B+"ciclo").reason()).isEqualTo("DOMAIN_MISSING");
+    assertThat(plan.get(B+"incompleta").reason()).isEqualTo("RANGE_MISSING");
+    assertThat(plan.get(B+"alternativa").domain().union()).isTrue();
+    assertThat(plan.get(B+"specifica").derivation().toString()).contains("subPropertyOf");
+    var inverse = plan.get(B+"inversa");
+    assertThat(inverse.domain().named()).containsExactly(A+"Strumento");
+    assertThat(inverse.derivation().toString()).contains("inverseOf");
+    assertThat(new String(inverse.candidate().content(), java.nio.charset.StandardCharsets.UTF_8))
+        .doesNotContain("#domain");
+    assertThat(plan.get(B+"strumento").candidate().artifactType()).isEqualTo("PROPERTY");
+    var t = new TableOntology(provider, true);
+    assertThat(t.property(B+"orfana")).isNotNull();
+    var path = List.of(B+"strumento", A+"focale");
+    var request = new AssessRequest("a".repeat(64), 1L, new CandidateRef(null, null, UUID.randomUUID()), new Target(0, "row", path,
+        new Transform("IDENTITY", 1, RowModelJson.JSON.createObjectNode())));
+    var profile = new TargetProfile(0, "row", DataType.INTEGER, 3L, 0L, null);
+    var source = new Profile(UUID.randomUUID().toString(), 1, "table:0", "b".repeat(64), "d".repeat(64));
+    var context = new AssessContext(source, "a".repeat(64), B+"Opera", "b".repeat(64), profile, null, null);
+    assertThat(AssessmentRules.evaluate(t, request, context, t.property(A+"focale"), true).verdict())
+        .isEqualTo(Verdict.FIT);
+    assertThat(t.csvTerms(B+"Opera", path, null)).hasSize(4);
+  }
+
+  @Test void scopeAndEffectiveProofStayBoundToThePublishedRevision() throws Exception {
+    var dir = temp.resolve("scoped");
+    var provider = RowModelMirror.load(dir, TTL);
+    var config = RowModelMirror.settings(dir);
+    var restricted = new OntopiaMirrorProperties(true,dir,config.manifestSha256(),null,List.of(B),10);
+    assertThat(OntopiaRelease.prepare(new OntopiaMirrorProvider(restricted, true)).keySet())
+        .allMatch(iri -> iri.startsWith(B));
+    assertThatThrownBy(() -> new OntopiaPublication(null,null,config,""))
+        .isInstanceOf(IllegalArgumentException.class);
+    var items = OntopiaRelease.prepare(provider);
+    var payload = RowModelJson.JSON.readTree(OntopiaPublication.payload(items));
+    var revision = UUID.randomUUID();
+    var node = java.util.stream.StreamSupport.stream(payload.spliterator(), false)
+        .filter(row -> row.path("iri").asText().equals(B+"specifica")).findFirst().orElseThrow();
+    var proof = (com.fasterxml.jackson.databind.node.ObjectNode)node.get("proof");
+    proof.put("revision",revision.toString());
+    var proofs = Map.of(B+"specifica", RowModelJson.JSON.treeToValue(proof,TableOntology.Proof.class));
+    var table = new TableOntology(provider,true,proofs);
+    var term = table.property(B+"specifica");
+    assertThat(AssessmentRules.match(table,term,B+"Opera",A+"Strumento")).isNotNull();
+    var local = new TableOntology.Term(term.iri(),term.type(),term.rdfTypes(),ClassExpressions.NONE,
+        ClassExpressions.NONE,new TableOntology.Release("other",UUID.randomUUID().toString(),"x",null));
+    assertThat(table.effective(local)).isSameAs(local);
+    var index = new RowModelIndex(provider).forV2(proofs);
+    index.step(term.iri(),B+"Opera",A+"Strumento",false);
+    assertThatThrownBy(() -> new RowModelIndex(provider).forV2().step(term.iri(), B+"Opera",A+"Strumento",false))
+        .isInstanceOfSatisfying(RowModelIndex.Violation.class, v -> assertThat(v.code).isEqualTo("DOMAIN_UNRESOLVED"));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"prepare","fence","publish","outbox","catalog","verify"})
+  void interruptedStagesNeverInstallAPartialView(String interruption) throws Exception {
+    var dir = temp.resolve("mirror");
+    RowModelMirror.load(dir, TTL);
+    var config = RowModelMirror.settings(dir);
+    var provider = new OntopiaMirrorProvider(config,true);
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var discovery = mock(DiscoveryService.class);
+    var publisher = spy(new OntopiaPublication(db, discovery, config, "D-180"));
+    var live = spy(new LiveCatalog(db,"tenant",publisher));
+    var head = new LiveCatalog.Head(null,0,null);
+    doReturn(head).when(live).latest();
+    doNothing().when(live).recordRelease(any());
+    var attempts = mock(RowModelCatalogAttempts.class);
+    var attempt = new RowModelCatalogAttempts.Attempt(UUID.randomUUID(),1,java.time.Instant.MAX,
+        java.time.Instant.MAX,"BUILDING",null);
+    when(attempts.begin(any())).thenReturn(attempt);
+    doAnswer(call -> { call.getArgument(1,Runnable.class).run(); return null; })
+        .when(attempts).publish(eq(attempt),any());
+    when(attempts.failed(attempt,null)).thenReturn(java.time.Instant.EPOCH);
+    var outbox = mock(RowModelOutbox.class);
+    var data = RowModelJson.JSON.createObjectNode().put("version","v1").put("publicationSetId",UUID.randomUUID().toString());
+    data.put("turtle","").putArray("valueMaps");
+    var catalog = Files.writeString(temp.resolve("catalog"),RowModelJson.canonical(data));
+    var pins = Files.writeString(temp.resolve("pins"),RowModelJson.JSON.createObjectNode().put("epoch",1)
+        .put("catalogHash",RowModelJson.hash(data)).put("mirrorManifestSha256",config.manifestSha256()).toString());
+    var failure = new org.springframework.dao.QueryTimeoutException("temporary");
+    switch (interruption) {
+      case "prepare" -> doThrow(failure).doCallRealMethod().when(publisher).prepare(any(),any(),any());
+      case "fence" -> doThrow(failure).doCallRealMethod().when(live).fence(any());
+      case "publish" -> doThrow(failure).doNothing().when(db).execute(contains("insert into ouf_sem.semantic_publication_member"));
+      case "outbox" -> doThrow(failure).doNothing().when(outbox).observePublication(any());
+      case "catalog" -> doThrow(failure).doNothing().when(live).recordRelease(any());
+      case "verify" -> doThrow(failure).doNothing().when(outbox).requireCurrent(any());
+    }
+    var worker = new RowModelCatalog(pins,catalog,config,outbox,provider,attempts,live);
+    assertThatThrownBy(worker::poll).isInstanceOf(RowModelCatalog.Temporary.class);
+    assertThatThrownBy(worker::snapshot).isInstanceOf(RowModelCatalog.Temporary.class);
+    verify(attempts).failed(attempt,null);
+    var restart = new RowModelCatalog(pins,catalog,config,outbox,provider,attempts,live);
+    var release = restart.poll();
+    assertThat(release.evaluator().table().automatic()).isTrue();
+    assertThat(release.pins().catalogHash()).isEqualTo(RowModelJson.hash(RowModelJson.read(release.manifest())));
+    verify(discovery,atLeastOnce()).requireActiveFrame();
+    verify(outbox,never()).observe(any());
+  }
+
+  @Test @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="mirror.dir", matches=".+")
+  void realRelease() throws Exception {
+    var dir = Path.of(System.getProperty("mirror.dir"));
+    var start = System.nanoTime();
+    var provider = new OntopiaMirrorProvider(RowModelMirror.settings(dir), true);
+    var loaded = System.nanoTime();
+    var plan = OntopiaRelease.prepare(provider);
+    var data = OntopiaPublication.payload(plan);
+    var reasons = new TreeMap<String,Integer>();
+    plan.values().forEach(t -> reasons.merge(Objects.toString(t.reason(), "OK"), 1, Integer::sum));
+    System.out.printf("D180 mirror %.3fs plan %.3fs bytes %d derived %d %s%n",
+        (loaded-start)/1e9, (System.nanoTime()-loaded)/1e9, data.getBytes(java.nio.charset.StandardCharsets.UTF_8).length,
+        plan.values().stream().filter(t -> !t.derivation().isEmpty()).count(), reasons);
+    var excluded = new ArrayList<String>();
+    excluded.add("iri\treason");
+    plan.forEach((iri,item) -> { if (item.reason()!=null) excluded.add(iri+"\t"+item.reason()); });
+    Files.write(Path.of("target","ontopia-excluded.tsv"),excluded);
+    assertThat(plan).isNotEmpty();
+    assertThat(plan.values()).allMatch(t -> Set.of("CLASS","PROPERTY","RELATIONSHIP").contains(t.candidate().artifactType()));
+  }
+}

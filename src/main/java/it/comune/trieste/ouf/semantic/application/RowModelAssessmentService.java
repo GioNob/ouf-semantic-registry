@@ -30,10 +30,15 @@ public final class RowModelAssessmentService {
   private final RowModelIndex index;
   private static final class TableIndex {
     private final boolean live;
-    TableIndex(boolean live) { this.live = live; }
+    private final Map<String, TableOntology.Proof> proofs;
+    TableIndex(boolean live) { this(live, null); }
+    TableIndex(boolean live, Map<String, TableOntology.Proof> proofs) {
+      this.live = live;
+      this.proofs = proofs;
+    }
     private TableOntology value;
     synchronized TableOntology get(OntopiaMirrorProvider mirror) {
-      if (value == null) value = new TableOntology(mirror, live);
+      if (value == null) value = new TableOntology(mirror, live, proofs);
       return value;
     }
   }
@@ -70,6 +75,14 @@ public final class RowModelAssessmentService {
   }
 
   RowModelAssessmentService rebind(String hash) { return new RowModelAssessmentService(this, hash); }
+
+  RowModelAssessmentService(RowModelAssessmentService base, Map<String,TableOntology.Proof> proofs) {
+    mirror = base.mirror;
+    index = base.index;
+    catalogHash = base.catalogHash;
+    second = index.forV2(proofs);
+    table = new TableIndex(true, proofs);
+  }
   OntopiaMirrorProvider mirror() { return mirror; }
 
   String generation() { return index.generation(); }

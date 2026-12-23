@@ -15,7 +15,9 @@ public final class MigrationInventory {
       int version = Integer.parseInt(name.substring(1, name.indexOf("__")));
       if (scripts.putIfAbsent(version, name) != null) throw new IllegalStateException("Duplicate migration " + version);
     }
-    if (scripts.isEmpty() || scripts.firstKey() != 1 || scripts.lastKey() != scripts.size())
+    // V39-V44 are reserved for the vocabulary branch.
+    if (!scripts.keySet().equals(java.util.stream.IntStream.rangeClosed(1, 45)
+        .filter(v -> v <= 38 || v == 45).boxed().collect(java.util.stream.Collectors.toSet())))
       throw new IllegalStateException("Incomplete SQL migration inventory");
     return scripts;
   }

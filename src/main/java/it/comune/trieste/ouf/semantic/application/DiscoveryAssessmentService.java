@@ -174,7 +174,7 @@ public class DiscoveryAssessmentService {
     } else {
       published = publication(ref.termRef(), selected != null, selected == null ? null : selected.view().catalog().publicationSetId());
       if (selected == null && !inCatalog(published, context)) throw new NoSuchElementException("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
-      term = publishedTerm(published);
+      term = ontology.effective(publishedTerm(published));
     }
 
     var result = inactive ? new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, List.of(), INACTIVE, INACTIVE)
@@ -233,7 +233,8 @@ public class DiscoveryAssessmentService {
   private boolean publishedLinksHold(RowModelPins.Selection selection, List<String> path) {
     for (String iri : new LinkedHashSet<>(path.subList(0, path.size() - 1))) {
       var link = member(iri, selection.view().catalog().publicationSetId());
-      if (link != null && !provesLink(selection.ontology().property(iri), publishedTerm(link))) return false;
+      if (link != null && !provesLink(selection.ontology().property(iri),
+          selection.ontology().effective(publishedTerm(link)))) return false;
     }
     return true;
   }
@@ -384,7 +385,10 @@ public class DiscoveryAssessmentService {
         !binding.expiresAt().equals(receipt.expiresAt().toString()) ||
         !binding.authority().equals(generation) || !context.profile().profileDigest().equals(current.profileDigest()) ||
         !context.catalogHash().equals(current.catalogHash()) || !context.rowClassRef().equals(current.rowClassRef()) ||
-        !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION).contains(binding.rules())) throw stale();
+        !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION, AssessmentRules.AUTOMATIC_VERSION)
+            .contains(binding.rules())) throw stale();
+    if (AssessmentRules.AUTOMATIC_VERSION.equals(binding.rules())
+        && (selected == null || !selected.ontology().automatic())) throw stale();
     if (!Objects.equals(binding.pinHash(), selected == null ? null : selected.pinHash())) throw stale();
     if (selected != null) fenceRelease(tenant, selected);
     String mirrorGeneration;

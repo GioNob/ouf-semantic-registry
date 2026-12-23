@@ -61,12 +61,19 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
       DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery){
     this(db,providers,parser,json,transactions,build,capacity,sourcePolicy,recovery,"");
   }
+  public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
+      TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
+      DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery,String frameId){
+    this(db,providers,parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,false,"");
+  }
   @Autowired
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
       @Value("${ouf.semantic.providers.source-policy:MIRROR_THEN_NATIONAL}") DiscoverySourcePolicy sourcePolicy,
       DiscoveryRecoveryPolicy recovery,
-      @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId){
+      @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId,
+      @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean publish,
+      @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publicationPolicy){
     this.capacity=capacity;
     this.recovery=recovery;
     String workerVersion=build==null?null:build.getVersion();
@@ -77,8 +84,10 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     this.transactions=transactions;this.sourcePolicy=sourcePolicy;
     var inventory=providers.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId))
         .map(p->List.of(p.providerId(),p.enabled(),p.configurationIdentity())).toList();
+    // Preserve the historical digest when off. Changing D-180 authority requires a D-141 frame transition.
+    Object authority=publish ? List.of(frameId,"ontopia-publication",publicationPolicy) : frameId;
     frame=new DiscoveryFrame(db,DiscoveryJobService.hash(write(List.of("discovery-frame-v1",
-        frameId,Objects.toString(workerVersion,""),sourcePolicy.name(),capacity.toString(),recovery.toString(),inventory))));
+        authority,Objects.toString(workerVersion,""),sourcePolicy.name(),capacity.toString(),recovery.toString(),inventory))));
   }
 
   @Override public void afterSingletonsInstantiated(){initializeFrame();}

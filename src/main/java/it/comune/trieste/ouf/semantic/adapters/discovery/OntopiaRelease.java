@@ -1,0 +1,147 @@
+package it.comune.trieste.ouf.semantic.adapters.discovery;
+
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate;
+import java.util.*;
+import org.apache.jena.rdf.model.*;
+import org.apache.jena.riot.*;
+import org.apache.jena.vocabulary.*;
+
+/** Finite graph of named property axioms from the admitted ontology files only. */
+public final class OntopiaRelease {
+  private OntopiaRelease() {}
+
+  public record Item(Candidate candidate, String fileHash, String namespace, String name,
+                     long statements, ClassExpressions domain, ClassExpressions range,
+                     Map<String,List<String>> derivation, String reason) {}
+  private record Edge(String target, boolean inverse, String assertion) {}
+  private record Role(String iri, boolean range) {}
+  private record Source(OntopiaIndex.Entry entry, String namespace, String name, long count, String reason) {}
+
+  public static List<String> namespaces(OntopiaMirrorProperties config) {
+    var values = config.namespacePrefixes().stream().filter(p -> p.startsWith(OntopiaSnapshot.ONTO))
+        .sorted().distinct().toList();
+    if (values.isEmpty()) throw new IllegalArgumentException("ONTOPIA_NAMESPACE_REQUIRED");
+    return values;
+  }
+
+  public static String commit(OntopiaMirrorProperties config, String hash) throws java.io.IOException {
+    try (var file = java.nio.file.Files.newInputStream(config.snapshotDirectory().resolve(OntopiaSnapshot.MANIFEST))) {
+      var bytes = file.readNBytes(OntopiaSnapshot.MAX_MANIFEST_BYTES + 1);
+      if (bytes.length > OntopiaSnapshot.MAX_MANIFEST_BYTES || !hash.equals(OntopiaSnapshot.sha256(bytes)))
+        throw new IllegalStateException("ONTOPIA_PIN_CHANGED");
+      return OntopiaSnapshot.JSON.readValue(bytes, OntopiaSnapshot.Manifest.class).commit();
+    }
+  }
+
+  public static String pin(OntopiaMirrorProvider mirror) {
+    if (mirror == null || !mirror.enabled() || mirror.tableIndex() == null || mirror.checkpointIdentity() == null)
+      throw new IllegalStateException("ONTOPIA_NOT_VERIFIED");
+    return mirror.tableRelease();
+  }
+
+  public static Map<String,Item> prepare(OntopiaMirrorProvider mirror) {
+    pin(mirror);
+    var sources = new TreeMap<String,Source>();
+    var graph = new TreeMap<String,List<Edge>>();
+    for (String kind : List.of("CLASS", "PROPERTY", "RELATIONSHIP")) {
+      var corpus = mirror.tableIndex().corpus(kind);
+      if (corpus == null) continue;
+      for (var entry : corpus.terms()) {
+        String iri = entry.uri();
+        if (!iri.startsWith(OntopiaSnapshot.ONTO) || !mirror.admits(iri)
+            || !entry.definition().sourceFile().startsWith("Ontologie/")) continue;
+        var prior = sources.get(iri);
+        if (prior != null) {
+          if (!kind.equals("RELATIONSHIP") || prior.entry.definition().type() != OntopiaSnapshot.Kind.PROPERTY)
+            throw new IllegalStateException("ONTOPIA_AMBIGUOUS_IDENTITY");
+          continue; // One PROPERTY projection of each owl:ObjectProperty, as in CSV adoption.
+        }
+        var model = ModelFactory.createDefaultModel();
+        try {
+          RDFParser.fromString(entry.definition().rdf()).lang(Lang.NTRIPLES).parse(model);
+          var subject = model.getResource(iri);
+          if (subject.hasProperty(RDF.type, SKOS.Concept) || subject.hasProperty(RDF.type, SKOS.ConceptScheme))
+            continue;
+          boolean deprecated = subject.hasProperty(RDF.type, OWL.DeprecatedClass)
+              || subject.hasProperty(RDF.type, OWL.DeprecatedProperty)
+              || subject.listProperties(OWL2.deprecated).toList().stream().anyMatch(s ->
+                  !s.getObject().isLiteral() || !Set.of("false","0").contains(s.getLiteral().getLexicalForm()));
+          if (!deprecated && !kind.equals("CLASS")) {
+            for (var predicate : List.of(OWL.inverseOf, RDFS.subPropertyOf)) {
+              for (var statement : subject.listProperties(predicate).toList()) {
+                if (!statement.getObject().isURIResource()) continue;
+                String other = statement.getResource().getURI();
+                boolean inverse = predicate.equals(OWL.inverseOf);
+                String assertion = iri + " " + predicate.getURI() + " " + other;
+                graph.computeIfAbsent(iri, k -> new ArrayList<>()).add(new Edge(other, inverse, assertion));
+                if (inverse) graph.computeIfAbsent(other, k -> new ArrayList<>()).add(new Edge(iri, true, assertion));
+              }
+            }
+          }
+          sources.put(iri, new Source(entry, subject.getNameSpace(), subject.getLocalName(), model.size(),
+              deprecated ? "DEPRECATED" : null));
+        } finally { model.close(); }
+      }
+    }
+    graph.values().forEach(edges -> edges.sort(Comparator.comparing(Edge::assertion)));
+    var plan = new TreeMap<String,Item>();
+    sources.forEach((iri, source) -> {
+      var entry = source.entry;
+      var domain = entry.domain();
+      var range = entry.range();
+      var proof = new TreeMap<String,List<String>>();
+      String reason = source.reason;
+      if (reason == null && entry.definition().type() != OntopiaSnapshot.Kind.CLASS) {
+        domain = resolve(new Role(iri, false), sources, graph, proof);
+        range = resolve(new Role(iri, true), sources, graph, proof);
+        if (domain.problem() != null) reason = "DOMAIN_EXPRESSION_UNRESOLVED";
+        else if (domain.declarations().isEmpty()) reason = "DOMAIN_MISSING";
+        else if (range.problem() != null) reason = "RANGE_EXPRESSION_UNRESOLVED";
+        else if (range.declarations().isEmpty()) reason = "RANGE_MISSING";
+      }
+      plan.put(iri, new Item(mirror.exact(entry), entry.definition().fileSha256(), source.namespace,
+          source.name, source.count, domain, range, Collections.unmodifiableMap(proof), reason));
+    });
+    return Collections.unmodifiableMap(plan);
+  }
+
+  // Never complete a partially understood expression. Conjoin independent declarations,
+  // keep union members together and visit each (property,role) at most once.
+  private static ClassExpressions resolve(Role root, Map<String,Source> sources, Map<String,List<Edge>> graph,
+                                          Map<String,List<String>> proof) {
+    var queue = new ArrayDeque<Role>();
+    var seen = new HashSet<Role>();
+    var names = new TreeSet<String>();
+    var groups = new TreeMap<String,Set<String>>();
+    var evidence = new TreeSet<String>();
+    boolean union = false;
+    queue.add(root);
+    while (!queue.isEmpty()) {
+      var role = queue.removeFirst();
+      if (!seen.add(role)) continue;
+      var entry = sources.get(role.iri).entry;
+      var value = role.range ? entry.range() : entry.domain();
+      if (value.problem() != null) return value;
+      if (!value.declarations().isEmpty()) {
+        if (role.equals(root)) return value;
+        names.addAll(value.named());
+        union |= value.union();
+        for (var group : value.declarations()) groups.put(String.join(" ", group), group);
+        evidence.add(role.iri + " " + (role.range ? RDFS.range : RDFS.domain).getURI());
+        continue;
+      }
+      for (var edge : graph.getOrDefault(role.iri, List.of())) {
+        var target = sources.get(edge.target);
+        if (target == null || target.reason != null || target.entry.definition().type() == OntopiaSnapshot.Kind.CLASS) continue;
+        var next = new Role(edge.target, role.range ^ edge.inverse);
+        if (!seen.contains(next)) {
+          evidence.add(edge.assertion);
+          queue.add(next);
+        }
+      }
+    }
+    if (groups.isEmpty()) return ClassExpressions.NONE;
+    proof.put(root.range ? "range" : "domain", List.copyOf(evidence));
+    return new ClassExpressions(Collections.unmodifiableSet(names), union, List.copyOf(groups.values()), null);
+  }
+}

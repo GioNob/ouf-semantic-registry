@@ -26,6 +26,9 @@ server:
   port: ${PORT:8080}
 ouf:
   semantic:
+    ontopia-publication:
+      enabled: ${OUF_ONTOPIA_PUBLICATION_ENABLED:false}
+      policy-ref: ${OUF_ONTOPIA_PUBLICATION_POLICY_REF:}
     row-model:
       live-catalog: ${OUF_SEM_ROW_MODEL_LIVE_CATALOG:false}
       v2-enabled: ${OUF_SEM_ROW_MODEL_V2_ENABLED:false}

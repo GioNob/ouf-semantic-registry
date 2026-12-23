@@ -12,7 +12,12 @@ final class LiveCatalog {
   private final JdbcTemplate db;
   private final String tenant;
 
-  LiveCatalog(JdbcTemplate db, String tenant) {
+  final OntopiaPublication publisher;
+
+  LiveCatalog(JdbcTemplate db, String tenant) { this(db, tenant, null); }
+
+  LiveCatalog(JdbcTemplate db, String tenant, OntopiaPublication publisher) {
+    this.publisher = publisher;
     this.db = db;
     this.tenant = tenant;
   }
@@ -46,7 +51,7 @@ final class LiveCatalog {
         left join ouf_sem.semantic_publication_set prior on prior.publication_set_id=l.publication_set_id
         """, rs -> {
           if (!rs.next()) throw new Unavailable();
-          if (rs.getObject(1) == null) {
+          if (rs.getObject(1) == null && (publisher == null || rs.getObject(7) != null || rs.getBoolean(11))) {
             if (rs.getObject(3) == null || "BASELINE".equals(rs.getString(10))
                 && rs.getObject(7) == null && !rs.getBoolean(11)) throw new Temporary();
             throw new Unavailable();

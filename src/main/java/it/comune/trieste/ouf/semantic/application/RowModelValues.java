@@ -191,12 +191,14 @@ final class RowModelValues {
     }
     if (role.equals("CONCEPT") || role.equals("RELATIONSHIP"))
       throw new Violation("OBJECT_RESOLUTION_REQUIRED", field);
-    var ranges = new TreeSet<String>();
-    for (var owner : subjects) ranges.addAll(index.literal(property, owner, inverse(target)));
     if (leaf.has("constructor")) {
+      var ranges = new TreeSet<String>();
+      for (var owner : subjects) ranges.addAll(index.literal(property, owner, inverse(target)));
       construct(field, leaf, ranges);
       return;
     }
+    var ranges = new LinkedHashSet<Set<String>>();
+    for (var owner : subjects) ranges.addAll(index.literalGroups(property, owner, inverse(target)));
     DataType actual = output(reader);
     if (actual == UNKNOWN) throw new Violation("TRANSFORM_UNSUPPORTED", reader);
     if (!profile.schema && !profile.v2) {
@@ -209,9 +211,10 @@ final class RowModelValues {
       if (!bad.isEmpty()) throw new Violation("TARGET_VALUES_INVALID",
           field + " " + bad + ": Classe, percorso o valori incompatibili nelle righe indicate.");
     }
-    for (String range : ranges) {
-      if (!AssessmentRules.acceptsLiteral(actual, AssessmentRules.expectedLiteral(actual, range, profile.v2)))
-        throw new Violation("RANGE_TYPE_INCOMPATIBLE", field + " " + range);
+    for (var group : ranges) {
+      if (group.stream().noneMatch(r -> AssessmentRules.acceptsLiteral(actual,
+          AssessmentRules.expectedLiteral(actual, r, profile.v2))))
+        throw new Violation("RANGE_TYPE_INCOMPATIBLE", field + " " + String.join(" ", group));
     }
     if (invalid(field)) return;
     for (var value : column.path("enum")) if (!value.isNull() && (value.isObject() || present(value.asText(), reader))) {
