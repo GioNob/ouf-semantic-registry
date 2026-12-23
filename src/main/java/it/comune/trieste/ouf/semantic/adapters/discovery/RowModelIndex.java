@@ -196,25 +196,94 @@ public final class RowModelIndex {
 
   public record Tokens(Set<String> notations, Set<String> labels) {}
 
-  /** Inspect the entire branch, including concepts omitted by the proposed map. */
-  public Map<String, Tokens> vocabulary(String iri, String range, String scheme, String branch) {
-    var facts = ontology.facts(property(iri, true));
-    active("VOCABULARY", scheme);
+  public record Scheme(String rangeIri, String schemeIri, String label) {}
+
+  private OntopiaIndex.Entry scheme(String iri, RowModelOntology.Facts facts, String scheme) {
+    var entry = active("VOCABULARY", scheme);
     if (!facts.vocabularies().isEmpty() && !facts.vocabularies().equals(Set.of(scheme)))
       throw new Violation("VOCABULARY_CONSTRAINT", iri);
+    return entry;
+  }
+
+  private void range(String iri, RowModelOntology.Facts facts, String range) {
     if (!range.equals(SKOS.Concept.getURI())) checkClass(range);
     expressions(Set.of(range), facts.ranges(), "RANGE_NOT_ESTABLISHED");
     if (range.equals(OWL.Thing.getURI())) throw new Violation("RANGE_UNSPECIFIC", iri);
+  }
+
+  private Tokens member(OntopiaIndex.Entry entry, String range, String scheme, String branch) {
+    if (!entry.schemes().contains(scheme) || deprecated.computeIfAbsent(entry, RowModelIndex::deprecated)
+        || entry.types().stream().noneMatch(t -> subtype(t, range))
+        || !scheme.equals(branch) && !inBranch(entry, scheme, branch)) return null;
+    consistent(entry.types());
+    var tokens = ontology.facts(entry);
+    return new Tokens(tokens.notations(), tokens.labels());
+  }
+
+  /** Inspect the entire branch, including concepts omitted by the proposed map. */
+  public Map<String, Tokens> vocabulary(String iri, String range, String scheme, String branch) {
+    var facts = ontology.facts(property(iri, true));
+    scheme(iri, facts, scheme);
+    range(iri, facts, range);
     var members = new HashMap<String, Tokens>();
     for (var entry : terms.get("CONCEPT").values()) {
-      if (!entry.schemes().contains(scheme) || deprecated.computeIfAbsent(entry, RowModelIndex::deprecated)) continue;
-      if (entry.types().stream().noneMatch(t -> subtype(t, range))) continue;
-      if (!scheme.equals(branch) && !inBranch(entry, scheme, branch)) continue;
-      consistent(entry.types());
-      var tokens = ontology.facts(entry);
-      members.put(entry.uri(), new Tokens(tokens.notations(), tokens.labels()));
+      var tokens = member(entry, range, scheme, branch);
+      if (tokens != null) members.put(entry.uri(), tokens);
     }
     return members;
+  }
+
+  private static String label(OntopiaIndex.Entry entry) {
+    String value = entry.italianLabel();
+    if (value == null) value = entry.term().labels().stream().map(l -> l.text())
+        .filter(text -> !text.isBlank()).findFirst().orElse(entry.uri());
+    return value.substring(0, value.offsetByCodePoints(0, Math.min(256, value.codePointCount(0, value.length()))));
+  }
+
+  /** One pass over memberships. A late violation invalidates the entire pair, just as in vocabulary. */
+  public List<Scheme> schemes(String iri) {
+    RowModelOntology.Facts facts;
+    try {
+      facts = ontology.facts(property(iri, true));
+    } catch (Violation unavailable) { return List.of(); }
+    var ranges = new TreeSet<String>();
+    for (var group : facts.ranges()) ranges.addAll(group);
+    ranges.removeIf(candidate -> {
+      try { range(iri, facts, candidate); return false; }
+      catch (Violation incompatible) { return true; }
+    });
+    if (ranges.isEmpty()) return List.of();
+    var labels = new HashMap<String, Optional<String>>();
+    var found = new HashSet<Scheme>();
+    var invalid = new HashSet<Scheme>();
+    for (var entry : terms.get("CONCEPT").values()) for (String id : entry.schemes()) {
+      var name = labels.computeIfAbsent(id, key -> {
+        try { return Optional.of(label(scheme(iri, facts, key))); }
+        catch (Violation incompatible) { return Optional.empty(); }
+      });
+      if (name.isEmpty()) continue;
+      for (String range : ranges) {
+        var pair = new Scheme(range, id, name.get());
+        if (invalid.contains(pair)) continue;
+        try {
+          if (member(entry, range, id, id) != null) found.add(pair);
+        } catch (Violation incompatible) {
+          invalid.add(pair);
+          found.remove(pair);
+        }
+      }
+    }
+    return found.stream().sorted(Comparator.comparing(Scheme::schemeIri).thenComparing(Scheme::rangeIri)).toList();
+  }
+
+  /** Check the proposed release coordinates before binding. The builder proves non-empty membership. */
+  public String edition(String iri, String range, String scheme, String fallback) {
+    var facts = ontology.facts(property(iri, true));
+    var entry = scheme(iri, facts, scheme);
+    if (facts.ranges().stream().noneMatch(group -> group.contains(range)))
+      throw new Violation("RANGE_NOT_ESTABLISHED", iri);
+    range(iri, facts, range);
+    return entry.versions().stream().filter(v -> !v.isBlank()).findFirst().orElse(fallback);
   }
 
   public void controlled(String property, Subject owner, String range) {

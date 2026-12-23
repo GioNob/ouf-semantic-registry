@@ -7,6 +7,7 @@ import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import java.io.IOException;
 import java.nio.file.*;
 import java.time.*;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -14,9 +15,9 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class RowModelCatalog {
   public record Catalog(String version, UUID publicationSetId, String hash) {}
   public record View(Catalog catalog, String generation) {}
-  public record ExchangeView(Catalog catalog, String generation, java.util.List<String> extensions) {}
+  public record ExchangeView(Catalog catalog, String generation, List<String> extensions) {}
   static ExchangeView exchangeView(View view) {
-    var result = new ExchangeView(view.catalog(), CodelistEvidenceReader.generation(view), java.util.List.of(CODELIST));
+    var result = new ExchangeView(view.catalog(), CodelistEvidenceReader.generation(view), List.of(CODELIST));
     exchange(JSON.valueToTree(result), "release");
     return result;
   }
@@ -32,13 +33,36 @@ public final class RowModelCatalog {
       return hash(JSON.createArrayNode().add(pinHash).add(hash(JSON.valueToTree(vocabularies(config, proposal)))));
     }
 
-    java.util.List<RowModelNegotiation.Vocabulary> vocabularies(RowModelNegotiation config,
+    List<RowModelNegotiation.Vocabulary> configuredVocabularies(RowModelNegotiation config,
         com.fasterxml.jackson.databind.JsonNode proposal) {
-      if (config.vocabularies() == null) return java.util.List.of();
+      if (config.vocabularies() == null) return List.of();
       return config.vocabularies().stream().filter(v -> view.catalog().hash().equals(v.catalogHash())
           && view.generation().equals(v.generation())
           && proposal.path("propertyIri").asText().equals(v.propertyIri())
           && proposal.path("rangeIri").asText().equals(v.rangeIri())).toList();
+    }
+
+    List<RowModelNegotiation.Vocabulary> vocabularies(RowModelNegotiation config,
+        com.fasterxml.jackson.databind.JsonNode proposal) {
+      var configured = configuredVocabularies(config, proposal);
+      if (!configured.isEmpty() || !config.codelistV1Enabled() || evaluator == null || !evaluator.live())
+        return configured;
+
+      // VERIFY receives the proposal, reconciliation receives its published rule.
+      String scheme = proposal.has("schemeIri") ? proposal.get("schemeIri").textValue()
+          : proposal.at("/vocabulary/schemeIri").textValue();
+      if (scheme == null) return List.of();
+      String property = proposal.path("propertyIri").asText(), range = proposal.path("rangeIri").asText();
+      String catalog = view.catalog().hash();
+      var key = JSON.createArrayNode().add(scheme).add(catalog).add(view.generation());
+      UUID revision = UUID.nameUUIDFromBytes(canonical(key).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      try {
+        String edition = evaluator.second().edition(property, range, scheme, revision.toString());
+        return List.of(new RowModelNegotiation.Vocabulary(catalog, view.generation(), property, range,
+            scheme, edition, revision, null, null, null, null, null, null));
+      } catch (RowModelIndex.Violation incompatible) {
+        return List.of();
+      }
     }
     Revision revision() { return new Revision(pins.epoch(), view); }
   }

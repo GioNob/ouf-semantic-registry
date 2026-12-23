@@ -33,6 +33,26 @@ class CodelistPersistenceRuntimeTest {
       db.update("delete from ouf_sem.codelist_" + table + " where tenant_id=?", tenant);
   }
 
+  @Test void derivedIndexReopensAndChangesWithCatalog() throws Exception {
+    var vector = vector(1);
+    var evidence = ((ObjectNode) vector.get("evidence")).put("tenant",tenant);
+    String prior = null;
+    for (String digest : List.of("a","b")) {
+      evidence.put("catalogHash","sha256:"+digest.repeat(64));
+      var rule = CodelistVerification.evaluate(vector,CodelistDiscoveryTest.release(vector),
+          CodelistDiscoveryTest.ENABLED,new CodelistIndexStore(db),()->{}).at("/candidate/rule");
+      assertTrue(rule.isObject());
+      var reopened = CodelistVerification.evaluate(vector,CodelistDiscoveryTest.release(vector),
+          CodelistDiscoveryTest.ENABLED,new CodelistIndexStore(db),()->{}).at("/candidate/rule");
+      assertEquals(rule,reopened);
+      String ref = rule.at("/vocabulary/indexRef").asText();
+      assertNotEquals(prior,ref);
+      prior = ref;
+    }
+    assertEquals(2,db.queryForObject("select count(*) from ouf_sem.codelist_index where tenant_id=? and state='READY'",
+        Integer.class,tenant));
+  }
+
   @Test void V01V02V16SealedRequestSurvivesRestartAndReconcilesTheSameReceipt() throws Exception {
     var v = vector(10);
     var e = ((ObjectNode) v.get("evidence")).put("tenant", tenant);

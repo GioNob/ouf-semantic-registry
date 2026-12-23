@@ -5,6 +5,7 @@ import static it.comune.trieste.ouf.semantic.application.RowModelRemote.uuid;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.time.*;
@@ -13,7 +14,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 
 /** Onboarding owns the head. The local high-water mark cannot authorize a read. */
 public final class RowModelPins {
-  public record Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash, CsvReaderProofs proofs) {
+  public record Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash, CsvReaderProofs proofs,
+                          RowModelIndex codelists) {
+    public Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash, CsvReaderProofs proofs) {
+      this(view, ontology, pinHash, proofs, null);
+    }
     public Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash) {
       this(view, ontology, pinHash, null);
     }
@@ -112,7 +117,8 @@ public final class RowModelPins {
           || !source.unitRef().equals(profile.unitRef())) throw new SecurityException();
     });
     if (release != catalog.snapshot()) throw new RowModelRemote.Stale();
-    return new Selection(release.view(), release.evaluator().table(), pin.digest(), pin.proofs());
+    return new Selection(release.view(), release.evaluator().table(), pin.digest(), pin.proofs(),
+        live() && exchangeEnabled && pin.evidenceHashes() != null ? release.evaluator().second() : null);
   }
 
   record Membership(RowModelGateway.Selectors group, Map<String,String> attestations) {
@@ -286,7 +292,7 @@ public final class RowModelPins {
     }
     new RowModelNegotiation(true, List.of(source)).source(source.sourceId(), source.profileHash());
     var candidate = new Pin(source, digest, practice, asset, pin.path("fileHash").textValue(),
-        serial.longValue(), pin.get("evidenceHashes"), typed ? CsvReaderProofs.from(pin, limits) : null);
+        serial.longValue(), codes ? pin.get("evidenceHashes") : null, typed ? CsvReaderProofs.from(pin, limits) : null);
     // Discovery seeds the first codelist selector before VERIFYING. Never seed from another release.
     boolean active = "ACTIVE".equals(pin.get("state").textValue());
     if (active && (!JSON.valueToTree(release.view().catalog()).equals(pin.get("catalog"))

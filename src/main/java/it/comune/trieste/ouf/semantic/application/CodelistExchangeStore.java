@@ -145,7 +145,9 @@ final class CodelistExchangeStore {
     save(claim, receipt, "receipt", result.at("/candidate/verification/receiptHash"), receipt);
     save(claim, receipt, "evidence", receipt.get("evidenceHash"), request.get("evidence"));
     if (rule.path("match").has("localMapHash")) {
-      var v = release.vocabularies(config, request.get("proposal")).getFirst();
+      var choices = release.configuredVocabularies(config, request.get("proposal"));
+      require(choices.size() == 1 && choices.getFirst().localMap() != null, "LOCAL_MAP_PIN");
+      var v = choices.getFirst();
       save(claim, receipt, "localMap", rule.at("/match/localMapHash"), JSON.valueToTree(v.localMap()));
     }
   }

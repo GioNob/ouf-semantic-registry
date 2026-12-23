@@ -16,6 +16,9 @@ final class CodelistVerification {
     if (choices.isEmpty() || !proposal.get("schemeIri").asText().equals(choices.getFirst().schemeIri()))
       return abstain(evidence, "INCOMPATIBLE");
     var v = choices.getFirst();
+    // A derived scheme never provides a local map. Reject before storing any pages.
+    var match = proposal.get("match");
+    if (match.has("localMapRef") && v.localMap() == null) return abstain(evidence, "INCOMPATIBLE");
     String branch = Objects.requireNonNullElse(v.branchIri(), v.schemeIri());
     ObjectNode artifact;
     try {
@@ -24,7 +27,6 @@ final class CodelistVerification {
     } catch (RowModelIndex.Violation incompatible) {
       return abstain(evidence, "INCOMPATIBLE");
     }
-    var match = proposal.get("match");
     if (match.has("level")) {
       boolean found = false;
       for (var c : artifact.get("concepts"))
@@ -32,7 +34,7 @@ final class CodelistVerification {
       if (!found) return abstain(evidence, "INCOMPATIBLE");
     }
     if (match.has("localMapRef") && (!match.get("localMapRef").asText().equals(v.localMapRef())
-        || v.localMap() == null || !hash(JSON.valueToTree(v.localMap())).equals(match.get("localMapHash").asText())))
+        || !hash(JSON.valueToTree(v.localMap())).equals(match.get("localMapHash").asText())))
       return abstain(evidence, "INCOMPATIBLE");
     var publication = CodelistIndexPublication.create(proposal, evidence, artifact, branch);
     var resolver = new CodelistResolver(publication.rule(), artifact, JSON.valueToTree(v.localMap()));

@@ -111,6 +111,10 @@ public class TableOntology {
   }
 
   public List<CsvTerm> csvTerms(String row, List<String> path, String valueClass, Term published) {
+    return csvTerms(row, path, valueClass, published, false);
+  }
+
+  public List<CsvTerm> csvTerms(String row, List<String> path, String valueClass, Term published, boolean conditional) {
     var terms = new LinkedHashMap<String,CsvTerm>();
     if (!append(terms, row, "CLASS", "ROW_CLASS")) return List.of();
     for (int i = 0; i < path.size(); i++) {
@@ -129,6 +133,10 @@ public class TableOntology {
         step = property(iri);
       }
       if (!last && !step.objectProperty()) return List.of();
+      if (last && conditional) {
+        if (!"COLUMN".equals(terms.get(iri).role())) return List.of();
+        continue;
+      }
       if (step.objectProperty()) for (String range : new TreeSet<>(step.ranges()))
         if (!OWL.Thing.getURI().equals(range) && !append(terms, range, "CLASS", "RANGE_CLASS")) return List.of();
     }
