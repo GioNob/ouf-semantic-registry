@@ -5,6 +5,9 @@ spring:
     url: ${OUF_SEM_DB_URL:jdbc:postgresql://127.0.0.1:5432/ouf_semantic}
     username: ${OUF_SEM_DB_USER}
     password: ${OUF_SEM_DB_PASSWORD}
+    hikari:
+      # Short queries only: compiling one can take seconds, running it takes milliseconds.
+      connection-init-sql: set jit=off
   flyway:
     enabled: true
     schemas: ouf_sem

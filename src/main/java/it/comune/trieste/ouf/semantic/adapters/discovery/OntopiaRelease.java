@@ -12,7 +12,7 @@ public final class OntopiaRelease {
 
   public record Item(Candidate candidate, String fileHash, String namespace, String name,
                      long statements, ClassExpressions domain, ClassExpressions range,
-                     Map<String,List<String>> derivation, String reason) {}
+                     Map<String,List<String>> derivation, String reason, String copiedLabel) {}
   private record Edge(String target, boolean inverse, String assertion) {}
   private record Role(String iri, boolean range) {}
   private record Source(OntopiaIndex.Entry entry, String namespace, String name, long count, String reason) {}
@@ -100,7 +100,8 @@ public final class OntopiaRelease {
         else if (range.declarations().isEmpty()) reason = "RANGE_MISSING";
       }
       plan.put(iri, new Item(mirror.exact(entry), entry.definition().fileSha256(), source.namespace,
-          source.name, source.count, domain, range, Collections.unmodifiableMap(proof), reason));
+          source.name, source.count, domain, range, Collections.unmodifiableMap(proof), reason,
+          OntopiaMirrorProvider.copiedLabel(entry)));
     });
     return Collections.unmodifiableMap(plan);
   }

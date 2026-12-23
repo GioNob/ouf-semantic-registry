@@ -257,6 +257,12 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
         .thenComparingInt(String::length).thenComparing(Comparator.naturalOrder())).orElseThrow();
   }
 
+  /** The Italian name kept by the verified copy when the term's own statements do not carry it. */
+  static String copiedLabel(OntopiaIndex.Entry entry) {
+    var values = entry.definition().labels().getOrDefault("it", List.of()).stream().filter(v -> !v.isBlank()).toList();
+    return values.isEmpty() ? null : ownLabel(entry, values);
+  }
+
   Candidate exact(OntopiaIndex.Entry entry) {
     return candidate(entry, 1, List.of("ASSERTED_CSV_PATH"));
   }
