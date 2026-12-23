@@ -14,9 +14,13 @@ final class RowModelOntology {
                Set<String> notations, Set<String> labels, Set<String> broader, Set<String> vocabularies) {}
   private final Map<OntopiaIndex.Entry, Facts> cache = new ConcurrentHashMap<>();
 
-  Facts facts(OntopiaIndex.Entry entry) { return cache.computeIfAbsent(entry, RowModelOntology::parse); }
+  private final Map<String,TableOntology.Proof> proofs;
+  RowModelOntology(Map<String,TableOntology.Proof> proofs) { this.proofs = proofs; }
+  boolean automatic() { return proofs != null; }
 
-  private static Facts parse(OntopiaIndex.Entry entry) {
+  Facts facts(OntopiaIndex.Entry entry) { return cache.computeIfAbsent(entry, this::parse); }
+
+  private Facts parse(OntopiaIndex.Entry entry) {
     var model = ModelFactory.createDefaultModel();
     try {
       RDFParser.fromString(entry.definition().rdf()).lang(Lang.NTRIPLES).parse(model);
@@ -32,7 +36,9 @@ final class RowModelOntology {
           vocabularies.add(statement.getResource().getURI());
         }
       });
-      return new Facts(declarations(entry.domain(), entry.uri()), declarations(entry.range(), entry.uri()),
+      var proof = proofs == null ? null : proofs.get(entry.uri());
+      return new Facts(declarations(proof == null ? entry.domain() : proof.domain(), entry.uri()),
+          declarations(proof == null ? entry.range() : proof.range(), entry.uri()),
           values(term, OWL.disjointWith, false), values(term, SKOS.notation, true), Set.copyOf(labels),
           values(term, SKOS.broader, false), Set.copyOf(vocabularies));
     } finally {

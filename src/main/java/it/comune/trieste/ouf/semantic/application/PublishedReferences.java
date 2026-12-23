@@ -66,6 +66,7 @@ final class PublishedReferences {
       }
       try { term = TableOntology.assertedTerm(model, iri, type, source); }
       finally { model.close(); }
+      if (ontology != null) term = ontology.effective(term);
       terms.put(revision, term);
     }
     return AssessmentRules.match(ontology,term,domain,range);

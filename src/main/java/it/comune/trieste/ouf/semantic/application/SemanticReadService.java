@@ -92,9 +92,11 @@ public class SemanticReadService {
         select r.revision_id, a.semantic_id, a.artifact_type, r.semantic_version, r.lifecycle_status,
                r.label_json->>'it' label_it, r.label_json->>'en' label_en,
                r.description_json->>'it' description_it, r.description_json->>'en' description_en,
-               coalesce(case when b.revision_id is not null then r.definition_json #>> '{adoptionProvenance,publisher}' end,
+               coalesce(case when b.revision_id is not null or auto.revision_id is not null
+                             then r.definition_json #>> '{adoptionProvenance,publisher}' end,
                         a.authority_ref) publisher,
-               case when b.revision_id is not null then r.definition_json #>> '{adoptionProvenance,license}' end license,
+               case when b.revision_id is not null or auto.revision_id is not null
+                    then r.definition_json #>> '{adoptionProvenance,license}' end license,
                p.publication_set_id
         from ouf_sem.artifact_revision r
         join ouf_sem.semantic_artifact a using (artifact_id)
@@ -106,6 +108,7 @@ public class SemanticReadService {
           order by s.publication_no limit 1
         ) p on true
         left join ouf_sem.revision_adoption b on b.revision_id=r.revision_id
+        left join ouf_sem.ontopia_revision auto on auto.revision_id=r.revision_id
         where r.revision_id in (:ids) and r.lifecycle_status='ACTIVE' and a.retired_at is null
         """).param("ids", revisionIds).query((rs, n) -> {
           String license = rs.getString("license");

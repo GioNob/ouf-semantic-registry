@@ -79,7 +79,12 @@ public final class RowModelOutbox {
     db.query("select pg_advisory_xact_lock(hashtextextended(?, 0))", rs -> { }, "row-model:" + tenant);
   }
 
-  void observe(Release release) {
+  void observe(Release release) { observe(release, false); }
+
+  // First D-180 publication must invalidate Onboarding's installed base too.
+  void observePublication(Release release) { observe(release, true); }
+
+  private void observe(Release release, boolean notifyFirst) {
     tx.executeWithoutResult(ignored -> {
       lockStream();
       var prior = latest();
@@ -99,7 +104,8 @@ public final class RowModelOutbox {
           (tenant_id,epoch,event_id,catalog_version,publication_set_id,catalog_hash,generation,
            destination_hash,state,deadline,next_at) values (?,?,?,?,?,?,?,?,?,?,?)
           """, tenant, epoch, UUID.randomUUID(), catalog.version(), catalog.publicationSetId(), catalog.hash(),
-          release.view().generation(), destination, prior == null || matches(prior, release) ? "BASELINE" : "READY",
+          release.view().generation(), destination,
+          (prior == null ? !notifyFirst : matches(prior, release)) ? "BASELINE" : "READY",
           Timestamp.from(now.plus(Duration.ofHours(24))), Timestamp.from(now));
     });
   }

@@ -266,6 +266,7 @@ public final class RowModelCatalog {
     // A newer release is already admitted. This replica waits alone for a new installation.
     if (pins != null && superseded(pins, head)) throw new Unavailable();
     String key = pins == null ? "invalid" : pins.toString();
+    if (live != null && live.publisher != null) live.publisher.checkFrame();
     var attempt = attempts.begin(key);
     storageFailures = 0;
     var prior = state.get();
@@ -278,30 +279,46 @@ public final class RowModelCatalog {
         throw new Unavailable();
       var bytes = manifest(pins);
       var installed = pins;
-      var derived = head == null ? new LiveCatalog.Manifest(pins, bytes) : LiveCatalog.derive(pins, bytes, head);
+      var publisher = live == null ? null : live.publisher;
+      var plan = publisher == null ? null : publisher.prepare(installed, head, discovery);
+      var target = plan == null ? head : new LiveCatalog.Head(plan.set(), Math.incrementExact(head.number()),
+          head.previous());
+      var derived = target == null ? new LiveCatalog.Manifest(pins, bytes) : LiveCatalog.derive(pins, bytes, target);
       var reuse = serving ? prior.release : current;
       // forCatalog rechecks both files before the admission transaction, even on a warm switch.
-      var next = live == null && reuse != null && reuse.pins().equals(derived.pins()) ? reuse
+      var prepared = live == null && reuse != null && reuse.pins().equals(derived.pins()) ? reuse
           : load(derived.pins(), derived.bytes(), installed, live == null ? null : reuse);
       if (Thread.currentThread().isInterrupted() || !pins.equals(readPins())) throw new Temporary();
       manifest(pins);
+      var result = new AtomicReference<>(prepared);
       attempts.publish(attempt, () -> {
+        var next = prepared;
         if (state.get() == DATABASE_BLOCKED) throw new RowModelFailure.DatabaseBlocked();
         if (live != null) {
+          if (plan != null) publisher.boundTransaction();
           live.fence(head);
           var previous = head.previous();
           if (previous != null && previous.set() == null && installed.epoch() == previous.epoch()
               && !outbox.currentRevision().view().generation().equals(next.view().generation())) throw new Unavailable();
         }
-        outbox.observe(next);
+        if (plan != null) {
+          publisher.publish(plan, attempt.number());
+          outbox.observePublication(next);
+        } else outbox.observe(next);
         if (live != null) live.recordRelease(next);
         outbox.requireCurrent(next);
+        if (publisher != null) {
+          var proofs = publisher.proofs(next.view().catalog().publicationSetId());
+          result.set(new Release(next.pins(), next.view(), next.manifest(),
+              new RowModelAssessmentService(next.evaluator(), proofs), installed));
+        }
         try {
           if (!installed.equals(readPins())) throw new Temporary();
         } catch (IOException changed) {
           throw classify(changed);
         }
       });
+      var next = result.get();
       current = next;
       var active = state.updateAndGet(s -> {
         if (s == DATABASE_BLOCKED) return s;

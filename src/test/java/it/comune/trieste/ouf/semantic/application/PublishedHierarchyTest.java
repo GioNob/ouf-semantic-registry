@@ -42,7 +42,7 @@ class PublishedHierarchyTest {
 
   static OntopiaMirrorProperties fullMirrorSettings() {
     return new OntopiaMirrorProperties(true, Path.of(System.getProperty("mirror.dir")),
-        "33cf72b7f9f268c7f00a8022c949367d83d5d7b5a2f85da055ebf1bab59f8811", null,
+        System.getProperty("mirror.sha256", "33cf72b7f9f268c7f00a8022c949367d83d5d7b5a2f85da055ebf1bab59f8811"), null,
         List.of("https://w3id.org/italia/onto/"), 10);
   }
 

@@ -14,13 +14,14 @@ public final class RowModelIndex {
   private final String generation;
   private final RowModelOntology ontology;
 
-  private RowModelIndex(RowModelIndex base) {
+  private RowModelIndex(RowModelIndex base, Map<String, TableOntology.Proof> proofs) {
     terms.putAll(base.terms);
     generation = base.generation;
-    ontology = new RowModelOntology();
+    ontology = new RowModelOntology(proofs);
   }
 
-  public RowModelIndex forV2() { return new RowModelIndex(this); }
+  public RowModelIndex forV2() { return new RowModelIndex(this, null); }
+  public RowModelIndex forV2(Map<String, TableOntology.Proof> proofs) { return new RowModelIndex(this, proofs); }
 
   public RowModelIndex(OntopiaMirrorProvider mirror) {
     ontology = null;
@@ -168,6 +169,15 @@ public final class RowModelIndex {
   public void step(String iri, String owner, String target, boolean inverse) {
     checkClass(target);
     link(iri, new Subject(owner, false), Set.of(target), inverse);
+  }
+
+  public List<Set<String>> literalGroups(String iri, Subject owner, boolean inverse) {
+    if (ontology == null || !ontology.automatic())
+      return literal(iri, owner, inverse).stream().map(Set::of).toList();
+    if (inverse) throw new Violation("INVERSE_LITERAL", iri);
+    var facts = ontology.facts(property(iri, false));
+    expressions(Set.of(owner.iri()), facts.domains(), "DOMAIN_NOT_ESTABLISHED", owner.constant());
+    return facts.ranges();
   }
 
   public Set<String> literal(String iri, Subject owner, boolean inverse) {

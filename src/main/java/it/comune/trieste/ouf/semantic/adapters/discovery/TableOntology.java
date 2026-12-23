@@ -17,6 +17,9 @@ import org.springframework.stereotype.Component;
 public class TableOntology {
   private final OntopiaMirrorProvider mirror;
   private final boolean live;
+  public record Proof(UUID revision, ClassExpressions domain, ClassExpressions range,
+                      Map<String,List<String>> derivation) {}
+  private final Map<String,Proof> proofs;
   private final Map<String, OntopiaIndex.Entry> properties;
   private final Map<String, OntopiaIndex.Entry> relationships;
   private final RowClassMatcher names;
@@ -29,6 +32,11 @@ public class TableOntology {
   @org.springframework.beans.factory.annotation.Autowired
   public TableOntology(OntopiaMirrorProvider mirror,
       @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.live-catalog:false}") boolean live) {
+    this(mirror, live, null);
+  }
+
+  public TableOntology(OntopiaMirrorProvider mirror, boolean live, Map<String,Proof> proofs) {
+    this.proofs = proofs;
     this.mirror = mirror;
     this.live = live;
     this.properties = entries("PROPERTY");
@@ -83,9 +91,24 @@ public class TableOntology {
       default -> null;
     };
     if (entry == null) return null;
-    return new Term(ref, entry.definition().type().name(), entry.types(), entry.domain(), entry.range(),
+    return effective(new Term(ref, entry.definition().type().name(), entry.types(), entry.domain(), entry.range(),
         new Release(mirror.tableRelease(), mirror.tableSource(entry),
-        mirror.tableContentHash(entry), mirror.tableCompanionHash(entry)));
+        mirror.tableContentHash(entry), mirror.tableCompanionHash(entry))));
+  }
+
+  public boolean automatic() { return proofs != null; }
+
+  // Never apply mirror deductions to an unrelated local revision with the same IRI.
+  public Proof proof(Term term) {
+    var proof = proofs == null ? null : proofs.get(term.iri());
+    return proof != null && (proof.revision().toString().equals(term.release().sourceRef())
+        || mirror.tableRelease().equals(term.release().ref())) ? proof : null;
+  }
+
+  public Term effective(Term term) {
+    var proof = proof(term);
+    return proof == null ? term : new Term(term.iri(), term.type(), term.rdfTypes(),
+        proof.domain(), proof.range(), term.release());
   }
 
   // OWL object properties have two index entries. CSV always uses the PROPERTY projection.
