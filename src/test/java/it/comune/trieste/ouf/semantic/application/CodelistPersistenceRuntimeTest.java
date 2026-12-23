@@ -160,22 +160,22 @@ class CodelistPersistenceRuntimeTest {
     byte[] body = canonical(request).getBytes(java.nio.charset.StandardCharsets.UTF_8);
     assertThrows(SecurityException.class, () -> reopen.get().codelist(body,tenant, ref -> { throw new SecurityException(); }));
     assertThrows(RowModelGateway.Unavailable.class, () -> reopen.get().codelist(body,tenant,ref -> {}));
-    db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",tenant);
+    db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute'-interval '1 minute' where tenant_id=?",tenant);
     assertThrows(RowModelGateway.Unavailable.class, () -> reopen.get().resumeVerification(tenant,
         actor -> ref -> { throw new RowModelRemote.PolicyUnavailable(); }));
     assertEquals("PAUSED",db.queryForObject(
         "select state from ouf_sem.codelist_session where tenant_id=? and reason='AUTHORITY'",String.class,tenant));
-    db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",tenant);
+    db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute'-interval '1 minute' where tenant_id=?",tenant);
     assertSame(rejected,assertThrows(RuntimeException.class, () -> reopen.get().resumeVerification(tenant, actor -> ref -> {})));
     assertEquals("OPEN",db.queryForObject(
         "select state from ouf_sem.codelist_session where tenant_id=? and reason='CREDENTIAL'",String.class,tenant));
     assertNull(new RowModelProofs(db).sessions().due(tenant));
-    db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",tenant);
+    db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute'-interval '1 minute' where tenant_id=?",tenant);
     var retry = assertThrows(RowModelGateway.Unavailable.class,
         () -> reopen.get().resumeVerification(tenant, actor -> ref -> {}));
     assertEquals(Duration.ofHours(2),retry.retryAfter);
     assertNull(new RowModelProofs(db).sessions().due(tenant));
-    db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",tenant);
+    db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute'-interval '1 minute' where tenant_id=?",tenant);
     assertNotNull(new RowModelProofs(db).sessions().due(tenant));
     reopen.get().resumeVerification(tenant, actor -> ref -> {});
     var replay = reopen.get().codelist(body,tenant,ref -> {});

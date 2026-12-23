@@ -73,7 +73,7 @@ class CodelistV2PersistenceRuntimeTest {
       var body = JSON.writeValueAsBytes(f.request);
       assertThrows(RowModelGateway.Unavailable.class, () -> service.codelist(body,f.tenant,ref -> {}));
       var sessions = new RowModelProofs(db).sessions();
-      db.update("update ouf_sem.codelist_session set next_at=now(),attempts=128,cumulative=128 where tenant_id=?",f.tenant);
+      db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute',attempts=128,cumulative=128 where tenant_id=?",f.tenant);
       assertNull(sessions.due(f.tenant,false));
       var pending = sessions.due(f.tenant,true);
       assertNotNull(pending);
@@ -81,7 +81,7 @@ class CodelistV2PersistenceRuntimeTest {
       assertEquals("OPEN",abandoned.state());
       assertEquals(129,abandoned.cumulative());
       assertThrows(RowModelGateway.Unavailable.class, () -> sessions.reserve(f.tenant,pending.operation()));
-      db.update("update ouf_sem.codelist_session set next_at=now() where tenant_id=?",f.tenant);
+      db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",f.tenant);
       var restart = f.remote(db,new RowModelProofs(db));
       restart.resumeVerification(f.tenant,actor -> ref -> {});
       assertThrows(RowModelRemote.Stale.class, () -> sessions.complete(abandoned,() -> fail()));
@@ -116,12 +116,12 @@ class CodelistV2PersistenceRuntimeTest {
           .thenThrow(new RowModelGateway.Unavailable(Duration.ofHours(3),"HTTP_429","PIN"));
       var body = JSON.writeValueAsBytes(f.request);
       assertThrows(RowModelGateway.Unavailable.class, () -> service.codelist(body,f.tenant,ref -> {}));
-      db.update("update ouf_sem.codelist_session set next_at=now(),attempts=128,cumulative=128 where tenant_id=?",f.tenant);
+      db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute',attempts=128,cumulative=128 where tenant_id=?",f.tenant);
       var restart = f.remote(db,new RowModelProofs(db));
       assertThrows(RowModelGateway.Unavailable.class, () -> restart.resumeVerification(f.tenant,actor -> ref -> {}));
       assertTrue(db.queryForObject("select state='OPEN' and next_at>now()+interval '2 hours' from ouf_sem.codelist_session where tenant_id=?",
           Boolean.class,f.tenant));
-      db.update("update ouf_sem.codelist_session set next_at=now() where tenant_id=?",f.tenant);
+      db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",f.tenant);
       assertThrows(SecurityException.class, () -> restart.resumeVerification(f.tenant,actor -> ref -> {throw new SecurityException();}));
       assertEquals("BLOCKED",db.queryForObject("select state from ouf_sem.codelist_session where tenant_id=?",String.class,f.tenant));
     } finally { cleanup(f.tenant); }
@@ -144,7 +144,7 @@ class CodelistV2PersistenceRuntimeTest {
           f.fixture.pages.at("/0/concepts/0/iri").asText(),ouf.codelist.v3.G14.Reason.EXACT,List.of());
       var block = List.of(new ouf.codelist.v3.RowIndex.Outcome(result,List.of(proof)));
       first.save(rule,0,block);
-      db.update("update ouf_sem.codelist_session set next_at=now() where tenant_id=?",f.tenant);
+      db.update("update ouf_sem.codelist_session set next_at=now()-interval '1 minute' where tenant_id=?",f.tenant);
       sessions = new RowModelProofs(db).sessions();
       assertNull(sessions.due(f.tenant,true,false));
       assertNotNull(sessions.due(f.tenant,false,true));

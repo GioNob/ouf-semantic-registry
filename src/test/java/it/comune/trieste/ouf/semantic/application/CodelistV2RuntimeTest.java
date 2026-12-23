@@ -140,7 +140,7 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
       assertEquals((long)attempt,status.get("attempts"));
       restart().advance(release);
       assertEquals((long)attempt,CodelistV2Store.status(db,TENANT,set).get("attempts"));
-      db.update("update ouf_sem.codelist_v2_run set next_at=now() where publication_set_id=?",set);
+      db.update("update ouf_sem.codelist_v2_run set next_at=now()-interval '1 minute' where publication_set_id=?",set);
     }
     restart().advance(release);
     var store = new CodelistV2Store(db,TENANT);
@@ -185,7 +185,7 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
           and not exists(select from ouf_sem.codelist_v2_checkpoint where run_id=r.id)
         from ouf_sem.codelist_v2_run r where publication_set_id=?
         """,Boolean.class,set));
-    db.update("update ouf_sem.codelist_v2_run set next_at=now() where publication_set_id=?",set);
+    db.update("update ouf_sem.codelist_v2_run set next_at=now()-interval '1 minute' where publication_set_id=?",set);
     restart().advance(release);
     assertEquals("DONE",CodelistV2Store.status(db,TENANT,set).get("state"));
   }
@@ -234,7 +234,7 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
         from ouf_sem.codelist_v2_run
         """,Boolean.class));
     assertEquals(true,CodelistV2Store.status(db,TENANT,set).get("incidentOpen"));
-    db.update("update ouf_sem.codelist_v2_run set next_at=now()");
+    db.update("update ouf_sem.codelist_v2_run set next_at=now()-interval '1 minute'");
     Files.writeString(temp.resolve("mirror1/closure.json")," ",StandardOpenOption.APPEND);
     try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
       var a = pool.submit(() -> restart().advance(release));
