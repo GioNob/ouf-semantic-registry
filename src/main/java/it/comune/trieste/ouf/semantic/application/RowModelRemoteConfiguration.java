@@ -155,6 +155,39 @@ public class RowModelRemoteConfiguration {
     return worker::shutdownNow;
   }
 
+  @Bean
+  @ConditionalOnProperty(name={"ouf.semantic.row-model.codelist-v2-enabled","ouf.semantic.ontopia-publication.enabled"},
+      havingValue="true")
+  CodelistV2Store codelistV2Store(JdbcTemplate db, RowModelRemoteProperties settings) {
+    return new CodelistV2Store(db,settings.tenant());
+  }
+
+  @Bean(destroyMethod = "close")
+  @ConditionalOnProperty(name={"ouf.semantic.row-model.codelist-v2-enabled","ouf.semantic.ontopia-publication.enabled"},
+      havingValue="true")
+  AutoCloseable codelistV2Worker(RowModelCatalog catalog, RowModelRemoteProperties settings, JdbcTemplate db,
+      PlatformTransactionManager manager, RowModelNegotiation config, MeterRegistry metrics) {
+    var builder = new CodelistV2Worker(db,new TransactionTemplate(manager),settings.tenant(),config);
+    var errors = metrics.counter("ouf.semantic.codelist.v2.storage.errors");
+    var worker = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("codelist-v2").factory());
+    worker.scheduleWithFixedDelay(new Runnable() {
+      private int failures;
+      private java.time.Instant next = java.time.Instant.EPOCH;
+
+      @Override public void run() {
+        if (java.time.Instant.now().isBefore(next)) return;
+        try {
+          builder.advance(catalog.admittedForIndex());
+          failures = 0;
+        } catch (RuntimeException unavailable) {
+          errors.increment();
+          next = RowModelCatalogAttempts.retryAt(java.time.Instant.now(),++failures);
+        }
+      }
+    },0,5,TimeUnit.SECONDS);
+    return worker::shutdownNow;
+  }
+
   @Bean(destroyMethod = "close")
   AutoCloseable rowModelNotifications(RowModelCatalog catalog, RowModelOutbox outbox,
       RowModelGateway gateway, MeterRegistry metrics, RowModelCsvStore csv, RowModelNegotiation negotiation) {

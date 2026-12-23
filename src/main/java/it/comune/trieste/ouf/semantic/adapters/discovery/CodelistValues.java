@@ -47,13 +47,14 @@ public final class CodelistValues {
   }
   private final SortedMap<String,Group> groups = new TreeMap<>();
   private final Map<String,String> quarantine;
-  private final Map<String,OntopiaIndex.Entry> concepts;
+  private final Map<String,OntopiaIndex.Entry> concepts, vocabularies;
   private final LinkedFacts linked;
   private final Cache cache;
 
   CodelistValues(Map<String,OntopiaIndex.Entry> schemes, Map<String,OntopiaIndex.Entry> concepts,
       Predicate<OntopiaIndex.Entry> deprecated, LinkedFacts linked, long budget) {
     this.concepts = concepts;
+    this.vocabularies = schemes;
     this.linked = linked;
     cache = new Cache(budget);
     var excluded = new TreeMap<String,String>();
@@ -87,10 +88,7 @@ public final class CodelistValues {
     synchronized (group) {
       var hit = cache.get(group.hash);
       if (hit != null) return hit;
-      var rows = new TreeMap<String,Member>();
-      for (var entry : group.entries) rows.put(entry.uri(), read(entry));
-      CodelistHierarchy.classify(rows,concepts.keySet());
-      var result = CodelistIndexStore.direct(iri,List.copyOf(rows.values()));
+      var result = project(iri,group,false);
       if (group.hash != null && !group.hash.equals(result.hash()))
         throw new RowModelIndex.Violation("INDEX_DRIFT",iri);
       group.hash = result.hash();
@@ -98,7 +96,23 @@ public final class CodelistValues {
     }
   }
 
-  private Member read(OntopiaIndex.Entry entry) {
+  public String edition(String scheme, String fallback) {
+    return vocabularies.get(scheme).versions().stream().filter(v -> !v.isBlank()).findFirst().orElse(fallback);
+  }
+
+  OntopiaIndex.Entry entry(String iri) { return concepts.get(iri); }
+
+  // Distinguish an absent language from an explicit und tag without changing the v1 cache or its pins.
+  Direct directV2(String scheme) { return project(scheme,groups.get(scheme),true); }
+
+  private Direct project(String scheme, Group group, boolean v2) {
+    var rows = new TreeMap<String,Member>();
+    for (var entry : group.entries) rows.put(entry.uri(),read(entry,v2));
+    CodelistHierarchy.classify(rows,concepts.keySet());
+    return CodelistIndexStore.direct(scheme,List.copyOf(rows.values()));
+  }
+
+  private Member read(OntopiaIndex.Entry entry, boolean v2) {
     var model = ModelFactory.createDefaultModel();
     try {
       String rdf = entry.definition().rdf();
@@ -112,10 +126,10 @@ public final class CodelistValues {
           if (!statement.getObject().isLiteral()) throw new RowModelIndex.Violation("TERM_UNRESOLVED",entry.uri());
           var literal = statement.getLiteral();
           String language = literal.getLanguage();
-          ordered.computeIfAbsent(language.isEmpty() ? "und" : language, k -> new TreeSet<>())
+          ordered.computeIfAbsent(v2 ? language.toLowerCase(Locale.ROOT) : language.isEmpty() ? "und" : language, k -> new TreeSet<>())
               .add(literal.getLexicalForm());
         });
-        ordered.forEach((language,texts) -> texts.forEach(text -> labels.add(new Label(kind,language,text))));
+        ordered.forEach((language,texts) -> texts.forEach(text -> labels.add(new Label(kind,language.isEmpty() ? null : language,text))));
       }
       var broader = new TreeSet<String>();
       var issues = new TreeSet<String>();

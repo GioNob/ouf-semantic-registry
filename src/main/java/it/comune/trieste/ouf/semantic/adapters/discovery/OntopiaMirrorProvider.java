@@ -102,6 +102,9 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     return OntopiaSnapshot.sourceLocation(config.provenanceBaseUrl(), snapshot.manifest().commit(),
         entry.definition().sourceFile());
   }
+  OntopiaSnapshot.Verified snapshot() { return snapshot; }
+  java.nio.file.Path snapshotDirectory() { return config.snapshotDirectory(); }
+
   String tableRelease() { return snapshot == null ? null : snapshot.manifestSha256(); }
 
   LabelEvidence historicalLabel(OntopiaIndex.Entry entry) {

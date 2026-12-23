@@ -1,0 +1,272 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import it.comune.trieste.ouf.semantic.adapters.discovery.*;
+import java.io.IOException;
+import java.nio.file.NoSuchFileException;
+import java.security.*;
+import java.util.*;
+import java.util.concurrent.CancellationException;
+import java.util.stream.IntStream;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** One single-flight lease per admitted generation. No catalog transaction spans parsing or indexing. */
+final class CodelistV2Worker {
+  private final JdbcTemplate db;
+  private final TransactionTemplate tx;
+  private final String tenant;
+  private final RowModelNegotiation config;
+
+  CodelistV2Worker(JdbcTemplate db, TransactionTemplate tx, String tenant, RowModelNegotiation config) {
+    this.db = db;
+    this.tx = tx;
+    this.tenant = tenant;
+    this.config = config;
+  }
+
+  private record Release(UUID set, String generation, String catalog,
+                         OntopiaPublication publisher, OntopiaMirrorProvider provider, RowModelIndex index) {}
+  private record Ticket(UUID id, UUID token, int attempt, String checkpoint, int chunks) {}
+  private record Scheme(UUID id, String iri) {}
+
+  // V37 is durable even if a subsequent local publication has already advanced the catalog.
+  private Release admitted(RowModelCatalog.Release ready) {
+    if (ready==null || ready.live()==null || ready.live().publisher==null) return null;
+    String mirror = ready.installed().mirrorManifestSha256();
+    if (!mirror.equals(OntopiaRelease.pin(ready.evaluator().mirror()))) return null;
+    return db.query("""
+        select r.publication_set_id,o.catalog_hash from ouf_sem.ontopia_release r
+        join ouf_sem.semantic_publication_set p using(publication_set_id)
+        join ouf_sem.row_model_live_catalog l using(publication_set_id)
+        join ouf_sem.row_model_catalog_outbox o on o.tenant_id=l.tenant_id and o.epoch=l.epoch
+        where l.tenant_id=? and r.manifest_sha256=? and l.mirror_hash=r.manifest_sha256
+          and p.status='PUBLISHED' and o.generation=? and o.publication_set_id=r.publication_set_id
+          and not exists(select from ouf_sem.codelist_v2_run done where done.tenant_id=l.tenant_id
+              and done.publication_set_id=r.publication_set_id
+              and (done.state in ('DONE','BLOCKED') or done.next_at>clock_timestamp()))
+          and not exists(select from ouf_sem.ontopia_release newer
+              join ouf_sem.semantic_publication_set n using(publication_set_id) where n.publication_no>p.publication_no)
+        order by l.epoch limit 1
+        """,rs -> rs.next() ? new Release(rs.getObject(1,UUID.class),CodelistEvidenceReader.generation(ready.view()),
+            rs.getString(2),ready.live().publisher,ready.evaluator().mirror(),ready.evaluator().second()) : null,
+        tenant,mirror,ready.view().generation());
+  }
+
+  private SortedMap<String,SortedSet<String>> levels(Release r) {
+    var levels = new TreeMap<String,SortedSet<String>>();
+    if (config.vocabularies()!=null) for (var v : config.vocabularies())
+      if (r.catalog.equals(v.catalogHash()) && r.index.generation().equals(v.generation()) && v.levelPredicate()!=null)
+        levels.computeIfAbsent(v.schemeIri(),ignored -> new TreeSet<>()).add(v.levelPredicate());
+    return levels;
+  }
+
+  private Ticket claim(Release r, String profile) {
+    UUID token = UUID.randomUUID();
+    return tx.execute(status -> {
+      db.execute("set local lock_timeout='3s'");
+      db.update("""
+          insert into ouf_sem.codelist_v2_run(tenant_id,generation,publication_set_id,profile_hash)
+          values (?,?,?,?) on conflict do nothing
+          """,tenant,r.generation,r.set,profile);
+      return db.query("""
+          update ouf_sem.codelist_v2_run set token=?,state='BUILDING',attempts=attempts+1,
+            next_at=clock_timestamp()+interval '5 minutes'
+          where tenant_id=? and generation=? and publication_set_id=? and state in ('PENDING','BUILDING','PAUSED')
+            and next_at<=clock_timestamp()
+          returning id,attempts,checkpoint_hash,chunks,profile_hash
+          """,rs -> {
+            if (!rs.next()) return null;
+            return new Ticket(rs.getObject(1,UUID.class),token,
+                profile.equals(rs.getString(5)) ? (int)Math.min(rs.getLong(2),Integer.MAX_VALUE) : -1,
+                rs.getString(3),rs.getInt(4));
+          },token,tenant,r.generation,r.set);
+    });
+  }
+
+  private static void running() {
+    if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+  }
+
+  private void renew(Ticket ticket) {
+    running();
+    if (db.update("""
+        update ouf_sem.codelist_v2_run set next_at=clock_timestamp()+interval '5 minutes'
+        where id=? and token=? and next_at>clock_timestamp()
+        """,ticket.id,ticket.token)!=1) throw new CancellationException();
+  }
+
+  private void fence(Release r, Ticket ticket) {
+    running();
+    r.publisher.checkFrame();
+    db.query("select ouf_sem.lock_publication()",rs -> {});
+    if (!Boolean.TRUE.equals(db.queryForObject("""
+        select (select publication_set_id from ouf_sem.ontopia_release join ouf_sem.semantic_publication_set
+                using(publication_set_id) order by publication_no desc limit 1)=?
+          and (select generation from ouf_sem.row_model_catalog_outbox
+               where tenant_id=? order by epoch desc limit 1)=?
+        """,Boolean.class,r.set,tenant,r.index.generation())))
+      throw new ArtifactService.Conflict(DiscoveryFrame.DENIED);
+    renew(ticket);
+  }
+
+  private static MessageDigest digest() {
+    try { return MessageDigest.getInstance("SHA-256"); }
+    catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+  }
+
+  private OntopiaValuesV2 links(Release r, Ticket ticket, CodelistValues values) throws IOException {
+    var digest = digest();
+    if (ticket.checkpoint!=null) {
+      Iterable<byte[]> chunks = () -> IntStream.range(0,ticket.chunks).mapToObj(i -> {
+        running();
+        byte[] bytes = db.queryForObject("""
+            select content from ouf_sem.codelist_v2_checkpoint where run_id=? and ordinal=?
+            """,byte[].class,ticket.id,i);
+        digest.update(bytes);
+        return bytes;
+      }).iterator();
+      var restored = OntopiaValuesV2.restore(r.provider,values,chunks);
+      require(ticket.checkpoint.equals(HexFormat.of().formatHex(digest.digest())),"CHECKPOINT_DRIFT");
+      return restored;
+    }
+    var projection = OntopiaValuesV2.read(r.provider,values);
+    renew(ticket);
+    int[] count = {0};
+    projection.checkpoint(bytes -> {
+      running();
+      digest.update(bytes);
+      if (db.update("""
+          insert into ouf_sem.codelist_v2_checkpoint(run_id,ordinal,content)
+          select id,?,? from ouf_sem.codelist_v2_run
+          where id=? and token=? and next_at>clock_timestamp() for share
+          on conflict (run_id,ordinal) do update set content=excluded.content
+          """,count[0]++,bytes,ticket.id,ticket.token)!=1) throw new CancellationException();
+    });
+    if (db.update("""
+        update ouf_sem.codelist_v2_run set checkpoint_hash=?,chunks=?
+        where id=? and token=? and next_at>clock_timestamp()
+        """,HexFormat.of().formatHex(digest.digest()),count[0],ticket.id,ticket.token)!=1)
+      throw new CancellationException();
+    return projection;
+  }
+
+  void advance(RowModelCatalog.Release ready) {
+    var r = admitted(ready);
+    if (r==null) return;
+    var levels = levels(r);
+    String profile = hash(JSON.createObjectNode().put("version",1).put("closure",OntopiaValuesV2.profile(r.provider))
+        .set("levels",JSON.valueToTree(levels)));
+    var ticket = claim(r,profile);
+    if (ticket==null) return;
+    try {
+      if (ticket.attempt<0) { fail(ticket,"PROFILE_CHANGED",false); return; }
+      r.publisher.checkFrame();
+      var values = r.index.values();
+      var schemes = values.schemes();
+      if (ticket.checkpoint==null && !schemes.isEmpty()) tx.executeWithoutResult(status -> {
+        renew(ticket);
+        db.batchUpdate("""
+            insert into ouf_sem.codelist_v2_scheme(run_id,scheme,scheme_hash) values (?,?,?)
+            on conflict do nothing
+            """,schemes,128,(ps,scheme) -> {
+          ps.setObject(1,ticket.id);
+          ps.setString(2,scheme);
+          ps.setString(3,SemanticReadService.definitionSha256(scheme));
+        });
+      });
+      var pending = db.query("""
+          select id,scheme from ouf_sem.codelist_v2_scheme where run_id=? and state='BUILDING' order by scheme
+          """,(rs,i) -> new Scheme(rs.getObject(1,UUID.class),rs.getString(2)),ticket.id);
+      if (!pending.isEmpty()) {
+        var links = links(r,ticket,values);
+        for (var scheme : pending) {
+          renew(ticket);
+          build(r,ticket,scheme,values,links,profile,levels.getOrDefault(scheme.iri,Collections.emptySortedSet()));
+        }
+      }
+      tx.executeWithoutResult(status -> {
+        renew(ticket);
+        db.update("delete from ouf_sem.codelist_v2_checkpoint where run_id=?",ticket.id);
+        require(db.update("""
+            update ouf_sem.codelist_v2_run set state='DONE',reason=null,token=null,checkpoint_hash=null,chunks=null
+            where id=? and token=? and (select count(*) from ouf_sem.codelist_v2_scheme
+              where run_id=? and state<>'BUILDING')=?
+            """,ticket.id,ticket.token,ticket.id,schemes.size())==1,"INDEX_COUNT");
+      });
+    } catch (NoSuchFileException missing) { fail(ticket,"SOURCE_UNAVAILABLE",true); }
+    catch (IOException invalid) { fail(ticket,"CLOSURE_INVALID",false); }
+    catch (ArtifactService.Conflict denied) { fail(ticket,"ADMISSION_CHANGED",false); }
+    catch (CancellationException stopped) { fail(ticket,"INTERRUPTED",true); }
+    catch (RuntimeException error) {
+      boolean retry = RowModelFailure.transientDatabase(error);
+      fail(ticket,retry ? "STORAGE_UNAVAILABLE" : "BUILD_FAILED",retry);
+    }
+  }
+
+  private void fail(Ticket ticket, String reason, boolean retry) {
+    db.update("""
+        update ouf_sem.codelist_v2_run set token=null,reason=?,state=?,
+          next_at=clock_timestamp()+interval '1 millisecond' *
+            case when attempts>=128 or started_at<=now()-interval '24 hours' then ? else ? end
+        where id=? and token=? and next_at>clock_timestamp()
+        """,reason,retry ? "PAUSED" : "BLOCKED",RowModelFailure.backoff(5).toMillis(),
+        RowModelFailure.backoff(ticket.attempt).toMillis(),ticket.id,ticket.token);
+  }
+
+  private void build(Release r, Ticket ticket, Scheme scheme, CodelistValues values,
+                     OntopiaValuesV2 links, String profile, SortedSet<String> levels) {
+    CodelistV2Index index;
+    try {
+      require(levels.size()<=1,"LEVEL_AMBIGUOUS");
+      var key = JSON.createArrayNode().add(scheme.iri).add(r.catalog).add(r.index.generation());
+      String revision = UUID.nameUUIDFromBytes(canonical(key).getBytes(UTF_8)).toString();
+      String ref = "urn:ouf:codelist:index:v2:"+hash(key.add(profile).add(r.set.toString()));
+      var pins = new CodelistV2Index.Pins(ref,revision,r.generation,r.set.toString(),scheme.iri,
+          values.edition(scheme.iri,revision),profile);
+      index = CodelistV2Index.build(pins,links.concepts(scheme.iri,levels.isEmpty() ? null : levels.first()));
+    } catch (RuntimeException error) {
+      if (RowModelFailure.database(error) || error instanceof CancellationException) throw error;
+      var reason = error instanceof RowModelRemote.TooLarge ? "LIMIT" : switch (Objects.toString(error.getMessage(),"")) {
+        case "LINK_UNRESOLVED","IDENTIFIER_UNRESOLVED","CLOSURE_INCOMPLETE" -> "INCOMPLETE_LINK";
+        case "INTERVAL_UNRESOLVED","INTERVAL_AMBIGUOUS" -> "INVALID_INTERVAL";
+        default -> "INVALID_PROJECTION";
+      };
+      degrade(r,ticket,scheme,reason);
+      return;
+    }
+    if (index.pages().isEmpty()) { degrade(r,ticket,scheme,"EMPTY"); return; }
+    var manifest = canonical(index.manifest()).getBytes(UTF_8);
+    var pages = index.pages().stream().map(p -> canonical(p).getBytes(UTF_8)).toList();
+    tx.executeWithoutResult(status -> {
+      db.execute("set local lock_timeout='3s'");
+      renew(ticket);
+      db.batchUpdate("""
+          insert into ouf_sem.codelist_v2_page(scheme_id,ordinal,content) values (?,?,?)
+          """,IntStream.range(0,pages.size()).boxed().toList(),32,(ps,i) -> {
+        ps.setObject(1,scheme.id);
+        ps.setInt(2,i);
+        ps.setBytes(3,pages.get(i));
+      });
+      fence(r,ticket);
+      require(db.update("""
+          update ouf_sem.codelist_v2_scheme set state='READY',manifest=?,index_hash=?
+          where id=? and run_id=? and state='BUILDING' and
+            (select count(*) from ouf_sem.codelist_v2_page where scheme_id=?)=?
+          """,manifest,index.manifest().path("indexHash").textValue(),scheme.id,ticket.id,scheme.id,pages.size())==1,
+          "INDEX_COUNT");
+    });
+  }
+
+  private void degrade(Release r, Ticket ticket, Scheme scheme, String reason) {
+    tx.executeWithoutResult(status -> {
+      db.execute("set local lock_timeout='3s'");
+      fence(r,ticket);
+      require(db.update("""
+          update ouf_sem.codelist_v2_scheme set state='DEGRADED',reason=?
+          where id=? and run_id=? and state='BUILDING'
+          """,reason,scheme.id,ticket.id)==1,"INDEX_DRIFT");
+    });
+  }
+}

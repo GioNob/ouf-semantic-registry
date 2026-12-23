@@ -1,0 +1,130 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import it.comune.trieste.ouf.semantic.IsolatedDiscoveryContext;
+import it.comune.trieste.ouf.semantic.adapters.discovery.*;
+import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
+import java.nio.file.*;
+import java.time.Clock;
+import java.util.*;
+import java.util.concurrent.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.TransientDataAccessResourceException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@SpringBootTest(properties={"ouf.semantic.row-model.live-catalog=true",
+    "ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
+  private static final String TENANT = "d181";
+  @Autowired JdbcTemplate db;
+  @Autowired TransactionTemplate tx;
+  @Autowired DiscoveryService discovery;
+  @TempDir Path temp;
+
+  private CodelistV2Worker restart() {
+    return new CodelistV2Worker(db,tx,TENANT,new RowModelNegotiation(true,List.of()));
+  }
+
+  private RowModelCatalog.Release publish(int epoch) throws Exception {
+    var dir = temp.resolve("mirror"+epoch);
+    RowModelMirror.load(dir,OntopiaReleaseTest.TTL + """
+        m:elemento skos:inScheme m:elenco ; skos:notation "%d" ; skos:exactMatch m:ref .
+        m:empty a skos:ConceptScheme .
+        m:invalid a skos:ConceptScheme .
+        m:malformed a skos:Concept ; skos:inScheme m:invalid ; skos:notation m:ref .
+        """.formatted(epoch));
+    var settings = RowModelMirror.settings(dir);
+    var mirror = new OntopiaMirrorProvider(settings,true);
+    var publisher = spy(new OntopiaPublication(db,discovery,settings,"D-180"));
+    var clock = Clock.systemUTC();
+    var outbox = new RowModelOutbox(db,tx,TENANT,"e".repeat(64),clock);
+    var base = JSON.createObjectNode().put("version","v1").put("publicationSetId",new UUID(0,0).toString());
+    base.put("turtle","").putArray("valueMaps");
+    var catalog = Files.writeString(temp.resolve("catalog"),canonical(base));
+    var pins = Files.writeString(temp.resolve("release"),JSON.createObjectNode().put("epoch",epoch)
+        .put("catalogHash",hash(base)).put("mirrorManifestSha256",settings.manifestSha256()).toString());
+    var worker = new RowModelCatalog(pins,catalog,settings,outbox,mirror,
+        new RowModelCatalogAttempts(db,tx,TENANT,clock),new LiveCatalog(db,TENANT,publisher));
+    var gateway = mock(RowModelGateway.class);
+    var baseRelease = worker.poll();
+    outbox.deliver(gateway,baseRelease.revision());
+    var published = worker.poll();
+    assertEquals(OntopiaPublicationWorker.Phase.PUBLISHED,worker.publicationPhase());
+    outbox.deliver(gateway,published.revision());
+    return worker.admittedForIndex();
+  }
+
+  @Test void restartAfterFencedFailureAndPreserveOlderGenerations() throws Exception {
+    var release = publish(1);
+    var store = new CodelistV2Store(db,TENANT);
+    var scheme = OntopiaReleaseTest.B+"elenco";
+    var generation = release.view().generation();
+    var set = release.view().catalog().publicationSetId();
+    var publisher = release.live().publisher;
+    // Lose the DB after the first page insert. Neither the page nor READY may commit.
+    doCallRealMethod().doThrow(new TransientDataAccessResourceException("unavailable"))
+        .doThrow(new TransientDataAccessResourceException("unavailable")).doCallRealMethod()
+        .when(publisher).checkFrame();
+    restart().advance(release);
+    assertEquals(0,db.queryForObject("select count(*) from ouf_sem.codelist_v2_page",Integer.class));
+    assertEquals("PAUSED",CodelistV2Store.status(db,TENANT,set).get("state"));
+    assertThrows(IllegalArgumentException.class, () -> store.index(scheme,generation));
+    assertTrue(db.queryForObject("select count(*)>0 from ouf_sem.codelist_v2_checkpoint",Boolean.class));
+    db.update("update ouf_sem.codelist_v2_run set attempts=128,started_at=now()-interval '2 days',next_at=now()");
+    restart().advance(release);
+    assertTrue(db.queryForObject("""
+        select state='PAUSED' and attempts=129 and next_at>now()+interval '14 minutes'
+        from ouf_sem.codelist_v2_run
+        """,Boolean.class));
+    assertEquals(true,CodelistV2Store.status(db,TENANT,set).get("incidentOpen"));
+    db.update("update ouf_sem.codelist_v2_run set next_at=now()");
+    Files.writeString(temp.resolve("mirror1/closure.json")," ",StandardOpenOption.APPEND);
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      var a = pool.submit(() -> restart().advance(release));
+      var b = pool.submit(() -> restart().advance(release));
+      a.get(30,TimeUnit.SECONDS);
+      b.get(30,TimeUnit.SECONDS);
+    }
+    restart().advance(release);
+    var status = CodelistV2Store.status(db,TENANT,set);
+    var publication = new OntopiaPublicationStatus(db,RowModelMirror.settings(temp.resolve("mirror1")),true,TENANT,true);
+    assertTrue(status.equals(publication.read().get("codelistV2")));
+    assertEquals(130L,status.get("attempts"));
+    assertEquals(1L,status.get("ready"));
+    assertEquals(2L,status.get("degraded"));
+    assertEquals(0L,status.get("building"));
+    assertEquals(Map.of("EMPTY",1L,"INVALID_PROJECTION",1L),status.get("reasons"));
+    var previous = store.index(scheme,generation);
+    assertEquals(1,previous.pages().size());
+    assertThrows(IllegalArgumentException.class, () -> new CodelistV2Store(db,"other").index(scheme,generation));
+    var next = publish(2);
+    restart().advance(next);
+    assertEquals(1,store.index(scheme,next.view().generation()).pages().size());
+    assertTrue(previous.equals(store.index(scheme,generation)));
+    db.update("""
+        delete from ouf_sem.codelist_v2_page where scheme_id in
+        (select s.id from ouf_sem.codelist_v2_scheme s join ouf_sem.codelist_v2_run r
+         on r.id=s.run_id where r.publication_set_id=?)
+        """,set);
+    assertThrows(IllegalArgumentException.class, () -> store.index(scheme,generation));
+    assertEquals(1,store.index(scheme,next.view().generation()).pages().size());
+    assertEquals(0L,CodelistV2Store.status(db,TENANT,set).get("ready"));
+    var bad = publish(3);
+    Files.writeString(temp.resolve("mirror3/closure.json")," ",StandardOpenOption.APPEND);
+    restart().advance(bad);
+    restart().advance(bad);
+    var blocked = CodelistV2Store.status(db,TENANT,bad.view().catalog().publicationSetId());
+    assertEquals("CLOSURE_INVALID",blocked.get("reason"));
+    assertEquals(1L,blocked.get("attempts"));
+    assertEquals(3L,blocked.get("degraded"));
+    assertThrows(IllegalArgumentException.class, () -> store.index(scheme,bad.view().generation()));
+    assertEquals(1,store.index(scheme,next.view().generation()).pages().size());
+    assertEquals(0,db.queryForObject("select count(*) from ouf_sem.approval_decision",Integer.class));
+  }
+}

@@ -57,6 +57,9 @@ class OntopiaClosureHeapTest {
     assertEquals(2500, verified.closure().nodeCount());
     assertEquals(2500, verified.closure().factCount());
     assertEquals(0, verified.closure().issueCount());
+    var delivered = new java.util.concurrent.atomic.AtomicInteger();
+    OntopiaClosure.stage(dir,verified,ignored -> delivered.incrementAndGet());
+    assertEquals(verified.closure().nodeCount(),delivered.get());
     var matches = new ArrayList<Id>();
     var last = new Id("latest", CV + 3499);
     OntopiaClosure.forEach(dir, verified, Set.of(last), node -> matches.add(node.content().id()));

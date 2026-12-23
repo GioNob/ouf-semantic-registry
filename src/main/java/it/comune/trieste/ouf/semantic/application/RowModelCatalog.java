@@ -131,6 +131,11 @@ public final class RowModelCatalog {
     this.attempts = attempts;
   }
 
+  Release admittedForIndex() {
+    var current = state.get();
+    return current.phase()==Phase.READY && publication!=null ? current.release() : null;
+  }
+
   Phase phase() { return state.get().phase; }
   /** The last failed load, as a code. */
   String cause() { return cause; }

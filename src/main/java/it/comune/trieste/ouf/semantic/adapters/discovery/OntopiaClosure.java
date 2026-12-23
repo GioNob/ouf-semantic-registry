@@ -94,6 +94,18 @@ record OntopiaClosure(int profileVersion, String profileSha256, List<Node> nodes
       throw new IOException("Closure digest mismatch");
   }
 
+  // The sink is private staging only. No observation may escape until the final digest succeeds.
+  static void stage(Path directory, Verified snapshot, Consumer<Node> sink) throws IOException {
+    if (!snapshot.closure().linkedDefinitionsPreserved()) throw new IOException("CLOSURE_REQUIRED");
+    if (Files.notExists(directory.resolve(FILE),LinkOption.NOFOLLOW_LINKS)) throw new NoSuchFileException(FILE);
+    var hash = sha256Digest();
+    try (var in = open(directory,snapshot.manifest(),hash)) {
+      var summary = scan(in,snapshot.manifest(),sink);
+      if (!snapshot.closure().equals(summary)) throw new IOException("CLOSURE_CHANGED");
+    }
+    checkDigest(hash,snapshot.manifest());
+  }
+
   static void forEach(Path directory, Verified snapshot, Set<Id> requested, Consumer<Node> sink) throws IOException {
     forEach(directory, snapshot, node -> {
       if (requested.contains(node.content().id())) sink.accept(node);

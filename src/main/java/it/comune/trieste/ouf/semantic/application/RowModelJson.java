@@ -98,7 +98,7 @@ final class RowModelJson {
     return basis;
   }
 
-  private static JsonNode schema(String name) {
+  static JsonNode schema(String name) {
     try (var in = RowModelJson.class.getResourceAsStream("/" + name + ".schema.json")) {
       return JSON.readTree(Objects.requireNonNull(in));
     } catch (IOException e) {
@@ -210,7 +210,7 @@ final class RowModelJson {
   }
 
   // Keywords used by the document (referenceCase is a test-only wrapper).
-  private static String violation(JsonNode root, JsonNode v, JsonNode s, String path) {
+  static String violation(JsonNode root, JsonNode v, JsonNode s, String path) {
     if (s.isBoolean()) return s.booleanValue() ? null : path + ":additionalProperties";
     if (s.has("$ref")) {
       String error = violation(root, v, root.at(s.get("$ref").textValue().substring(1)), path);

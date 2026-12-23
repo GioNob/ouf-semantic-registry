@@ -13,11 +13,19 @@ import org.springframework.transaction.annotation.Transactional;
 public class OntopiaPublicationStatus {
   private static final int MAX_EXCLUDED = 10_000;
   private final JdbcTemplate db;
+  private final boolean valuesV2;
   private final String manifest, scope, tenant;
 
+  public OntopiaPublicationStatus(JdbcTemplate db, OntopiaMirrorProperties mirror, boolean enabled, String tenant) {
+    this(db,mirror,enabled,tenant,false);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
   public OntopiaPublicationStatus(JdbcTemplate db, OntopiaMirrorProperties mirror,
       @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean enabled,
-      @Value("${ouf.semantic.row-model.remote.tenant:}") String tenant) {
+      @Value("${ouf.semantic.row-model.remote.tenant:}") String tenant,
+      @Value("${ouf.semantic.row-model.codelist-v2-enabled:false}") boolean valuesV2) {
+    this.valuesV2 = valuesV2;
     this.db = db;
     this.tenant = tenant;
     manifest = enabled && mirror.enabled() ? mirror.manifestSha256().strip().toLowerCase(Locale.ROOT) : null;
@@ -56,9 +64,12 @@ public class OntopiaPublicationStatus {
             "CONFLICT".equals(rs.getString(2)) ? "IRI già presente nel catalogo" : reason(rs.getString(3))),
         release.set(), MAX_EXCLUDED + 1);
     if (excluded.size() > MAX_EXCLUDED) throw new RowModelCatalog.Unavailable();
-    return Map.of("status","PUBLISHED","commit",release.commit(),"manifestSha256",manifest,
+    var result = new LinkedHashMap<String,Object>();
+    if (valuesV2) result.put("codelistV2",CodelistV2Store.status(db,tenant,release.set()));
+    result.putAll(Map.of("status","PUBLISHED","commit",release.commit(),"manifestSha256",manifest,
         "classes",counts.get("classes"),"properties",counts.get("properties"),
-        "relations",counts.get("relations"),"excluded",excluded);
+        "relations",counts.get("relations"),"excluded",excluded));
+    return result;
   }
 
   private Map<String,Object> progress() {
