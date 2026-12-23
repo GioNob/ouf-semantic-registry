@@ -27,7 +27,16 @@ final class CodelistV2Verification {
   interface Blocks {
     List<RowIndex.Outcome> read(String rule, int offset);
     void save(String rule, int offset, List<RowIndex.Outcome> outcomes);
+    byte[] progress();
+    /** Replaces every block and any earlier progress of this operation. Null starts from scratch. */
+    void advance(byte[] progress);
   }
+  /** All that a search keeps of the rules already compared. The chain proves which ones and in what order. */
+  private record Progress(int compared, String chain, Candidate best, Candidate diagnostic,
+                          String[] agreement, boolean divergent) {}
+  private static final com.fasterxml.jackson.databind.ObjectMapper STATE = JSON.copy().setVisibility(
+      com.fasterxml.jackson.annotation.PropertyAccessor.FIELD,
+      com.fasterxml.jackson.annotation.JsonAutoDetect.Visibility.ANY);
   private final boolean third;
   private final Blocks blocks;
   private final Runnable fence;
@@ -52,6 +61,9 @@ final class CodelistV2Verification {
   private Set<String> stable = Set.of();
   private ObjectNode policy;
   private boolean divergent;
+  private Progress saved;
+  private int compared;
+  private String chain = "";
 
   private CodelistV2Verification(JsonNode proposal, JsonNode evidence, Runnable fence, Blocks blocks) {
     this.fence = fence;
@@ -112,6 +124,7 @@ final class CodelistV2Verification {
                              CodelistV2Identities identities, Runnable fence, Blocks blocks) {
     var search = new CodelistV2Verification(proposal,evidence,fence,blocks);
     boolean proposed = false;
+    if (blocks!=null) search.restore();
     for (var index : selection.ready()) {
       fence.run();
       var m = index.manifest();
@@ -138,6 +151,7 @@ final class CodelistV2Verification {
         return limited;
       }
     }
+    if (search.saved!=null) throw search.restart();
     fence.run();
     var result = search.result(evidence,proposed);
     if (!selection.degraded().isEmpty())
@@ -250,8 +264,50 @@ final class CodelistV2Verification {
       work += (long)routes.size()*observations.size();
       require(work <= 32_000_000L,"CODELIST_SEARCH_LIMIT");
       checkTime();
-      score(ruleFor(m,routes),routes,entries);
+      var rule = ruleFor(m,routes);
+      if (blocks==null) score(rule,routes,entries);
+      else if (!replayed(rule)) {
+        score(rule,routes,entries);
+        save();
+        advanced = true;
+        checkTime();
+      }
     }
+  }
+
+  private void restore() {
+    byte[] data = blocks.progress();
+    if (data==null) return;
+    try { saved = STATE.readValue(data,Progress.class); }
+    catch (java.io.IOException otherVersion) { throw restart(); }
+    if (saved.compared<1 || saved.agreement==null || saved.agreement.length!=observations.size()) throw restart();
+  }
+
+  // Another version of the rules can leave a different prefix. Discard it and start again, never stop.
+  private RuntimeException restart() {
+    blocks.advance(null);
+    return new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(
+        java.time.Duration.ZERO,"VERIFY_PROGRESS");
+  }
+
+  private boolean replayed(ObjectNode rule) {
+    chain = hash(JSON.createArrayNode().add(chain).add(hash(rule)));
+    compared++;
+    if (saved==null) return false;
+    if (compared==saved.compared) {
+      if (!chain.equals(saved.chain)) throw restart();
+      best = saved.best;
+      diagnostic = saved.diagnostic;
+      divergent = saved.divergent;
+      System.arraycopy(saved.agreement,0,agreement,0,agreement.length);
+      saved = null;
+    }
+    return true;
+  }
+
+  private void save() {
+    try { blocks.advance(STATE.writeValueAsBytes(new Progress(compared,chain,best,diagnostic,agreement,divergent))); }
+    catch (java.io.IOException invalid) { throw new IllegalArgumentException("CODELIST_CHECKPOINT"); }
   }
 
   private ObjectNode ruleFor(JsonNode m, List<Route> routes) {
@@ -310,11 +366,12 @@ final class CodelistV2Verification {
             if (engine==null) engine = new CodelistV3Resolver(rule,entries);
             block = new ArrayList<>(end-index);
             for (int i=index;i<end;i++) block.add(engine.apply(observations.get(i).fields()));
-            if (blocks!=null) {
+            // The last block goes straight into the progress of the whole rule.
+            if (blocks!=null && end<observations.size()) {
               blocks.save(digest,index,block);
               advanced = true;
             }
-            checkTime();
+            if (blocks==null || end<observations.size()) checkTime();
           }
           require(block.size()==end-index,"CODELIST_CHECKPOINT");
         }

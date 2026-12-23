@@ -200,7 +200,14 @@ class CodelistV3Test {
     var selection = new CodelistV2Indexes.Selection(List.of(CodelistV2Projection.checked(sample.base)),Map.of());
     class Saved implements CodelistV2Verification.Blocks {
       final Map<Integer,byte[]> saved = new HashMap<>();
+      final Set<Integer> written = new TreeSet<>();
+      byte[] progress;
       boolean interrupt = true;
+      public byte[] progress() { return progress; }
+      public void advance(byte[] next) {
+        saved.clear();
+        progress = next;
+      }
       public List<ouf.codelist.v3.RowIndex.Outcome> read(String rule, int first) {
         if (!saved.containsKey(first)) return null;
         try { return Arrays.asList(JSON.readValue(saved.get(first),ouf.codelist.v3.RowIndex.Outcome[].class)); }
@@ -208,6 +215,7 @@ class CodelistV3Test {
       }
       public void save(String rule, int first, List<ouf.codelist.v3.RowIndex.Outcome> block) {
         if (interrupt && first==512) throw new java.util.concurrent.CancellationException();
+        assertTrue(written.add(first));
         try { assertNull(saved.put(first,JSON.writeValueAsBytes(block))); }
         catch (java.io.IOException invalid) { throw new AssertionError(invalid); }
       }
@@ -219,9 +227,22 @@ class CodelistV3Test {
     assertEquals(Set.of(0),blocks.saved.keySet());
     blocks.interrupt = false;
     var result = verify.get();
-    assertEquals(Set.of(0,512,1024),blocks.saved.keySet());
+    // The compared rule leaves its counts, not its blocks.
+    assertEquals(Set.of(0,512),blocks.written);
+    assertTrue(blocks.saved.isEmpty());
+    assertNotNull(blocks.progress);
     assertEquals(1025,result.at("/receipt/distinct/positive").asInt());
     assertEquals(1033,result.at("/receipt/rows/positive").asInt());
     assertEquals(sample.verify(sample.base).at("/published/ruleHash"),result.at("/published/ruleHash"));
+    // A prefix left by other rules is discarded and the next attempt starts again.
+    for (var stale : List.of("{\"compared\":1,\"unknown\":0}".getBytes(),
+        new String(blocks.progress).replaceFirst("\"chain\":\"[^\"]*","\"chain\":\"x").getBytes(),
+        new String(blocks.progress).replaceFirst("\"compared\":\\d+","\"compared\":99").getBytes())) {
+      blocks.progress = stale;
+      blocks.written.clear();
+      assertThrows(it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable.class,verify::get);
+      assertNull(blocks.progress);
+      assertEquals(result.at("/published/ruleHash"),verify.get().at("/published/ruleHash"));
+    }
   }
 }
