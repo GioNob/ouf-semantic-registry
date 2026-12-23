@@ -116,7 +116,7 @@ d739f5e0a84d43123d854eb11c15b1527a87190b85cb4efc5867e97d7c315872  src/main/java/
 79d0f09bdb3b10f3b2d33376a7df1e2a6791785a2ca02a8cdccbc4f8dcfd48de  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/DiscoveryLexicalRanking.java
 5f49021ead5a2071fc00e868a0e9919450a31dff11a68f0cf579282e8bd36eed  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/Ed25519RateLimitOriginVerifier.java
 c931e4c7c040288a74c0a1f6befd179351484521a63ec77b05e55ade67331f44  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/GatewayOAuthProperties.java
-cfaf1fe61205e555c3d11c45abf2b93aa9c89cd4c27d8cf4987f544dd1db33c6  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/ItalianDiscoveryText.java
+4660c4faaa5c7e84acbc3179550d20226e0cd12a218195da1ba2261022c6e825  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/ItalianDiscoveryText.java
 a5ea4338d59a1a9521ab3e1dcaf7a9a452303f67021921d0a9f81b3a73317321  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntologyProvenance.java
 3a9e34572af518c83004f88d647e27f9642e44d94804000bcab9807b59586972  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaIndex.java
 c89b2c97cbd8c003ef065cc33e0bc23a8750613f2ed9fbcbf669aab2d36bec73  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaKeywords.java

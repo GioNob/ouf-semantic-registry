@@ -43,8 +43,8 @@ final class ItalianDiscoveryText {
   }
 
   // Sources: discovery spike strategies.py (#79, directional R3 recall), OntoPiA labels
-  // and local names (schools-index-v1.ttl). "Codice postale" for CAP comes from
-  // prova-umano-20261223.md, matched to the Italian and English mirror labels.
+  // and local names (schools-index-v1.ttl). "Codice postale" is the common
+  // Italian wording for CAP, matched to the Italian and English mirror labels.
   // Keep directional query expansions out of equivalence matching and vice versa.
   private record Forms(String word, List<String> recall, List<String> equivalent) {}
   private static Forms both(String word, String... variants) {
