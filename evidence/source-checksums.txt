@@ -318,7 +318,7 @@ ee6fcdcc0849f3527d7a4407b4f4c4e60f2320742af8ec1456ebd460e66c1626  src/test/java/
 090d1af8ecabd39e7902ada89f847790ba000a02337d5605038a907f45866e5e  src/test/java/it/comune/trieste/ouf/semantic/HttpApiRuntimeTest.java
 84043788d11d34c38a6d5641e7af692310baafed72abd14391d26104ee05d63b  src/test/java/it/comune/trieste/ouf/semantic/IsolatedSemanticDatabase.java
 cb191d6bf1d95377c3eba2e42e55d2799e56c6296c32eafc38fddeabc15be12c  src/test/java/it/comune/trieste/ouf/semantic/LivePublishedBatchTest.java
-b694b17b9081b932ff4a0abdfe0488b5eac8a83739e150d533a00bd6f5fa4757  src/test/java/it/comune/trieste/ouf/semantic/MigrationInventory.java
+e9d0ae15d531a43255b6651e002f809e31bc3db94d686454ed17caec500f6b85  src/test/java/it/comune/trieste/ouf/semantic/MigrationInventory.java
 4a992db3d9631c7b7aa95274b43f69f98225cf67a0fd6f763acb6881a682497c  src/test/java/it/comune/trieste/ouf/semantic/ObservabilityRuntimeTest.java
 e64f74501942fdd53023bb938cb943ac527c9789195aafd0f903057a6f671719  src/test/java/it/comune/trieste/ouf/semantic/OpenApiBoundaryTest.java
 29ca5014ab86e16821f3000c71da1e44b2b4d68b6fe34c594533dd0daf10bcf5  src/test/java/it/comune/trieste/ouf/semantic/Postgres17RuntimeTest.java
