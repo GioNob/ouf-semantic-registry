@@ -15,7 +15,8 @@ public final class MigrationInventory {
       int version = Integer.parseInt(name.substring(1, name.indexOf("__")));
       if (scripts.putIfAbsent(version, name) != null) throw new IllegalStateException("Duplicate migration " + version);
     }
-    if (!scripts.keySet().equals(java.util.stream.IntStream.rangeClosed(1, 48)
+    if (!scripts.keySet().equals(java.util.stream.IntStream.concat(java.util.stream.IntStream.rangeClosed(1, 48),
+        java.util.stream.IntStream.of(50))
         .boxed().collect(java.util.stream.Collectors.toSet())))
       throw new IllegalStateException("Incomplete SQL migration inventory");
     return scripts;

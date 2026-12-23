@@ -26,6 +26,7 @@ final class CodelistExchangeStore {
   }
 
   private static String upload(ObjectNode request) {
+    if (CodelistV2Exchange.selected(request)) return CodelistV2Exchange.attestation(request);
     return hash(JSON.createArrayNode().add(request.get("proposal")).add(request.get("evidenceHash")));
   }
 
@@ -102,7 +103,9 @@ final class CodelistExchangeStore {
   ObjectNode assemble(String tenant, ObjectNode finish) {
     String id = upload(finish);
     var request = finish.deepCopy();
-    var evidence = (ObjectNode)request.remove("context");
+    var context = (ObjectNode)request.remove("context");
+    var evidence = CodelistV2Exchange.selected(finish) ? JSON.createObjectNode() : context;
+    if (evidence != context) evidence.set("context",context);
     var items = evidence.putArray("observations");
     db.query("""
         select page_offset,page_hash,sealed from ouf_sem.codelist_chunk join ouf_sem.codelist_upload
@@ -125,6 +128,13 @@ final class CodelistExchangeStore {
 
   void publish(CodelistSessions.Claim claim, ObjectNode result, ObjectNode request,
       RowModelCatalog.Release release, RowModelNegotiation config) {
+    if (result.has("published")) {
+      var receipt = result.get("receipt");
+      CodelistV2Exchange.check(result.get("published"),receipt);
+      save(claim,receipt,"receipt",result.at("/published/verification/receiptHash"),receipt);
+      save(claim,receipt,"evidence",receipt.get("evidenceHash"),request.get("evidence"));
+      return;
+    }
     if (!result.has("candidate")) return;
     var rule = result.at("/candidate/rule");
     var receipt = result.path("receipt");
@@ -153,7 +163,7 @@ final class CodelistExchangeStore {
   }
 
   private void save(CodelistSessions.Claim c, JsonNode receipt, String kind, JsonNode digest, JsonNode content) {
-    var result = result(kind, digest.asText(), content);
+    var result = result(kind, digest.asText(), content,"ouf.codelist.receipt.v2".equals(receipt.path("contract").asText()));
     var sealed = vault.material("artifact/" + c.operation() + "/" + kind, canonical(result).getBytes(UTF_8), true);
     capacity(c.tenant(), sealed.length);
     db.update("insert into ouf_sem.codelist_artifact values (?,?,?,?,?,?,?)", c.tenant(), c.operation(),
@@ -161,10 +171,17 @@ final class CodelistExchangeStore {
   }
 
   static ObjectNode result(String kind, String digest, JsonNode content) {
+    return result(kind,digest,content,false);
+  }
+
+  private static ObjectNode result(String kind, String digest, JsonNode content, boolean second) {
     require(hash(content).equals(digest), "CODELIST_CONTENT");
     var result = JSON.createObjectNode().put("kind",kind).put("digest",digest);
     result.set("content",content);
-    exchange(result, "artifactResult");
+    if (second) {
+      CodelistV2Contract.shape(content,kind);
+      result.putArray("extensions").add(CodelistV2Contract.PROFILE);
+    } else exchange(result, "artifactResult");
     if (canonical(result).getBytes(UTF_8).length > ARTIFACT_BYTES) throw new RowModelRemote.TooLarge();
     return result;
   }
@@ -174,20 +191,22 @@ final class CodelistExchangeStore {
     var rows = db.query("""
         select a.operation,a.sealed,r.pin_hash from ouf_sem.codelist_artifact a join ouf_sem.codelist_receipt r
         using(tenant_id,operation) where tenant_id=? and source_hash=? and generation=? and kind=? and digest=?
+          and (r.receipt->>'contract'='ouf.codelist.receipt.v2')=?
         order by a.operation limit 1
         """, (rs,i) -> {
           String op = rs.getString(1);
           var proof = new RowModelProofs(db).load(tenant, rs.getString(3), op, null);
           var expected = switch (kind) {
-            case "receipt" -> proof.at("/candidate/verification/receiptHash");
+            case "receipt" -> proof.at(proof.has("published") ? "/published/verification/receiptHash" : "/candidate/verification/receiptHash");
             case "evidence" -> proof.at("/receipt/evidenceHash");
             default -> proof.at("/candidate/rule/match/localMapHash");
           };
           require(request.get("digest").equals(expected) && request.get("sourceId").equals(proof.at("/receipt/sourceId"))
               && request.get("generation").equals(proof.at("/receipt/generation")), "CODELIST_CHAIN");
           var stored = read(vault.material("artifact/" + op + "/" + kind, rs.getBytes(2), false));
-          return result(kind, digest, stored.required("content"));
-        }, tenant, hash(request.get("sourceId")), request.get("generation").asText(), kind, digest);
+          return result(kind, digest, stored.required("content"),proof.has("published"));
+        }, tenant, hash(request.get("sourceId")), request.get("generation").asText(), kind, digest,
+        CodelistV2Exchange.selected(request));
     if (rows.isEmpty()) throw new RowModelRemote.Stale();
     return rows.getFirst();
   }

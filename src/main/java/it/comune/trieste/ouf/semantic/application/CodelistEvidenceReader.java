@@ -19,6 +19,10 @@ final class CodelistEvidenceReader {
   }
 
   static void validateRequest(ObjectNode request, String tenant) {
+    if (CodelistV2Exchange.selected(request)) {
+      CodelistV2Exchange.validate(request,tenant);
+      return;
+    }
     boolean page = request.has("context");
     exchange(request, page ? request.has("offset") ? "chunk" : "finalize" : "verify");
     require(request.path("profileVersion").canConvertToInt(), "CODELIST_PROFILE_VERSION");

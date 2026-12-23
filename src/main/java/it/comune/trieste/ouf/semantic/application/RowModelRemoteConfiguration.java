@@ -113,9 +113,17 @@ public class RowModelRemoteConfiguration {
   }
 
   @Bean RowModelRemote rowModelRemote(RowModelCatalog catalog, RowModelGateway gateway,
-      RowModelNegotiation negotiation, JdbcTemplate db, RowModelCsvStore csv, java.util.Optional<RowModelPins> pins) {
-    return new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db), csv,
+      RowModelNegotiation negotiation, JdbcTemplate db, RowModelCsvStore csv, java.util.Optional<RowModelPins> pins,
+      @Value("${ouf.semantic.row-model.codelist-v2-enabled:false}") boolean second,
+      org.springframework.beans.factory.ObjectProvider<CodelistV2Indexes> indexes) {
+    var remote = new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db), csv,
         negotiation.v2Enabled() ? pins.orElseThrow() : null);
+    if (second) {
+      if (!negotiation.v2Enabled() || !negotiation.codelistV1Enabled())
+        throw new IllegalArgumentException("CODELIST_V2_CONFIGURATION");
+      remote.enable(new CodelistV2Exchange(indexes.getObject(),db));
+    }
+    return remote;
   }
 
   @Bean(destroyMethod = "close")

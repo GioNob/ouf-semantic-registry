@@ -1,0 +1,253 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.util.*;
+import static it.comune.trieste.ouf.semantic.application.CodelistV2Contract.*;
+import java.net.URI;
+import java.text.Normalizer;
+import java.util.regex.Pattern;
+
+/** Interpreter for a frozen rule. Experimental identity is confined to the offline contract replay. */
+final class CodelistV2Resolver {
+  private static final Pattern SPACE = Pattern.compile("\\p{IsWhite_Space}+");
+  private static final List<String> PRECEDENCE = List.of("NOTATION","IDENTIFIER","LABEL");
+  private static final List<String> ERRORS = List.of("FIELD_MISSING","NOT_FOUND","PLACEHOLDER",
+      "INVALID_INTERVAL","OUT_OF_PERIOD");
+
+  static String normalize(String text) {
+    String value = SPACE.matcher(Normalizer.normalize(text, Normalizer.Form.NFC)).replaceAll(" ");
+    var result = new StringBuilder();
+    int start = value.startsWith(" ") ? 1 : 0, end = value.endsWith(" ") ? value.length()-1 : value.length();
+    for (int i=start;i<end;) {
+      int cp = value.codePointAt(i);
+      result.appendCodePoint(Character.toLowerCase(cp));
+      i += Character.charCount(cp);
+    }
+    return result.toString();
+  }
+
+  private static boolean contains(JsonNode items, JsonNode expected) {
+    for (var item : items) if (item.equals(expected)) return true;
+    return false;
+  }
+
+  static boolean eligible(JsonNode c, JsonNode target) {
+    return contains(c.get("types"),target.get("rangeIri"))
+        && (target.get("branchIri").isNull() || contains(c.get("branches"),target.get("branchIri")))
+        && (target.get("level").isNull() || contains(c.get("levels"),target.get("level")));
+  }
+
+  static final class Route {
+    final JsonNode spec;
+    final String field, criterion;
+    final int priority;
+    final Set<String> placeholders = new HashSet<>();
+    final Map<String,List<Entry>> keys = new HashMap<>();
+
+    Route(JsonNode spec, List<Entry> entries) {
+      this.spec = spec;
+      field = spec.get("field").asText();
+      criterion = spec.get("criterion").asText();
+      priority = PRECEDENCE.indexOf(criterion);
+      for (var p : spec.get("placeholders")) placeholders.add(key(p.asText()));
+      var policy = spec.get("labelPolicy");
+      for (var e : entries) {
+        var c = e.concept();
+        switch (criterion) {
+          case "NOTATION" -> { for (var v : c.get("notations")) add(v,e); }
+          case "IDENTIFIER" -> {
+            for (var v : c.get("identifiers")) if (v.get("identifierType").equals(spec.get("identifierType")))
+              add(v.get("value"),e);
+          }
+          case "LABEL" -> {
+            for (var v : c.get("labels")) if (contains(policy.get("languages"),v.get("language"))
+                && contains(policy.get("kinds"),v.get("kind"))) add(v.get("value"),e);
+          }
+          default -> throw new IllegalArgumentException("SCHEMA");
+        }
+      }
+    }
+
+    private void add(JsonNode value, Entry e) {
+      var list = keys.computeIfAbsent(key(value.asText()), k -> new ArrayList<>(1));
+      if (list.isEmpty() || list.getLast() != e) list.add(e);
+    }
+
+    String key(String value) { return priority == 2 ? normalize(value) : value; }
+  }
+
+  record Outcome(String date, String reason, String failed, Entry entry, List<Integer> used) {}
+  private final JsonNode rule;
+  private final String ruleHash, fixed, dateField, from, until;
+  private final List<Route> routes;
+  private final Map<String,List<Integer>> groups = new LinkedHashMap<>();
+  private final Set<String> ignore;
+  private final boolean requireInterval;
+
+  CodelistV2Resolver(JsonNode rule, List<Route> routes) {
+    this.rule = rule;
+    ruleHash = hash(rule);
+    this.routes = routes;
+    for (int i=0;i<routes.size();i++) groups.computeIfAbsent(routes.get(i).field,k -> new ArrayList<>()).add(i);
+    ignore = new HashSet<>(strings(rule.at("/combination/ignoreEmpty")));
+    var validity = rule.get("validity");
+    fixed = validity.path(validity.has("date") ? "date" : "observedDate").textValue();
+    dateField = validity.path("field").textValue();
+    from = validity.get("from").textValue();
+    until = validity.get("until").textValue();
+    requireInterval = validity.get("requireInterval").booleanValue();
+  }
+
+  static CodelistV2Resolver checked(ObjectNode bundle) {
+    var published = bundle.path("published");
+    var receipt = bundle.path("receipt");
+    var evidence = bundle.path("evidence");
+    shape(published,"published");
+    shape(receipt,"receipt");
+    var rule = published.get("rule");
+    require(hash(rule).equals(published.get("ruleHash").asText()), "CODELIST_RULE_HASH");
+    require(hash(receipt).equals(published.at("/verification/receiptHash").asText()), "CODELIST_RECEIPT_HASH");
+    var obs = observations(evidence);
+    require(hash(evidence).equals(receipt.get("evidenceHash").asText()), "CODELIST_EVIDENCE");
+    var entries = entries(bundle).stream().filter(e -> eligible(e.concept(),rule.get("target"))).toList();
+    rule(rule,evidence.get("context"),bundle.get("manifest"));
+    var routes = new ArrayList<Route>();
+    for (var r : rule.get("routes")) routes.add(new Route(r,entries));
+    var resolver = new CodelistV2Resolver(rule,routes);
+    var counts = new Counts();
+    for (var o : obs) counts.add(resolver.apply(o.fields()),o.frequency());
+    var expected = counts.receipt(evidence,rule,published.at("/verification/assessmentRef").asText());
+    require(canonical(expected).equals(canonical(receipt)), "CODELIST_RECEIPT");
+    return resolver;
+  }
+
+  Outcome apply(Map<String,String> input) {
+    String date = dateField == null ? fixed : input.get(dateField);
+    if (date == null || date.isEmpty()) return new Outcome(null,"REFERENCE_DATE_MISSING",dateField,null,null);
+    if (dateField != null && !date(date)) return new Outcome(null,"REFERENCE_DATE_INVALID",dateField,null,null);
+    if (!inside(date,from,until)) return new Outcome(date,"RULE_OUT_OF_PERIOD",null,null,null);
+    var proof = new ArrayList<Map<String,Integer>>();
+    Map<String,Entry> intersection = null;
+    for (var group : groups.entrySet()) {
+      String name = group.getKey(), raw = input.get(name);
+      if (raw == null || raw.isEmpty()) {
+        if (ignore.contains(name)) continue;
+        return new Outcome(date,"FIELD_MISSING",name,null,null);
+      }
+      var union = new HashMap<String,Entry>();
+      var used = new HashMap<String,Integer>();
+      int reason = 0;
+      for (int i : group.getValue()) {
+        var route = routes.get(i);
+        String key = route.key(raw);
+        if (route.placeholders.contains(key)) { reason = Math.max(reason,2); continue; }
+        reason = Math.max(reason,1);
+        for (var e : route.keys.getOrDefault(key,List.of())) {
+          var p = e.period();
+          if (!p.usable() && (!p.absent() || requireInterval)) { reason = Math.max(reason,3); continue; }
+          if (!inside(date,p.from(),p.until())) { reason = 4; continue; }
+          String iri = e.iri();
+          union.put(iri,e);
+          Integer prior = used.get(iri);
+          if (prior == null || route.priority < routes.get(prior).priority) used.put(iri,i);
+        }
+      }
+      if (union.isEmpty()) return new Outcome(date,ERRORS.get(reason),name,null,null);
+      proof.add(used);
+      if (intersection == null) intersection = union;
+      else intersection.keySet().retainAll(union.keySet());
+    }
+    if (intersection == null || intersection.isEmpty()) return new Outcome(date,"CONFLICTING_EVIDENCE",null,null,null);
+    if (intersection.size() > 1) return new Outcome(date,"AMBIGUOUS",null,null,null);
+    var entry = intersection.values().iterator().next();
+    var used = new ArrayList<Integer>();
+    for (var field : proof) used.add(field.get(entry.iri()));
+    return new Outcome(date,null,null,entry,used);
+  }
+
+  ObjectNode resolve(JsonNode originals) {
+    shape(originals,"input");
+    var match = apply(input(originals));
+    var value = JSON.createObjectNode().put("contract","ouf.codelist.value.v2").put("ruleHash", ruleHash);
+    for (String k : List.of("ruleId","ruleVersion","indexHash","revisionId","target","dependsOn"))
+      value.set(k,rule.get(k));
+    value.set("originals",originals);
+    value.put("referenceDate",match.date());
+    var used = value.putArray("routesUsed");
+    if (match.reason() != null) {
+      value.put("status","UNRESOLVED").put("reason",match.reason());
+      if (match.failed() != null) value.put("failedField",match.failed());
+    } else {
+      value.put("status","RESOLVED").put("iri",match.entry().iri());
+      for (int i : match.used()) {
+        var r = routes.get(i);
+        used.addObject().put("field",r.field).put("route",i).put("criterion",r.criterion);
+      }
+      if (rule.has("identityPolicy")) identity(value,match.entry().concept(),rule.get("identityPolicy"));
+    }
+    shape(value,"value");
+    return value;
+  }
+
+  private static void identity(ObjectNode value, JsonNode concept, JsonNode policy) {
+    var direct = new HashSet<String>();
+    for (var link : concept.get("identities")) if (link.get("source").equals(policy.get("source"))
+        && link.get("predicate").equals(policy.get("predicate"))) direct.add(link.get("iri").asText());
+    if (direct.size() != 1) return;
+    try {
+      URI origin = URI.create(policy.get("authority").asText()), iri = URI.create(direct.iterator().next());
+      if (origin.getUserInfo() != null || iri.getUserInfo() != null || origin.getHost() == null
+          || !origin.getHost().equalsIgnoreCase(iri.getHost()) || origin.getPort() != iri.getPort()
+          || !origin.getScheme().equalsIgnoreCase(iri.getScheme()) || !origin.getRawPath().isEmpty()
+          || origin.getQuery() != null || origin.getFragment() != null) return;
+      value.put("stableIri",iri.toString()).set("stablePredicate",policy.get("predicate"));
+      value.set("stableSource",policy.get("source"));
+    } catch (IllegalArgumentException invalid) { /* No proven origin. */ }
+  }
+
+  static final class Coverage {
+    long total, matched, missing, ambiguous, conflicting, outside, notFound;
+    void add(String reason, long n) {
+      total += n;
+      if (reason == null) matched += n;
+      else switch (reason) {
+        case "FIELD_MISSING" -> missing += n;
+        case "NOT_FOUND" -> notFound += n;
+        case "CONFLICTING_EVIDENCE" -> conflicting += n;
+        case "AMBIGUOUS" -> ambiguous += n;
+        case "OUT_OF_PERIOD", "RULE_OUT_OF_PERIOD" -> outside += n;
+        default -> { }
+      }
+    }
+    ObjectNode json() {
+      return JSON.createObjectNode().put("total",total).put("matched",matched).put("missing",missing)
+          .put("unmatched",total-missing-matched).put("ambiguous",ambiguous).put("conflicting",conflicting)
+          .put("outOfPeriod",outside);
+    }
+  }
+
+  static final class Counts {
+    final Coverage distinct = new Coverage(), rows = new Coverage();
+    void add(Outcome outcome, long frequency) {
+      distinct.add(outcome.reason(),1);
+      rows.add(outcome.reason(),frequency);
+    }
+    String status() {
+      return distinct.matched == 0 ? "INCOMPATIBLE"
+          : distinct.matched + distinct.missing == distinct.total ? "VERIFIED" : "VERIFIED_PARTIAL";
+    }
+    ObjectNode receipt(JsonNode evidence, JsonNode rule, String assessment) {
+      var result = ((ObjectNode)evidence.get("context")).deepCopy().put("contract","ouf.codelist.receipt.v2")
+          .put("assessmentRef",assessment).put("ruleHash",hash(rule)).put("evidenceHash",hash(evidence))
+          .put("status",status());
+      result.set("indexHash",rule.get("indexHash"));
+      result.set("field",rule.get("field"));
+      result.set("distinct",distinct.json());
+      result.set("rows",rows.json());
+      shape(result,"receipt");
+      return result;
+    }
+  }
+}

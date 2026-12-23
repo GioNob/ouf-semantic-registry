@@ -78,29 +78,43 @@ final class CodelistSessions {
 
   private int start(String tenant, String operation, long number, long cumulative, Instant now) {
     return db.update("""
-        insert into ouf_sem.codelist_session values (?, ?, ?, 'RUNNING', ?, ?, ?, 1, ?, ?, 'PIN', null)
+        insert into ouf_sem.codelist_session
+          (tenant_id,operation,session_no,state,started_at,deadline,next_at,attempts,cumulative,fence,checkpoint,reason)
+        values (?, ?, ?, 'RUNNING', ?, ?, ?, 1, ?, ?, 'PIN', null)
         on conflict do nothing
         """, tenant, operation, number, Timestamp.from(now), Timestamp.from(now.plusSeconds(86400)),
         Timestamp.from(now.plusSeconds(300)), cumulative + 1, cumulative + 1);
   }
 
-  record Pending(String operation, byte[] sealed) {}
+  record Pending(String operation, byte[] sealed, boolean second) {}
 
   Pending due(String tenant) {
+    return due(tenant,true);
+  }
+
+  Pending due(String tenant, boolean enabled) {
     var rows = db.query("""
-        select p.operation,p.sealed from ouf_sem.codelist_pending p join ouf_sem.codelist_session s
+        select p.operation,p.sealed,s.joint_evidence from ouf_sem.codelist_pending p join ouf_sem.codelist_session s
         using(tenant_id,operation) where tenant_id=? and s.state in ('OPEN','PAUSED','RUNNING')
-        and next_at<=? order by next_at,p.operation limit 1
-        """, (rs,i) -> new Pending(rs.getString(1), rs.getBytes(2)), tenant, Timestamp.from(clock.instant()));
+        and (not s.joint_evidence or ?) and next_at<=? order by next_at,p.operation limit 1
+        """, (rs,i) -> new Pending(rs.getString(1), rs.getBytes(2), rs.getBoolean(3)), tenant, enabled,
+        Timestamp.from(clock.instant()));
     return rows.isEmpty() ? null : rows.getFirst();
   }
 
   Claim reserve(String tenant, String operation) { return reserve(tenant, operation, null, null); }
 
   Claim reserve(String tenant, String operation, String source, byte[] sealed) {
+    return reserve(tenant,operation,source,sealed,false);
+  }
+
+  Claim reserve(String tenant, String operation, String source, byte[] sealed, boolean second) {
     return tx.execute(status -> {
       var now = clock.instant();
       if (start(tenant, operation, 1, 0, now) == 1) {
+        if (second) db.update("""
+            update ouf_sem.codelist_session set joint_evidence=true where tenant_id=? and operation=?
+            """,tenant,operation);
         if (sealed != null) {
           // Admission is serialized only for this short transaction. No database lock during evaluation.
           db.query("select pg_advisory_xact_lock(hashtextextended(?, 169))", (rs,i) -> true, tenant);
@@ -117,16 +131,19 @@ final class CodelistSessions {
       if ("DONE".equals(c.state())) return c;
       if ("BLOCKED".equals(c.state())) throw new RowModelRemote.Stale();
       if (now.isBefore(c.next())) throw new RowModelGateway.Unavailable(Duration.between(now, c.next()));
-      // OPEN admits only recovery probes. A restart is not a recovery signal.
+      // D-155 keeps v2 OPEN through the full attempt. Only fenced completion clears it.
       boolean probe = c.attempts() >= 128 || !now.isBefore(c.deadline()) || "OPEN".equals(c.state());
       db.update("""
-          update ouf_sem.codelist_session set state=?, attempts=attempts+?, cumulative=cumulative+?,
+          update ouf_sem.codelist_session set state=?, attempts=attempts+?,
+          cumulative=cumulative+case when joint_evidence then 1 else ? end,
           reason=case when state='RUNNING' then 'SOURCE_OUTCOME_UNKNOWN' else reason end,
-          fence=fence+1, next_at=case when reason='CREDENTIAL' then ?::timestamptz else ?::timestamptz end
+          fence=fence+1, next_at=case when reason='CREDENTIAL' then ?::timestamptz
+            when joint_evidence and ? then ?::timestamptz else ?::timestamptz end
           where tenant_id=? and operation=? and session_no=?
           """, probe ? "OPEN" : "RUNNING", probe ? 0 : 1, probe ? 0 : 1,
           // Reserve the daily issuer probe before I/O, even if the worker dies before failed().
-          Timestamp.from(now.plus(Duration.ofDays(1))), Timestamp.from(now.plusSeconds(probe ? 3600 : 300)), tenant, operation, c.session());
+          Timestamp.from(now.plus(Duration.ofDays(1))), probe, Timestamp.from(now.plus(RowModelFailure.backoff(128))),
+          Timestamp.from(now.plusSeconds(probe ? 3600 : 300)), tenant, operation, c.session());
       return current(tenant, operation);
     });
   }
@@ -166,7 +183,8 @@ final class CodelistSessions {
 
   void check(Claim c) {
     if (!current(c.tenant(), c.operation()).equals(c)) throw new RowModelRemote.Stale();
-    if (!clock.instant().isBefore(c.deadline())) throw new RowModelGateway.Unavailable(Duration.ZERO);
+    if (!"OPEN".equals(c.state()) && !clock.instant().isBefore(c.deadline()))
+      throw new RowModelGateway.Unavailable(Duration.ZERO);
   }
 
   ObjectNode evaluate(Claim c, String binding, java.util.function.Supplier<ObjectNode> compute) {
@@ -209,6 +227,14 @@ final class CodelistSessions {
   }
 
   RuntimeException failed(Claim c, RuntimeException failure) {
+    return failed(c,failure,false);
+  }
+
+  RuntimeException failedV2(Claim c, RuntimeException failure) {
+    return failed(c,failure,true);
+  }
+
+  private RuntimeException failed(Claim c, RuntimeException failure, boolean second) {
     if ("DONE".equals(c.state())) return failure;
     var retry = RowModelFailure.exchangeRetry(failure);
     Duration hint = retry == null ? null : retry.after();
@@ -216,7 +242,8 @@ final class CodelistSessions {
     var wait = RowModelFailure.backoff(c.attempts());
     if (hint != null && hint.compareTo(wait) > 0) wait = hint;
     boolean exhausted = c.attempts() >= 128 || !now.plus(wait).isBefore(c.deadline()) || "OPEN".equals(c.state());
-    if ("OPEN".equals(c.state()) && wait.toSeconds() < 3600) wait = Duration.ofHours(1);
+    if (second && exhausted && wait.toSeconds() < 900) wait = RowModelFailure.backoff(128);
+    if (!second && "OPEN".equals(c.state()) && wait.toSeconds() < 3600) wait = Duration.ofHours(1);
     String state = hint == null ? "BLOCKED" : exhausted ? "OPEN" : "PAUSED";
     String reason = retry == null ? failure.getClass().getSimpleName() : retry.dependency();
     db.update("""

@@ -186,7 +186,12 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   @SemanticCapability(READ)
   public Object catalog(HttpServletRequest request) throws IOException {
     var authority = authorize(request, READ);
-    if (request.getInputStream().read() != -1) throw new IllegalArgumentException();
+    var body = request.getInputStream().readNBytes(1025);
+    if (body.length > 1024) throw new RowModelRemote.TooLarge();
+    if (body.length != 0) {
+      RowModelRemote.catalogProfile(body);
+      return remote.catalogResponse(authority,body);
+    }
     return codes ? remote.catalogResponse(authority) : remote.catalog(authority);
   }
 
@@ -282,6 +287,10 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   }
 
   private static final class Busy extends RuntimeException {}
+  @ExceptionHandler(RowModelRemote.UnsupportedProfile.class)
+  ResponseEntity<Map<String,String>> unsupported() {
+    return ResponseEntity.badRequest().body(Map.of("code","CODELIST_VERSION_UNSUPPORTED"));
+  }
   @ExceptionHandler(Busy.class)
   ResponseEntity<Void> busy() { return ResponseEntity.status(429).build(); }
   @ExceptionHandler(SecurityException.class)
