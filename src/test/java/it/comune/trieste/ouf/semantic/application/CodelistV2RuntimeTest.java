@@ -100,6 +100,16 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     assertEquals(3,result.at("/summary/rows/matched").asInt());
     assertTrue(result.at("/published/rule").has("identityPolicy"));
     assertEquals(canonical(result),canonical(remote.codelist(body,TENANT,ref -> {})));
+    assertEquals(f.fixture.proposal.get("field"),result.at("/summary/field"));
+    // The vocabulary is not a published artifact, yet the owner must confirm the revision named by the rule.
+    var confirm = JSON.createObjectNode().set("catalog",JSON.valueToTree(view.catalog()));
+    ((ObjectNode)confirm).put("generation",generation).putArray("terms").add(scheme);
+    var term = remote.terms(JSON.writeValueAsBytes(confirm),ref -> {},mock(SemanticReadService.class)).at("/terms/0");
+    assertEquals("VOCABULARY",term.path("artifactType").asText());
+    for (String key : List.of("revisionId","publicationSetId"))
+      assertEquals(result.at("/published/rule/"+key),term.get(key));
+    assertFalse(term.path("semanticVersion").asText().isBlank());
+    assertNull(store.vocabulary(view,scheme+"-other"));
     var query = JSON.createObjectNode();
     query.putArray("extensions").add(CodelistV2Contract.PROFILE);
     for (var key : List.of("indexRef","indexHash")) query.set(key,result.at("/published/rule/"+key));

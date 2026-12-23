@@ -151,6 +151,9 @@ public final class RowModelRemote {
     var ordered = result.putArray("terms");
     for (String id : ids) {
       var row = rows.get(id);
+      // Vocabularies of the national copy live in the sealed indexes, not among the published terms.
+      if (row == null && (secondCodes != null || thirdCodes != null))
+        row = (secondCodes != null ? secondCodes : thirdCodes).vocabulary(view,id);
       if (row == null) throw new TermNotInRelease();
       ordered.add(JSON.valueToTree(row));
     }
@@ -363,7 +366,7 @@ public final class RowModelRemote {
         if (result.has("receipt")) require(CodelistV2Contract.third(request)==CodelistV2Contract.RECEIPT3.equals(
             result.at("/receipt/contract").textValue()),CodelistV2Contract.VERSION);
         // Keep internal diagnostics out of the public summary.
-        CodelistV2Verification.prepareResponse(result,request.get("evidence"));
+        CodelistV2Verification.prepareResponse(result,request.get("proposal"),request.get("evidence"));
       } else exchange(result, "verified");
       if (canonical(result).getBytes(UTF_8).length > LIMIT) throw new TooLarge();
       if (replay && result.has("receipt"))

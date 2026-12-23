@@ -57,6 +57,8 @@ class CodelistV3Test {
     assertEquals(1,result.at("/summary/distinct/positive").asInt());
     assertEquals("NO_EXACT_MATCH",result.at("/summary/reason").asText());
     assertFalse(result.has("published"));
+    CodelistV2Verification.prepareResponse(result,f.proposal,f.evidence);
+    closedAbstention(result.get("summary"),1,7);
     f.observe("Qrwteyupiopa",2);
     f.observe("984",3);
     f.observe(null,4);
@@ -168,6 +170,22 @@ class CodelistV3Test {
     var response = sample.verify(sample.base);
     assertEquals("G14_LIMIT",response.at("/summary/reason").asText());
     assertFalse(response.has("published") || response.has("receipt"));
+    CodelistV2Verification.prepareResponse(response,sample.proposal,sample.evidence);
+    closedAbstention(response.get("summary"),1,1);
+  }
+
+  // The shared exchange closes the summary. Without a rule no row may look linked.
+  private static void closedAbstention(com.fasterxml.jackson.databind.JsonNode summary, int distinct, int rows) {
+    assertEquals(9,summary.size());
+    assertTrue(summary.path("field").isTextual());
+    assertFalse(summary.path("route").asText().isBlank());
+    assertTrue(summary.path("explanation").asText().length()<=512);
+    for (String group : List.of("distinct","rows")) {
+      int total = "rows".equals(group) ? rows : distinct;
+      assertEquals(total,summary.at("/"+group+"/total").asInt());
+      assertEquals(total,summary.at("/"+group+"/doubt").asInt());
+      assertEquals(0,summary.at("/"+group+"/positive").asInt());
+    }
   }
 
   @Test void afterInterruptionReplayOnlyCompletedBlocks() throws Exception {
