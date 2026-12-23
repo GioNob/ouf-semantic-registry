@@ -14,6 +14,23 @@ class ColumnMeasureTest {
   static final UUID SET = UUID.fromString("12345678-1234-4234-8234-123456789abc");
 
   static Map<String,ColumnIndex.Term> project(Map<String,OntopiaRelease.Item> plan) {
+    return project(plan,property -> List.of());
+  }
+
+  /** The index of the vocabularies, bound to the same proofs as the publication. */
+  static Map<String,ColumnIndex.Term> project(Map<String,OntopiaRelease.Item> plan,OntopiaMirrorProvider provider) {
+    var proofs = new HashMap<String,TableOntology.Proof>();
+    plan.forEach((iri,item) -> { if (item.reason()==null && !item.derivation().isEmpty())
+      proofs.put(iri,new TableOntology.Proof(id(iri),item.domain(),item.range(),item.derivation())); });
+    return project(plan,new RowModelIndex(provider).forV2(proofs)::schemes);
+  }
+
+  private static UUID id(String iri) {
+    return UUID.nameUUIDFromBytes(iri.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+  }
+
+  private static Map<String,ColumnIndex.Term> project(Map<String,OntopiaRelease.Item> plan,
+      java.util.function.Function<String,List<RowModelIndex.Scheme>> schemes) {
     var visible = new HashSet<String>();
     plan.forEach((iri,item) -> { if (item.reason()==null) visible.add(iri); });
     var terms = new HashMap<String,ColumnIndex.Term>();
@@ -21,7 +38,7 @@ class ColumnMeasureTest {
     for (String iri : visible) {
       var item = plan.get(iri);
       var c = item.candidate();
-      var id = UUID.nameUUIDFromBytes(iri.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      var id = id(iri);
       var proof = item.derivation().isEmpty() ? null :
           new TableOntology.Proof(id,item.domain(),item.range(),item.derivation());
       var model = snapshots.verifiedModel(c.content(),c.mediaType(),
@@ -29,7 +46,7 @@ class ColumnMeasureTest {
       try {
         var labels = new HashMap<>(c.labels());
         if (item.copiedLabel()!=null) labels.putIfAbsent("it",item.copiedLabel());
-        var term = ColumnIndex.project(iri,id,"1.0.0",c.artifactType(),labels,model,proof,visible);
+        var term = ColumnIndex.project(iri,id,"1.0.0",c.artifactType(),labels,model,proof,visible,schemes);
         if (term!=null) terms.put(iri,term);
       } finally { model.close(); }
     }
@@ -56,7 +73,7 @@ class ColumnMeasureTest {
     var provider = new OntopiaMirrorProvider(RowModelMirror.settings(Path.of(dir)),true);
     var plan = OntopiaRelease.prepare(provider,true);
     long before=used(), start=System.nanoTime();
-    var terms = project(plan);
+    var terms = project(plan,provider);
     var index = new ColumnIndex(terms,GENERICS);
     long elapsed=System.nanoTime()-start, heap=used()-before;
     java.lang.ref.Reference.reachabilityFence(plan);
@@ -106,7 +123,7 @@ class ColumnMeasureTest {
     return n;
   }
 
-  // Optional local harness. Input pairs contain only the row IRI and title.
+  // Optional local harness. Each input holds only the row IRI, the title and, if known, the shape of the values.
   private static void compare(ColumnIndex index) throws Exception {
     int absent=0,incomplete=0;
     try (var writer=Files.newBufferedWriter(Path.of(System.getProperty("column.dev.output")))) {
@@ -115,7 +132,9 @@ class ColumnMeasureTest {
         String root=pair.get(0).asText();
         if (!index.nodes.containsKey(Set.of(root))) { absent++; writer.write("[]"); }
         else {
-          var request=new Request(SET,root,3,5,List.of(intent(pair.get(1).asText())));
+          var known=pair.size()<3 ? Shape.UNCERTAIN : Shape.valueOf(pair.get(2).asText());
+          var intent=new Intent("i",pair.get(1).asText(),List.of("it","en"),TableDiscovery.DataType.STRING,known,false);
+          var request=new Request(SET,root,3,5,List.of(intent));
           var r=index.search(request).results().getFirst();
           if (!r.complete()) incomplete++;
           writer.write(JSON.writeValueAsString(r.hits().stream().map(Hit::path).toList()));

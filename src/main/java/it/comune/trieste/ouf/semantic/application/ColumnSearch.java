@@ -2,12 +2,14 @@ package it.comune.trieste.ouf.semantic.application;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -37,7 +39,7 @@ public class ColumnSearch implements AutoCloseable {
       """ + ACTIVE + PublishedReferences.JOIN + """
       left join ouf_sem.ontopia_revision o on o.revision_id=r.revision_id
       """ + FILTER;
-  record Key(UUID set, Map<String,UUID> revisions) {}
+  record Key(UUID set, String generation, Map<String,UUID> revisions) {}
   /** Queued or building until ready. A failure of any kind only pauses it until next. */
   private static final class Job {
     volatile ColumnIndex ready;
@@ -52,17 +54,20 @@ public class ColumnSearch implements AutoCloseable {
   private final ObjectMapper json;
   private final RowModelCatalog catalog;
   private final ColumnLexicon.Generics generics;
+  private final boolean vocabularies;
   private final ScheduledThreadPoolExecutor builder = new ScheduledThreadPoolExecutor(1,
       Thread.ofPlatform().daemon().name("semantic-columns").factory());
   private final Map<Key,Job> recent = new LinkedHashMap<>(4,.75f,true);
 
   public ColumnSearch(JdbcTemplate db, ObjectMapper json, Optional<RowModelCatalog> catalog,
       @Value("${ouf.semantic.column-meaning.name}") String name,
-      @Value("${ouf.semantic.column-meaning.identifier}") String identifier) {
+      @Value("${ouf.semantic.column-meaning.identifier}") String identifier,
+      @Value("${ouf.semantic.row-model.codelist-v1-enabled:false}") boolean vocabularies) {
     this.db = db;
     this.json = json;
     this.catalog = catalog.orElse(null);
     this.generics = new ColumnLexicon.Generics(name,identifier);
+    this.vocabularies = vocabularies;
     builder.setRemoveOnCancelPolicy(true);
   }
 
@@ -77,7 +82,7 @@ public class ColumnSearch implements AutoCloseable {
       if (visible.test(row.getObject(1,UUID.class)))
         authorized.put(row.getString(2),row.getObject(3,UUID.class));
     },set);
-    return new Key(set,Map.copyOf(authorized));
+    return new Key(set,catalog.snapshot().view().generation(),Map.copyOf(authorized));
   }
 
   public ColumnMeaning.Response search(ColumnMeaning.Request request, Predicate<UUID> visible) {
@@ -99,7 +104,7 @@ public class ColumnSearch implements AutoCloseable {
     var job = recent.get(key);
     if (job==null) {
       // The caller has just checked the publication: the indexes of any other one are garbage.
-      for (var old : List.copyOf(recent.keySet())) if (!old.set.equals(key.set)) evict(old);
+      for (var old : List.copyOf(recent.keySet())) if (!old.set.equals(key.set) || !old.generation.equals(key.generation)) evict(old);
       job = new Job();
       if (recent.size()>=4) {
         var victim = recent.entrySet().stream().filter(e -> e.getValue().ready!=null || e.getValue().paused).findFirst();
@@ -160,7 +165,17 @@ public class ColumnSearch implements AutoCloseable {
     }
   }
 
+  // The same proof that later offers the vocabulary to the verification of the values.
+  private Function<String,List<RowModelIndex.Scheme>> schemes(Key key) {
+    if (!vocabularies) return property -> List.of();
+    var release = catalog.snapshot();
+    if (!release.view().generation().equals(key.generation)) throw new RowModelRemote.Stale();
+    if (release.evaluator()==null) throw new RowModelCatalog.Temporary();
+    return release.evaluator().second()::schemes;
+  }
+
   ColumnIndex load(Key key) {
+    var schemes = schemes(key);
     var terms = new HashMap<String,ColumnIndex.Term>();
     var snapshots = new PublishedRdfSnapshot();
     var codec = new RdfInterchangeCodec(new SafeRdfParser());
@@ -179,7 +194,7 @@ public class ColumnSearch implements AutoCloseable {
         try {
           var term = ColumnIndex.project(iri,revision,row.getString("semantic_version"),type,
               json.readValue(row.getString("label_json"),new TypeReference<Map<String,String>>(){}),model,
-              proof==null ? null : json.readValue(proof,TableOntology.Proof.class),key.revisions.keySet());
+              proof==null ? null : json.readValue(proof,TableOntology.Proof.class),key.revisions.keySet(),schemes);
           if (term!=null) terms.put(iri,term);
         } finally { model.close(); }
       } catch (java.io.IOException malformed) { throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID"); }
