@@ -85,7 +85,7 @@ final class OntopiaPublication {
             .put("ontologySha256", digest(companion));
         row.put("ns", item.namespace()).put("localname", item.name()).put("statements", item.statements())
             .put("rdf", candidate.content()).put("companion", companion);
-        row.set("labels", JSON.valueToTree(candidate.labels()));
+        row.set("labels", labels(candidate.labels(), item.name(), provenance));
         var metadata = CandidateAdoptionService.metadata(subject, companion, digest(companion));
         row.set("descriptions", JSON.valueToTree(metadata.descriptions()));
         provenance.put("publisher", metadata.publisher()).put("license", metadata.license())
@@ -93,6 +93,19 @@ final class OntopiaPublication {
       } finally { model.close(); }
     });
     return rows.toString();
+  }
+
+  // The review page needs an Italian name. Without one, show the source name and say where it comes from.
+  private static com.fasterxml.jackson.databind.JsonNode labels(Map<String,String> source, String name,
+      com.fasterxml.jackson.databind.node.ObjectNode provenance) {
+    var labels = new TreeMap<>(source);
+    if (labels.getOrDefault("it", "").isBlank()) {
+      boolean english = !labels.getOrDefault("en", "").isBlank();
+      labels.put("it", english ? labels.get("en") : name.replaceAll("[_-]+", " ")
+          .replaceAll("(?<=[\\p{Ll}\\d])(?=\\p{Lu})|(?<=\\p{Lu})(?=\\p{Lu}\\p{Ll})", " ").strip());
+      provenance.put("italianLabelSource", english ? "ENGLISH_LABEL" : "LOCAL_NAME");
+    }
+    return JSON.valueToTree(labels);
   }
 
   private static String digest(byte[] bytes) {

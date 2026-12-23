@@ -59,6 +59,25 @@ class OntopiaReleaseTest {
     assertThat(t.csvTerms(B+"Opera", path, null)).hasSize(4);
   }
 
+  @Test void everyPublishedTermHasAReadableNameAndItsOwnLabel() throws Exception {
+    var plan = OntopiaRelease.prepare(RowModelMirror.load(temp.resolve("labels"), TTL + """
+        m:Address a owl:Class ; rdfs:isDefinedBy m: ; rdfs:label "Accesso Esterno"@it, "Indirizzo"@it .
+        m:hasHTMLPage2Note a owl:ObjectProperty ; rdfs:isDefinedBy m: ; rdfs:domain owl:Thing ; rdfs:range owl:Thing .
+        m:Boat a owl:Class ; rdfs:isDefinedBy m: ; rdfs:label "Vessel"@en .
+        """));
+    var rows = new HashMap<String, com.fasterxml.jackson.databind.JsonNode>();
+    RowModelJson.JSON.readTree(OntopiaPublication.payload(plan)).forEach(row -> rows.put(row.path("iri").asText(), row));
+    assertThat(rows.get(B+"Address").at("/labels/it").asText()).isEqualTo("Indirizzo");
+    assertThat(rows.get(B+"Address").at("/definition/adoptionProvenance").has("italianLabelSource")).isFalse();
+    assertThat(rows.get(B+"hasHTMLPage2Note").at("/labels/it").asText()).isEqualTo("has HTML Page2 Note");
+    assertThat(rows.get(B+"hasHTMLPage2Note").at("/definition/adoptionProvenance/italianLabelSource").asText())
+        .isEqualTo("LOCAL_NAME");
+    assertThat(rows.get(B+"Boat").at("/labels/it").asText()).isEqualTo("Vessel");
+    assertThat(rows.get(B+"Boat").at("/definition/adoptionProvenance/italianLabelSource").asText()).isEqualTo("ENGLISH_LABEL");
+    assertThat(rows.values()).filteredOn(row -> row.path("reason").isNull())
+        .allMatch(row -> !row.at("/labels/it").asText().isBlank());
+  }
+
   @Test void scopeAndEffectiveProofStayBoundToThePublishedRevision() throws Exception {
     var dir = temp.resolve("scoped");
     var provider = RowModelMirror.load(dir, TTL);

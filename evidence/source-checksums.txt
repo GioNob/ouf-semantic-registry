@@ -121,7 +121,7 @@ a5ea4338d59a1a9521ab3e1dcaf7a9a452303f67021921d0a9f81b3a73317321  src/main/java/
 3a9e34572af518c83004f88d647e27f9642e44d94804000bcab9807b59586972  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaIndex.java
 c89b2c97cbd8c003ef065cc33e0bc23a8750613f2ed9fbcbf669aab2d36bec73  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaKeywords.java
 be9648c4f9a360dd969fcdc67d7d61025ca2bd9e74677c14c754a8de1ba390ab  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaMirrorProperties.java
-710cd63ad5eb992091198270352468f6381b870e6524994516e2aecfa39fa43f  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaMirrorProvider.java
+8936e2a30293430c30c02805a63a285014d98656c8b3e26818ed354cdba9572e  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaMirrorProvider.java
 da60f0fd837fd2959f15df6056e14eba3229c1b1683a47d5cc78e245b8540af1  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaMirrorSearch.java
 b104f1d1f7206a420b9785dce6af7b936806e3722bf8737c674d0a63d2559b5b  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaRelease.java
 ef472f530c72aa586d4c92c447379050e57e5a07a6b0410ab55a4b97c51f9414  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaSnapshot.java
@@ -187,7 +187,7 @@ a03738d45f26373f23473b87ff4f3453db8e579d4bb98883f068d666b30f1253  src/main/java/
 1e048cfe88e0f358e4037094bdb5a173ab4c469a7e2af31026e6d013f67ada55  src/main/java/it/comune/trieste/ouf/semantic/application/LiveCatalog.java
 4e49c18e1e2c6ae639a4d90d1aeb484f9ed49cff9303414c153ca4c3aea978ff  src/main/java/it/comune/trieste/ouf/semantic/application/LiveValidationService.java
 dc2a1ac7ccd20dbc391d67c8b2517667246c9b3f5b7ec5fe5e7b1796d6c74ca3  src/main/java/it/comune/trieste/ouf/semantic/application/MirrorDomainProjection.java
-87afff96f7769ede7c9fbca5006cc75d2e5f22ab3661e0e9ad2a76c8e3cfca3c  src/main/java/it/comune/trieste/ouf/semantic/application/OntopiaPublication.java
+899021009cd44772f05557f3301ed4ead0edeefdfa6babdaa2046edc78ac897d  src/main/java/it/comune/trieste/ouf/semantic/application/OntopiaPublication.java
 ff789ada90477200251fa8d91d02d525311c98b9c008417d430af199fb41ca41  src/main/java/it/comune/trieste/ouf/semantic/application/ProposalCommandService.java
 0aa736acfeb788194dfa6a0973ba459e1f512b86fb0bc5b5b2f28274015bf8a4  src/main/java/it/comune/trieste/ouf/semantic/application/ProposalObservation.java
 1d7439389d8208bf4f6e5fecb7d071d996c08a3730b75efe603052e5b3738b25  src/main/java/it/comune/trieste/ouf/semantic/application/ProviderCapacityProfile.java
@@ -330,7 +330,7 @@ ca368777dc7c6aeccd0b46a8bac67814e382f425e22d7b3bed93d81dcc64f36d  src/test/java/
 1d699489a9288e75fa5ba5fb547a6edbe65000e565134d613f04a7e0b99c842e  src/test/java/it/comune/trieste/ouf/semantic/application/MirrorAdoptionTest.java
 9268c3ba3b765b4cdae51cb0ea8e533fce3ed6e67a500a6f96d9c34ee718a987  src/test/java/it/comune/trieste/ouf/semantic/application/MirrorUpgradeRuntimeTest.java
 08540eeace4b35bcc04f83d06e7cb81652c34cd8d682432781fba5a0774a59f8  src/test/java/it/comune/trieste/ouf/semantic/application/OntopiaReleaseRuntimeTest.java
-4ecbda2ac4922cf0792a62ea3415b8fc1d1fd9b783626ea4d47d0d21a7889939  src/test/java/it/comune/trieste/ouf/semantic/application/OntopiaReleaseTest.java
+2a7370a01ce9a4c0c4164a8d0d157d42b8343b52a3db7d2d95bbea8af56a0eac  src/test/java/it/comune/trieste/ouf/semantic/application/OntopiaReleaseTest.java
 8f59b9d16f7ae96d6d8925db23e0340fb8f228041a61a029830abcde7949cf94  src/test/java/it/comune/trieste/ouf/semantic/application/PublishedHierarchyTest.java
 67a1f1122bad084f7b3352d80527f67ca1edd3ce1f64b34807be6091668d735e  src/test/java/it/comune/trieste/ouf/semantic/application/PublishedLinkAssessmentTest.java
 4a00a9d28c7b3ac22e956bc1d2e1e09173ff7de40a6627c9e7ec8fb1eadc03b6  src/test/java/it/comune/trieste/ouf/semantic/application/ReferenceBatchRuntimeTest.java

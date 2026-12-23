@@ -173,6 +173,13 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     return candidate(entry, match.score(), List.of(match.reason()));
   }
 
+  // Merged files can add the label of a narrower use. Prefer the one that says what the term is named.
+  private static String ownLabel(OntopiaIndex.Entry entry, List<String> values) {
+    return values.stream().min(Comparator
+        .comparing((String text) -> !ItalianDiscoveryText.concepts(text).equals(entry.term().localName()))
+        .thenComparingInt(String::length).thenComparing(Comparator.naturalOrder())).orElseThrow();
+  }
+
   Candidate exact(OntopiaIndex.Entry entry) {
     return candidate(entry, 1, List.of("ASSERTED_CSV_PATH"));
   }
@@ -182,7 +189,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     String source = tableSource(entry);
     var labels = new TreeMap<String, String>();
     definition.labels().forEach((language, values) -> {
-      if (!values.isEmpty()) labels.put(language, values.getFirst());
+      if (!values.isEmpty()) labels.put(language, ownLabel(entry, values));
     });
     var gap = entry.domainGap(unions);
     var gaps = gap == null ? List.<String>of() : List.of(gap);
