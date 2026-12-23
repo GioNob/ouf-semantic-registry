@@ -22,6 +22,10 @@ final class CodelistV2Exchange {
     this.identities = identities;
   }
 
+  SemanticReadService.ReleaseTerm vocabulary(RowModelCatalog.View view, String scheme) {
+    return indexes.vocabulary(view,scheme);
+  }
+
   static void bounded(JsonNode document) {
     if (canonical(document).getBytes(java.nio.charset.StandardCharsets.UTF_8).length > RowModelRemote.LIMIT)
       throw new RowModelRemote.TooLarge();

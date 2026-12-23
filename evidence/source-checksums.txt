@@ -245,7 +245,7 @@ bb588ea9e563e9c343c40b278fa100f2d52baecff381f23f285e248c6aba093d  src/main/java/
 871f9642e8d3495f7dd7bcc11d81524c71c58dd2a5317ea76c17d515cf4a4a22  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelLimits.java
 a80203507c145f79b9567d9f05cbb3bc50855db45dba0546abfd5cafed4f2e6e  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelNegotiation.java
 f7fd7bc0819ea118c6fed55597882f5f52fca14225bd115bc39b02f09ed6f826  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelOutbox.java
-7317dbc5c615804a3bc53e82cb6faa0371e7c01a949d95d365f5eb65ada46357  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelPins.java
+a44b84c0b64250dd3229c764e98e62ae0ebd0fd3d7777a56d0b3d6e05bd1f1a0  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelPins.java
 6d75b9984ff3aaf7fe8a5ce689ff6ef57cda6488914543f61ecaa4d9638a8a33  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelProfile.java
 ca7f7fde7cb01a04745caa96b337fb22ec71925e2a0226ba894e0180cd8f5514  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelProofs.java
 7be1596e02c27566ab44134475448dfb1f9e20a24419cb19de6e5c3943dbed06  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelRemote.java
@@ -372,7 +372,7 @@ b7e392aa4dfc26b601c885b72f32966f383a6380f5e2274aea5bbb785100749f  src/test/java/
 2de44cfa88d190b2a00e3bbc14b56c2e7c8845cb3b7048d137cf71960a63b73c  src/test/java/it/comune/trieste/ouf/semantic/application/CandidateAdoptionOrderTest.java
 2318e4747e8ba36bb50da8b61f0583686240c4fa073cb26ba2cb85a5a935214a  src/test/java/it/comune/trieste/ouf/semantic/application/CandidateDescriptionTest.java
 30f17514bf707356775cf74f55ece038f73ffe7d40cfa13a05d102cff15607b1  src/test/java/it/comune/trieste/ouf/semantic/application/ClassUnionTest.java
-edabd279c44ab616d19f461b3c27c1bf5ffb7ee99a1cc10022c60ddabbec30a6  src/test/java/it/comune/trieste/ouf/semantic/application/CodelistDiscoveryTest.java
+c02f57fd65fbfece50388349fb85610a805dfe36bfb5f4530bb90d8daf47f192  src/test/java/it/comune/trieste/ouf/semantic/application/CodelistDiscoveryTest.java
 b5a54e1a86f76fb4128d34c069ee124be2f6b549dfc3820bb05eab84dadff3c2  src/test/java/it/comune/trieste/ouf/semantic/application/CodelistExchangeTest.java
 31f5de45453a74a9209909c443f2ef659a3dfb14c688f36b5e08d01f69407b9c  src/test/java/it/comune/trieste/ouf/semantic/application/CodelistPersistenceRuntimeTest.java
 fa144f8d72f1b3a4e7c32e4b786039c48a2a1d107a27a1a6442bb933ec6e2493  src/test/java/it/comune/trieste/ouf/semantic/application/CodelistV2BridgeTest.java

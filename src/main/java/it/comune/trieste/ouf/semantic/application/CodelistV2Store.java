@@ -88,6 +88,26 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     return new Selection(projections,Map.copyOf(degraded));
   }
 
+  @Override public SemanticReadService.ReleaseTerm vocabulary(RowModelCatalog.View view, String scheme) {
+    var set = view.catalog().publicationSetId();
+    var pin = CodelistEvidenceReader.generation(view);
+    var rows = db.query("""
+        select s.id,s.index_hash,s.manifest,s.state,r.state
+        from ouf_sem.codelist_v2_run r left join ouf_sem.codelist_v2_scheme s on s.run_id=r.id and s.scheme=?
+        where r.tenant_id=? and r.publication_set_id=? and r.generation=? and r.serving
+        order by s.id
+        """,(rs,i) -> new State(rs.getString(5),null,scheme,rs.getString(4),null,
+            new Header(rs.getObject(1,UUID.class),set,rs.getString(2),rs.getBytes(3))),scheme,tenant,set,pin);
+    for (var row : rows) if ("READY".equals(row.state())) {
+      var pins = CodelistV2Index.Pins.from(validate(row.row(),scheme,pin,null).manifest());
+      return new SemanticReadService.ReleaseTerm(scheme,pins.edition(),UUID.fromString(pins.revisionId()),set,"VOCABULARY");
+    }
+    // The worker has not finished: the caller waits instead of losing the vocabulary.
+    if (rows.isEmpty() || rows.stream().anyMatch(r -> "BUILDING".equals(r.state())
+        || r.state()==null && !"DONE".equals(r.run()) && !"BLOCKED".equals(r.run()))) throw new RowModelCatalog.Temporary();
+    return null;
+  }
+
   // Single flight per immutable seal. No shared cache lock covers SQL, parsing or waiting.
   private CodelistV2Projection cached(Validated header) {
     var row = header.row();

@@ -95,7 +95,7 @@ final class CodelistV2Verification {
   }
 
   // Apply to both fresh evaluations and durable checkpoints before saving any proof.
-  static void prepareResponse(ObjectNode result, JsonNode evidence) {
+  static void prepareResponse(ObjectNode result, JsonNode proposal, JsonNode evidence) {
     var summary = (ObjectNode)result.get("summary");
     if (result.has("published")) {
       try {
@@ -118,7 +118,20 @@ final class CodelistV2Verification {
         + ", righe " + missing.path("rows").asLong() + ")."
         + (result.has("published") ? " Valori con riferimento stabile (distinti "
             + stable.path("distinct").asLong() + ", righe " + stable.path("rows").asLong() + ")." : ""));
-    summary.retain("contract","status","reason","distinct","rows","route","meaning","explanation");
+    close(result,summary,proposal);
+  }
+
+  // The shared exchange names the column and never leaves the route blank. Without a rule nothing
+  // is linked, so tentative matches must not be counted as such.
+  private static void close(ObjectNode result, ObjectNode summary, JsonNode proposal) {
+    summary.set("field",proposal.get("field"));
+    if (!result.has("published")) {
+      summary.put("route","Nessuna via pubblicata");
+      for (String name : List.of("distinct","rows")) if (summary.path(name) instanceof ObjectNode counts) {
+        counts.put("unmatched",counts.path("unmatched").asLong()+counts.path("matched").asLong()).put("matched",0);
+      }
+    }
+    summary.retain("contract","field","status","reason","distinct","rows","route","meaning","explanation");
   }
 
   private static ObjectNode route(JsonNode field, String criterion, JsonNode detail) {

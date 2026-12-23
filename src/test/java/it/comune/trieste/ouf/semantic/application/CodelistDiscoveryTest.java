@@ -292,6 +292,13 @@ class CodelistDiscoveryTest {
     pin.put("practiceState","DRAFT").putArray("extensions").add(CODELIST);
     pin.putArray("evidenceHashes");
     assertSame(release.evaluator().second(),pins.discovery("tenant",profile,hash).codelists());
+    pin.putArray("extensions").add(CodelistV2Contract.PROFILE);
+    assertSame(release.evaluator().second(),pins.discovery("tenant",profile,hash).codelists());
+    pin.withArray("extensions").add(CODELIST);
+    assertThrows(IllegalArgumentException.class,() -> pins.discovery("tenant",profile,hash));
+    pin.putArray("extensions").add("ouf.codelist.v9");
+    assertThrows(IllegalArgumentException.class,() -> pins.discovery("tenant",profile,hash));
+    pin.putArray("extensions").add(CODELIST);
     assertNull(new RowModelPins("tenant",catalog,gateway,db,java.time.Clock.systemUTC())
         .discovery("tenant",profile,hash).codelists());
     when(catalog.live()).thenReturn(false);

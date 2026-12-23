@@ -102,7 +102,7 @@ class CodelistV2BridgeTest {
     assertEquals(1,result.at("/summary/stableReference/distinct").asInt());
     assertEquals(2,result.at("/summary/stableReference/rows").asInt());
     var response = result.deepCopy();
-    CodelistV2Verification.prepareResponse(response,f.evidence);
+    CodelistV2Verification.prepareResponse(response,f.proposal,f.evidence);
     assertTrue(response.at("/summary/explanation").asText().contains("Valori con riferimento stabile (distinti 1, righe 2)"));
     assertFalse(response.path("summary").has("stableReference"));
     assertFalse(canonical(result.get("summary")).contains("identity.invalid"));
@@ -186,7 +186,7 @@ class CodelistV2BridgeTest {
     var selection = store.select(f.tenant,f.view,"p","r");
     var result = CodelistV2Verification.evaluate(f.fixture.proposal,f.fixture.evidence,selection,CodelistV2Identities.NONE,() -> {});
     assertEquals(1,result.at("/summary/degraded/INVALID_INTERVAL").asInt());
-    CodelistV2Verification.prepareResponse(result,f.fixture.evidence);
+    CodelistV2Verification.prepareResponse(result,f.fixture.proposal,f.fixture.evidence);
     assertFalse(result.path("summary").has("degraded"));
     assertTrue(result.at("/summary/explanation").asText().contains("Vocabolari non verificabili (1)"));
     assertEquals(16,result.at("/receipt/rows/matched").asInt());

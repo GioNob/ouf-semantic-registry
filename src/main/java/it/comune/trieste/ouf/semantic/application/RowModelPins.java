@@ -115,7 +115,7 @@ public final class RowModelPins {
       if (!source.profileHash().equals("sha256:" + profile.profileDigest())
           || !source.schemaHash().equals("sha256:" + profile.schemaHash())
           || !source.unitRef().equals(profile.unitRef())) throw new SecurityException();
-    });
+    }, true);
     if (release != catalog.snapshot()) throw new RowModelRemote.Stale();
     return new Selection(release.view(), release.evaluator().table(), pin.digest(), pin.proofs(),
         live() && exchangeEnabled && pin.evidenceHashes() != null ? release.evaluator().second() : null);
@@ -256,6 +256,12 @@ public final class RowModelPins {
     return fetch(profile, version, release, durable, admission, verify, false, false, null);
   }
 
+  // A search does not use the codelist exchange, so it accepts whichever known profile the practice froze.
+  private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
+      java.util.function.Consumer<Pin> verify, boolean search) {
+    return fetch(profile, version, release, durable, admission, verify, false, false, null, false, search);
+  }
+
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify, boolean collection, boolean technical,
       RowModelGateway.Selectors selectors) {
@@ -265,6 +271,12 @@ public final class RowModelPins {
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify, boolean collection, boolean technical,
       RowModelGateway.Selectors selectors, boolean second) {
+    return fetch(profile,version,release,durable,admission,verify,collection,technical,selectors,second,false);
+  }
+
+  private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
+      java.util.function.Consumer<Pin> verify, boolean collection, boolean technical,
+      RowModelGateway.Selectors selectors, boolean second, boolean search) {
     byte[] raw = second ? gateway.verificationPinV2(profile,version,admission,selectors)
         : technical || selectors != null ? gateway.verificationPin(profile, version, admission, selectors)
         : gateway.pin(profile, version, admission, durable);
@@ -300,7 +312,9 @@ public final class RowModelPins {
     require(!typed || readers && !collection, "CSV_TYPED_NOT_NEGOTIATED");
     boolean codes = pin.has("extensions");
     if (codes) {
-      require(JSON.createArrayNode().add(second ? CodelistV2Contract.PROFILE : CODELIST).equals(pin.get("extensions"))
+      var expected = search && CodelistV2Contract.PROFILE.equals(pin.at("/extensions/0").textValue()) || second
+          ? CodelistV2Contract.PROFILE : CODELIST;
+      require(JSON.createArrayNode().add(expected).equals(pin.get("extensions"))
           && pin.path("evidenceHashes").isArray() && "DRAFT".equals(pin.path("practiceState").textValue()),
           "CODELIST_PIN");
       if (!pin.has("classifications")) pin.putArray("classifications");
