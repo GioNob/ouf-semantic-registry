@@ -55,7 +55,7 @@ final class CodelistExchangeApi implements RowModelDatabaseErrors {
   @ExceptionHandler(RowModelRemote.UnsupportedProfile.class)
   ResponseEntity<Map<String,String>> unsupported() { return api.unsupported(); }
   @ExceptionHandler({IllegalArgumentException.class, IOException.class})
-  ResponseEntity<Void> invalid() { return api.invalid(); }
+  ResponseEntity<Void> invalid(Exception refused) { return api.invalid(refused); }
   @ExceptionHandler(RowModelRemote.TooLarge.class)
   ResponseEntity<Void> tooLarge() { return api.tooLarge(); }
   @ExceptionHandler(RowModelRemote.Stale.class)

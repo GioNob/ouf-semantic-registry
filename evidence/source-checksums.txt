@@ -183,7 +183,7 @@ a72cfe8c7e455052d5537a319722146b9372a6740239ef410d18733206063d37  src/main/java/
 fa1f7da171dfd5f8e6f697f38ee20c8c3d8dfb44ba66b376fa685fc164ff834c  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/TableOntology.java
 e27bc1548f5c839b5b19d0e724509a6c12adc583624c62128e01ed51eb460e16  src/main/java/it/comune/trieste/ouf/semantic/api/ArtifactApi.java
 f4ec301fa7f7d15c80186fa242834d2558e0c4aeeed7ed9a46afdb26d7edaf2c  src/main/java/it/comune/trieste/ouf/semantic/api/ChangeGovernanceApi.java
-b0aa0e67b8f343efa17c46ffc8c02d093b1d0def7afb452c2c879de37fae7fa4  src/main/java/it/comune/trieste/ouf/semantic/api/CodelistExchangeApi.java
+e4903a489751e991d361b7a166de15594767e5a412fbec7bdb58609ea7d8ca57  src/main/java/it/comune/trieste/ouf/semantic/api/CodelistExchangeApi.java
 a0b4e9ba6a8cb76b1c5bd4d9c82dbc8446250b57e87a5f74fee137b91010d149  src/main/java/it/comune/trieste/ouf/semantic/api/CodelistExchangeFilter.java
 fc5c99e8f0eb766e02126d0fa2ca4195a56a2576aee97ce7cd44a715cef1d21a  src/main/java/it/comune/trieste/ouf/semantic/api/CsvReaderReadinessApi.java
 69dab2a493713f437eb517c824cfa081ee39309265b187ff3e225a3168309745  src/main/java/it/comune/trieste/ouf/semantic/api/DiscoveryApi.java
