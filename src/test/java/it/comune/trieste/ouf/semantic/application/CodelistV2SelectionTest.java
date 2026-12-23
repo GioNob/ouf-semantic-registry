@@ -74,7 +74,7 @@ class CodelistV2SelectionTest {
     }
     seal(base);
     var result = verify(base);
-    CodelistV2Verification.prepareResponse(result,evidence);
+    CodelistV2Verification.prepareResponse(result,proposal,evidence);
     assertEquals("ABSTAINED",result.at("/summary/status").asText());
     assertEquals("EVIDENCE_LIMIT",result.at("/summary/reason").asText());
     assertFalse(result.has("published") || result.has("receipt"));
@@ -92,7 +92,7 @@ class CodelistV2SelectionTest {
       content.put("text","è"+"a".repeat(padding+extra));
       receipt.put("evidenceHash",hash(content));
       var copy = result.deepCopy();
-      CodelistV2Verification.prepareResponse(copy,content);
+      CodelistV2Verification.prepareResponse(copy,proposal,content);
       assertEquals(extra==0,copy.has("published"));
       assertEquals(extra==0,copy.has("receipt"));
     }
@@ -109,6 +109,15 @@ class CodelistV2SelectionTest {
     assertFalse(result.has("published"));
     assertEquals(2,result.at("/summary/distinct/matched").asInt());
     assertEquals(20000,result.at("/summary/rows/matched").asInt());
+    CodelistV2Verification.prepareResponse(result,proposal,evidence);
+    var summary = result.get("summary");
+    for (String group : List.of("rows","distinct")) {
+      assertEquals(0,summary.at("/"+group+"/matched").asInt());
+      assertEquals(summary.at("/"+group+"/total"),summary.at("/"+group+"/unmatched"));
+    }
+    assertEquals(proposal.get("field"),summary.get("field"));
+    assertFalse(summary.get("route").asText().isBlank());
+    assertEquals(9,summary.size());
     while (observations.size()>2) observations.remove(2);
     assertFalse(verify(base).has("published"));
   }
@@ -122,7 +131,7 @@ class CodelistV2SelectionTest {
     assertEquals("INCOMPATIBLE",result.at("/receipt/status").asText());
     assertEquals(7,result.at("/receipt/rows/missing").asInt());
     assertEquals(3,result.at("/summary/notFound/rows").asInt());
-    CodelistV2Verification.prepareResponse(result,evidence);
+    CodelistV2Verification.prepareResponse(result,proposal,evidence);
     assertFalse(result.path("summary").has("notFound"));
     assertTrue(result.at("/summary/explanation").asText().contains("Valori non trovati (distinti 1, righe 3)"));
     assertFalse(result.has("published"));

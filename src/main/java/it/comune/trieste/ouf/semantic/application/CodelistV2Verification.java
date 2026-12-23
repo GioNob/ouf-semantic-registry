@@ -127,8 +127,14 @@ final class CodelistV2Verification {
         var summary = limited.putObject("summary").put("contract","ouf.codelist.summary.v3")
             .put("status","ABSTAINED").put("reason","G14_LIMIT").put("route","")
             .put("meaning","Nessun collegamento pubblicato").put("explanation","Limite di ricerca raggiunto.");
-        summary.set("distinct",new Coverage().json(true));
-        summary.set("rows",new Coverage().json(true));
+        // The search stopped before an answer: every row stays in doubt.
+        var counts = new Counts();
+        for (var obs : search.observations) {
+          counts.distinct.add("AMBIGUOUS",1);
+          counts.rows.add("AMBIGUOUS",obs.frequency());
+        }
+        summary.set("distinct",counts.distinct.json(true));
+        summary.set("rows",counts.rows.json(true));
         return limited;
       }
     }
@@ -140,7 +146,7 @@ final class CodelistV2Verification {
   }
 
   // Apply to both fresh evaluations and durable checkpoints before saving any proof.
-  static void prepareResponse(ObjectNode result, JsonNode evidence) {
+  static void prepareResponse(ObjectNode result, JsonNode proposal, JsonNode evidence) {
     var summary = (ObjectNode)result.get("summary");
     if (result.has("published")) {
       try {
@@ -152,6 +158,12 @@ final class CodelistV2Verification {
             .put("explanation","L’evidenza supera il limite di 2 MiB per lo scambio di artefatti.");
       }
     }
+    // Without a rule nothing is linked: tentative matches must not be counted as such.
+    if (!result.has("published")) for (String name : List.of("distinct","rows"))
+      if (summary.path(name) instanceof ObjectNode counts) {
+        String from = third(result) ? "positive" : "matched", to = third(result) ? "doubt" : "unmatched";
+        counts.put(to,counts.path(to).asLong()+counts.path(from).asLong()).put(from,0);
+      }
     long degraded = 0;
     for (var count : summary.path("degraded")) degraded += count.asLong();
     if (third(result)) {
@@ -161,7 +173,7 @@ final class CodelistV2Verification {
       summary.put("explanation",message + (message.endsWith(".") ? "" : ".")
           + " Positivi, negativi, dubbi e mancanti tra le righe (" + totals(r)
           + ") e tra le combinazioni distinte (" + totals(d) + "). Vocabolari non verificabili (" + degraded + ").");
-      summary.retain("contract","status","reason","distinct","rows","route","meaning","explanation");
+      close(result,summary,proposal);
       return;
     }
     var missing = summary.path("notFound");
@@ -173,7 +185,14 @@ final class CodelistV2Verification {
         + ", righe " + missing.path("rows").asLong() + ")."
         + (result.has("published") ? " Valori con riferimento stabile (distinti "
             + stable.path("distinct").asLong() + ", righe " + stable.path("rows").asLong() + ")." : ""));
-    summary.retain("contract","status","reason","distinct","rows","route","meaning","explanation");
+    close(result,summary,proposal);
+  }
+
+  // The shared exchange names the column and never leaves the route blank.
+  private static void close(ObjectNode result, ObjectNode summary, JsonNode proposal) {
+    summary.set("field",proposal.get("field"));
+    if (!result.has("published")) summary.put("route","Nessuna via pubblicata");
+    summary.retain("contract","field","status","reason","distinct","rows","route","meaning","explanation");
   }
 
   private static String totals(JsonNode counts) {

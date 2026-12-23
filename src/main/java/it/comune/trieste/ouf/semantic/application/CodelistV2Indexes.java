@@ -10,6 +10,9 @@ import java.util.Map;
 public interface CodelistV2Indexes {
   List<ObjectNode> compatible(String tenant, RowModelCatalog.View release, String propertyIri, String rangeIri);
 
+  /** The sealed vocabulary of this release as a term, or null when the release does not serve it. */
+  default SemanticReadService.ReleaseTerm vocabulary(RowModelCatalog.View release, String scheme) { return null; }
+
   record Selection(List<CodelistV2Projection> ready, Map<String,Long> degraded) {}
 
   default Selection select(String tenant, RowModelCatalog.View release, String property, String range, boolean third) {
