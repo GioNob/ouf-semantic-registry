@@ -66,6 +66,8 @@ class OntopiaReleaseTest {
         m:Address a owl:Class ; rdfs:isDefinedBy m: ; rdfs:label "Accesso Esterno"@it, "Indirizzo"@it .
         m:hasHTMLPage2Note a owl:ObjectProperty ; rdfs:isDefinedBy m: ; rdfs:domain owl:Thing ; rdfs:range owl:Thing .
         m:Boat a owl:Class ; rdfs:isDefinedBy m: ; rdfs:label "Vessel"@en .
+        m:callSign a owl:DatatypeProperty ; rdfs:isDefinedBy m: ; rdfs:domain owl:Thing ; rdfs:range rdfs:Literal ;
+          <http://www.w3.org/2004/02/skos/core#prefLabel> "call sign"@en, "nominativo"@it .
         """));
     var rows = new HashMap<String, com.fasterxml.jackson.databind.JsonNode>();
     RowModelJson.JSON.readTree(OntopiaPublication.payload(plan)).forEach(row -> rows.put(row.path("iri").asText(), row));
@@ -76,6 +78,8 @@ class OntopiaReleaseTest {
         .isEqualTo("LOCAL_NAME");
     assertThat(rows.get(B+"Boat").at("/labels/it").asText()).isEqualTo("Vessel");
     assertThat(rows.get(B+"Boat").at("/definition/adoptionProvenance/italianLabelSource").asText()).isEqualTo("ENGLISH_LABEL");
+    assertThat(rows.get(B+"callSign").at("/labels/it").asText()).isEqualTo("nominativo");
+    assertThat(rows.get(B+"callSign").at("/definition/adoptionProvenance/italianLabelSource").asText()).isEqualTo("ONTOPIA_COPY");
     assertThat(rows.values()).filteredOn(row -> row.path("reason").isNull())
         .allMatch(row -> !row.at("/labels/it").asText().isBlank());
   }
