@@ -35,8 +35,14 @@ final class RowModelCodelist {
   private UUID practice;
 
   private RowModelNegotiation config;
+  private CodelistV2Exchange second;
 
   RowModelCodelist negotiated(UUID practice, RowModelNegotiation config) {
+    return negotiated(practice,config,null);
+  }
+
+  RowModelCodelist negotiated(UUID practice, RowModelNegotiation config, CodelistV2Exchange second) {
+    this.second = second;
     this.config = config;
     this.practice = practice;
     return this;
@@ -44,17 +50,42 @@ final class RowModelCodelist {
 
   boolean negotiated() { return practice != null && pinHash != null; }
 
-  private void reconcile(JsonNode model, RowModelProfile profile, JsonNode leaf) {
+  void reconcile(JsonNode model, RowModelProfile profile, JsonNode leaf) {
     require(negotiated(), "CODELIST_NEGOTIATION");
     var list = leaf.path("codelist");
     var ref = UUID.fromString(list.at("/verification/assessmentRef").asText());
-    var binding = release.verificationBinding(config, list.path("rule"), pinHash);
-    proofs.requireBinding(tenant, ref, binding);
     var saved = proofs.load(tenant, pinHash, null, ref);
     var receipt = saved.path("receipt");
-    require(saved.path("candidate").equals(list)
-        && saved.path("descriptor").equals(profile.maps.get(leaf.path("valueMapRef").asText()))
-        && practice.toString().equals(receipt.path("practiceRef").asText())
+    var map = profile.maps.get(leaf.path("valueMapRef").asText());
+    var rule = list.path("rule");
+    if (indexedV2(leaf)) {
+      require(second!=null && saved.has("published") && map!=null, "CODELIST_PROOF");
+      var published = (ObjectNode)list.deepCopy();
+      var evidence = published.remove("evidenceRef");
+      require(published.equals(saved.get("published")) && evidence.equals(receipt.get("evidenceRef"))
+          && tenant.equals(receipt.path("tenant").asText())
+          && (profile.schema ? "FIRST_API_LOT" : "CSV_FILE").equals(receipt.path("basis").asText()),
+          "CODELIST_PROOF");
+      CodelistV2Exchange.check(published,receipt,second.identities);
+      var choices = second.choices(tenant,release.view(),rule.get("target"));
+      proofs.requireBinding(tenant,ref,second.binding(pinHash,choices));
+      var manifest = choices.ready().stream().map(CodelistV2Projection::manifest)
+          .filter(m -> m.get("indexHash").equals(rule.get("indexHash"))).findFirst()
+          .orElseThrow(RowModelRemote.Stale::new);
+      CodelistV2Contract.rule(rule,receipt,manifest);
+      var definition = map.path("definition");
+      require("INDEX_REF".equals(definition.path("kind").asText())
+          && map.path("targetVocabulary").asText().equals(rule.at("/target/schemeIri").asText()
+              + "@" + rule.get("publicationSetId").asText())
+          && map.get("targetVocabulary").equals(definition.get("targetVocabulary"))
+          && hash(definition).substring(7).equals(map.path("definitionSha256").asText()),"CODELIST_PROOF");
+      CodelistV2Contract.same(map,rule,"valueMapRef","revisionId");
+      CodelistV2Contract.same(definition,rule,"indexRef","indexHash");
+    } else {
+      proofs.requireBinding(tenant,ref,release.verificationBinding(config,rule,pinHash));
+      require(saved.path("candidate").equals(list) && saved.path("descriptor").equals(map),"CODELIST_PROOF");
+    }
+    require(practice.toString().equals(receipt.path("practiceRef").asText())
         && receipt.path("sourceId").equals(model.at("/source/sourceId"))
         && receipt.path("profileHash").asText().equals(hash(model.path("source")))
         && receipt.path("analysisId").equals(model.path("analysisId"))

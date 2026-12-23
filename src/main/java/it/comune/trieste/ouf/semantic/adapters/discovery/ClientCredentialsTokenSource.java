@@ -65,6 +65,11 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
   }
 
   String get(long deadline, boolean classifyIssuerFailures, String selector, boolean durable, boolean verification) {
+    return get(deadline,classifyIssuerFailures,selector,durable,verification,false);
+  }
+
+  String get(long deadline, boolean classifyIssuerFailures, String selector, boolean durable, boolean verification,
+      boolean joint) {
     try {
       if(!refreshLock.tryLock(BoundedGatewayClient.remaining(deadline).toNanos(),java.util.concurrent.TimeUnit.NANOSECONDS))
         throw new ProviderFailure("PROVIDER_TIMEOUT");
@@ -73,7 +78,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     }
     try {
       if (!selector.equals(cachedSelector)) clear();
-      var token = refresh(deadline, classifyIssuerFailures, durable, verification);
+      var token = refresh(deadline, classifyIssuerFailures, durable, verification, joint);
       cachedSelector = selector;
       return token;
     } finally { refreshLock.unlock(); }
@@ -83,7 +88,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     refreshLock.lock();
     try { clear(); } finally { refreshLock.unlock(); }
   }
-  private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable,boolean verification){
+  private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable,boolean verification,boolean joint){
     validate();
     try {
       // Custody changes and local rotation must also invalidate a cached token.
@@ -115,7 +120,8 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
       }
       if(response.statusCode()!=200){
         if(classifyIssuerFailures){
-          var decision=verification ? ProviderFailurePolicy.verification(response.statusCode(),response.headers())
+          var decision=joint ? ProviderFailurePolicy.joint(response.statusCode(),response.headers())
+              : verification ? ProviderFailurePolicy.verification(response.statusCode(),response.headers())
               : ProviderFailurePolicy.http(response.statusCode(),response.headers().firstValue("Retry-After").orElse(null),clock);
           if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)throw new ProviderFailure(decision);
         }

@@ -22,6 +22,11 @@ final class CodelistV2Exchange {
     this.identities = identities;
   }
 
+  static void bounded(JsonNode document) {
+    if (canonical(document).getBytes(java.nio.charset.StandardCharsets.UTF_8).length > RowModelRemote.LIMIT)
+      throw new RowModelRemote.TooLarge();
+  }
+
   static boolean selected(JsonNode request) {
     return PROFILE.equals(request.path("contract").textValue()) || PROFILE.equals(request.at("/extensions/0").textValue());
   }
@@ -40,7 +45,6 @@ final class CodelistV2Exchange {
 
   static String attestation(JsonNode request) {
     var binding = JSON.createObjectNode();
-    binding.set("extensions",request.get("extensions"));
     binding.set("proposal",request.get("proposal"));
     binding.put("evidenceHash",request.has("context") ? request.get("evidenceHash").asText() : hash(request.get("evidence")));
     return hash(binding);
@@ -148,7 +152,7 @@ final class CodelistV2Exchange {
     shape(request.get("indexHash"),"hash");
     var number = request.path("ordinal");
     require(request.size()==4 && number.isIntegralNumber() && number.canConvertToInt()
-        && number.intValue() >= -1,"INDEX_REQUEST");
+        && number.intValue() >= -1 && number.intValue() <= 65535,"INDEX_REQUEST");
     var results = db.query("""
         select candidate::text,receipt::text,receipt_hash from ouf_sem.codelist_receipt
         where tenant_id=? and candidate->>'contract'='ouf.codelist.rule.v2'
@@ -169,9 +173,8 @@ final class CodelistV2Exchange {
       same(m,rule,"indexHash","snapshotHash","revisionId","edition","generation","publicationSetId");
       same(m,rule.get("target"),"schemeIri");
       int ordinal = number.intValue();
-      var response = JSON.createObjectNode();
-      response.set("extensions",request.get("extensions"));
-      response.set(ordinal < 0 ? "manifest" : "page",ordinal < 0 ? m : index.page(ordinal));
+      var response = ordinal < 0 ? m : index.page(ordinal);
+      bounded(response);
       return response;
     }
     throw new RowModelRemote.Stale();

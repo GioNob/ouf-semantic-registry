@@ -186,8 +186,8 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   @SemanticCapability(READ)
   public Object catalog(HttpServletRequest request) throws IOException {
     var authority = authorize(request, READ);
-    var body = request.getInputStream().readNBytes(1025);
-    if (body.length > 1024) throw new RowModelRemote.TooLarge();
+    var body = request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1);
+    if (body.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
     if (body.length != 0) {
       RowModelRemote.catalogProfile(body);
       return remote.catalogResponse(authority,body);
@@ -231,7 +231,7 @@ public final class RowModelApi implements RowModelDatabaseErrors {
         || java.util.Arrays.stream(indexReaders.split(",")).map(String::strip).noneMatch(actor.servicePrincipalId()::equals))
       throw new SecurityException();
     requirePeer(request);
-    byte[] body = request.getInputStream().readNBytes((codes ? 65536 : RowModelRemote.LIMIT) + 1);
+    byte[] body = request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1);
     RowModelRemote.Authority reader = ref -> {
       requirePeer(request);
       var bundle = live(request);

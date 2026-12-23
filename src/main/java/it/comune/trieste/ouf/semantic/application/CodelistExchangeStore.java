@@ -134,23 +134,23 @@ final class CodelistExchangeStore {
 
   void publish(CodelistSessions.Claim claim, ObjectNode result, ObjectNode request,
       RowModelCatalog.Release release, RowModelNegotiation config) {
-    if (result.has("published")) {
-      var receipt = result.get("receipt");
-      CodelistV2Exchange.check(result.get("published"),receipt,proofs.identities);
-      save(claim,receipt,"receipt",result.at("/published/verification/receiptHash"),receipt);
-      save(claim,receipt,"evidence",receipt.get("evidenceHash"),request.get("evidence"));
-      return;
-    }
-    if (!result.has("candidate")) return;
+    boolean second = result.has("published");
+    if (!second && !result.has("candidate")) return;
     var rule = result.at("/candidate/rule");
     var receipt = result.path("receipt");
     var group = RowModelPins.selectors(request);
     if (db.update("""
         update ouf_sem.codelist_receipt set attestation=?,batch_id=?,expected_revision=?
         where tenant_id=? and operation=? and attestation is null
-        """, CodelistEvidenceReader.attestation(request.get("proposal"),request.get("evidence")),
+        """, second ? CodelistV2Exchange.attestation(request) : CodelistEvidenceReader.attestation(request.get("proposal"),request.get("evidence")),
         group == null ? null : group.batchId(), group == null ? null : group.expectedRevision(),
         claim.tenant(), claim.operation()) != 1) throw new RowModelRemote.Stale();
+    if (second) {
+      CodelistV2Exchange.check(result.get("published"),receipt,proofs.identities);
+      save(claim,receipt,"receipt",result.at("/published/verification/receiptHash"),receipt);
+      save(claim,receipt,"evidence",receipt.get("evidenceHash"),request.get("evidence"));
+      return;
+    }
     require(hash(rule).equals(receipt.path("ruleHash").asText())
         && hash(rule).equals(result.at("/candidate/ruleHash").asText()), "CODELIST_RULE");
     var index = rule.path("vocabulary");
@@ -186,7 +186,6 @@ final class CodelistExchangeStore {
     result.set("content",content);
     if (second) {
       CodelistV2Contract.shape(content,kind);
-      result.putArray("extensions").add(CodelistV2Contract.PROFILE);
     } else exchange(result, "artifactResult");
     if (canonical(result).getBytes(UTF_8).length > ARTIFACT_BYTES) throw new RowModelRemote.TooLarge();
     return result;
@@ -214,6 +213,8 @@ final class CodelistExchangeStore {
         }, tenant, hash(request.get("sourceId")), request.get("generation").asText(), kind, digest,
         CodelistV2Exchange.selected(request));
     if (rows.isEmpty()) throw new RowModelRemote.Stale();
-    return rows.getFirst();
+    var response = rows.getFirst();
+    if (CodelistV2Exchange.selected(request)) CodelistV2Exchange.bounded(response);
+    return response;
   }
 }

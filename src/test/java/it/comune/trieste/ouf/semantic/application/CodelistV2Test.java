@@ -45,6 +45,21 @@ class CodelistV2Test {
     assertEquals(14, failures);
   }
 
+  @Test void blankLabelAfterNormalizationIsMissing() throws Exception {
+    var resolver = CodelistV2Resolver.checked(fixture("04-label"));
+    var input = fixture("04-label").at("/cases/0/input");
+    ((ObjectNode)input.get(0)).put("original"," \u2003 ");
+    assertEquals("FIELD_MISSING",resolver.resolve(input).path("reason").asText());
+  }
+
+  @Test void authorityIsLexical() {
+    var policy = JSON.createObjectNode().put("source","urn:s").put("predicate","urn:p");
+    var concept = JSON.createObjectNode();
+    concept.putArray("identities").add(policy.deepCopy().put("iri","https://EXAMPLE.org/id"));
+    assertTrue(CodelistV2Resolver.identity(concept,policy.put("authority","https://EXAMPLE.org"))!=null);
+    assertTrue(CodelistV2Resolver.identity(concept,policy.put("authority","https://example.org"))==null);
+  }
+
   @Test void negotiation() throws Exception {
     int count = 0;
     for (var c : JSON.readTree(Files.readAllBytes(ROOT.resolve("negotiation.json")))) {

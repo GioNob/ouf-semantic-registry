@@ -158,7 +158,7 @@ public final class RowModelPins {
     tenant(basis.path("tenant").textValue());
     var ref = basis.at("/source/unitProfileRef");
     require(ref.path("profileVersion").canConvertToInt(), "PROFILE_VERSION");
-    var links = exchangeEnabled && extended(basis) ? membership(command) : null;
+    var links = (exchangeEnabled || codesV2(basis)) && extended(basis) ? membership(command) : null;
     var group = modelSelectors(command);
     if (group != null && (!readers || !command.get("analysisId").equals(basis.get("analysisId")))
         || links != null && !Objects.equals(group, links.group())) throw new SecurityException();
@@ -172,7 +172,7 @@ public final class RowModelPins {
       require((group != null) == (pin.proofs() != null), CsvReaderProofs.BINDING);
       if (pin.proofs() != null) pin.proofs().checkSource(basis.path("source"));
       authority.requireDraft(pin.source().sourceId());
-    }, false, links != null, group);
+    }, false, links != null, group, codesV2(basis));
   }
 
   Pin codelist(String actual, String sourceId, String profileHash, RowModelCatalog.Release release,
@@ -199,6 +199,12 @@ public final class RowModelPins {
 
   Pin verification(String actual, UUID profile, int version, String id, String hash, RowModelCatalog.Release release,
       RowModelRemote.Authority authority, boolean collection, ObjectNode request) {
+    return verification(actual,profile,version,id,hash,release,authority,collection,request,
+        request != null && CodelistV2Exchange.selected(request));
+  }
+
+  Pin verification(String actual, UUID profile, int version, String id, String hash, RowModelCatalog.Release release,
+      RowModelRemote.Authority authority, boolean collection, ObjectNode request, boolean second) {
     var selectors = selectors(request);
     if (selectors != null && (collection || !readers)) throw new SecurityException();
     tenant(actual);
@@ -213,7 +219,7 @@ public final class RowModelPins {
       if (request != null && CodelistV2Exchange.selected(request)) CodelistV2Exchange.verify(request,pin,release.view());
       else if (request != null) CodelistEvidenceReader.verify(request, pin, release.view());
       check.run();
-    }, collection, true, selectors, request != null && CodelistV2Exchange.selected(request));
+    }, collection, true, selectors, second);
   }
 
   static RowModelGateway.Selectors modelSelectors(ObjectNode command) {
@@ -259,11 +265,20 @@ public final class RowModelPins {
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify, boolean collection, boolean technical,
       RowModelGateway.Selectors selectors, boolean second) {
-    byte[] raw = technical || selectors != null ? gateway.verificationPin(profile, version, admission, selectors)
+    byte[] raw = second ? gateway.verificationPinV2(profile,version,admission,selectors)
+        : technical || selectors != null ? gateway.verificationPin(profile, version, admission, selectors)
         : gateway.pin(profile, version, admission, durable);
-    if (raw == null || raw.length == 0) throw new RowModelGateway.Rejected();
-    if (raw.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
-    var pin = read(raw);
+    if (raw!=null && raw.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
+    ObjectNode pin;
+    try {
+      if (raw==null || raw.length==0) throw new IllegalArgumentException();
+      pin = read(raw);
+      if (second && (!pin.has("extensions") || !pin.has("tenant"))) throw new IllegalArgumentException();
+    } catch (IllegalArgumentException malformed) {
+      if (second) throw new RowModelGateway.Unavailable(Duration.ZERO,"MALFORMED_RESPONSE","PIN");
+      if (raw==null || raw.length==0) throw new RowModelGateway.Rejected();
+      throw malformed;
+    }
     tenant(pin.path("tenant").textValue());
     var ref = pin.path("unitProfileRef");
     var serial = pin.path("version");
@@ -271,8 +286,12 @@ public final class RowModelPins {
     boolean governed = pin.has("accessPolicyRef");
     if (technical) {
       if (CodelistV2Exchange.select(pin,"PIN",second) != second) throw new RowModelRemote.UnsupportedProfile();
-      if (second) secondEnvelope(pin, collection ? "pinApi" : "pinCsv");
-      else exchange(pin, collection ? "pinApi" : "pinCsv");
+      if (second) {
+        try { secondEnvelope(pin,collection ? "pinApi" : "pinCsv"); }
+        catch (IllegalArgumentException malformed) {
+          throw new RowModelGateway.Unavailable(Duration.ZERO,"MALFORMED_RESPONSE","PIN");
+        }
+      } else exchange(pin, collection ? "pinApi" : "pinCsv");
       require((selectors != null) == pin.has("typedColumns"), "CODELIST_TYPED_PIN");
     }
     boolean negotiated = technical || exchangeEnabled && pin.has("extensions");

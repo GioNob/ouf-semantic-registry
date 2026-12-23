@@ -49,6 +49,16 @@ public final class ProviderFailurePolicy {
     return new Decision(Kind.TRANSIENT,"PROVIDER_HTTP_" + status,delay);
   }
 
+  static Decision joint(int status, java.net.http.HttpHeaders headers) {
+    if (status!=401 && status!=403 && status!=404 && status!=408 && status!=425 && status!=429
+        && (status<500 || status>=600)) return blocked("PROVIDER_HTTP_"+status);
+    var hints = headers.allValues("Retry-After");
+    // Parse both HTTP dates and delta seconds with the shared HTTP parser.
+    Duration wait = hints.size()==1 ? http(429,hints.getFirst(),Clock.systemUTC()).retryAfter() : Duration.ZERO;
+    if (wait.compareTo(Duration.ofDays(36500))>0) wait = Duration.ZERO;
+    return new Decision(Kind.TRANSIENT,"PROVIDER_HTTP_"+status,wait);
+  }
+
   public static Decision http(int status, String retryAfter, Clock clock) {
     if(status<100 || status>599)return blocked("PROVIDER_UNKNOWN");
     boolean transientStatus=status==408 || status==429 || status==500 || status==502 || status==503 || status==504;

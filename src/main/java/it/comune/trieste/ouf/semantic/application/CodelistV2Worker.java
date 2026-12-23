@@ -4,7 +4,6 @@ import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import java.io.IOException;
-import java.nio.file.NoSuchFileException;
 import java.security.*;
 import java.util.*;
 import java.util.concurrent.CancellationException;
@@ -43,9 +42,6 @@ final class CodelistV2Worker {
         join ouf_sem.row_model_catalog_outbox o on o.tenant_id=l.tenant_id and o.epoch=l.epoch
         where l.tenant_id=? and r.manifest_sha256=? and l.mirror_hash=r.manifest_sha256
           and p.status='PUBLISHED' and o.generation=? and o.publication_set_id=r.publication_set_id
-          and not exists(select from ouf_sem.codelist_v2_run done where done.tenant_id=l.tenant_id
-              and done.publication_set_id=r.publication_set_id
-              and (done.state in ('DONE','BLOCKED') or done.next_at>clock_timestamp()))
           and not exists(select from ouf_sem.ontopia_release newer
               join ouf_sem.semantic_publication_set n using(publication_set_id) where n.publication_no>p.publication_no)
         order by l.epoch limit 1
@@ -66,22 +62,31 @@ final class CodelistV2Worker {
     UUID token = UUID.randomUUID();
     return tx.execute(status -> {
       db.execute("set local lock_timeout='3s'");
+      // Serialize replacement with lease renewal. A retired token cannot write
+      // any further checkpoints, pages or publication decisions.
       db.update("""
-          insert into ouf_sem.codelist_v2_run(tenant_id,generation,publication_set_id,profile_hash)
-          values (?,?,?,?) on conflict do nothing
-          """,tenant,r.generation,r.set,profile);
+          update ouf_sem.codelist_v2_run set is_current=false,serving=(state='DONE'),token=null,
+            state=case when state='DONE' then state else 'BLOCKED' end,
+            reason=case when state='DONE' then null else 'PROFILE_CHANGED' end
+          where tenant_id=? and publication_set_id=? and is_current and (profile_hash<>? or generation<>?)
+          """,tenant,r.set,profile,r.generation);
+      db.update("""
+          insert into ouf_sem.codelist_v2_run(tenant_id,generation,publication_set_id,profile_hash,serving)
+          select ?,?,?,?,not exists(select from ouf_sem.codelist_v2_run
+            where tenant_id=? and publication_set_id=? and serving)
+          where not exists(select from ouf_sem.codelist_v2_run
+            where tenant_id=? and publication_set_id=? and is_current)
+          on conflict do nothing
+          """,tenant,r.generation,r.set,profile,tenant,r.set,tenant,r.set);
       return db.query("""
           update ouf_sem.codelist_v2_run set token=?,state='BUILDING',attempts=attempts+1,
             next_at=clock_timestamp()+interval '5 minutes'
-          where tenant_id=? and generation=? and publication_set_id=? and state in ('PENDING','BUILDING','PAUSED')
-            and next_at<=clock_timestamp()
-          returning id,attempts,checkpoint_hash,chunks,profile_hash
-          """,rs -> {
-            if (!rs.next()) return null;
-            return new Ticket(rs.getObject(1,UUID.class),token,
-                profile.equals(rs.getString(5)) ? (int)Math.min(rs.getLong(2),Integer.MAX_VALUE) : -1,
-                rs.getString(3),rs.getInt(4));
-          },token,tenant,r.generation,r.set);
+          where tenant_id=? and generation=? and publication_set_id=? and is_current and profile_hash=?
+            and (state='BLOCKED' or state<>'DONE' and next_at<=clock_timestamp())
+          returning id,attempts,checkpoint_hash,chunks
+          """,rs -> rs.next() ? new Ticket(rs.getObject(1,UUID.class),token,
+              (int)Math.min(rs.getLong(2),Integer.MAX_VALUE),rs.getString(3),rs.getInt(4)) : null,
+          token,tenant,r.generation,r.set,profile);
     });
   }
 
@@ -156,12 +161,14 @@ final class CodelistV2Worker {
     var r = admitted(ready);
     if (r==null) return;
     var levels = levels(r);
-    String profile = hash(JSON.createObjectNode().put("version",1).put("closure",OntopiaValuesV2.profile(r.provider))
+    String profile = hash(JSON.createObjectNode().put("version",2).put("closure",OntopiaValuesV2.profile(r.provider))
         .set("levels",JSON.valueToTree(levels)));
     var ticket = claim(r,profile);
-    if (ticket==null) return;
+    if (ticket==null) {
+      new CodelistV2Store(db,tenant).recheck(r.set,r.generation,r.publisher::checkFrame);
+      return;
+    }
     try {
-      if (ticket.attempt<0) { fail(ticket,"PROFILE_CHANGED",false); return; }
       r.publisher.checkFrame();
       var values = r.index.values();
       var schemes = values.schemes();
@@ -187,37 +194,43 @@ final class CodelistV2Worker {
         }
       }
       tx.executeWithoutResult(status -> {
-        renew(ticket);
+        db.execute("set local lock_timeout='3s'");
+        fence(r,ticket);
         db.update("delete from ouf_sem.codelist_v2_checkpoint where run_id=?",ticket.id);
+        db.update("""
+            update ouf_sem.codelist_v2_run set serving=false
+            where tenant_id=? and publication_set_id=? and serving and id<>?
+            """,tenant,r.set,ticket.id);
         require(db.update("""
-            update ouf_sem.codelist_v2_run set state='DONE',reason=null,token=null,checkpoint_hash=null,chunks=null
+            update ouf_sem.codelist_v2_run set state='DONE',serving=true,reason=null,token=null,checkpoint_hash=null,chunks=null
             where id=? and token=? and (select count(*) from ouf_sem.codelist_v2_scheme
               where run_id=? and state<>'BUILDING')=?
             """,ticket.id,ticket.token,ticket.id,schemes.size())==1,"INDEX_COUNT");
       });
-    } catch (NoSuchFileException missing) { fail(ticket,"SOURCE_UNAVAILABLE",true); }
-    catch (IOException invalid) { fail(ticket,"CLOSURE_INVALID",false); }
-    catch (ArtifactService.Conflict denied) { fail(ticket,"ADMISSION_CHANGED",false); }
-    catch (CancellationException stopped) { fail(ticket,"INTERRUPTED",true); }
-    catch (RuntimeException error) {
-      boolean retry = RowModelFailure.transientDatabase(error);
-      fail(ticket,retry ? "STORAGE_UNAVAILABLE" : "BUILD_FAILED",retry);
+    } catch (IOException failure) {
+      pause(ticket,failure instanceof OntopiaClosureIntegrity ? "CLOSURE_INVALID" : "SOURCE_UNAVAILABLE");
+    } catch (ArtifactService.Conflict draining) { pause(ticket,"ADMISSION_CHANGED"); }
+    catch (CancellationException stopped) { pause(ticket,"INTERRUPTED"); }
+    catch (RuntimeException | Error error) {
+      pause(ticket,RowModelFailure.database(error) ? "STORAGE_UNAVAILABLE"
+          : "CHECKPOINT_DRIFT".equals(error.getMessage()) ? "CLOSURE_INVALID" : "BUILD_FAILED");
     }
   }
 
-  private void fail(Ticket ticket, String reason, boolean retry) {
+  private void pause(Ticket ticket, String reason) {
     db.update("""
-        update ouf_sem.codelist_v2_run set token=null,reason=?,state=?,
+        update ouf_sem.codelist_v2_run set token=null,reason=?,state='PAUSED',
           next_at=clock_timestamp()+interval '1 millisecond' *
-            case when attempts>=128 or started_at<=now()-interval '24 hours' then ? else ? end
+            case when ? or attempts>=128 or started_at<=now()-interval '24 hours' then ? else ? end
         where id=? and token=? and next_at>clock_timestamp()
-        """,reason,retry ? "PAUSED" : "BLOCKED",RowModelFailure.backoff(5).toMillis(),
+        """,reason,"CLOSURE_INVALID".equals(reason),RowModelFailure.backoff(5).toMillis(),
         RowModelFailure.backoff(ticket.attempt).toMillis(),ticket.id,ticket.token);
   }
 
   static String degradation(RuntimeException error) {
-    if (RowModelFailure.database(error) || error instanceof CancellationException) throw error;
     if (error instanceof RowModelRemote.TooLarge) return "LIMIT";
+    if (RowModelFailure.database(error)
+        || !(error instanceof IllegalArgumentException || error instanceof RowModelIndex.Violation)) throw error;
     return switch (Objects.toString(error.getMessage(),"")) {
       case "LINK_UNRESOLVED","IDENTIFIER_UNRESOLVED","CLOSURE_INCOMPLETE" -> "INCOMPLETE_LINK";
       case "INTERVAL_UNRESOLVED","INTERVAL_AMBIGUOUS" -> "INVALID_INTERVAL";

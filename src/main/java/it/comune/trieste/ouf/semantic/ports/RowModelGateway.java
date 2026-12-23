@@ -17,6 +17,10 @@ public interface RowModelGateway {
     return pin(profile, version, check, true);
   }
 
+  default byte[] verificationPinV2(java.util.UUID profile, int version, Runnable check, Selectors selectors) {
+    return verificationPin(profile,version,check,selectors);
+  }
+
   default boolean readerProbe(String scope, String cause) { return false; }
   byte[] csvEvidence(byte[] body);
   byte[] attest(byte[] body);

@@ -50,7 +50,7 @@ class CodelistV2ExchangeTest {
     owner.putArray("evidenceHashes").add(CodelistV2Exchange.attestation(request));
     owner.putArray("contracts").add(V2).add("ouf.mapping-bundle.v1").add("ouf.lot-outcome.v1");
     for (String name : List.of("classifications","sharedLists","points")) owner.putArray(name);
-    when(gateway.verificationPin(eq(id),eq(1),any(),isNull())).thenAnswer(call -> JSON.writeValueAsBytes(owner));
+    when(gateway.verificationPinV2(eq(id),eq(1),any(),isNull())).thenAnswer(call -> JSON.writeValueAsBytes(owner));
   }
 
   RowModelRemote remote(JdbcTemplate db, RowModelProofs proofs) {
@@ -67,6 +67,21 @@ class CodelistV2ExchangeTest {
     page.set("observations",evidence.get("observations"));
     page.put("offset",0).put("observationCount",fixture.observations.size()).put("evidenceHash",hash(evidence));
     return page.put("pageHash",hash(page));
+  }
+
+  @Test void scheduledWorkerSurvivesAnError() throws Exception {
+    var catalog = mock(RowModelCatalog.class);
+    var resumed = new java.util.concurrent.CountDownLatch(1);
+    when(catalog.admittedForIndex()).thenThrow(new AssertionError()).thenAnswer(call -> {
+      resumed.countDown();
+      return null;
+    });
+    var metrics = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+    try (var worker = new RowModelRemoteConfiguration().codelistV2Worker(catalog,mock(RowModelRemoteProperties.class),
+             mock(JdbcTemplate.class),mock(org.springframework.transaction.PlatformTransactionManager.class),config,metrics)) {
+      assertTrue(resumed.await(20,java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(1.0,metrics.get("ouf.semantic.codelist.v2.storage.errors").counter().count());
+    } finally { metrics.close(); }
   }
 
   @Test void refusesDisabledMixedOrOutOfPhaseBeforeAnyEffect() throws Exception {
@@ -104,9 +119,7 @@ class CodelistV2ExchangeTest {
     for (int ordinal : List.of(-1,0)) {
       var body = JSON.writeValueAsBytes(query.put("ordinal",ordinal));
       var response = service.indexPage(body,tenant,ref -> reads.incrementAndGet());
-      assertTrue(response.get("extensions").equals(query.get("extensions")));
-      assertTrue(ordinal < 0 ? fixture.manifest.equals(response.get("manifest"))
-          : fixture.pages.get(0).equals(response.get("page")));
+      assertTrue((ordinal < 0 ? fixture.manifest : fixture.pages.get(0)).equals(response));
       var late = new java.util.concurrent.atomic.AtomicBoolean();
       assertThrows(SecurityException.class, () -> service.indexPage(body,tenant,ref -> {
         if (late.getAndSet(true)) throw new SecurityException();
@@ -120,12 +133,20 @@ class CodelistV2ExchangeTest {
   @Test void catalogDefaultsToV1AndOnlyExplicitPinGetsV2() throws Exception {
     var service = remote(mock(JdbcTemplate.class),mock(RowModelProofs.class));
     assertEquals(List.of(CODELIST),((RowModelCatalog.ExchangeView)service.catalogResponse(ref -> {})).extensions());
-    var message = JSON.createObjectNode().put("stage","PIN");
+    var message = JSON.createObjectNode();
     message.putArray("extensions").add(PROFILE);
     var result = service.catalogResponse(ref -> {},JSON.writeValueAsBytes(message));
     assertEquals(List.of(PROFILE),((RowModelCatalog.ExchangeView)result).extensions());
     message.put("stage","INSTALL");
     assertThrows(RowModelRemote.UnsupportedProfile.class, () -> service.catalogResponse(ref -> {},JSON.writeValueAsBytes(message)));
+  }
+
+  @Test void attestationBindsOnlyProposalAndEvidence() {
+    var binding = JSON.createObjectNode().put("evidenceHash",hash(fixture.evidence));
+    binding.set("proposal",fixture.proposal);
+    assertTrue(hash(binding).equals(CodelistV2Exchange.attestation(request)));
+    fixture.proposal.remove("contract");
+    assertThrows(IllegalArgumentException.class, () -> CodelistV2Exchange.validate(request,tenant));
   }
 
   @Test void verifyPinAndFenceWithNoDatabase() throws Exception {
@@ -141,8 +162,10 @@ class CodelistV2ExchangeTest {
     when(sessions.failedV2(any(),any())).thenAnswer(call -> call.getArgument(1));
     var remote = remote(db,proofs);
     var result = remote.codelist(JSON.writeValueAsBytes(request),tenant,ref -> {});
+    assertEquals("ouf.codelist.summary.v2",result.at("/summary/contract").asText());
+    assertEquals(7,result.get("summary").size());
     assertEquals(16,result.at("/receipt/rows/matched").asInt());
-    verify(gateway,times(2)).verificationPin(any(),eq(1),any(),isNull());
+    verify(gateway,times(2)).verificationPinV2(any(),eq(1),any(),isNull());
     verify(sessions).complete(any(),any());
     var page = page();
     CodelistV2Exchange.validate(page,tenant);
@@ -155,5 +178,7 @@ class CodelistV2ExchangeTest {
     owner.putArray("extensions").add(CODELIST);
     assertThrows(IllegalArgumentException.class, () -> remote.codelist(JSON.writeValueAsBytes(request),tenant,ref -> {}));
     verify(sessions,times(1)).complete(any(),any());
+    doReturn(new byte[]{'{'}).when(gateway).verificationPinV2(any(),eq(1),any(),isNull());
+    assertThrows(RowModelGateway.Unavailable.class, () -> remote.codelist(JSON.writeValueAsBytes(request),tenant,ref -> {}));
   }
 }

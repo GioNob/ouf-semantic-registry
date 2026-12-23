@@ -142,6 +142,7 @@ final class CodelistV2Resolver {
       for (int i : group.getValue()) {
         var route = routes.get(i);
         String key = route.key(raw);
+        if (key.isEmpty()) continue;
         if (route.placeholders.contains(key)) { reason = Math.max(reason,2); continue; }
         reason = Math.max(reason,1);
         for (var e : route.keys.getOrDefault(key,List.of())) {
@@ -204,12 +205,11 @@ final class CodelistV2Resolver {
         && link.get("predicate").equals(policy.get("predicate"))) direct.add(link.get("iri").asText());
     if (direct.size() != 1) return null;
     try {
-      URI origin = URI.create(policy.get("authority").asText()), iri = URI.create(direct.iterator().next());
-      if (origin.getUserInfo() != null || iri.getUserInfo() != null || origin.getHost() == null
-          || !origin.getHost().equalsIgnoreCase(iri.getHost()) || origin.getPort() != iri.getPort()
-          || !origin.getScheme().equalsIgnoreCase(iri.getScheme()) || !origin.getRawPath().isEmpty()
-          || origin.getQuery() != null || origin.getFragment() != null) return null;
-      return iri.toString();
+      String value = direct.iterator().next();
+      URI iri = URI.create(value);
+      if (iri.getHost()==null || iri.getRawUserInfo()!=null) return null;
+      String origin = iri.getScheme()+"://"+iri.getRawAuthority();
+      return origin.equals(policy.get("authority").asText()) ? value : null;
     } catch (IllegalArgumentException invalid) { return null; }
   }
 

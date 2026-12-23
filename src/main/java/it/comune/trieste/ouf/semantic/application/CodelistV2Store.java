@@ -62,7 +62,7 @@ public final class CodelistV2Store implements CodelistV2Indexes {
         select r.state,r.profile_hash,s.scheme,s.state,s.reason,s.id,s.index_hash,s.manifest
         from ouf_sem.codelist_v2_run r left join ouf_sem.codelist_v2_scheme s
           on s.run_id=r.id and s.scheme in (:schemes)
-        where r.tenant_id=:tenant and r.generation=:pin and r.publication_set_id=:set
+        where r.tenant_id=:tenant and r.generation=:pin and r.publication_set_id=:set and r.serving
         order by s.scheme
         """,Map.of("tenant",tenant,"pin",pin,"set",set,"schemes",schemes),
         (rs,i) -> new State(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),
@@ -126,7 +126,7 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     var matches = db.query("""
         select s.id,r.publication_set_id,s.index_hash,s.manifest
         from ouf_sem.codelist_v2_run r join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
-        where r.tenant_id=? and r.generation=? and s.scheme=? and s.state='READY'
+        where r.tenant_id=? and r.generation=? and r.serving and s.scheme=? and s.state='READY'
         """,(rs,i) -> new Header(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),
             rs.getString(3),rs.getBytes(4)),tenant,pin,scheme);
     require(matches.size()==1,"INDEX_UNAVAILABLE");
@@ -134,11 +134,42 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     return checked(validate(matches.getFirst(),scheme,pin,null)).index();
   }
 
+  // A quarantined seal may have been restored. Reserve its next check before
+  // reading bytes, then compare the reservation again before restoring access.
+  void recheck(UUID set, String generation, Runnable frame) {
+    record Probe(Header header, String scheme, String profile, java.sql.Timestamp next) {}
+    var due = db.query("""
+        with candidate as (
+          select s.id,r.profile_hash from ouf_sem.codelist_v2_scheme s
+          join ouf_sem.codelist_v2_run r on r.id=s.run_id
+          where r.tenant_id=? and r.publication_set_id=? and r.generation=? and r.serving
+            and s.reason='INTEGRITY' and s.retry_at<=clock_timestamp()
+          order by s.retry_at,s.id limit 1 for update of s skip locked
+        )
+        update ouf_sem.codelist_v2_scheme s
+        set retry_at=clock_timestamp()+interval '1 millisecond' * ?
+        from candidate c where s.id=c.id
+        returning s.id,s.index_hash,s.manifest,s.scheme,c.profile_hash,s.retry_at
+        """,(rs,i) -> new Probe(new Header(rs.getObject(1,UUID.class),set,rs.getString(2),rs.getBytes(3)),
+            rs.getString(4),rs.getString(5),rs.getTimestamp(6)),tenant,set,generation,RowModelFailure.backoff(5).toMillis());
+    for (var probe : due) {
+      try { checked(validate(probe.header(),probe.scheme(),generation,probe.profile())); }
+      catch (IllegalArgumentException corrupt) { continue; }
+      frame.run();
+      db.update("""
+          update ouf_sem.codelist_v2_scheme s set state='READY',reason=null,retry_at=null
+          from ouf_sem.codelist_v2_run r where r.id=s.run_id and r.serving and s.id=?
+            and s.reason='INTEGRITY' and s.index_hash=? and s.retry_at=? and s.retry_at>clock_timestamp()
+          """,probe.header().id(),probe.header().digest(),probe.next());
+    }
+  }
+
   private void corrupt(Header row) {
     db.update("""
-        update ouf_sem.codelist_v2_scheme set state='DEGRADED',reason='INTEGRITY'
+        update ouf_sem.codelist_v2_scheme set state='DEGRADED',reason='INTEGRITY',
+          retry_at=clock_timestamp()+interval '1 millisecond' * ?
         where id=? and state='READY' and index_hash=?
-        """,row.id(),row.digest());
+        """,RowModelFailure.backoff(5).toMillis(),row.id(),row.digest());
   }
 
   private Validated validate(Header row, String scheme, String pin, String profile) {
@@ -189,16 +220,17 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     counts.put("state","PENDING");
     db.query("""
         select r.state,r.reason,r.attempts,r.state in ('BUILDING','PAUSED') and
-               (r.attempts>=128 or r.started_at<=now()-interval '24 hours'),
+               (r.reason is not distinct from 'CLOSURE_INVALID' or r.attempts>=128 or r.started_at<=now()-interval '24 hours'),
                s.state,s.reason,count(s.id)
         from ouf_sem.codelist_v2_run r left join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
-        where r.tenant_id=? and r.publication_set_id=?
+        where r.tenant_id=? and r.publication_set_id=? and r.is_current
         group by r.id,s.state,s.reason
         """,rs -> {
           counts.put("state",rs.getString(1));
           if (rs.getString(2)!=null) counts.put("reason",rs.getString(2));
           counts.put("attempts",rs.getLong(3));
-          counts.put("incidentOpen",rs.getBoolean(4));
+          counts.put("incidentOpen",rs.getBoolean(4) || Boolean.TRUE.equals(counts.get("incidentOpen"))
+              || "INTEGRITY".equals(rs.getString(6)));
           if (rs.getString(5)==null) return;
           boolean blocked = "BLOCKED".equals(rs.getString(1)) && "BUILDING".equals(rs.getString(5));
           String state = blocked ? "degraded" : rs.getString(5).toLowerCase(Locale.ROOT);

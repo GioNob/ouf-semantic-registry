@@ -71,6 +71,26 @@ final class RowModelJson {
 
   static boolean indexed(JsonNode leaf) { return leaf.path("codelist").has("rule"); }
 
+  static boolean indexedV2(JsonNode leaf) {
+    return "ouf.codelist.rule.v2".equals(leaf.at("/codelist/contract").textValue());
+  }
+
+  static boolean codesV2(JsonNode model) {
+    for (var leaf : model.at("/plan/leaves")) if (indexedV2(leaf)) return true;
+    return false;
+  }
+
+  // The model keeps v1's evidenceRef alongside the closed published document.
+  // Validate that document independently against the unmodified v2 schema.
+  private static class SecondCodes {
+    static final ObjectNode ROOT = Codes.ROOT.deepCopy();
+    static {
+      var properties = (ObjectNode) ROOT.at("/$defs/codelist/oneOf/1/properties");
+      properties.putObject("contract").put("const","ouf.codelist.rule.v2");
+      properties.putObject("rule").put("type","object");
+    }
+  }
+
   static boolean extended(JsonNode model) {
     for (var leaf : model.at("/plan/leaves")) if (indexed(leaf)) return true;
     return false;
@@ -86,7 +106,14 @@ final class RowModelJson {
       require(local, "CSV_LOCAL_KEY_INVALID");
       RowModelLocalKey.check(model);
     }
-    require(violation(Codes.ROOT, model, model.has("result") ? Codes.MODEL : Codes.BASIS, "$") == null,
+    boolean second = codesV2(model);
+    if (second) for (var leaf : model.at("/plan/leaves")) if (indexed(leaf)) {
+      require(indexedV2(leaf),"CODELIST_NEGOTIATION");
+      var published = (ObjectNode)leaf.get("codelist").deepCopy();
+      published.remove("evidenceRef");
+      CodelistV2Contract.shape(published,"published");
+    }
+    require(violation(second ? SecondCodes.ROOT : Codes.ROOT, model, model.has("result") ? Codes.MODEL : Codes.BASIS, "$") == null,
         "CODELIST_MODEL");
     if (model.has("result"))
       require(model.at("/result/binding").equals(JSON.valueToTree(RowModelAssessmentService.binding(model))),

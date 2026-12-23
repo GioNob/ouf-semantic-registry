@@ -28,6 +28,8 @@ public record CodelistV2Index(ObjectNode manifest, List<ObjectNode> pages) {
       var page = header(pins,pages.size());
       var items = page.putArray("concepts");
       while (items.size()<SIZE && iter.hasNext()) items.add(iter.next());
+      if (pages.size() >= 65536) throw new RowModelRemote.TooLarge();
+      CodelistV2Exchange.bounded(page);
       pages.add(page);
     }
     return new CodelistV2Index(seal(pins,pages),List.copyOf(pages));
@@ -80,6 +82,7 @@ public record CodelistV2Index(ObjectNode manifest, List<ObjectNode> pages) {
         .put("multiplePositive",anomalies.multiple);
     m.put("indexHash",hash(m));
     require(violation(SCHEMA,m,SCHEMA.at("/$defs/manifest"),"$")==null,"INDEX_MANIFEST");
+    CodelistV2Exchange.bounded(m);
     return m;
   }
 

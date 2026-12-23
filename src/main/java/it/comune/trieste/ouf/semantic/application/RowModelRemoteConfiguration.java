@@ -142,7 +142,7 @@ public class RowModelRemoteConfiguration {
             Integer.class, settings.tenant()));
         remote.resumeVerification(settings.tenant(),
             actor -> it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime, settings, actor));
-      } catch (RuntimeException failure) {
+      } catch (RuntimeException | Error failure) {
         failures.increment();
       }
     }, 0, 5, TimeUnit.SECONDS);
@@ -190,7 +190,7 @@ public class RowModelRemoteConfiguration {
         try {
           builder.advance(catalog.admittedForIndex());
           failures = 0;
-        } catch (RuntimeException unavailable) {
+        } catch (RuntimeException | Error unavailable) {
           errors.increment();
           next = RowModelCatalogAttempts.retryAt(java.time.Instant.now(),++failures);
         }

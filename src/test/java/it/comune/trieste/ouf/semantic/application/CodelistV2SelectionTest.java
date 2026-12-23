@@ -14,6 +14,7 @@ class CodelistV2SelectionTest {
   CodelistV2SelectionTest() throws Exception {
     base = CodelistV2Test.fixture("01-lexical");
     proposal = ((ObjectNode) base.at("/published/rule")).retain("field", "target", "validity");
+    proposal.put("contract","ouf.codelist.proposal.v2");
     proposal.putArray("fields").addObject().put("field","code").putArray("placeholders");
     proposal.putArray("ignoreEmpty");
     proposal.putObject("labelPolicy").putArray("languages").add("it");

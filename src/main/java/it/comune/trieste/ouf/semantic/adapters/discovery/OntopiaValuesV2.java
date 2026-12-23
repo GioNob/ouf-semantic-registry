@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.semantic.adapters.discovery;
 import static it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaClosure.*;
 import static it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshot.JSON;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.application.CodelistIndexStore.Direct;
 import java.io.IOException;
@@ -36,6 +37,7 @@ public final class OntopiaValuesV2 {
       }).toList();
       boolean incomplete = c.issues().stream().anyMatch(i -> switch (i.cause()) {
         case FACT_LIMIT, BYTE_LIMIT, CYCLE, DEPTH_LIMIT -> true;
+        case MALFORMED -> facts.stream().anyMatch(f -> f.role()!=Role.REFERENCE && f.predicate().equals(i.predicate()));
         default -> false;
       });
       if (incomplete || !facts.isEmpty()) staging.rows.put(c.id(),new Row(c.id(),facts,incomplete));
@@ -92,36 +94,50 @@ public final class OntopiaValuesV2 {
     var refs = new LinkedHashSet<ObjectNode>();
     var periods = item.putArray("intervals");
     var root = rows.get(new Id(version,member.iri()));
-    var visited = new HashSet<Id>();
-    if (root!=null) {
-      if (root.incomplete()) throw new IllegalArgumentException("CLOSURE_INCOMPLETE");
-      for (var link : root.facts()) {
-        if (link.role()==Role.REFERENCE && link.target()!=null && !link.target().startsWith("_:")) {
-          refs.add(JSON.createObjectNode().put("predicate",link.predicate())
-              .put("source",OntopiaSnapshot.sourceLocation(null,commit,link.sourceFile())).put("iri",link.target()));
-        }
-        if (link.role()!=Role.INTERVAL && link.role()!=Role.IDENTIFIER) continue;
-        var id = new Id(version,link.target());
-        var child = rows.get(id);
-        if (child==null || child.incomplete()) throw new IllegalArgumentException("LINK_UNRESOLVED");
-        if (link.role()==Role.IDENTIFIER) identifiers(child,ids);
-        else if (visited.add(id)) {
-          String start = endpoint(child,Role.START), end = endpoint(child,Role.END);
-          if (start==null && end==null) throw new IllegalArgumentException("INTERVAL_UNRESOLVED");
-          periods.addObject().put("from",start).put("until",end);
-        }
-      }
+    try {
+      if (root!=null) projectLinks(version,root,refs,ids,periods);
+    } catch (InvalidLink defect) {
+      // The closed format counts invalid intervals. A non-date makes the entry
+      // unusable even for rules where a missing interval would be admissible.
+      ids.clear();
+      refs.clear();
+      periods.removeAll().addObject().put("from","INVALID").putNull("until");
     }
     ids.forEach(item.putArray("identifiers")::add);
     refs.forEach(item.putArray("identities")::add);
     return item;
   }
 
+  private static final class InvalidLink extends RuntimeException {}
+
+  private void projectLinks(String version, Row root, Set<ObjectNode> refs, Set<ObjectNode> ids,
+      ArrayNode periods) {
+    var visited = new HashSet<Id>();
+    if (root.incomplete()) throw new InvalidLink();
+    for (var link : root.facts()) {
+      if (link.role()==Role.REFERENCE && link.target()!=null && !link.target().startsWith("_:")) {
+        refs.add(JSON.createObjectNode().put("predicate",link.predicate())
+            .put("source",OntopiaSnapshot.sourceLocation(null,commit,link.sourceFile())).put("iri",link.target()));
+      }
+      if (link.role()!=Role.INTERVAL && link.role()!=Role.IDENTIFIER) continue;
+      var id = new Id(version,link.target());
+      var child = rows.get(id);
+      if (child==null || child.incomplete()) throw new InvalidLink();
+      if (link.role()==Role.IDENTIFIER) identifiers(child,ids);
+      else if (visited.add(id)) {
+        String start = endpoint(child,Role.START), end = endpoint(child,Role.END);
+        if (start==null && end==null) throw new InvalidLink();
+        if (periods.size()>=256 || "".equals(start) || "".equals(end)) throw new InvalidLink();
+        periods.addObject().put("from",start).put("until",end);
+      }
+    }
+  }
+
   private static String endpoint(Row child, Role role) {
     String value = null;
     for (var f : child.facts()) if (f.role()==role) {
       if (f.lexical()==null || value!=null && !value.equals(f.lexical()))
-        throw new IllegalArgumentException("INTERVAL_AMBIGUOUS");
+        throw new InvalidLink();
       value = f.lexical();
     }
     return value;
@@ -138,10 +154,11 @@ public final class OntopiaValuesV2 {
       else if (f.datatype()!=null) type.put("datatype",f.datatype());
       types.add(type);
     }
-    if (types.isEmpty() || literals.isEmpty()) throw new IllegalArgumentException("IDENTIFIER_UNRESOLVED");
+    if (types.isEmpty() || literals.isEmpty() || literals.contains("")
+        || types.stream().anyMatch(t -> t.get("value").asText().isEmpty())) throw new InvalidLink();
     for (var type : types) for (String value : literals) {
       ids.add(JSON.createObjectNode().put("value",value).set("identifierType",type));
-      if (ids.size()>256) throw new IllegalArgumentException("IDENTIFIER_LIMIT");
+      if (ids.size()>256) throw new InvalidLink();
     }
   }
 }

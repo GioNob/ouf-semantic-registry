@@ -37,12 +37,14 @@ class CodelistV2PersistenceRuntimeTest {
       var direct = reopen.codelist(JSON.writeValueAsBytes(f.request),f.tenant,ref -> {});
       assertTrue(canonical(result).equals(canonical(direct)));
       assertEquals(1,db.queryForObject("select count(*) from ouf_sem.codelist_receipt where tenant_id=?",Integer.class,f.tenant));
+      assertTrue(CodelistV2Exchange.attestation(f.request).equals(db.queryForObject(
+          "select attestation from ouf_sem.codelist_receipt where tenant_id=?",String.class,f.tenant)));
       var query = JSON.createObjectNode();
       query.putArray("extensions").add(PROFILE);
       for (String k : List.of("indexRef","indexHash")) query.set(k,f.fixture.manifest.get(k));
       for (int ordinal : List.of(-1,0)) {
         var answer = reopen.indexPage(JSON.writeValueAsBytes(query.put("ordinal",ordinal)),f.tenant,ref -> {});
-        assertTrue(answer.get(ordinal<0 ? "manifest" : "page").equals(ordinal<0 ? f.fixture.manifest : f.fixture.pages.get(0)));
+        assertTrue(answer.equals(ordinal<0 ? f.fixture.manifest : f.fixture.pages.get(0)));
       }
       for (String kind : List.of("receipt","evidence")) {
         var content = kind.equals("receipt") ? result.get("receipt") : f.fixture.evidence;
@@ -50,6 +52,7 @@ class CodelistV2PersistenceRuntimeTest {
         artifact.putArray("extensions").add(PROFILE);
         for (String k : List.of("tenant","sourceId","generation")) artifact.set(k,result.get("receipt").get(k));
         var answer = reopen.artifact(JSON.writeValueAsBytes(artifact),f.tenant,ref -> {});
+        assertEquals(3,answer.size());
         assertTrue(canonical(content).equals(canonical(answer.get("content"))));
       }
       f.fixture.pages.removeAll();
@@ -61,7 +64,7 @@ class CodelistV2PersistenceRuntimeTest {
     var f = new CodelistV2ExchangeTest();
     try {
       var service = f.remote(db,new RowModelProofs(db));
-      when(f.gateway.verificationPin(any(),anyInt(),any(),isNull()))
+      when(f.gateway.verificationPinV2(any(),anyInt(),any(),isNull()))
           .thenThrow(new RowModelGateway.Unavailable(Duration.ofHours(4),"HTTP_503","PIN"))
           .thenReturn(JSON.writeValueAsBytes(f.owner));
       var body = JSON.writeValueAsBytes(f.request);
@@ -87,11 +90,26 @@ class CodelistV2PersistenceRuntimeTest {
     } finally { cleanup(f.tenant); }
   }
 
+  @Test void onlyFreshRequestCanReenterWithRestoredAuthority() throws Exception {
+    var f = new CodelistV2ExchangeTest();
+    try {
+      var service = f.remote(db,new RowModelProofs(db));
+      byte[] body = JSON.writeValueAsBytes(f.request);
+      var hashes = f.owner.remove("evidenceHashes");
+      f.owner.putArray("evidenceHashes");
+      assertThrows(SecurityException.class, () -> service.codelist(body,f.tenant,ref -> {}));
+      assertNull(new RowModelProofs(db).sessions().due(f.tenant,true));
+      f.owner.set("evidenceHashes",hashes);
+      assertTrue(service.codelist(body,f.tenant,ref -> {}).has("published"));
+      assertEquals(2L,db.queryForObject("select cumulative from ouf_sem.codelist_session where tenant_id=?",Long.class,f.tenant));
+    } finally { cleanup(f.tenant); }
+  }
+
   @Test void openAfterLongOutageThenRevocationFencesRestart() throws Exception {
     var f = new CodelistV2ExchangeTest();
     try {
       var service = f.remote(db,new RowModelProofs(db));
-      when(f.gateway.verificationPin(any(),anyInt(),any(),isNull()))
+      when(f.gateway.verificationPinV2(any(),anyInt(),any(),isNull()))
           .thenThrow(new RowModelGateway.Unavailable(Duration.ofHours(3),"HTTP_429","PIN"));
       var body = JSON.writeValueAsBytes(f.request);
       assertThrows(RowModelGateway.Unavailable.class, () -> service.codelist(body,f.tenant,ref -> {}));

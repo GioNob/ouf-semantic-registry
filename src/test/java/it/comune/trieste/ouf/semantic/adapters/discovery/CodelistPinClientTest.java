@@ -165,6 +165,24 @@ class CodelistPinClientTest {
     }
   }
 
+  @Test void jointPinAndCallbackKeepRetryAfter() {
+    HttpResponse<byte[]> response = mock(HttpResponse.class);
+    when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("7200")),(k,v)->true));
+    for (String route : List.of("PIN","ATTEST","EVIDENCE")) {
+      for (int status : List.of(401,403,404,408,425,429,500,507,599)) {
+        when(response.statusCode()).thenReturn(status);
+        assertEquals(7200,assertThrows(RowModelGateway.Unavailable.class,
+            () -> RowModelGatewayClient.acceptJoint(response,route)).retryAfter.getSeconds());
+      }
+      for (int status : List.of(400,409,410,422)) {
+        when(response.statusCode()).thenReturn(status);
+        assertThrows(RowModelGateway.Rejected.class,() -> RowModelGatewayClient.acceptJoint(response,route));
+      }
+      when(response.statusCode()).thenReturn(200);
+      assertThrows(RowModelGateway.Unavailable.class,() -> RowModelGatewayClient.acceptJoint(response,route));
+    }
+  }
+
   private static List<List<String>> invalidDelays() {
     return List.of(List.of(),List.of("0"),List.of("60","120"),List.of("date"),List.of("9".repeat(30)),
         List.of("Fri, 01 Jan 2100 00:00:00 GMT"),List.of("86401"));

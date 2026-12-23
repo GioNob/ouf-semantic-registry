@@ -21,12 +21,19 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties={"ouf.semantic.row-model.live-catalog=true",
     "ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+@org.junit.jupiter.api.TestMethodOrder(org.junit.jupiter.api.MethodOrderer.OrderAnnotation.class)
 class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
   private static final String TENANT = "d181";
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;
   @Autowired DiscoveryService discovery;
   @TempDir Path temp;
+
+  private byte[] bytesWithDrift(CodelistV2Index index) throws Exception {
+    var page = index.pages().getFirst().deepCopy();
+    ((ObjectNode)page.at("/concepts/0")).putArray("notations").add("changed");
+    return JSON.writeValueAsBytes(page);
+  }
 
   private CodelistV2Worker restart() {
     return new CodelistV2Worker(db,tx,TENANT,new RowModelNegotiation(true,List.of()));
@@ -90,18 +97,83 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     remote.enable(new CodelistV2Exchange(store,db,grants));
     byte[] body = JSON.writeValueAsBytes(f.request);
     var result = remote.codelist(body,TENANT,ref -> {});
-    assertEquals(3,result.at("/summary/stableReference/rows").asInt());
+    assertEquals(3,result.at("/summary/rows/matched").asInt());
+    assertTrue(result.at("/published/rule").has("identityPolicy"));
     assertEquals(canonical(result),canonical(remote.codelist(body,TENANT,ref -> {})));
     var query = JSON.createObjectNode();
     query.putArray("extensions").add(CodelistV2Contract.PROFILE);
     for (var key : List.of("indexRef","indexHash")) query.set(key,result.at("/published/rule/"+key));
     for (int ordinal : List.of(-1,0)) {
       var response = remote.indexPage(JSON.writeValueAsBytes(query.put("ordinal",ordinal)),TENANT,ref -> {});
-      assertTrue(ordinal<0 ? response.get("manifest").equals(published.getFirst().get("manifest"))
-          : response.get("page").equals(published.getFirst().at("/pages/0")));
+      assertTrue(response.equals(ordinal<0 ? published.getFirst().get("manifest") : published.getFirst().at("/pages/0")));
     }
   }
 
+  @org.junit.jupiter.api.Order(2)
+  @Test void pausesOnDrainStorageAndErrorsAndSwapsOnlyAtCompletion() throws Exception {
+    var release = publish(4);
+    var set = release.view().catalog().publicationSetId();
+    var generation = release.view().generation();
+    var scheme = OntopiaReleaseTest.B+"elenco";
+    var publisher = release.live().publisher;
+    doThrow(new ArtifactService.Conflict(DiscoveryFrame.DENIED))
+        .doThrow(new org.springframework.dao.DataAccessResourceFailureException("storage",
+            new java.sql.SQLException("storage","53100")))
+        .doThrow(new org.springframework.dao.DataAccessResourceFailureException("credentials",
+            new java.sql.SQLException("credentials","28P01")))
+        .doThrow(new org.springframework.dao.QueryTimeoutException("timeout"))
+        .doThrow(new AssertionError()).doCallRealMethod().when(publisher).checkFrame();
+    for (int attempt=1;attempt<=5;attempt++) {
+      restart().advance(release);
+      var status = CodelistV2Store.status(db,TENANT,set);
+      assertEquals("PAUSED",status.get("state"));
+      assertEquals((long)attempt,status.get("attempts"));
+      restart().advance(release);
+      assertEquals((long)attempt,CodelistV2Store.status(db,TENANT,set).get("attempts"));
+      db.update("update ouf_sem.codelist_v2_run set next_at=now() where publication_set_id=?",set);
+    }
+    restart().advance(release);
+    var store = new CodelistV2Store(db,TENANT);
+    var original = store.index(scheme,generation);
+    var levels = new ArrayList<RowModelNegotiation.Vocabulary>();
+    var config = new RowModelNegotiation(true,List.of(),false,true,levels);
+    var replacement = new CodelistV2Worker(db,tx,TENANT,config);
+    var catalog = db.queryForObject("select catalog_hash from ouf_sem.row_model_catalog_outbox where tenant_id=? order by epoch desc limit 1",String.class,TENANT);
+    levels.add(new RowModelNegotiation.Vocabulary(catalog,generation,null,null,scheme,null,null,null,null,null,
+        "urn:fixture:level",null,null));
+    doCallRealMethod().doThrow(new ArtifactService.Conflict(DiscoveryFrame.DENIED))
+        .doCallRealMethod().when(publisher).checkFrame();
+    replacement.advance(release);
+    assertEquals("PAUSED",CodelistV2Store.status(db,TENANT,set).get("state"));
+    assertTrue(original.equals(store.index(scheme,generation)));
+    assertTrue(db.queryForObject("select count(*)>0 from ouf_sem.codelist_v2_checkpoint",Boolean.class));
+    // Another profile supersedes the partially built one before its retry is due.
+    levels.clear();
+    levels.add(new RowModelNegotiation.Vocabulary(catalog,generation,null,null,scheme,null,null,null,null,null,
+        "urn:fixture:other",null,null));
+    new CodelistV2Worker(db,tx,TENANT,config).advance(release);
+    assertEquals("DONE",CodelistV2Store.status(db,TENANT,set).get("state"));
+    assertFalse(original.manifest().get("indexHash").equals(store.index(scheme,generation).manifest().get("indexHash")));
+    assertEquals(1,db.queryForObject("select count(*) from ouf_sem.codelist_v2_run where serving and is_current and publication_set_id=?",Integer.class,set));
+    assertEquals(1,db.queryForObject("select count(*) from ouf_sem.codelist_v2_run where state='BLOCKED' and token is null and not is_current and publication_set_id=?",Integer.class,set));
+  }
+
+  @org.junit.jupiter.api.Order(3)
+  @Test void restoresReadFailureAndLegacyStopWithoutOperator() throws Exception {
+    var release = publish(5);
+    var set = release.view().catalog().publicationSetId();
+    var path = temp.resolve("mirror5/closure.json");
+    var bytes = Files.readAllBytes(path);
+    Files.writeString(path,"{");
+    restart().advance(release);
+    assertEquals("PAUSED",CodelistV2Store.status(db,TENANT,set).get("state"));
+    Files.write(path,bytes);
+    db.update("update ouf_sem.codelist_v2_run set state='BLOCKED' where publication_set_id=?",set);
+    restart().advance(release);
+    assertEquals("DONE",CodelistV2Store.status(db,TENANT,set).get("state"));
+  }
+
+  @org.junit.jupiter.api.Order(1)
   @Test void restartAfterFencedFailureAndPreserveOlderGenerations() throws Exception {
     var release = publish(1);
     var store = new CodelistV2Store(db,TENANT);
@@ -149,6 +221,17 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     assertEquals(Map.of("EMPTY",1L,"INVALID_PROJECTION",1L),status.get("reasons"));
     var previous = store.index(scheme,generation);
     verifyAndServe(release,scheme);
+    var id = db.queryForObject("select id from ouf_sem.codelist_v2_scheme where scheme=?",UUID.class,scheme);
+    var clean = db.queryForObject("select content from ouf_sem.codelist_v2_page where scheme_id=?",byte[].class,id);
+    db.update("update ouf_sem.codelist_v2_page set content=? where scheme_id=?",bytesWithDrift(previous),id);
+    assertThrows(IllegalArgumentException.class, () -> store.index(scheme,generation));
+    assertEquals(true,CodelistV2Store.status(db,TENANT,set).get("incidentOpen"));
+    db.update("update ouf_sem.codelist_v2_page set content=? where scheme_id=?",clean,id);
+    restart().advance(release);
+    assertThrows(IllegalArgumentException.class, () -> store.index(scheme,generation));
+    db.update("update ouf_sem.codelist_v2_scheme set retry_at=now() where id=?",id);
+    restart().advance(release);
+    assertTrue(previous.equals(store.index(scheme,generation)));
     assertEquals(1,previous.pages().size());
     assertThrows(IllegalArgumentException.class, () -> new CodelistV2Store(db,"other").index(scheme,generation));
     var next = publish(2);
@@ -170,7 +253,9 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     var blocked = CodelistV2Store.status(db,TENANT,bad.view().catalog().publicationSetId());
     assertEquals("CLOSURE_INVALID",blocked.get("reason"));
     assertEquals(1L,blocked.get("attempts"));
-    assertEquals(3L,blocked.get("degraded"));
+    assertEquals("PAUSED",blocked.get("state"));
+    assertEquals(true,blocked.get("incidentOpen"));
+    assertEquals(3L,blocked.get("building"));
     assertThrows(IllegalArgumentException.class, () -> store.index(scheme,bad.view().generation()));
     assertEquals(1,store.index(scheme,next.view().generation()).pages().size());
     assertEquals(0,db.queryForObject("select count(*) from ouf_sem.approval_decision",Integer.class));

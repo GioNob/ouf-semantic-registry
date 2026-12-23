@@ -108,6 +108,17 @@ final class CodelistSessions {
     return reserve(tenant,operation,source,sealed,false);
   }
 
+  private void admit(String tenant, String operation, String source, byte[] sealed) {
+    // Admission is serialized only for this short transaction. No database lock during evaluation.
+    db.query("select pg_advisory_xact_lock(hashtextextended(?, 169))", (rs,i) -> true, tenant);
+    if (db.update("""
+        insert into ouf_sem.codelist_pending
+        select ?,?,?,? where (select count(*) from ouf_sem.codelist_pending where tenant_id=?) < 64
+        and (select count(*) from ouf_sem.codelist_pending where tenant_id=? and source_hash=?) < 8
+        """, tenant, operation, source, sealed, tenant, tenant, source) != 1)
+      throw new RowModelGateway.Unavailable(Duration.ofSeconds(60),"HTTP_429");
+  }
+
   Claim reserve(String tenant, String operation, String source, byte[] sealed, boolean second) {
     return tx.execute(status -> {
       var now = clock.instant();
@@ -115,29 +126,25 @@ final class CodelistSessions {
         if (second) db.update("""
             update ouf_sem.codelist_session set joint_evidence=true where tenant_id=? and operation=?
             """,tenant,operation);
-        if (sealed != null) {
-          // Admission is serialized only for this short transaction. No database lock during evaluation.
-          db.query("select pg_advisory_xact_lock(hashtextextended(?, 169))", (rs,i) -> true, tenant);
-          if (db.update("""
-              insert into ouf_sem.codelist_pending
-              select ?,?,?,? where (select count(*) from ouf_sem.codelist_pending where tenant_id=?) < 64
-              and (select count(*) from ouf_sem.codelist_pending where tenant_id=? and source_hash=?) < 8
-              """, tenant, operation, source, sealed, tenant, tenant, source) != 1)
-            throw new RowModelGateway.Unavailable(Duration.ofSeconds(60),"HTTP_429");
-        }
+        if (sealed != null) admit(tenant,operation,source,sealed);
         return current(tenant, operation);
       }
       var c = current(tenant, operation);
       if ("DONE".equals(c.state())) return c;
-      if ("BLOCKED".equals(c.state())) throw new RowModelRemote.Stale();
-      if (now.isBefore(c.next())) throw new RowModelGateway.Unavailable(Duration.between(now, c.next()));
+      if ("BLOCKED".equals(c.state())) {
+        // Only a new authorized request can supply a fresh sealed actor. A due
+        // worker cannot reopen a revocation. Keep the fence and retry history.
+        if (!second || sealed==null) throw new RowModelRemote.Stale();
+        db.update("delete from ouf_sem.codelist_pending where tenant_id=? and operation=?",tenant,operation);
+        admit(tenant,operation,source,sealed);
+      } else if (now.isBefore(c.next())) throw new RowModelGateway.Unavailable(Duration.between(now, c.next()));
       // D-155 keeps v2 OPEN through the full attempt. Only fenced completion clears it.
       boolean probe = c.attempts() >= 128 || !now.isBefore(c.deadline()) || "OPEN".equals(c.state());
       db.update("""
           update ouf_sem.codelist_session set state=?, attempts=attempts+?,
           cumulative=cumulative+case when joint_evidence then 1 else ? end,
           reason=case when state='RUNNING' then 'SOURCE_OUTCOME_UNKNOWN' else reason end,
-          fence=fence+1, next_at=case when reason='CREDENTIAL' then ?::timestamptz
+          fence=fence+1, next_at=case when not joint_evidence and reason='CREDENTIAL' then ?::timestamptz
             when joint_evidence and ? then ?::timestamptz else ?::timestamptz end
           where tenant_id=? and operation=? and session_no=?
           """, probe ? "OPEN" : "RUNNING", probe ? 0 : 1, probe ? 0 : 1,
@@ -236,7 +243,10 @@ final class CodelistSessions {
 
   private RuntimeException failed(Claim c, RuntimeException failure, boolean second) {
     if ("DONE".equals(c.state())) return failure;
-    var retry = RowModelFailure.exchangeRetry(failure);
+    var retry = second && (failure instanceof RowModelRemote.NotPermitted
+        || failure instanceof it.comune.trieste.ouf.semantic.adapters.discovery.RowModelGatewayClient.CredentialFailure
+        || RowModelFailure.temporaryDatabase(failure) || failure instanceof RowModelCatalog.Unavailable)
+        ? RowModelFailure.readerRetry(failure) : RowModelFailure.exchangeRetry(failure);
     Duration hint = retry == null ? null : retry.after();
     var now = clock.instant();
     var wait = RowModelFailure.backoff(c.attempts());

@@ -91,7 +91,7 @@ record OntopiaClosure(int profileVersion, String profileSha256, List<Node> nodes
 
   private static void checkDigest(MessageDigest hash, Manifest manifest) throws IOException {
     if (!HexFormat.of().formatHex(hash.digest()).equals(manifest.closureSha256()))
-      throw new IOException("Closure digest mismatch");
+      throw new OntopiaClosureIntegrity("Closure digest mismatch");
   }
 
   // The sink is private staging only. No observation may escape until the final digest succeeds.
@@ -101,7 +101,7 @@ record OntopiaClosure(int profileVersion, String profileSha256, List<Node> nodes
     var hash = sha256Digest();
     try (var in = open(directory,snapshot.manifest(),hash)) {
       var summary = scan(in,snapshot.manifest(),sink);
-      if (!snapshot.closure().equals(summary)) throw new IOException("CLOSURE_CHANGED");
+      if (!snapshot.closure().equals(summary)) throw new OntopiaClosureIntegrity("CLOSURE_CHANGED");
     }
     checkDigest(hash,snapshot.manifest());
   }

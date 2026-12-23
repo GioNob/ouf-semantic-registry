@@ -180,7 +180,9 @@ final class RowModelValues {
     if (invalid(field) && (leaf.has("valueMapRef") || leaf.has("constructor") || leaf.has("nativeList"))) return;
     String format = column.path("format").asText();
     if (indexed(leaf)) {
-      for (var owner : subjects) index.controlled(property, owner, leaf.at("/codelist/rule/rangeIri").asText());
+      var targetRule = leaf.at("/codelist/rule");
+      if (indexedV2(leaf)) targetRule = targetRule.get("target");
+      for (var owner : subjects) index.controlled(property, owner, targetRule.get("rangeIri").asText());
       return;
     }
     if (profile.schema) reader(field, type, format, reader);

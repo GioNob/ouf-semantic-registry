@@ -13,6 +13,38 @@ class CodelistV2IndexTest {
     return read(Files.readAllBytes(Path.of("contracts/ouf.codelist.v2/index.json")));
   }
 
+  @Test void badLinksAreLocal(@org.junit.jupiter.api.io.TempDir Path dir) throws Exception {
+    var mirror = RowModelMirror.load(dir.resolve("mirror"),OntopiaReleaseTest.TTL + """
+        @prefix clv: <https://w3id.org/italia/onto/CLV/> .
+        m:elemento skos:inScheme m:elenco ; skos:notation "good" .
+        m:badId a skos:Concept ; skos:inScheme m:elenco ; skos:notation "badId" ; clv:hasIdentifier m:missing .
+        m:badTime a skos:Concept ; skos:inScheme m:elenco ; skos:notation "badTime" ; clv:hasSOValidity m:missing .
+        """);
+    var data = OntopiaValuesV2.read(mirror,new RowModelIndex(mirror).values());
+    var index = CodelistV2Index.build(CodelistV2Index.Pins.from(fixture().get("manifest")),
+        data.concepts(OntopiaReleaseTest.B+"elenco",null));
+    assertEquals(2,index.manifest().at("/anomalies/invalidIntervals").asInt());
+    var periods = new CodelistV2Contract.Anomalies();
+    int usable = 0;
+    for (var concept : index.pages().getFirst().get("concepts")) {
+      var interval = periods.period(concept.get("intervals"));
+      if (interval.absent() || interval.usable()) usable++;
+    }
+    assertEquals(1,usable);
+  }
+
+  @Test void oversizedPageIsALocalLimit() throws Exception {
+    var sample = new CodelistV2SelectionTest();
+    for (int i=0;i<256;i++) {
+      var row = sample.concept(i);
+      for (int j=0;j<12;j++) row.withArray("labels").addObject()
+          .put("language","it").put("kind","PREF").put("value",j+"x".repeat(900));
+    }
+    var failure = assertThrows(RowModelRemote.TooLarge.class, () ->
+        CodelistV2Index.build(CodelistV2Index.Pins.from(sample.manifest),sample.pages.at("/0/concepts")));
+    assertEquals("LIMIT",CodelistV2Worker.degradation(failure));
+  }
+
   @Test void malformedPageOrForeignCoordinatesFailClosed() throws Exception {
     var expected = fixture();
     var pins = CodelistV2Index.Pins.from(expected.path("manifest"));

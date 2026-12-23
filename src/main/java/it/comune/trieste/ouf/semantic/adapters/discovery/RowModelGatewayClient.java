@@ -71,6 +71,11 @@ public final class RowModelGatewayClient implements RowModelGateway {
     return dispatch(pinRequest(profile, version, group), pin, null, true, check, true);
   }
 
+  @Override public byte[] verificationPinV2(java.util.UUID profile, int version, Runnable check, Selectors group) {
+    if (!v2) throw new Rejected();
+    return dispatch(pinRequest(profile,version,group),pin,null,true,check,true,true);
+  }
+
   static byte[] acceptPin(HttpResponse<byte[]> response) {
     int status = response.statusCode();
     var headers = response.headers();
@@ -155,26 +160,41 @@ public final class RowModelGatewayClient implements RowModelGateway {
   }
 
   private byte[] dispatch(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable, Runnable check, boolean verification) {
+    return dispatch(destination,tokens,body,durable,check,verification,false);
+  }
+
+  private byte[] dispatch(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable,
+                          Runnable check, boolean verification, boolean joint) {
     boolean receipt = tokens != invalidate;
     if (v2 && body != null && body.length > (tokens == attest ? 2 * 1024 * 1024 : 65536)) throw new Rejected();
     try {
       // Partition the bounded token cache even before Onboarding resolves the opaque selector.
       String selector = "";
       if (v2 && receipt) {
-        selector = tokens == pin ? destination.getRawQuery() : json.readTree(body).required("practiceRef").textValue();
+        if (tokens==pin) selector = destination.getRawQuery();
+        else {
+          var request = json.readTree(body);
+          selector = request.required("practiceRef").textValue();
+          joint = "ouf.codelist.v2".equals(request.at("/extensions/0").textValue());
+        }
         if (selector == null || selector.isBlank()) throw new Rejected();
       }
       long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-      String token = verification ? tokens.get(deadline,true,selector,durable,true)
+      String token = joint ? tokens.get(deadline,true,selector,durable,verification,true)
+          : verification ? tokens.get(deadline,true,selector,durable,true)
           : tokens.get(deadline,v2 || !receipt || tokens == evidence, selector, durable);
       var builder = HttpRequest.newBuilder(destination).timeout(Duration.ofSeconds(5))
           .header("Accept", "application/json").header("Authorization", "Bearer " + token);
       if (body == null) builder.GET();
       else builder.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body));
       check.run();
-      var response = BoundedResponseBody.send(http, builder.build(), tokens == evidence || tokens == pin
+      var response = BoundedResponseBody.send(http, builder.build(), joint || tokens == evidence || tokens == pin
           ? RowModelRemote.LIMIT : 65536);
       if (v2) requireCertificate(response);
+      if (joint) {
+        if (response.statusCode()==401) tokens.discard();
+        return acceptJoint(response,route(tokens));
+      }
       if (verification) return acceptPin(response);
       // Only an explicit owner decision on this notice can hold it. A bare 403 is service admission.
       if (tokens == invalidate && response.statusCode() >= 400 && response.statusCode() < 500) {
@@ -196,7 +216,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
       // The final fence ran before dispatch. The checkpoint owner classifies its database failure.
       throw local;
     } catch (Unavailable failure) {
-      if (verification && failure.getMessage() != null && failure.getMessage().startsWith("CLIENT_CERTIFICATE"))
+      if (!joint && verification && failure.getMessage() != null && failure.getMessage().startsWith("CLIENT_CERTIFICATE"))
         throw new Rejected();
       throw failure;
     } catch (CredentialFailure | Rejected | SecurityException | RowModelRemote.Stale
@@ -220,13 +240,23 @@ public final class RowModelGatewayClient implements RowModelGateway {
       if (v2 && tokens == evidence && "PROVIDER_RESPONSE_TOO_LARGE".equals(decision.code()))
         throw new RowModelRemote.TooLarge();
       if ("PROVIDER_RESPONSE_TOO_LARGE".equals(decision.code())) throw new Rejected();
-      if (verification && decision.kind() != ProviderFailurePolicy.Kind.TRANSIENT) {
+      if (verification && !joint && decision.kind() != ProviderFailurePolicy.Kind.TRANSIENT) {
         if (ProviderFailurePolicy.transportLost(e)) throw new Unavailable(Duration.ZERO, "OUTCOME_UNKNOWN", "PIN");
         throw new Rejected();
       }
       // TLS and unrecognized transport failures included: nothing was refused.
       throw new Unavailable(decision.retryAfter(), decision.code());
     }
+  }
+
+  static byte[] acceptJoint(HttpResponse<byte[]> response, String route) {
+    int status = response.statusCode();
+    var decision = ProviderFailurePolicy.joint(status,response.headers());
+    if (decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)
+      throw new Unavailable(decision.retryAfter(),"HTTP_"+status,route);
+    if (status!=200) throw new Rejected();
+    try { return "PIN".equals(route) ? acceptPin(response) : accept(response,true,"EVIDENCE".equals(route)); }
+    catch (Rejected malformed) { throw new Unavailable(Duration.ZERO,"MALFORMED_RESPONSE",route); }
   }
 
   private String route(ClientCredentialsTokenSource tokens) {

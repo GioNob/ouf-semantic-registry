@@ -93,17 +93,29 @@ final class RowModelCsv {
         raw = fetch.apply(canonical(request.put("offset", offset)).getBytes(UTF_8));
       }
       fence.run();
-      if (raw == null || raw.length == 0) return Map.of();
+      boolean joint = !cached && CodelistV2Exchange.selected(request);
+      if (raw == null || raw.length == 0) {
+        if (joint) throw new RowModelGateway.Unavailable(java.time.Duration.ZERO,"MALFORMED_RESPONSE");
+        return Map.of();
+      }
       if (raw.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
       bytes += raw.length;
       if (bytes > 32 * 1024 * 1024) throw new RowModelRemote.TooLarge();
-      var response = read(raw);
+      ObjectNode response;
+      try { response = read(raw); }
+      catch (IllegalArgumentException malformed) {
+        if (joint) throw new RowModelGateway.Unavailable(java.time.Duration.ZERO,"MALFORMED_RESPONSE");
+        throw malformed;
+      }
       var columns = response.path("columns");
       require(response.size() == 4 && response.has("nextOffset") && columns.isObject()
           && response.path("offset").isIntegralNumber() && response.get("offset").asLong() == offset
           && profileHash.equals(response.path("profileHash").textValue()), "CSV_PAGE");
       for (var entry : columns.properties()) require(result.containsKey(entry.getKey()), "CSV_COLUMNS");
-      if (columns.size() != result.size()) return Map.of();
+      if (columns.size() != result.size()) {
+        if (joint) throw new RowModelGateway.Unavailable(java.time.Duration.ZERO,"MALFORMED_RESPONSE");
+        return Map.of();
+      }
       int size = columns.elements().next().size();
       require(size <= request.get("limit").intValue() && offset + size <= profile.rowCount, "CSV_PAGE_SIZE");
       for (var entry : result.entrySet()) {
@@ -117,6 +129,8 @@ final class RowModelCsv {
       var next = response.get("nextOffset");
       offset += size;
       if (next.isNull()) {
+        if (joint && offset!=profile.rowCount)
+          throw new RowModelGateway.Unavailable(java.time.Duration.ZERO,"MALFORMED_RESPONSE");
         if (claim.typed()) {
           require(offset == profile.rowCount, CsvReaderProofs.MISMATCH);
           if (!cached) store.append(claim, cursor, offset, raw);

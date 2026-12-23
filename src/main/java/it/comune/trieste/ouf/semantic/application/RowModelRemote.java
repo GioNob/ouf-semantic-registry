@@ -43,9 +43,15 @@ public final class RowModelRemote {
 
   void enable(CodelistV2Exchange exchange) { this.secondCodes = Objects.requireNonNull(exchange); }
   public static void catalogProfile(byte[] input) {
+    catalogProfile(input,true);
+  }
+
+  private static void catalogProfile(byte[] input, boolean enabled) {
+    if (input.length > LIMIT) throw new TooLarge();
     var message = read(input);
     require(message.has("extensions"),"CODELIST_NEGOTIATION");
-    CodelistV2Contract.negotiate(message,"PIN",CodelistV2Contract.PROFILE,true);
+    if (message.size()!=1) throw new UnsupportedProfile();
+    CodelistV2Contract.negotiate(message.put("stage","PIN"),"PIN",CodelistV2Contract.PROFILE,enabled);
   }
 
   public static final class UnsupportedProfile extends IllegalArgumentException {
@@ -53,8 +59,7 @@ public final class RowModelRemote {
   }
 
   public Object catalogResponse(Authority authority, byte[] input) {
-    var message = read(input);
-    CodelistV2Contract.negotiate(message,"PIN",CodelistV2Contract.PROFILE,secondCodes != null);
+    catalogProfile(input,secondCodes != null);
     var view = catalog(authority);
     return new RowModelCatalog.ExchangeView(view.catalog(),CodelistEvidenceReader.generation(view),
         List.of(CodelistV2Contract.PROFILE));
@@ -150,12 +155,15 @@ public final class RowModelRemote {
 
   public ObjectNode artifact(byte[] input, String tenant, Authority authority) {
     if (!negotiation.codelistV1Enabled() || !negotiation.v2Enabled()) throw new SecurityException();
-    if (input.length > 65536) throw new TooLarge();
+    if (input.length > LIMIT) throw new TooLarge();
     var request = read(input);
     if (CodelistV2Exchange.select(request,"CHECK",secondCodes != null)) {
       secondEnvelope(request,"artifact");
       require(!"localMap".equals(request.path("kind").asText()),"CODELIST_ARTIFACT");
-    } else exchange(request,"artifact");
+    } else {
+      if (input.length > 65536) throw new TooLarge();
+      exchange(request,"artifact");
+    }
     if (!tenant.equals(request.get("tenant").textValue())) throw new SecurityException();
     String digest = request.get("digest").asText();
     authority.require(digest);
@@ -166,7 +174,7 @@ public final class RowModelRemote {
 
   public ObjectNode indexPage(byte[] body, String tenant, Authority authority) {
     if (!negotiation.v2Enabled()) throw new SecurityException();
-    if (body.length > (negotiation.codelistV1Enabled() ? 65536 : LIMIT)) throw new TooLarge();
+    if (body.length > LIMIT) throw new TooLarge();
     var request = read(body);
     if (CodelistV2Exchange.select(request,"CHECK",secondCodes != null)) {
       CodelistV2Contract.shape(request.get("indexRef"),"iri");
@@ -178,6 +186,7 @@ public final class RowModelRemote {
       if (catalog.snapshot() != release) throw new Stale();
       return result;
     }
+    if (negotiation.codelistV1Enabled() && body.length > 65536) throw new TooLarge();
     if (negotiation.codelistV1Enabled())
       exchange(request, request.path("ordinal").asInt() == -1 ? "manifestRequest" : "pageRequest");
     String ref = request.path("indexRef").textValue();
@@ -332,8 +341,11 @@ public final class RowModelRemote {
             () -> CodelistVerification.evaluate(request, release, negotiation, proofs.indexes(), fence));
       }
       result.remove("alternatives"); // pre-exchange checkpoints
-      if (second) require(CodelistV2Exchange.select(result,"VERIFY",true),CodelistV2Contract.VERSION);
-      else exchange(result, "verified");
+      if (second) {
+        require(CodelistV2Exchange.select(result,"VERIFY",true),CodelistV2Contract.VERSION);
+        // Keep internal diagnostics out of the public summary.
+        ((ObjectNode)result.get("summary")).retain("contract","status","reason","distinct","rows","route","meaning","explanation");
+      } else exchange(result, "verified");
       if (canonical(result).getBytes(UTF_8).length > LIMIT) throw new TooLarge();
       if (replay && result.has("receipt"))
         require(canonical(second ? result.deepCopy().retain("published","receipt") : result)
@@ -424,12 +436,12 @@ public final class RowModelRemote {
     if (second && "CSV".equals(basis.at("/source/mode").asText()))
       for (var item : basis.path("evidence")) require(!CsvReaderBinding.MARKER.equals(item.path("id").asText()), CsvReaderProofs.BINDING);
     var head = indexed ? pins.verification(tenant, source.profileId(), source.profileVersion(), sourceRef,
-        source.profileHash(), release, authority, true) : null;
+        source.profileHash(), release, authority, true, null, codesV2(basis)) : null;
     var membership = indexed ? pins.membership(command) : null;
     if (indexed) membership.check(head);
     if (indexed && !head.practice().toString().equals(command.get("practiceRef").asText())) throw new Stale();
     var codes = indexed ? new RowModelCodelist(release, source, tenant, proofs, head.digest(), () -> {})
-        .negotiated(head.practice(), negotiation) : second ? new RowModelCodelist(release, source, tenant, proofs) : null;
+        .negotiated(head.practice(), negotiation, secondCodes) : second ? new RowModelCodelist(release, source, tenant, proofs) : null;
     var document = canonical(basis).getBytes(UTF_8);
     RowModelAssessmentService.Receipt receipt;
     if (second && "CSV".equals(basis.at("/source/mode").textValue())) {
@@ -450,7 +462,7 @@ public final class RowModelRemote {
     authority.require(sourceRef);
     if (indexed) {
       var current = pins.verification(tenant, source.profileId(), source.profileVersion(), sourceRef,
-          source.profileHash(), release, authority, true);
+          source.profileHash(), release, authority, true, null, codesV2(basis));
       membership.check(current);
       if (!head.digest().equals(current.digest())) throw new Stale();
     }
@@ -458,15 +470,16 @@ public final class RowModelRemote {
     byte[] response = gateway.attest(body);
     if (release != catalog.snapshot()) throw new Stale();
     authority.require(sourceRef);
-    return acknowledge(response, version.longValue(), receipt.result().status().name(), false);
+    return acknowledge(response, version.longValue(), receipt.result().status().name(), false, codesV2(basis));
   }
 
   private RowModelGateway.Selectors validateCommand(ObjectNode command) {
     var version = command.path("expectedVersion");
     boolean indexed = extended(command.path("basis"));
     boolean readers = command.has("batchId") || command.has("expectedRevision");
-    require((!indexed || negotiation.codelistV1Enabled() && pins != null
-        && JSON.createArrayNode().add(CODELIST).equals(command.get("extensions")))
+    if (indexed && CodelistV2Exchange.select(command,"VERIFY",secondCodes!=null) != codesV2(command.path("basis")))
+      throw new UnsupportedProfile();
+    require((!indexed || negotiation.codelistV1Enabled() && pins != null)
         && (!readers || negotiation.csvReaderProofsV1() && command.has("batchId") && command.has("expectedRevision"))
         && command.size() == 4 + (indexed ? 1 : 0) + (readers ? 2 : 0) && command.get("basis") instanceof ObjectNode
         && version.isIntegralNumber() && version.canConvertToLong() && version.longValue() >= 0, "ASSESS_COMMAND");
@@ -578,7 +591,7 @@ public final class RowModelRemote {
       if (progress.phase() == RowModelCsvStore.Phase.READING) {
         fence.run();
         var codes = new RowModelCodelist(release, pin.source(), basis.get("tenant").asText(), proofs, pin.digest(), fence);
-        if (extended(basis)) codes.negotiated(pin.practice(), negotiation);
+        if (extended(basis)) codes.negotiated(pin.practice(), negotiation, secondCodes);
         codes.attestations(draft);
         var columns = RowModelCsv.evidence(gateway, command, binding.profileHash(), draft, fence, csv, claim, pageSize);
         fence.run();
@@ -621,6 +634,11 @@ public final class RowModelRemote {
     var draft = new RowModelProfile(basis, Map.of());
     var pageSize = pins.pageSize(draft.rowCount, draft.columns.size());
     var current = pins.model(command, release, authority);
+    if (codesV2(basis)) {
+      var codes = new RowModelCodelist(release,current.source(),basis.get("tenant").asText(),proofs,current.digest(),() -> {})
+          .negotiated(current.practice(),negotiation,secondCodes);
+      for (var leaf : draft.leaves.values()) if (indexedV2(leaf)) codes.reconcile(basis,draft,leaf);
+    }
     var policy = current.proofs() == null ? null : authority.generation();
     CsvReaderBinding.bind(draft, current, pins::receipt, policy,
         current.proofs() == null ? null : release.evaluator().table().generation(), group);
@@ -639,14 +657,17 @@ public final class RowModelRemote {
       fence.run();
     });
     fence.run();
-    var ack = acknowledge(response, review.version(), result.get("status").asText(), true);
+    var ack = acknowledge(response, review.version(), result.get("status").asText(), true, codesV2(basis));
     authority.requireDraft(source);
     csv.acknowledge(claim, review, canonical(ack));
     return ack;
   }
 
-  private static ObjectNode acknowledge(byte[] response, long version, String expectedState, boolean strict) {
+  private static ObjectNode acknowledge(byte[] response, long version, String expectedState, boolean strict,
+      boolean joint) {
     try {
+      if (response==null || response.length==0) throw new RowModelGateway.Rejected();
+      if (response.length>LIMIT) throw new TooLarge();
       var ack = read(response);
       var next = ack.path("next");
       if (ack.size() != 4 || next.size() != 5
@@ -664,7 +685,8 @@ public final class RowModelRemote {
       if (strict) uuid(ack.get("receiptRef"));
       ack.remove("next");
       return ack;
-    } catch (IllegalArgumentException invalid) {
+    } catch (IllegalArgumentException | RowModelGateway.Rejected invalid) {
+      if (joint) throw new RowModelGateway.Unavailable(java.time.Duration.ZERO,"MALFORMED_RESPONSE","ATTEST");
       throw new RowModelGateway.Rejected();
     }
   }

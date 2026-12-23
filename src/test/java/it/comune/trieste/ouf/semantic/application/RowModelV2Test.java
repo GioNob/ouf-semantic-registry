@@ -164,8 +164,9 @@ class RowModelV2Test {
   }
 
   @ParameterizedTest
-  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
-  void csvAssessmentAndRedelivery(boolean codes, boolean readers) throws Exception {
+  @CsvSource({"false,false,false", "false,true,false", "true,false,false", "true,true,false",
+      "true,false,true", "true,true,true"})
+  void csvAssessmentAndRedelivery(boolean codes, boolean readers, boolean joint) throws Exception {
     basis = read(Files.readAllBytes(Path.of("src/test/resources/discovery/csv-indexed.json")));
     validate(basis, false, true);
     RowModelAssessmentService.binding(basis);
@@ -208,7 +209,21 @@ class RowModelV2Test {
     var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
     when(db.update(anyString(),any(Object[].class))).thenReturn(1);
     var pins = spy(new RowModelPins(tenant,catalog,owner,db,java.time.Clock.systemUTC(),RowModelLimits.CONTRACT,readers,codes));
-    if (codes) {
+    CodelistV2Exchange exchange = null;
+    if (joint) {
+      var f = new CodelistV2ExchangeTest();
+      request.putArray("extensions").add(CodelistV2Contract.PROFILE);
+      pin.putArray("extensions").add(CodelistV2Contract.PROFILE);
+      pin.put("practiceState","DRAFT").put("generation",CodelistEvidenceReader.generation(view));
+      var saved = jointModel(f,view,request.get("practiceRef").asText(),false);
+      String attestation = CodelistV2Exchange.attestation(f.request);
+      pin.putArray("evidenceHashes").add(attestation);
+      var ref = leaf.at("/codelist/verification/assessmentRef").asText();
+      doReturn(new RowModelPins.Membership(group,Map.of(ref,attestation))).when(pins).membership(any());
+      when(store.load(eq(tenant),eq(RowModelPins.stableDigest(pin)),isNull(),eq(UUID.fromString(ref)))).thenReturn(saved);
+      when(owner.verificationPinV2(eq(source.profileId()),eq(1),any(),eq(group))).thenAnswer(call -> bytes(pin));
+      exchange = new CodelistV2Exchange((t,v,p,r) -> List.of(f.fixture.base),db);
+    } else if (codes) {
       request.putArray("extensions").add(CODELIST);
       pin.putArray("extensions").add(CODELIST);
       pin.put("practiceState","DRAFT").put("generation",CodelistEvidenceReader.generation(view));
@@ -231,7 +246,8 @@ class RowModelV2Test {
     else when(owner.pin(source.profileId(),1)).thenReturn(bytes(pin));
     var config = new RowModelNegotiation(true,List.of(),false,codes,List.of(),readers);
     var service = new RowModelRemote(catalog,owner,config,store,csv,pins);
-    if (readers) rejectInvalidReaderCommands(request,pin,service,pins,codes);
+    if (joint) service.enable(exchange);
+    else if (readers) rejectInvalidReaderCommands(request,pin,service,pins,codes);
 
     when(csv.admit(any(),any(),any(),any())).thenAnswer(call -> new RowModelCsvStore.Progress(
         RowModelCsvStore.Phase.READING,new RowModelCsvStore.Claim(call.getArgument(1,RowModelCsvStore.Review.class).scope(),
@@ -252,12 +268,14 @@ class RowModelV2Test {
     when(owner.attest(any())).thenAnswer(call -> {
       sent = read(call.getArgument(0));
       assertThat(RowModelPins.modelSelectors(sent)).isEqualTo(group);
-      assertThat(sent.has("extensions")).isEqualTo(codes);
+      assertThat(sent.get("extensions")).isEqualTo(request.get("extensions"));
       return bytes(ack());
     });
     service.assess(bytes(request),tenant,id -> {});
     var first = sent;
-    new RowModelRemote(catalog,owner,config,store,csv,pins).deliverPending(actor -> id -> {});
+    var restart = new RowModelRemote(catalog,owner,config,store,csv,pins);
+    if (joint) restart.enable(exchange);
+    restart.deliverPending(actor -> id -> {});
     verify(owner,times(2)).attest(any());
     assertThat(sent).isEqualTo(first);
     if (readers && !codes) {
@@ -1205,6 +1223,103 @@ class RowModelV2Test {
     ((ObjectNode) basis.get("source")).put("sourceId", "foreign");
     assertThatThrownBy(this::assess).isInstanceOf(SecurityException.class);
     verify(owner, times(1)).attest(any());
+  }
+
+  private ObjectNode jointModel(CodelistV2ExchangeTest f, RowModelCatalog.View view, String practice, boolean api) {
+    var leaf = (ObjectNode)basis.at("/plan/leaves/1");
+    var fixture = f.fixture;
+    var proposal = fixture.proposal;
+    var field = leaf.get("field").asText();
+    proposal.put("field",field);
+    ((ObjectNode)proposal.at("/fields/0")).put("field",field);
+    if (!api) {
+      fixture.observations.removeAll();
+      for (int i=0;i<5;i++) {
+        ((ObjectNode)fixture.pages.at("/0/concepts/"+i)).putArray("notations").add(field+i);
+        fixture.observe(field+i,i==4 ? 4 : 5);
+      }
+    }
+    for (var obs : fixture.observations) ((ObjectNode)obs.at("/input/0")).put("field",field);
+    var target = (ObjectNode)proposal.get("target");
+    for (String name : List.of("node","propertyIri")) target.set(name,leaf.get("target").get(name));
+    target.set("rangeIri",leaf.at(api ? "/codelist/rangeIri" : "/codelist/rule/rangeIri"));
+    var gen = CodelistEvidenceReader.generation(view);
+    fixture.manifest.put("generation",gen).set("publicationSetId",basis.at("/catalog/publicationSetId"));
+    ((ObjectNode)fixture.pages.get(0)).put("generation",gen);
+    for (var concept : fixture.pages.at("/0/concepts"))
+      ((ObjectNode)concept).putArray("types").add(target.get("rangeIri"));
+    CodelistV2SelectionTest.seal(fixture.base);
+    var context = (ObjectNode)fixture.evidence.get("context");
+    context.put("generation",gen).put("catalogHash",view.catalog().hash()).put("practiceRef",practice)
+        .put("basis",api ? "FIRST_API_LOT" : "CSV_FILE")
+        .put("tenant",tenant).put("sourceId",source.sourceId()).put("profileHash",source.profileHash());
+    for (String k : List.of("analysisId","revision")) context.set(k,basis.get(k));
+    var verified = fixture.verify(fixture.base);
+    var published = (ObjectNode)verified.get("published");
+    var rule = published.get("rule");
+    leaf.set("codelist",published.deepCopy().set("evidenceRef",context.get("evidenceRef")));
+    leaf.set("valueMapRef",rule.get("valueMapRef"));
+    var map = (ObjectNode)basis.at("/plan/valueMaps/0");
+    for (String k : List.of("revisionId","valueMapRef")) map.set(k,rule.get(k));
+    map.put("targetVocabulary",target.get("schemeIri").asText()+"@"+rule.get("publicationSetId").asText());
+    var definition = map.putObject("definition").put("kind","INDEX_REF");
+    definition.set("targetVocabulary",map.get("targetVocabulary"));
+    for (String k : List.of("indexRef","indexHash")) definition.set(k,rule.get(k));
+    map.put("definitionSha256",hash(definition).substring(7));
+
+    return verified;
+  }
+
+  @Test void wholeModelWithSecondProfile() throws Exception {
+    prepare("casi-riferimento/prima");
+    var f = new CodelistV2ExchangeTest();
+    var pin = f.owner;
+    var fixture = f.fixture;
+    var verified = jointModel(f,release.view(),pin.get("practiceRef").asText(),true);
+    var target = fixture.proposal.get("target");
+    var gen = CodelistEvidenceReader.generation(release.view());
+    pin.remove(List.of("assetId","fileHash"));
+    pin.put("tenant",tenant).put("generation",gen).put("sourceId",source.sourceId()).put("profileHash",source.profileHash());
+    pin.set("catalog",basis.get("catalog"));
+    pin.set("unitProfileRef",basis.at("/source/unitProfileRef"));
+    String attestation = CodelistV2Exchange.attestation(f.request);
+    pin.putArray("evidenceHashes").add(attestation);
+    doAnswer(call -> bytes(pin)).when(owner).verificationPinV2(any(),eq(1),any(),isNull());
+    doAnswer(call -> {
+      sent = read(call.getArgument(0,byte[].class));
+      return bytes(ack());
+    }).when(owner).attest(any());
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    when(db.update(anyString(),any(Object[].class))).thenReturn(1);
+    var membership = new RowModelPins.Membership(null,Map.of("ref",attestation));
+    when(db.query(contains("select attestation"),org.mockito.ArgumentMatchers
+        .<org.springframework.jdbc.core.RowMapper<RowModelPins.Membership>>any(),any(Object[].class)))
+        .thenReturn(List.of(membership));
+    when(store.load(eq(tenant),eq(RowModelPins.stableDigest(pin)),isNull(),any())).thenReturn(verified);
+    remote = new RowModelRemote(catalog,owner,new RowModelNegotiation(true,List.of(source),false,true,List.of()),
+        store,csv,new RowModelPins(tenant,catalog,owner,db,java.time.Clock.systemUTC()));
+    var exchange = new CodelistV2Exchange((t,v,p,r) -> List.of(fixture.base),db);
+    remote.enable(exchange);
+    var request = read(command());
+    request.set("practiceRef",pin.get("practiceRef"));
+    request.putArray("extensions").add(CodelistV2Contract.PROFILE);
+    var response = remote.assess(bytes(request),tenant,id -> {});
+    assertThat(response.path("state").asText()).isEqualTo("VERIFICATO_SU_SCHEMA");
+    assertThat(response.size()).isEqualTo(3);
+    assertThat(sent.get("extensions").equals(request.get("extensions"))).isTrue();
+    assertThat(sent.at("/model/plan").equals(basis.get("plan"))).isTrue();
+    assertThat(sent.at("/model/result/binding").equals(JSON.valueToTree(RowModelAssessmentService.binding(basis)))).isTrue();
+    verify(store).requireBinding(eq(tenant),any(),eq(exchange.binding(RowModelPins.stableDigest(pin),
+        exchange.choices(tenant,release.view(),target))));
+    ((ObjectNode)request.at("/basis/plan/leaves/1/codelist")).put("evidenceRef","urn:wrong");
+    assertThatIllegalArgumentException().isThrownBy(() -> remote.assess(bytes(request),tenant,id -> {}));
+    request.putArray("extensions").add(CODELIST);
+    assertThatIllegalArgumentException().isThrownBy(() -> remote.assess(bytes(request),tenant,id -> {}));
+    verify(owner).attest(any());
+    request.putArray("extensions").add(CodelistV2Contract.PROFILE);
+    request.set("basis",basis);
+    doReturn(new byte[]{'{'}).when(owner).attest(any());
+    assertThatThrownBy(() -> remote.assess(bytes(request),tenant,id -> {})).isInstanceOf(RowModelGateway.Unavailable.class);
   }
 
   private ObjectNode pairRequest() {

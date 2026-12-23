@@ -63,9 +63,10 @@ expected.add('src/main/resources/db/migration/V47__unattended_catalog_attempts.s
 expected.add('src/main/resources/db/migration/V48__codelist_values.sql')
 expected.add('src/main/resources/db/migration/V49__codelist_v2.sql')
 expected.add('src/main/resources/db/migration/V50__codelist_joint_evidence.sql')
+expected.add('src/main/resources/db/migration/V51__codelist_v2_rebuild.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
 versions = sorted(int(Path(p).name[1:].split('__', 1)[0]) for p in actual)
-if actual != expected or versions != list(range(1, 51)):
+if actual != expected or versions != list(range(1, 52)):
     raise SystemExit('file-first migration set changed; target compatibility review required')
 for name in ('SemanticIamSecurityConfiguration', 'SemanticConsultationApi', 'SemanticReadDelegation', 'ProposalCommandApi'):
     if not (root / ('src/main/java/it/comune/trieste/ouf/semantic/api/' + name + '.java')).is_file():

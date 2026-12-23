@@ -54,7 +54,8 @@ final class CodelistV2Verification {
     shape(p.get("target"),"target");
     shape(p.get("labelPolicy"),"labelPolicy");
     validity(p.path("validity"),context);
-    require(p.size() == 6 && p.path("fields").isArray() && p.get("fields").size() <= 32
+    require(p.size() == 7 && "ouf.codelist.proposal.v2".equals(p.path("contract").textValue())
+        && p.path("fields").isArray() && p.get("fields").size() <= 32
         && p.path("ignoreEmpty").isArray(),"CODELIST_PROPOSAL");
     var fields = new HashSet<String>();
     for (var field : p.get("fields")) {
@@ -215,7 +216,7 @@ final class CodelistV2Verification {
   private ObjectNode result(JsonNode evidence, boolean proposed) {
     var result = JSON.createObjectNode();
     result.putArray("extensions").add(PROFILE);
-    var summary = result.putObject("summary");
+    var summary = result.putObject("summary").put("contract","ouf.codelist.summary.v2");
     summary.put("meaning","Collegamento al concetto del vocabolario valido alla data di riferimento");
     var candidate = best == null ? diagnostic : best;
     var counts = candidate == null ? new Counts() : candidate.counts;
@@ -233,7 +234,7 @@ final class CodelistV2Verification {
     if (reason != null) {
       if (proposed && counts.distinct.matched == 0)
         result.set("receipt",counts.receipt(evidence,candidate.rule,UUID.randomUUID().toString()));
-      summary.put("status","ABSTAINED").put("reason",reason).put("explanation",switch (reason) {
+      summary.put("route","").put("status","ABSTAINED").put("reason",reason).put("explanation",switch (reason) {
         case "DIVERGENT_IRIS" -> "Più interpretazioni plausibili indicano concetti diversi";
         case "INSUFFICIENT_SUPPORT" -> "Pochi codici brevi distinti o copertura insufficiente";
         default -> "Nessuna corrispondenza compatibile con la proposta";
@@ -250,6 +251,9 @@ final class CodelistV2Verification {
         });
     summary.put("status",counts.status()).put("route",String.join(" e ",descriptions.values().stream()
         .map(forms -> String.join(" o ",forms)).toList()));
+    summary.put("explanation",counts.status().equals("VERIFIED")
+        ? "Ogni tupla presente ha una corrispondenza univoca."
+        : "Solo una parte delle tuple presenti ha una corrispondenza univoca.");
     var assessment = UUID.randomUUID().toString();
     var receipt = counts.receipt(evidence,rule,assessment);
     result.set("receipt",receipt);
