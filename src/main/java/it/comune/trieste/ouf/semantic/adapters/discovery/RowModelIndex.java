@@ -168,7 +168,8 @@ public final class RowModelIndex {
       throw new Violation("PROPERTY_KIND_INCOMPATIBLE", iri);
     if (ontology != null) {
       var facts = ontology.facts(property);
-      if (facts.domains().isEmpty()) throw new Violation("DOMAIN_UNRESOLVED", iri);
+      if (facts.domains().isEmpty() && (object || !ontology.unrestricted(iri)))
+        throw new Violation("DOMAIN_UNRESOLVED", iri);
       if (facts.ranges().isEmpty()) throw new Violation("RANGE_UNRESOLVED", iri);
       return property;
     }

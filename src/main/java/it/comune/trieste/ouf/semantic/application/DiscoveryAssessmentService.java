@@ -414,13 +414,15 @@ public class DiscoveryAssessmentService {
         !binding.authority().equals(generation) || !context.profile().profileDigest().equals(current.profileDigest()) ||
         !context.catalogHash().equals(current.catalogHash()) || !context.rowClassRef().equals(current.rowClassRef()) ||
         !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION, AssessmentRules.AUTOMATIC_VERSION,
-            AssessmentRules.CODELIST_VERSION, CsvReaderProofs.RULES)
+            AssessmentRules.CODELIST_VERSION, CsvReaderProofs.RULES, AssessmentRules.COLUMN_VERSION)
             .contains(binding.rules())) throw stale();
     if (AssessmentRules.AUTOMATIC_VERSION.equals(binding.rules())
         && (selected == null || !selected.ontology().automatic())) throw stale();
     if (AssessmentRules.CODELIST_VERSION.equals(binding.rules())
         && (selected == null || selected.codelists() == null || !binding.result().conditional())) throw stale();
-    if (CsvReaderProofs.RULES.equals(binding.rules())) {
+    boolean column = AssessmentRules.COLUMN_VERSION.equals(binding.rules());
+    if (column && (selected == null || !selected.ontology().columnRules())) throw stale();
+    if (CsvReaderProofs.RULES.equals(binding.rules()) || column && binding.request().target().transform().typed()) {
       if (selected == null || selected.proofs() == null) throw stale();
       selected.proofs().check(binding.request().target(), context.targetProfile());
     }

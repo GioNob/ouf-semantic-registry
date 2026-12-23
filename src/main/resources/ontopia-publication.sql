@@ -82,7 +82,7 @@ where d.outcome in ('ADDED','CHANGED');
 -- verdict to the exact V19 fingerprint; the normal activation triggers still fire.
 insert into ouf_sem.validation_run(validation_run_id,revision_id,status,error_count,warning_count,
   validated_row_version,validated_content_hash,validator_version,created_by_subject)
-select gen_random_uuid(),r.revision_id,'PASS',0,0,r.row_version,r.content_hash,'D-180/v1',c.actor
+select gen_random_uuid(),r.revision_id,'PASS',0,0,r.row_version,r.content_hash,c.admission_rules,c.actor
 from d180_delta d join ouf_sem.artifact_revision r on r.revision_id=d.new_id cross join d180_context c
 where d.outcome in ('ADDED','CHANGED');
 
@@ -133,6 +133,7 @@ cross join d180_context c;
 
 -- Include the pin: two different releases may have exactly the same members.
 update ouf_sem.semantic_publication_set s set status='PUBLISHED',checksum=encode(sha256(convert_to(
-  c.manifest_sha256||'|'||coalesce((select string_agg(m.semantic_id||':'||m.revision_id::text,'|' order by m.semantic_id)
+  c.manifest_sha256||case when c.admission_rules='D-180/v1' then '' else '|'||c.admission_rules end
+  ||'|'||coalesce((select string_agg(m.semantic_id||':'||m.revision_id::text,'|' order by m.semantic_id)
   from ouf_sem.semantic_publication_member m where m.publication_set_id=s.publication_set_id),''),'UTF8')),'hex')
 from d180_context c where s.publication_set_id=c.publication_set_id;

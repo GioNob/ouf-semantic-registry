@@ -15,6 +15,8 @@ public class OntopiaPublicationStatus {
   private final JdbcTemplate db;
   @Value("${ouf.semantic.row-model.codelist-v3-enabled:false}")
   private boolean valuesV3;
+  @Value("${ouf.semantic.column-meaning-enabled:false}")
+  private boolean columns;
   private final boolean valuesV2;
   private final String manifest, scope, tenant;
 
@@ -45,7 +47,9 @@ public class OntopiaPublicationStatus {
           select r.* from ouf_sem.ontopia_release r join ouf_sem.semantic_publication_set using(publication_set_id)
           where status='PUBLISHED' order by publication_no desc limit 1
         ) latest where manifest_sha256=? and namespaces=?::jsonb
-        """, (rs,i) -> new Release(rs.getObject(1,UUID.class),rs.getString(2)), manifest, scope);
+          and (not ? or admission_rules=?)
+        """, (rs,i) -> new Release(rs.getObject(1,UUID.class),rs.getString(2)), manifest, scope,
+        columns, OntopiaPublication.COLUMNS);
     if (releases.isEmpty()) return progress();
     var release = releases.getFirst();
     var counts = db.queryForMap("""
@@ -76,7 +80,7 @@ public class OntopiaPublicationStatus {
   }
 
   private Map<String,Object> progress() {
-    var operation = RowModelCatalogAttempts.operation(tenant, OntopiaPublication.identity(manifest, scope));
+    var operation = RowModelCatalogAttempts.operation(tenant, OntopiaPublication.identity(manifest, scope, columns));
     var progress = db.query("""
         select state,next_at,rejected_pin from ouf_sem.ontopia_publication_attempt where operation_id=?
         """, rs -> {

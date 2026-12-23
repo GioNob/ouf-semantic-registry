@@ -19,7 +19,13 @@ public class TableOntology {
   public OntopiaMirrorProvider mirror() { return mirror; }
   private final boolean live;
   public record Proof(UUID revision, ClassExpressions domain, ClassExpressions range,
-                      Map<String,List<String>> derivation) {}
+                      Map<String,List<String>> derivation) {
+    public boolean columnRule() { return unrestricted() || derivation.containsKey("intersection"); }
+    public boolean unrestricted() {
+      return ClassExpressions.NONE.equals(domain)
+          && List.of("DOMAIN_UNRESTRICTED").equals(derivation.get("domain"));
+    }
+  }
   private final Map<String,Proof> proofs;
   private final Map<String, OntopiaIndex.Entry> properties;
   private final Map<String, OntopiaIndex.Entry> relationships;
@@ -122,6 +128,7 @@ public class TableOntology {
   }
 
   public boolean automatic() { return proofs != null; }
+  public boolean columnRules() { return proofs != null && proofs.values().stream().anyMatch(Proof::columnRule); }
 
   // Never apply mirror deductions to an unrelated local revision with the same IRI.
   public Proof proof(Term term) {

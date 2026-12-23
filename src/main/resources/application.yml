@@ -29,6 +29,10 @@ server:
   port: ${PORT:8080}
 ouf:
   semantic:
+    column-meaning-enabled: ${OUF_SEM_COLUMN_MEANING_ENABLED:false}
+    column-meaning:
+      name: https://w3id.org/italia/onto/l0/name
+      identifier: https://w3id.org/italia/onto/l0/identifier
     ontopia-publication:
       enabled: ${OUF_ONTOPIA_PUBLICATION_ENABLED:false}
       policy-ref: ${OUF_ONTOPIA_PUBLICATION_POLICY_REF:}

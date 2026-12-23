@@ -50,10 +50,11 @@ public class RowModelRemoteConfiguration {
       @Value("${ouf.semantic.row-model.live-catalog:false}") boolean live,
       @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean publish,
       @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String policy,
+      @Value("${ouf.semantic.column-meaning-enabled:false}") boolean columns,
       org.springframework.beans.factory.ObjectProvider<DiscoveryService> service) {
     if (publish && (!live || !negotiation.v2Enabled()))
       throw new IllegalArgumentException("ONTOPIA_REQUIRES_LIVE_CATALOG");
-    var publisher = publish ? new OntopiaPublication(db, service.getObject(), mirror, policy) : null;
+    var publisher = publish ? new OntopiaPublication(db, service.getObject(), mirror, policy, columns) : null;
     if (!negotiation.v2Enabled())
       return new RowModelCatalog(properties.releaseFile(), properties.catalogFile(), mirror, outbox);
     var attempts = new RowModelCatalogAttempts(db, new TransactionTemplate(manager), properties.tenant(), Clock.systemUTC());

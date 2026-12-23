@@ -21,6 +21,7 @@ public final class AssessmentRules {
   private final Set<String> reasons = new LinkedHashSet<>();
   // Generic literals and class unions. Historical receipts never admitted either.
   static final String AUTOMATIC_VERSION = "d129-assess-v5";
+  static final String COLUMN_VERSION = "d129-assess-v6";
   private final boolean live;
   private boolean incompatible;
   private com.fasterxml.jackson.databind.JsonNode column;
@@ -70,6 +71,8 @@ public final class AssessmentRules {
   }
 
   static String version(TableOntology ontology, Target target, Term candidate) {
+    if (columnProof(ontology, candidate) || target.path().stream().limit(target.path().size()-1)
+        .map(ontology::property).filter(Objects::nonNull).anyMatch(t -> columnProof(ontology, t))) return COLUMN_VERSION;
     if (target.transform().typed()) return CsvReaderProofs.RULES;
     if (!ontology.live()) return VERSION;
     var terms = new ArrayList<Term>(List.of(candidate));
@@ -241,8 +244,21 @@ public final class AssessmentRules {
     return best;
   }
 
+  private static boolean columnProof(TableOntology ontology, Term term) {
+    if (ontology == null || !ontology.live()) return false;
+    var proof = ontology.proof(term);
+    return proof != null && proof.columnRule();
+  }
+
   private boolean domainsHold(TableOntology ontology, Set<String> subjects, Term term) {
     var declarations = term.domain().declarations(live);
+    if (declarations != null && declarations.isEmpty() && columnProof(ontology, term)
+        && ontology.proof(term).unrestricted() && "PROPERTY".equals(term.type())
+        && term.rdfTypes().contains(OWL.DatatypeProperty.getURI()) && !term.objectProperty()) {
+      evidence.add(new Evidence("DOMAIN_UNRESTRICTED", null,
+          Map.of("subject", term.iri(), "revision", ontology.proof(term).revision())));
+      return true;
+    }
     if (declarations == null || declarations.isEmpty()) {
       gap(declarations == null ? "DOMAIN_EXPRESSION_UNRESOLVED" : "DOMAIN_EVIDENCE_MISSING");
       return false;

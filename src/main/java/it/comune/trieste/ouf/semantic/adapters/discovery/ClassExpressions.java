@@ -35,6 +35,11 @@ public record ClassExpressions(Set<String> named, boolean anonymous, List<Set<St
   }
 
   static ClassExpressions read(Resource term, Property predicate) {
+    return read(term, predicate, false);
+  }
+
+  // The new publication profile expands a flat intersection into separate obligations.
+  static ClassExpressions read(Resource term, Property predicate, boolean intersections) {
     var named = new TreeSet<String>();
     var declarations = new TreeMap<String, Set<String>>();
     boolean anonymous = false;
@@ -47,12 +52,20 @@ public record ClassExpressions(Set<String> named, boolean anonymous, List<Set<St
         declarations.put(iri, Set.of(iri));
         continue;
       }
-      anonymous = true;
       try {
-        var members = union(object);
+        if (intersections && object.isAnon() && object.asResource().hasProperty(OWL.intersectionOf)) {
+          for (String member : members(object, OWL.intersectionOf)) {
+            named.add(member);
+            declarations.put(member, Set.of(member));
+          }
+          continue;
+        }
+        anonymous = true;
+        var members = members(object, OWL.unionOf);
         // A space cannot occur in an IRI, so distinct unions have distinct keys.
         declarations.put(String.join(" ", members), members);
       } catch (Unresolved unresolved) {
+        anonymous = true;
         // Keep the same reason whatever the statement order.
         if (problem == null || unresolved.getMessage().compareTo(problem) < 0) problem = unresolved.getMessage();
       }
@@ -65,13 +78,13 @@ public record ClassExpressions(Set<String> named, boolean anonymous, List<Set<St
     Unresolved(String code) { super(code, null, false, false); }
   }
 
-  private static Set<String> union(RDFNode node) {
+  private static Set<String> members(RDFNode node, Property operator) {
     if (!node.isAnon()) throw new Unresolved("UNION_UNRESOLVED");
     var expression = node.asResource();
     if (expression.listProperties().toList().stream().anyMatch(s ->
-        !s.getPredicate().equals(OWL.unionOf) && !s.getPredicate().equals(RDF.type)))
+        !s.getPredicate().equals(operator) && !s.getPredicate().equals(RDF.type)))
       throw new Unresolved("UNION_UNRESOLVED");
-    var list = one(expression, OWL.unionOf);
+    var list = one(expression, operator);
     var seen = new HashSet<Resource>();
     var members = new TreeSet<String>();
     while (!list.equals(RDF.nil)) {

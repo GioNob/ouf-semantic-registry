@@ -17,6 +17,10 @@ final class RowModelOntology {
   private final Map<String,TableOntology.Proof> proofs;
   RowModelOntology(Map<String,TableOntology.Proof> proofs) { this.proofs = proofs; }
   boolean automatic() { return proofs != null; }
+  boolean unrestricted(String iri) {
+    var proof = proofs == null ? null : proofs.get(iri);
+    return proof != null && proof.unrestricted();
+  }
 
   Facts facts(OntopiaIndex.Entry entry) { return cache.computeIfAbsent(entry, this::parse); }
 

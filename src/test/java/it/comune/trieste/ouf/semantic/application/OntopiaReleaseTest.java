@@ -33,6 +33,33 @@ class OntopiaReleaseTest {
       """;
   @TempDir Path temp;
 
+  @Test void unrestrictedPublishedLiteralHasDistinctReceiptAndRowModelProof() throws Exception {
+    var provider = RowModelMirror.load(temp.resolve("literal"), TTL + """
+        m:segno a owl:DatatypeProperty ; rdfs:isDefinedBy m: ; rdfs:range rdfs:Literal .
+        """);
+    String iri = B+"segno";
+    var revision = UUID.randomUUID();
+    var proof = new TableOntology.Proof(revision, ClassExpressions.NONE, ClassExpressions.named(Set.of(
+        org.apache.jena.vocabulary.RDFS.Literal.getURI())), Map.of("domain", List.of("DOMAIN_UNRESTRICTED")));
+    var proofs = Map.of(iri, proof);
+    var ontology = new TableOntology(provider, true, proofs);
+    var target = new Target(0, "row", List.of(iri), new Transform("IDENTITY", 1, RowModelJson.JSON.createObjectNode()));
+    var request = new AssessRequest("a".repeat(64), 1L, new CandidateRef(null, null, revision), target);
+    var profile = new TargetProfile(0, "row", DataType.STRING, 3L, 0L, null);
+    var source = new Profile(UUID.randomUUID().toString(), 1, "table:0", "b".repeat(64), "d".repeat(64));
+    var context = new AssessContext(source, "a".repeat(64), B+"Opera", "b".repeat(64), profile, null, null);
+    var term = ontology.property(iri);
+    var result = AssessmentRules.evaluate(ontology, request, context, term, true);
+    assertThat(result.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(result.evidence()).extracting(Evidence::code).contains("DOMAIN_UNRESTRICTED");
+    assertThat(AssessmentRules.version(ontology, target, term)).isEqualTo("d129-assess-v6");
+    var base = new RowModelIndex(provider);
+    var owner = new RowModelIndex.Subject(B+"Opera", false);
+    assertThat(base.forV2(proofs).literalGroups(iri, owner, false)).containsExactlyElementsOf(proof.range().declarations());
+    assertThatThrownBy(() -> base.forV2(Map.of()).literalGroups(iri, owner, false))
+        .isInstanceOf(RowModelIndex.Violation.class);
+  }
+
   @Test void originalAndProvenDomainsOnly() throws Exception {
     var provider = RowModelMirror.load(temp.resolve("first"), TTL);
     var plan = OntopiaRelease.prepare(provider);

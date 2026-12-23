@@ -15,7 +15,8 @@ public final class OntopiaRelease {
                      Map<String,List<String>> derivation, String reason, String copiedLabel) {}
   private record Edge(String target, boolean inverse, String assertion) {}
   private record Role(String iri, boolean range) {}
-  private record Source(OntopiaIndex.Entry entry, String namespace, String name, long count, String reason) {}
+  private record Source(OntopiaIndex.Entry entry, String namespace, String name, long count, String reason,
+                        ClassExpressions domain, ClassExpressions range, boolean incomplete) {}
 
   public static List<String> namespaces(OntopiaMirrorProperties config) {
     var values = config.namespacePrefixes().stream().filter(p -> p.startsWith(OntopiaSnapshot.ONTO))
@@ -40,6 +41,10 @@ public final class OntopiaRelease {
   }
 
   public static Map<String,Item> prepare(OntopiaMirrorProvider mirror) {
+    return prepare(mirror, false);
+  }
+
+  public static Map<String,Item> prepare(OntopiaMirrorProvider mirror, boolean columns) {
     pin(mirror);
     var sources = new TreeMap<String,Source>();
     var graph = new TreeMap<String,List<Edge>>();
@@ -66,10 +71,11 @@ public final class OntopiaRelease {
               || subject.hasProperty(RDF.type, OWL.DeprecatedProperty)
               || subject.listProperties(OWL2.deprecated).toList().stream().anyMatch(s ->
                   !s.getObject().isLiteral() || !Set.of("false","0").contains(s.getLiteral().getLexicalForm()));
+          boolean incomplete = false;
           if (!deprecated && !kind.equals("CLASS")) {
             for (var predicate : List.of(OWL.inverseOf, RDFS.subPropertyOf)) {
               for (var statement : subject.listProperties(predicate).toList()) {
-                if (!statement.getObject().isURIResource()) continue;
+                if (!statement.getObject().isURIResource()) { incomplete = true; continue; }
                 String other = statement.getResource().getURI();
                 boolean inverse = predicate.equals(OWL.inverseOf);
                 String assertion = iri + " " + predicate.getURI() + " " + other;
@@ -79,7 +85,9 @@ public final class OntopiaRelease {
             }
           }
           sources.put(iri, new Source(entry, subject.getNameSpace(), subject.getLocalName(), model.size(),
-              deprecated ? "DEPRECATED" : null));
+              deprecated ? "DEPRECATED" : null,
+              columns ? ClassExpressions.read(subject, RDFS.domain, true) : entry.domain(),
+              columns ? ClassExpressions.read(subject, RDFS.range, true) : entry.range(), incomplete));
         } finally { model.close(); }
       }
     }
@@ -92,10 +100,21 @@ public final class OntopiaRelease {
       var proof = new TreeMap<String,List<String>>();
       String reason = source.reason;
       if (reason == null && entry.definition().type() != OntopiaSnapshot.Kind.CLASS) {
-        domain = resolve(new Role(iri, false), sources, graph, proof);
-        range = resolve(new Role(iri, true), sources, graph, proof);
+        domain = resolve(new Role(iri, false), sources, graph, proof, columns);
+        range = resolve(new Role(iri, true), sources, graph, proof, columns);
+        boolean unrestricted = columns && ClassExpressions.NONE.equals(domain)
+            && entry.types().contains(OWL.DatatypeProperty.getURI())
+            && !entry.types().contains(OWL.ObjectProperty.getURI());
+        if (unrestricted) {
+          proof.put("domain", List.of("DOMAIN_UNRESTRICTED"));
+          // A declared datatype property can only have literal values. Never infer a concrete datatype.
+          if (ClassExpressions.NONE.equals(range)) {
+            range = ClassExpressions.named(Set.of(RDFS.Literal.getURI()));
+            proof.put("range", List.of(iri + " " + RDF.type.getURI() + " " + OWL.DatatypeProperty.getURI()));
+          }
+        }
         if (domain.problem() != null) reason = "DOMAIN_EXPRESSION_UNRESOLVED";
-        else if (domain.declarations().isEmpty()) reason = "DOMAIN_MISSING";
+        else if (domain.declarations().isEmpty() && !unrestricted) reason = "DOMAIN_MISSING";
         else if (range.problem() != null) reason = "RANGE_EXPRESSION_UNRESOLVED";
         else if (range.declarations().isEmpty()) reason = "RANGE_MISSING";
       }
@@ -109,21 +128,27 @@ public final class OntopiaRelease {
   // Never complete a partially understood expression. Conjoin independent declarations,
   // keep union members together and visit each (property,role) at most once.
   private static ClassExpressions resolve(Role root, Map<String,Source> sources, Map<String,List<Edge>> graph,
-                                          Map<String,List<String>> proof) {
+                                          Map<String,List<String>> proof, boolean columns) {
     var queue = new ArrayDeque<Role>();
     var seen = new HashSet<Role>();
     var names = new TreeSet<String>();
     var groups = new TreeMap<String,Set<String>>();
     var evidence = new TreeSet<String>();
     boolean union = false;
+    boolean incomplete = false;
     queue.add(root);
     while (!queue.isEmpty()) {
       var role = queue.removeFirst();
       if (!seen.add(role)) continue;
-      var entry = sources.get(role.iri).entry;
-      var value = role.range ? entry.range() : entry.domain();
+      var source = sources.get(role.iri);
+      var value = role.range ? source.range : source.domain;
       if (value.problem() != null) return value;
       if (!value.declarations().isEmpty()) {
+        if (!(role.range ? source.entry.range() : source.entry.domain()).equals(value)) {
+          proof.put("intersection", List.of(OWL.intersectionOf.getURI()));
+          evidence.add(role.iri + " " + OWL.intersectionOf.getURI());
+          if (role.equals(root)) proof.put(root.range ? "range" : "domain", List.copyOf(evidence));
+        }
         if (role.equals(root)) return value;
         names.addAll(value.named());
         union |= value.union();
@@ -131,9 +156,13 @@ public final class OntopiaRelease {
         evidence.add(role.iri + " " + (role.range ? RDFS.range : RDFS.domain).getURI());
         continue;
       }
+      incomplete |= source.incomplete;
       for (var edge : graph.getOrDefault(role.iri, List.of())) {
         var target = sources.get(edge.target);
-        if (target == null || target.reason != null || target.entry.definition().type() == OntopiaSnapshot.Kind.CLASS) continue;
+        if (target == null || target.reason != null || target.entry.definition().type() == OntopiaSnapshot.Kind.CLASS) {
+          incomplete = true;
+          continue;
+        }
         var next = new Role(edge.target, role.range ^ edge.inverse);
         if (!seen.contains(next)) {
           evidence.add(edge.assertion);
@@ -141,6 +170,8 @@ public final class OntopiaRelease {
         }
       }
     }
+    if (columns && incomplete && groups.isEmpty())
+      return new ClassExpressions(Set.of(), true, null, "DERIVATION_UNRESOLVED");
     if (groups.isEmpty()) return ClassExpressions.NONE;
     proof.put(root.range ? "range" : "domain", List.copyOf(evidence));
     return new ClassExpressions(Collections.unmodifiableSet(names), union, List.copyOf(groups.values()), null);
