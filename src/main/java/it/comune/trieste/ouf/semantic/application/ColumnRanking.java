@@ -248,7 +248,7 @@ final class ColumnRanking {
       }
       ids.add(p.iri());
       labels.add(p.label(intent.languages()));
-      String label = String.join(" → ",labels);
+      String label = String.join(" → ",labels).replaceAll("[\\p{Cc}\\s]+"," ").strip();
       if (label.codePointCount(0,label.length())>90) label = label.substring(0,label.offsetByCodePoints(0,89))+"…";
       var hit = new Hit(p.iri(),p.version(),p.revision(),List.copyOf(ids),label,(int)Math.round(score*10000),
           List.copyOf(reasons),candidate.fit.reader);
