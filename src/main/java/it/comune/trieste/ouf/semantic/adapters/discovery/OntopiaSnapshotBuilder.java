@@ -89,7 +89,7 @@ public final class OntopiaSnapshotBuilder {
   }
 
   record Build(String commit, String date, Map<String, String> files, Map<String, String> exclusions,
-               List<Definition> definitions, Map<String, byte[]> labelSources) {}
+               List<Definition> definitions, Map<String, byte[]> labelSources, OntopiaClosure closure) {}
   private record Sourced(Definition definition, boolean declaresOwner) {}
   record OwnedTerm(Key key, String ontology) {}
   private record VersionedConcept(String uri, String version) {}
@@ -97,6 +97,7 @@ public final class OntopiaSnapshotBuilder {
   @FunctionalInterface interface ReadSource { byte[] read(String path) throws IOException; }
 
   static Build build(Map<String, String> blobs, ReadSource source, String commit, String date) throws IOException {
+    var closure = new OntopiaClosure.Extractor();
     var files = new TreeMap<String, String>();
     var exclusions = new TreeMap<String, String>();
     var definitions = new HashMap<Key, Sourced>();
@@ -118,7 +119,7 @@ public final class OntopiaSnapshotBuilder {
         exclusions.put(path, POI_EXCLUSION);
         continue;
       }
-      extract(definitions, italian, missing, topConceptOf, commit, path, digest, bytes);
+      extract(definitions, italian, missing, topConceptOf, commit, path, digest, bytes, closure);
     }
     if (files.isEmpty() || definitions.isEmpty()) throw new IOException("Checkout has no OntoPiA definitions");
     // Materialize links from the selected definition's version, including links in separate files.
@@ -142,7 +143,7 @@ public final class OntopiaSnapshotBuilder {
       remaining -= bytes.length;
       labelSources.put(path, bytes);
     }
-    return new Build(commit, OffsetDateTime.parse(date).toString(), files, exclusions, sorted, labelSources);
+    return new Build(commit, OffsetDateTime.parse(date).toString(), files, exclusions, sorted, labelSources, closure.finish(sorted));
   }
 
   private static boolean isOutOfScopeLegacyAlignment(String path, String digest) {
@@ -210,8 +211,8 @@ public final class OntopiaSnapshotBuilder {
         JSON.writeValue(generator, build.definitions());
         generator.writeRaw('\n');
       }
-      var manifest = new Manifest(VERSION, build.commit(), build.date(), HexFormat.of().formatHex(digest.digest()),
-          build.files(), counts(build.definitions()), build.exclusions(), true);
+      var manifest = new Manifest(2, build.commit(), build.date(), HexFormat.of().formatHex(digest.digest()),
+          build.files(), counts(build.definitions()), build.exclusions(), true, build.closure().write(staging));
       byte[] manifestBytes = jsonBytes(manifest);
       Files.write(staging.resolve(MANIFEST), manifestBytes);
       for (var source : build.labelSources().entrySet()) {
@@ -236,12 +237,13 @@ public final class OntopiaSnapshotBuilder {
 
   private static void extract(Map<Key, Sourced> definitions, Map<OwnedTerm, String> italian, Set<Key> missing,
                               Map<VersionedConcept, Set<String>> topConceptOf,
-                              String commit, String path, String digest, byte[] bytes) throws IOException {
+                              String commit, String path, String digest, byte[] bytes, OntopiaClosure.Extractor closure) throws IOException {
     var model = ModelFactory.createDefaultModel();
     try {
       RDFParser.create().source(new ByteArrayInputStream(bytes)).lang(Lang.TURTLE)
           .base(sourceLocation(PARSER_BASE, commit, path)).labelToNode(LabelToNode.createIncremental())
           .parse(model);
+      closure.collect(model, path, digest);
       String version = sourceVersion(path);
       model.listStatements(null, SKOS.hasTopConcept, (RDFNode) null).forEachRemaining(statement -> {
         var scheme = statement.getSubject();
@@ -411,7 +413,7 @@ public final class OntopiaSnapshotBuilder {
     return compareSources(first.definition().sourceFile(), second.definition().sourceFile()) <= 0 ? first : second;
   }
 
-  private static String sourceVersion(String path) {
+  static String sourceVersion(String path) {
     if (path.contains("/latest/")) return "latest";
     var historical = VERSION_DIRECTORY.matcher(path);
     return historical.find() ? historical.group(1) : "unversioned";

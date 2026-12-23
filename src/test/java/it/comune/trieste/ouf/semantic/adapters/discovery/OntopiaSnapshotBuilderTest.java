@@ -59,7 +59,7 @@ class OntopiaSnapshotBuilderTest {
     OntopiaSnapshotBuilder.write(build, directory);
     var withoutSources = temp.resolve("admitted");
     Files.createDirectory(withoutSources);
-    for (String file : List.of(OntopiaSnapshot.MANIFEST, OntopiaSnapshot.ARTIFACT))
+    for (String file : List.of(OntopiaSnapshot.MANIFEST, OntopiaSnapshot.ARTIFACT, OntopiaClosure.FILE))
       Files.copy(directory.resolve(file), withoutSources.resolve(file));
     var original = new OntopiaMirrorProvider(RowModelMirror.settings(withoutSources));
     var mirror = new OntopiaMirrorProvider(RowModelMirror.settings(directory));
