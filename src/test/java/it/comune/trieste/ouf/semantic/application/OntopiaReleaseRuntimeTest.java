@@ -19,6 +19,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties = {"ouf.semantic.row-model.live-catalog=true",
     "ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.providers.schema-gov.enabled=false"})
+@org.junit.jupiter.api.TestMethodOrder(org.junit.jupiter.api.MethodOrderer.OrderAnnotation.class)
 class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;
@@ -45,7 +46,8 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
         UUID.class,set,iri);
   }
 
-  @Test void restartFencesRollbackDeltaHistoryAndOneNotification() throws Exception {
+  // First: it needs a database without publications.
+  @Test @org.junit.jupiter.api.Order(1) void restartFencesRollbackDeltaHistoryAndOneNotification() throws Exception {
     var first = temp.resolve("first");
     RowModelMirror.load(first, TTL);
     var attempts = new RowModelCatalogAttempts(db,tx,TENANT,clock);
@@ -96,9 +98,12 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
     assertThat(db.queryForObject("select count(*) from ouf_sem.semantic_publication_set",Integer.class)).isEqualTo(2);
     assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_live_catalog",Integer.class)).isEqualTo(2);
     assertThat(queue().pending()).isOne();
+    queue().deliver(gateway, next.revision());
+    assertThat(queue().pending()).isZero();
   }
 
   @Test @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="mirror.db.dir", matches=".+")
+  @org.junit.jupiter.api.Order(2)
   void measurePostgres() throws Exception {
     var before = size();
     long start = System.nanoTime();
