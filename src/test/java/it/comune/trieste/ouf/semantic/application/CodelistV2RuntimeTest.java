@@ -316,4 +316,33 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     new CodelistV2Worker(db,tx,TENANT,config).advance(release);
     assertEquals(current,store.index(scheme,generation,true));
   }
+
+  // A republication of unchanged content keeps the generation and opens another publication set.
+  @org.junit.jupiter.api.Order(6)
+  @Test void unchangedContentIsRebuiltForTheNextPublication() throws Exception {
+    var scheme = OntopiaReleaseTest.B+"elenco";
+    for (boolean finished : List.of(true,false)) {
+      var earlier = publish(finished ? 8 : 10);
+      if (!finished) doThrow(new ArtifactService.Conflict(DiscoveryFrame.DENIED)).when(earlier.live().publisher).checkFrame();
+      restart().advance(earlier);
+      var old = earlier.view().catalog().publicationSetId();
+      assertEquals(finished ? "DONE" : "PAUSED",CodelistV2Store.status(db,TENANT,old).get("state"));
+      var release = publish(finished ? 9 : 11);
+      var set = release.view().catalog().publicationSetId();
+      assertEquals(1,db.update("update ouf_sem.codelist_v2_run set generation=? where publication_set_id=?",
+          CodelistEvidenceReader.generation(release.view()),old));
+      restart().advance(release);
+      assertEquals("DONE",CodelistV2Store.status(db,TENANT,set).get("state"));
+      var catalog = mock(RowModelCatalog.class);
+      when(catalog.snapshot()).thenReturn(release);
+      var term = new CodelistV2Store(db,TENANT,catalog,1<<20).vocabulary(release.view(),scheme);
+      assertEquals(set,term.publicationSetId());
+      // Practices bound to the earlier publication keep a finished index. A partial one is never served.
+      assertEquals(finished,db.queryForObject("""
+          select serving and not is_current and token is null from ouf_sem.codelist_v2_run where publication_set_id=?
+          """,Boolean.class,old));
+      restart().advance(release);
+      assertEquals(1L,CodelistV2Store.status(db,TENANT,set).get("attempts"));
+    }
+  }
 }

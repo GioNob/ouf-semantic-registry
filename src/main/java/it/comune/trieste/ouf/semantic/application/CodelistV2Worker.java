@@ -64,12 +64,15 @@ final class CodelistV2Worker {
       db.execute("set local lock_timeout='3s'");
       // Serialize replacement with lease renewal. A retired token cannot write
       // any further checkpoints, pages or publication decisions.
+      // Republishing unchanged content keeps the generation: the earlier publication
+      // releases it here, otherwise the new one would never obtain an index.
       db.update("""
           update ouf_sem.codelist_v2_run set is_current=false,serving=(state='DONE'),token=null,
             state=case when state='DONE' then state else 'BLOCKED' end,
             reason=case when state='DONE' then null else 'PROFILE_CHANGED' end
-          where tenant_id=? and publication_set_id=? and is_current and (profile_hash<>? or generation<>? or includes_v3<>?)
-          """,tenant,r.set,profile,r.generation,config.codelistV3Enabled());
+          where tenant_id=? and is_current and (publication_set_id<>? and generation=?
+            or publication_set_id=? and (profile_hash<>? or generation<>? or includes_v3<>?))
+          """,tenant,r.set,r.generation,r.set,profile,r.generation,config.codelistV3Enabled());
       db.update("""
           insert into ouf_sem.codelist_v2_run(tenant_id,generation,publication_set_id,profile_hash,includes_v3,serving)
           select ?,?,?,?,?,not exists(select from ouf_sem.codelist_v2_run

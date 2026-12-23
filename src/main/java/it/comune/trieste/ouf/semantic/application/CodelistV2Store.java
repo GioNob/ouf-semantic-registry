@@ -155,7 +155,9 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     var matches = db.query("""
         select s.id,r.publication_set_id,s.index_hash,s.manifest
         from ouf_sem.codelist_v2_run r join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
+          join ouf_sem.semantic_publication_set p using(publication_set_id)
         where r.tenant_id=? and r.generation=? and r.serving and s.scheme=? and s.format_version=? and s.state='READY'
+        order by p.publication_no desc limit 1
         """,(rs,i) -> new Header(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),
             rs.getString(3),rs.getBytes(4)),tenant,pin,scheme,third ? 3 : 2);
     require(matches.size()==1,"INDEX_UNAVAILABLE");
