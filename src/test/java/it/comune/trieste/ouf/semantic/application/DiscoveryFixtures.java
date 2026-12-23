@@ -10,6 +10,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 public final class DiscoveryFixtures {
   private DiscoveryFixtures() {}
 
+  public static RowModelPins.Selection typed(RowModelCatalog.View view,
+      it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology ontology, String pin,
+      com.fasterxml.jackson.databind.JsonNode transport) {
+    return new RowModelPins.Selection(view,ontology,pin,new CsvReaderProofs(transport,RowModelJson.hash(transport)));
+  }
+
   public static void completed(JdbcClient db,DiscoveryService service,UUID id,String type,String intent,String actor){
     long generation=service.requireActiveFrame();
     assertThat(db.sql("""

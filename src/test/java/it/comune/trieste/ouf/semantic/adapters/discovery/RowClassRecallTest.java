@@ -23,6 +23,54 @@ class RowClassRecallTest {
         input.profileSummary(), List.of(hint));
   }
 
+  @Test void aDefinitionMatchHasRoomAheadOfAFullShortlistFromHeadings(@TempDir Path temp) throws Exception {
+    var mirror = RowModelMirror.load(temp.resolve("mirror"), PREFIX + """
+        :A a owl:Class ; rdfs:label "Punto di interesse"@it ;
+            rdfs:comment "Luogo destinato alla rivendita di giornali e periodici."@it .
+        :B a owl:Class ; rdfs:label "Indirizzo"@it .
+        :C a owl:Class ; rdfs:label "Provincia"@it .
+        :D a owl:Class ; rdfs:label "Comune"@it .
+        :E a owl:Class ; rdfs:label "Geometria"@it .
+        :F a owl:Class ; rdfs:label "Identificatore"@it .
+        """);
+    var table = new TableOntology(mirror);
+    String[] headings = {"indirizzo", "provincia", "comune", "geometria", "identificatore"};
+    for (String hint : List.of("rivendita di giornali", "rivendita di giornali, punto di interesse")) {
+      var request = withHint(hint, headings);
+      for (var result : List.of(table.rowClasses(request), table.historicalRowClasses(request))) {
+        assertThat(result.candidates()).hasSize(5);
+        assertThat(result.candidates().getFirst().classRef()).isEqualTo(BASE + "A");
+        assertThat(result.candidates().getFirst().evidence()).extracting(Evidence::code)
+            .contains("HINT_CLASS_DEFINITION");
+        assertThat(result.recommendedRef()).isNull();
+      }
+    }
+    assertThat(table.rowClasses(request(headings)).candidates()).extracting(RowClass::classRef)
+        .doesNotContain(BASE + "A");
+    var hits = mirror.searchWithNamespaceFilter(new it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query(
+        "CLASS", "rivendita di giornali", List.of("it"))).fetched().candidates();
+    assertThat(hits).extracting(it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate::canonicalUri)
+        .containsExactly(BASE + "A");
+  }
+
+  @Test void exactLabelWinsAtTheThresholdInMirrorAndHistoricalSearch(@TempDir Path temp) throws Exception {
+    var directory = temp.resolve("mirror");
+    RowModelMirror.load(directory, PREFIX + """
+        :A a owl:Class ; rdfs:comment "Rivendita di giornali"@it .
+        :B a owl:Class ; rdfs:label "Rivendita di giornali"@it .
+        """);
+    var mirror = new OntopiaMirrorProvider(new OntopiaMirrorProperties(true, directory,
+        RowModelMirror.settings(directory).manifestSha256(), null, List.of(BASE), 1,
+        new DiscoveryLexicalRanking.Settings(.90, .90, .10, 0, 0, 0, 0)));
+    var hits = mirror.search(new it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query(
+        "CLASS", "rivendita di giornali", List.of("it")));
+    assertThat(hits).extracting(it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate::canonicalUri)
+        .containsExactly(BASE + "B");
+    var table = new TableOntology(mirror);
+    assertThat(table.historicalRowClasses(withHint("rivendita di giornali", "altro"))
+        .candidates().getFirst().classRef()).isEqualTo(BASE + "B");
+  }
+
   @Test void aliasesHintsAndPropertiesCannotPromoteInflections(@TempDir Path temp) throws Exception {
     var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), PREFIX + """
         :A a owl:Class ; rdfs:label "City"@en .
@@ -263,7 +311,7 @@ class RowClassRecallTest {
     }
   }
 
-  private static RowClassesRequest request(String... names) {
+  static RowClassesRequest request(String... names) {
     return request(2L, names);
   }
 

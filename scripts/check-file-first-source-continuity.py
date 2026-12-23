@@ -51,11 +51,18 @@ expected.add('src/main/resources/db/migration/V35__csv_delivery.sql')
 expected.add('src/main/resources/db/migration/V36__csv_admission_and_catalog_load.sql')
 expected.add('src/main/resources/db/migration/V37__live_catalog.sql')
 expected.add('src/main/resources/db/migration/V38__mirror_assertions.sql')
+expected.add('src/main/resources/db/migration/V39__unattended_recovery.sql')
+expected.add('src/main/resources/db/migration/V40__mirror_revision_snapshots.sql')
+expected.add('src/main/resources/db/migration/V41__codelist_verification.sql')
+expected.add('src/main/resources/db/migration/V42__discovery_probe_and_csv_delivery.sql')
+expected.add('src/main/resources/db/migration/V43__csv_reader_proofs.sql')
+expected.add('src/main/resources/db/migration/V44__codelist_exchange.sql')
 expected.add('src/main/resources/db/migration/V45__ontopia_publication.sql')
+expected.add('src/main/resources/db/migration/V46__ontopia_publication_attempt.sql')
+expected.add('src/main/resources/db/migration/V47__unattended_catalog_attempts.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
 versions = sorted(int(Path(p).name[1:].split('__', 1)[0]) for p in actual)
-# V39 through V44 belong to the separate vocabulary branch.
-if actual != expected or versions != [*range(1, 39), 45]:
+if actual != expected or versions != list(range(1, 48)):
     raise SystemExit('file-first migration set changed; target compatibility review required')
 for name in ('SemanticIamSecurityConfiguration', 'SemanticConsultationApi', 'SemanticReadDelegation', 'ProposalCommandApi'):
     if not (root / ('src/main/java/it/comune/trieste/ouf/semantic/api/' + name + '.java')).is_file():

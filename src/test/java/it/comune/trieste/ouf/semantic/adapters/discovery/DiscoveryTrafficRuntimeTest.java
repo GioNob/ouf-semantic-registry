@@ -109,6 +109,68 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
     assertThat(count(id,"getRepeated")).isEqualTo(repeated);
   }
 
+  @Test void idleProbeDefersAtCapacityThenChargesBothCallsAfterReconciliation(){
+    cfg=new SchemaGovProperties(true,cfg.gatewayBaseUrl(),"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(3),
+        8192,1,1,Duration.ofMillis(100),3,Duration.ofSeconds(30),List.of("https://w3id.org/italia/onto/"));
+    gateway.createContext("/search",x->{
+      if(searches.incrementAndGet()==1){
+        try(x){x.sendResponseHeaders(401,-1);}
+      }else reply(x,"application/json","{\"results\":{\"bindings\":[{\"ok\":{\"value\":\"1\"}}]}}");
+    });
+    gateway.createContext("/fetch",x->{fetches.incrementAndGet();description(x);});
+    var service=worker();
+    var job=queue(service);
+    assertThat(service.executeOne()).isOne();
+    db.sql("""
+        update ouf_sem.discovery_incident set failed_route=null,first_seen_at=now()-interval '2 hours',
+          last_seen_at=now()-interval '2 hours'
+        """).update();
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now()").update();
+    // Simulate process loss after an ordinary replica dispatched into the only cell.
+    db.sql("""
+        update ouf_sem.discovery_provider_slot set reservation=gen_random_uuid(),outcome='IN_FLIGHT',
+          expires_at=now()+interval '1 minute',reconcile_at=now()+interval '5 minutes'
+        """).update();
+    assertThat(service.executeOne()).isZero();
+    assertThat(searches).hasValue(1);
+    assertThat(db.sql("""
+        select i.state='OPEN' and i.last_seen_at<now()-interval '1 hour' and i.attempts=1
+          and d.retry_not_before<=now()+interval '1 second'
+        from ouf_sem.discovery_incident i join ouf_sem.discovery_dependency d using(incident_id)
+        """).query(Boolean.class).single()).isTrue();
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now()").update();
+    db.sql("update ouf_sem.discovery_provider_slot set expires_at=now(),reconcile_at=now()").update();
+    assertThat(worker().executeOne()).isZero();
+    assertThat(searches).hasValue(2);
+    assertThat(fetches).hasValue(1);
+    assertThat(db.sql("select acquisitions from ouf_sem.discovery_provider_capacity").query(Long.class).single()).isEqualTo(3);
+    assertThat(db.sql("select outcome from ouf_sem.discovery_provider_slot").query(String.class).single()).isEqualTo("SUCCESS");
+    assertThat(db.sql("select state from ouf_sem.discovery_incident").query(String.class).single()).isEqualTo("RESOLVED");
+    counts(job,1,0,0,0,0);
+    assertThat(meters.get(PREFIX+"searchSent").gauge().value()).isEqualTo(2);
+    assertThat(meters.get(PREFIX+"getSent").gauge().value()).isEqualTo(1);
+  }
+
+  @Test void abandonedProbeReservationUsesTheExistingReconciliationDeadline(){
+    gateway.createContext("/search",x->{try(x){x.sendResponseHeaders(401,-1);}});
+    var service=worker();
+    queue(service);
+    assertThat(service.executeOne()).isOne();
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now()+interval '15 minutes'").update();
+    assertThat(db.sql("""
+        select s.status from ouf_sem.discovery_dependency d cross join lateral
+          ouf_sem.acquire_discovery_slot(d.incident_id,0,d.provider_id,d.generation,
+            'default','SCHEMA_GOV_IT','1',1,60,300,30,gen_random_uuid(),true,true) s
+        """).query(String.class).single()).isEqualTo("ACQUIRED");
+    assertThat(db.sql("""
+        select outcome='RESERVED' and expires_at<=clock_timestamp()+interval '60 seconds'
+          and reconcile_at<=clock_timestamp()+interval '300 seconds' from ouf_sem.discovery_provider_slot
+        """).query(Boolean.class).single()).isTrue();
+    db.sql("update ouf_sem.discovery_provider_slot set expires_at=now(),reconcile_at=now()").update();
+    assertThat(worker().executeOne()).isZero();
+    assertThat(db.sql("select outcome from ouf_sem.discovery_provider_slot").query(String.class).single()).isEqualTo("RECONCILED");
+  }
+
   @Test @DisplayName("SEM-55K-01 filter, usable descriptions and shared ontology")
   void countsOnlyPhysicalFetchesAndUsableResources(){
     String deniedOntology=EXCLUDED+"/ontology", invalid=NS+"invalid";

@@ -27,6 +27,387 @@ class RowModelV2Test {
   private final RowModelCatalog catalog = mock(RowModelCatalog.class);
   private final RowModelGateway owner = mock(RowModelGateway.class);
 
+  @Test void typedR1ChecksTheWholeColumnBeforeGroupSelection() throws Exception {
+    prepare("casi-riferimento/csv");
+    var extended = manifest.deepCopy().put("turtle", manifest.get("turtle").asText()
+        + "\n:quantita a owl:DatatypeProperty ; rdfs:domain :Modulo ; rdfs:range xsd:int .");
+    var mirror = RowModelMirror.synthetic(extended.get("turtle").asText(), generation);
+    var index = new RowModelAssessmentService(mirror, hash(extended)).second();
+    var leaf = (ObjectNode)basis.at("/plan/leaves/1");
+    leaf.put("reader","INTEGER_V1");
+    ((ObjectNode)leaf.get("target")).put("propertyIri","urn:fixture:prisma:quantita");
+    var cells = List.of("-2147483648","2147483647");
+    var keys = List.of("M0","M1");
+    var observed = (ObjectNode)basis.at("/source/observed");
+    observed.put("fileHash","sha256:"+SemanticReadService.definitionSha256("sigla;titolo\nM0;-2147483648\nM1;2147483647\n"));
+    ((ObjectNode)observed.at("/columns/sigla")).put("frequenciesHash",hash(JSON.valueToTree(Map.of("M0",1,"M1",1))));
+    ((ObjectNode)observed.at("/columns/titolo")).put("frequenciesHash",hash(JSON.valueToTree(Map.of(cells.getFirst(),1,cells.getLast(),1))));
+    ((ObjectNode)basis.get("catalog")).put("hash",hash(extended));
+    var profileHash = hash(basis.get("source"));
+    var c = CsvReaderProofs.column(1,cells);
+    String columnHash = hash(JSON.createArrayNode().add(CsvReaderProofs.CONTRACT).add(profileHash).add(c));
+    for (String id : List.of("INTEGER_V1","DATE_ISO_V1")) ((ObjectNode)c.get(id)).remove(List.of("min","max"));
+    var s = JSON.createObjectNode().put("profileHash",profileHash).put("rowCount",2)
+        .put("contract",CsvReaderProofs.CONTRACT).put("fileHash",observed.get("fileHash").asText());
+    s.set("unitProfileRef",basis.at("/source/unitProfileRef"));
+    var key = CsvReaderProofs.column(0,keys);
+    String keyHash = hash(JSON.createArrayNode().add(CsvReaderProofs.CONTRACT).add(profileHash).add(key));
+    for (String id : List.of("INTEGER_V1","DATE_ISO_V1")) ((ObjectNode)key.get(id)).remove(List.of("min","max"));
+    s.putArray("columns").add(key.put("columnHash",keyHash));
+    ((ArrayNode)s.get("columns")).add(c.put("columnHash",columnHash));
+    var technical = technicalPin(read(command())).put("profileHash",profileHash);
+    technical.set("readerProofs",s);
+    technical.putObject("typedColumns").put("contract",CsvReaderProofs.CONTRACT).put("proofHash",hash(s));
+    var proofs = CsvReaderProofs.from(technical,RowModelLimits.CONTRACT);
+    String range = CsvReaderProofs.XSD+"int";
+    var evidence = (ArrayNode)basis.get("evidence");
+    String file = basis.at("/source/observed/fileHash").asText();
+    ((ObjectNode)evidence.get(0)).put("detail",file);
+    var receipt = UUID.fromString("11111111-2222-4333-8444-555555555555");
+    evidence.addObject().put("id","csv-typed-v1").put("kind","DECLARED")
+        .put("ref",CsvReaderProofs.CONTRACT).put("detail",proofs.digest());
+    evidence.addObject().put("id","assessment-1").put("kind","DECLARED").put("ref",receipt.toString())
+        .put("detail","sha256:"+"f".repeat(64));
+    evidence.addObject().put("id","reader-1").put("kind","DECLARED").put("ref",range).put("detail",columnHash);
+    leaf.putArray("evidenceRefs").add("file").add("csv-typed-v1").add("assessment-1").add("reader-1");
+    var pin = new RowModelPins.Pin(source,"pin",UUID.randomUUID(),UUID.randomUUID(),file,1,null,proofs);
+    var policy = new DiscoveryAssessmentService.AuthorityGeneration("policy",1,"a".repeat(64));
+    var b = JSON.createObjectNode().put("pinHash","pin").put("mirrorGeneration",generation).put("rules",CsvReaderProofs.RULES);
+    b.set("authority",JSON.valueToTree(policy));
+    b.putObject("context").put("rowClassRef","urn:fixture:prisma:Modulo");
+    var target = b.putObject("request").put("analysisId","a".repeat(64)).put("expectedRevision",3)
+        .putObject("target").put("ordinal",1);
+    target.putArray("path").add("urn:fixture:prisma:quantita");
+    target.putObject("transform").put("id","INTEGER_V1").put("version",1).putObject("args").put("proofHash",proofs.digest());
+    b.putObject("result").put("verdict","FIT").putArray("evidence").addObject().put("code","CSV_READER_PROVEN")
+        .put("ordinal",1).putObject("details").put("reader","INTEGER_V1").put("columnHash",columnHash)
+        .put("rangeIri",range).put("proofHash",proofs.digest());
+    validate(basis,false,false);
+    var profile = new RowModelProfile(basis,Map.of("titolo",cells,"sigla",keys));
+    CsvReaderBinding.Receipts receipts = (id,digest) -> {
+      assertThat(id).isEqualTo(receipt);
+      assertThat(digest).isEqualTo("f".repeat(64));
+      return b;
+    };
+    var group = new RowModelGateway.Selectors(pin.practice(),"a".repeat(64),UUID.randomUUID(),3);
+    var selected = CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group);
+    for (var other : List.of(new RowModelGateway.Selectors(pin.practice(),"b".repeat(64),group.analysisId(),3),
+        new RowModelGateway.Selectors(pin.practice(),group.batchId(),group.analysisId(),4)))
+      assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,policy,generation,other))
+          .hasMessage(CsvReaderProofs.BINDING);
+    profile.verifyReaders(proofs,selected);
+    var result = new RowModelRules(index,profile,extended).evaluate(RowModelAssessmentService.binding(basis));
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(result.rules()).extracting(RowModelAssessmentService.Rule::code).contains("CSV_READER_PROVEN");
+    var complete = basis.deepCopy();
+    complete.set("result",JSON.valueToTree(result));
+    validate(complete,false,false);
+    var fixture = JSON.createObjectNode().put("rulesHash",hash(complete.at("/result/rules")));
+    fixture.set("model",complete);
+    fixture.set("transport",s);
+    assertThat(canonical(fixture)+"\n").isEqualTo(Files.readString(Path.of("src/test/resources/discovery/typed-r1.json"),UTF_8));
+    checkReceiptRevisions(b, policy, pin, s, group);
+    b.put("rules",AssessmentRules.VERSION);
+    assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group)).hasMessage(CsvReaderProofs.BINDING);
+    b.put("rules",CsvReaderProofs.RULES).put("pinHash","different-practice");
+    assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group)).hasMessage(CsvReaderProofs.BINDING);
+    var exclude = ((ArrayNode)basis.at("/plan/groups")).addObject().put("action","EXCLUDE").put("id","excluded")
+        .put("reason","Excluded by group");
+    exclude.putArray("key");
+    exclude.putArray("when").addObject().put("field","titolo").putArray("in").add("bad");
+    var invalid = population(cells,List.of("-2147483648","bad"));
+    assertThatThrownBy(() -> invalid.verifyReaders(proofs,selected)).hasMessage(CsvReaderProofs.MISMATCH);
+  }
+
+  private void checkReceiptRevisions(ObjectNode original, DiscoveryAssessmentService.AuthorityGeneration policy,
+      RowModelPins.Pin pin, ObjectNode transport, RowModelGateway.Selectors group) throws Exception {
+    var model = basis.deepCopy();
+    var copy = transport.deepCopy();
+    var projection = (ObjectNode) model.at("/source/projection");
+    ((ArrayNode)projection.get("header")).add("second");
+    for (String section : List.of("projection", "observed")) {
+      var columns = (ObjectNode) model.at("/source/" + section + "/columns");
+      columns.set("second", columns.get("titolo").deepCopy());
+    }
+    var leaf = ((ObjectNode)model.at("/plan/leaves/1")).deepCopy().put("field","second");
+    leaf.putArray("evidenceRefs").add("file").add("csv-typed-v1").add("assessment-2").add("reader-2");
+    ((ArrayNode)model.at("/plan/leaves")).add(leaf);
+    var ref = UUID.randomUUID();
+    var evidence = (ArrayNode)model.get("evidence");
+    evidence.add(((ObjectNode)evidence.get(3)).deepCopy().put("id","assessment-2").put("ref",ref.toString()));
+    var column = ((ObjectNode)copy.at("/columns/1")).deepCopy().put("ordinal",2);
+    var digest = hash(column);
+    ((ArrayNode)copy.get("columns")).add(column.put("columnHash",digest));
+    evidence.add(((ObjectNode)evidence.get(4)).deepCopy().put("id","reader-2").put("detail",digest));
+    ((ObjectNode)evidence.get(2)).put("detail",hash(copy));
+    var first = original.deepCopy();
+    ((ObjectNode)first.at("/request/target/transform/args")).put("proofHash",hash(copy));
+    ((ObjectNode)first.at("/result/evidence/0/details")).put("proofHash",hash(copy));
+    var second = first.deepCopy();
+    ((ObjectNode)second.at("/request/target")).put("ordinal",2);
+    ((ObjectNode)second.at("/result/evidence/0")).put("ordinal",2);
+    ((ObjectNode)second.at("/result/evidence/0/details")).put("columnHash",digest);
+    var profile = new RowModelProfile(model, Map.of());
+    var current = new RowModelPins.Pin(pin.source(),pin.digest(),pin.practice(),pin.asset(),pin.fileHash(),
+        1,null,new CsvReaderProofs(copy,hash(copy)));
+    CsvReaderBinding.Receipts receipts = (id,h) -> ref.equals(id) ? second : first;
+    assertThat(CsvReaderBinding.bind(profile,current,receipts,policy,generation,group)).hasSize(2);
+    var request = (ObjectNode)second.get("request");
+    for (String invalid : List.of("4", "-1", "3.0", "\"3\"", "9223372036854775808", "null")) {
+      request.set("expectedRevision", JSON.readTree(invalid));
+      assertThatThrownBy(() -> CsvReaderBinding.bind(profile,current,receipts,policy,generation,group))
+          .as("expectedRevision=%s",invalid).hasMessage(CsvReaderProofs.BINDING);
+    }
+    request.remove("expectedRevision");
+    assertThatThrownBy(() -> CsvReaderBinding.bind(profile,current,receipts,policy,generation,group))
+        .hasMessage(CsvReaderProofs.BINDING);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  void csvAssessmentAndRedelivery(boolean codes, boolean readers) throws Exception {
+    basis = read(Files.readAllBytes(Path.of("src/test/resources/discovery/csv-indexed.json")));
+    validate(basis, false, true);
+    RowModelAssessmentService.binding(basis);
+    new RowModelProfile(basis, Map.of());
+    var invalid = basis.deepCopy();
+    ((ObjectNode)invalid.at("/source/observed/columns/finitura")).remove("nullCount");
+    assertThatIllegalArgumentException().isThrownBy(() -> validate(invalid,false,true)).withMessage("CODELIST_MODEL");
+    tenant = basis.get("tenant").asText();
+    var leaf = (ObjectNode)basis.at("/plan/leaves/1");
+    var target = (ObjectNode)leaf.get("target");
+    if (!codes) {
+      leaf.remove(List.of("codelist","valueMapRef"));
+      leaf.put("reader","IDENTITY");
+      target.put("role","PROPERTY");
+      ((ObjectNode)basis.get("plan")).putArray("valueMaps");
+    }
+    // The sample contains only the basis. Supply a matching mirror and recompute statistics for test pages.
+    var view = publishCsvCatalog(codes);
+    var transport = JSON.createObjectNode().put("contract",CsvReaderProofs.CONTRACT).put("rowCount",24);
+    var page = csvPage(transport);
+    String profile = source.profileHash();
+    var request = read(command());
+    request.set("basis",basis);
+    var pin = technicalPin(request).put("accessPolicyRef",RowModelLocalKey.POLICY);
+    if (readers) {
+      ((ObjectNode)basis.at("/evidence/0")).set("detail",pin.get("fileHash"));
+      request.put("batchId","b".repeat(64)).put("expectedRevision",0);
+      for (String key : List.of("fileHash","profileHash","unitProfileRef")) transport.set(key,pin.get(key));
+      for (var c : transport.get("columns")) {
+        String digest = hash(JSON.createArrayNode().add(CsvReaderProofs.CONTRACT).add(profile).add(c));
+        for (String id : List.of("INTEGER_V1","DATE_ISO_V1")) ((ObjectNode)c.get(id)).remove(List.of("min","max"));
+        ((ObjectNode)c).put("columnHash",digest);
+      }
+      pin.set("readerProofs",transport);
+      pin.putObject("typedColumns").put("contract",CsvReaderProofs.CONTRACT).put("proofHash",hash(transport));
+      ((ArrayNode)basis.get("evidence")).addObject().put("id",CsvReaderBinding.MARKER).put("kind","DECLARED")
+          .put("ref",CsvReaderProofs.CONTRACT).put("detail",hash(transport));
+    }
+    var group = RowModelPins.modelSelectors(request);
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    when(db.update(anyString(),any(Object[].class))).thenReturn(1);
+    var pins = spy(new RowModelPins(tenant,catalog,owner,db,java.time.Clock.systemUTC(),RowModelLimits.CONTRACT,readers,codes));
+    if (codes) {
+      request.putArray("extensions").add(CODELIST);
+      pin.putArray("extensions").add(CODELIST);
+      pin.put("practiceState","DRAFT").put("generation",CodelistEvidenceReader.generation(view));
+      pin.putArray("evidenceHashes").add(profile);
+      var ref = leaf.at("/codelist/verification/assessmentRef").asText();
+      doReturn(new RowModelPins.Membership(group,Map.of(ref,profile))).when(pins).membership(any());
+      var saved = JSON.createObjectNode();
+      saved.set("descriptor",basis.at("/plan/valueMaps/0"));
+      saved.set("candidate",leaf.get("codelist"));
+      saved.putObject("receipt").put("practiceRef",request.get("practiceRef").asText()).put("profileHash",profile)
+          .put("sourceId",source.sourceId()).put("analysisId",request.get("analysisId").asText())
+          .put("revision",basis.get("revision").asInt()).put("catalogHash",view.catalog().hash())
+          .put("generation",CodelistEvidenceReader.generation(view)).putObject("rows").put("total",24);
+      when(store.load(eq(tenant),eq(RowModelPins.stableDigest(pin)),isNull(),eq(UUID.fromString(ref)))).thenReturn(saved);
+    }
+    String digest = codes ? RowModelPins.stableDigest(pin) : hash(pin);
+    when(db.queryForList(contains("pin_hash from"),eq(String.class),eq(tenant),eq(digest))).thenReturn(List.of(digest));
+    if (readers || codes) when(owner.verificationPin(eq(source.profileId()),eq(1),any(),eq(group)))
+        .thenAnswer(call -> bytes(pin));
+    else when(owner.pin(source.profileId(),1)).thenReturn(bytes(pin));
+    var config = new RowModelNegotiation(true,List.of(),false,codes,List.of(),readers);
+    var service = new RowModelRemote(catalog,owner,config,store,csv,pins);
+    if (readers) rejectInvalidReaderCommands(request,pin,service,pins,codes);
+
+    when(csv.admit(any(),any(),any(),any())).thenAnswer(call -> new RowModelCsvStore.Progress(
+        RowModelCsvStore.Phase.READING,new RowModelCsvStore.Claim(call.getArgument(1,RowModelCsvStore.Review.class).scope(),
+        call.getArgument(2),UUID.randomUUID(),1,java.time.Instant.MAX,new RowModelCsvStore.Cursor(0,0,0)),null,null));
+    when(csv.attempt(any(),any())).thenAnswer(call -> call.getArgument(1,java.util.function.Supplier.class).get());
+    when(owner.csvEvidence(any())).thenAnswer(call -> {
+      var query = read(call.getArgument(0));
+      assertThat(RowModelPins.modelSelectors(query)).isEqualTo(group);
+      assertThat(query.has("extensions")).isEqualTo(codes);
+      return bytes(page);
+    });
+    doAnswer(call -> {
+      var delivery = new RowModelCsvStore.Delivery(call.getArgument(0),call.getArgument(1),call.getArgument(2),null);
+      if (readers) when(csv.due(codes,true)).thenReturn(delivery);
+      else when(csv.due(codes)).thenReturn(delivery);
+      return null;
+    }).when(csv).sending(any(),any(),any(),any());
+    when(owner.attest(any())).thenAnswer(call -> {
+      sent = read(call.getArgument(0));
+      assertThat(RowModelPins.modelSelectors(sent)).isEqualTo(group);
+      assertThat(sent.has("extensions")).isEqualTo(codes);
+      return bytes(ack());
+    });
+    service.assess(bytes(request),tenant,id -> {});
+    var first = sent;
+    new RowModelRemote(catalog,owner,config,store,csv,pins).deliverPending(actor -> id -> {});
+    verify(owner,times(2)).attest(any());
+    assertThat(sent).isEqualTo(first);
+    if (readers && !codes) {
+      var pending = csv.due(false,true);
+      var changed = first.deepCopy().put("expectedRevision",1);
+      when(owner.verificationPin(eq(source.profileId()),eq(1),any(),eq(RowModelPins.modelSelectors(changed))))
+          .thenReturn(bytes(pin));
+      when(csv.due(false,true)).thenReturn(new RowModelCsvStore.Delivery(pending.claim(),pending.review(),bytes(changed),null));
+      assertThatThrownBy(() -> service.deliverPending(actor -> id -> {})).isInstanceOf(RowModelRemote.Stale.class);
+      verify(owner,times(2)).attest(any());
+    }
+    assertThat(sent.at("/model/result/status").asText()).as(sent.at("/model/result/rules").toString()).isEqualTo("PASS");
+  }
+
+  private RowModelCatalog.View publishCsvCatalog(boolean codes) throws Exception {
+    var ttl = """
+        @prefix : <https://w3id.org/italia/onto/BancoSintetico/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        :Campione a owl:Class .
+        :identificativo a owl:DatatypeProperty ; rdfs:domain :Campione ; rdfs:range xsd:string .
+        :denominazione a owl:DatatypeProperty ; rdfs:domain :Campione ; rdfs:range xsd:string .
+        <http://www.w3.org/2004/02/skos/core#Concept> a owl:Class .
+        :finitura rdfs:domain :Campione ;
+        """ + (codes ? "a owl:ObjectProperty ; rdfs:range <http://www.w3.org/2004/02/skos/core#Concept> ."
+            : "a owl:DatatypeProperty ; rdfs:range xsd:string .");
+    var publication = (ObjectNode)basis.get("catalog");
+    var document = publication.deepCopy().put("turtle",ttl);
+    document.remove("hash");
+    document.putArray("valueMaps");
+    publication.put("hash",hash(document));
+    var view = new RowModelCatalog.View(JSON.treeToValue(publication,RowModelCatalog.Catalog.class),generation);
+    var evaluator = new RowModelAssessmentService(RowModelMirror.synthetic(ttl,generation),hash(document));
+    var active = new RowModelCatalog.Release(null,view,bytes(document),evaluator);
+    when(catalog.snapshot()).thenReturn(active);
+    return view;
+  }
+
+  private ObjectNode csvPage(ObjectNode transport) {
+    var page = JSON.createObjectNode().put("offset",0).putNull("nextOffset");
+    var columns = page.putObject("columns");
+    var proofs = transport.putArray("columns");
+    for (String field : strings(basis.at("/source/projection/header"))) {
+      var values = columns.putArray(field);
+      var counts = new TreeMap<String,Integer>();
+      for (int i=0; i<24; i++) {
+        String cell = field + (field.equals("finitura") ? i%5 : i);
+        counts.merge(cell,1,Integer::sum);
+        values.add(cell);
+      }
+      ((ObjectNode)basis.at("/source/observed/columns/"+field)).put("distinctCount",counts.size())
+          .put("frequenciesHash",hash(JSON.valueToTree(counts)));
+      proofs.add(CsvReaderProofs.column(proofs.size(),strings(values)));
+    }
+    String profile = hash(basis.get("source"));
+    page.put("profileHash",profile);
+    source = new RowModelNegotiation.Source(basis.at("/source/sourceId").asText(),
+        UUID.fromString(basis.at("/source/unitProfileRef/profileId").asText()),1,"table:0",
+        basis.at("/source/unitProfileRef/schemaHash").asText(),profile,
+        List.of(V2,"ouf.mapping-bundle.v1","ouf.lot-outcome.v1"),List.of(),List.of(),List.of());
+    return page;
+  }
+
+  private void rejectInvalidReaderCommands(ObjectNode request, ObjectNode pin, RowModelRemote service,
+      RowModelPins pins, boolean codes) {
+    for (String key : List.of("batchId","expectedRevision")) {
+      var partial = request.deepCopy();
+      partial.remove(key);
+      assertThatIllegalArgumentException().isThrownBy(() -> service.assess(bytes(partial),tenant,id -> {}));
+    }
+    for (var bad : List.of(request.deepCopy().put("expectedRevision",-1),
+        request.deepCopy().put("expectedRevision",4294967296L), request.deepCopy().put("expectedRevision","0"),
+        request.deepCopy().putNull("expectedRevision"), request.deepCopy().put("batchId","B".repeat(64)),
+        request.deepCopy().put("analysisId",UUID.randomUUID().toString()),request.deepCopy().put("extra",1))) {
+      assertThatIllegalArgumentException().isThrownBy(() -> service.assess(bytes(bad),tenant,id -> {}));
+    }
+    var disabled = new RowModelRemote(catalog,owner,
+        new RowModelNegotiation(true,List.of(),false,codes,List.of()),store,csv,pins);
+    assertThatIllegalArgumentException().isThrownBy(() -> disabled.assess(bytes(request),tenant,id -> {}));
+    if (codes) {
+      var different = request.deepCopy().put("expectedRevision",1);
+      assertThatExceptionOfType(SecurityException.class).isThrownBy(() -> service.assess(bytes(different),tenant,id -> {}));
+    } else {
+      var marker = pin.remove("typedColumns");
+      var proof = pin.remove("readerProofs");
+      assertThatIllegalArgumentException().isThrownBy(() -> service.assess(bytes(request),tenant,id -> {}))
+          .withMessage(CsvReaderProofs.BINDING);
+      pin.set("typedColumns",marker);
+      pin.set("readerProofs",proof);
+    }
+    verifyNoInteractions(csv);
+  }
+
+  @Test void readerSwitchPreservesHistoricalPinBytes() throws Exception {
+    prepare("casi-riferimento/csv");
+    var command = read(command());
+    var technical = technicalPin(command);
+    var original = bytes(technical);
+    when(owner.pin(source.profileId(),source.profileVersion())).thenAnswer(call -> bytes(technical));
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    when(db.update(anyString(),any(Object[].class))).thenReturn(1);
+    var pins = new RowModelPins(tenant,catalog,owner,db,java.time.Clock.systemUTC());
+    var historical = pins.model(command,release,id -> {});
+    assertThat(historical.digest()).isEqualTo(hash(read(original)));
+    assertThat(bytes(technical)).isEqualTo(original);
+    assertThat(historical.proofs()).isNull();
+    technical.putObject("typedColumns").put("contract",CsvReaderProofs.CONTRACT);
+    assertThatThrownBy(() -> pins.model(command,release,id -> {})).hasMessage("CSV_TYPED_NOT_NEGOTIATED");
+    verify(owner,never()).attest(any());
+  }
+
+  @Test void readerBudgetIncludesOperationTimeAndOnlyTransientCauses() {
+    var deadline = java.time.Instant.parse("2026-12-22T11:00:00Z");
+    var claim = new RowModelCsvStore.Claim("scope","csv-reader-v1:test",UUID.randomUUID(),127,deadline,
+        new RowModelCsvStore.Cursor(1,512,1024));
+    assertThat(CsvReaderRecovery.exhausted(claim,deadline.minusSeconds(1))).isFalse();
+    assertThat(CsvReaderRecovery.exhausted(claim,deadline)).isTrue();
+    assertThat(RowModelFailure.readerRetry(new SecurityException())).isNull();
+    assertThat(RowModelFailure.readerRetry(new RowModelGateway.Rejected(RowModelGateway.Denial.REVOKED))).isNull();
+    assertThat(RowModelFailure.readerRetry(new RowModelGateway.Unavailable(java.time.Duration.ZERO,"PROVIDER_UNKNOWN"))
+        .dependency()).isEqualTo("EVIDENCE");
+    assertThat(RowModelFailure.readerRetry(new RowModelGateway.Unavailable(java.time.Duration.ZERO,"HTTP_503","PIN"))
+        .dependency()).isEqualTo("PIN");
+  }
+
+  @Test void onboardingReaders() throws Exception {
+    assertThat(new RowModelNegotiation(true,List.of()).csvReaderProofsV1()).isFalse();
+    var root = Path.of("contracts",CsvReaderProofs.CONTRACT);
+    var vector = read(Files.readAllBytes(root.resolve("01.json")));
+    var expected = read(Files.readAllBytes(root.resolve("impronte.json")));
+    var s = vector.get("transport");
+    assertThat(hash(s)).isEqualTo(expected.get("proofHash").asText());
+    assertThat(hash(vector.get("proofs"))).isEqualTo(expected.get("fullHash").asText());
+    var pin = JSON.createObjectNode();
+    for (String key : List.of("fileHash","profileHash","unitProfileRef")) pin.set(key,s.get(key));
+    pin.set("readerProofs",s);
+    pin.putObject("typedColumns").put("contract",CsvReaderProofs.CONTRACT).put("proofHash",hash(s));
+    var proofs = CsvReaderProofs.from(pin, RowModelLimits.CONTRACT);
+    var numbers = Arrays.asList("-7","+12",null,"42");
+    proofs.verify(0,numbers);
+    proofs.verify(1,List.of("2024-02-29","2023-12-31","2025-01-01"," "));
+    proofs.verify(2,List.of("0012","0007","0","0099"));
+    proofs.verify(3,Collections.nCopies(4,null));
+    assertThatThrownBy(() -> proofs.verify(1,numbers)).hasMessage(CsvReaderProofs.MISMATCH);
+    assertThatThrownBy(() -> proofs.verify(0,Arrays.asList("-7","+12",null,"bad"))).hasMessage(CsvReaderProofs.MISMATCH);
+    ((ObjectNode) s.at("/columns/0/INTEGER_V1")).put("invalidCount",1);
+    assertThatThrownBy(() -> CsvReaderProofs.from(pin,RowModelLimits.CONTRACT)).hasMessage(CsvReaderProofs.MISMATCH);
+  }
+
   @BeforeEach void checkBeforeDispatch() {
     doCallRealMethod().when(owner).pin(any(), anyInt(), any(), anyBoolean());
     doCallRealMethod().when(owner).csvEvidence(any(), any());
@@ -1074,7 +1455,7 @@ class RowModelV2Test {
     var saved = pending.get();
     verify(csv).pause(saved.claim(), delay);
     var restart = dynamic(pins, resumed);
-    when(csv.due()).thenReturn(saved);
+    when(csv.due(false)).thenReturn(saved);
     if (revoked) {
       assertThatThrownBy(() -> restart.deliverPending(actor -> id -> { throw new SecurityException(); }))
           .isInstanceOf(SecurityException.class);
@@ -1123,13 +1504,14 @@ class RowModelV2Test {
     private final LocalAuthorization runtime;
     private final TrustedPrincipal principal;
     private final RowModelRemoteProperties settings;
+    private final Grant draft;
 
     AssessmentHttp(String tenant) throws Exception {
       var scopeName = "ouf.semantic.row-model.assess";
       runtime = TestAuthorization.runtime("owner", "SERVICE", Set.of(scopeName));
       var base = runtime.currentSnapshot().bundle();
       var grant = base.grants().getFirst();
-      var draft = new Grant("csv-draft-v2:" + UUID.nameUUIDFromBytes(tenant.getBytes(UTF_8)) + ":assess",
+      draft = new Grant("csv-draft-v2:" + UUID.nameUUIDFromBytes(tenant.getBytes(UTF_8)) + ":assess",
           scopeName, tenant, null, "owner", null, grant.validFrom(), grant.validUntil(),
           new GrantConstraints("ALLOW", null, "semantic.row-model", null,
               Map.of("sourceMode", "CSV", "sourceState", "DRAFT"), null, null, null, null, null));
@@ -1140,6 +1522,31 @@ class RowModelV2Test {
       settings = mock(RowModelRemoteProperties.class);
       when(settings.tenant()).thenReturn(tenant);
       when(settings.onboardingClient()).thenReturn("owner");
+    }
+
+    /** A later policy. The grant of somebody else always changes. */
+    void policy(boolean granted, boolean denied) throws Exception {
+      var base = runtime.currentSnapshot().bundle();
+      var other = new Grant("other-" + base.version(), draft.capabilityId(), draft.tenantId(), null, "somebody", null,
+          draft.validFrom(), draft.validUntil(), draft.constraints());
+      var grants = new ArrayList<>(List.of(other));
+      if (granted) grants.add(draft);
+      if (denied) grants.add(new Grant("deny", draft.capabilityId(), draft.tenantId(), null, "owner", null,
+          draft.validFrom(), draft.validUntil(), new GrantConstraints("DENY", null, "semantic.row-model", null,
+              Map.of(), null, null, null, null, null)));
+      TestAuthorization.install(runtime, new PolicyBundle(base.bundleId(), base.version() + 1,
+          base.publishedAt(), base.capabilities(), grants));
+    }
+
+    PrincipalContext actor() { return principal.context(); }
+
+    RowModelRemote.Authority worker(PrincipalContext actor) {
+      var live = it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime, settings, actor);
+      return new RowModelRemote.Authority() {
+        @Override public void require(String id) { live.require(id); }
+        @Override public void requireDraft(String id) { live.requireDraft(id); }
+        @Override public PrincipalContext actor() { return actor; }
+      };
     }
 
     org.springframework.mock.web.MockHttpServletResponse post(RowModelRemote remote, byte[] command) throws Exception {
@@ -1200,14 +1607,14 @@ class RowModelV2Test {
       if (sql.contains("insert into ouf_sem.row_model_csv_review")) writes.add("review");
       return 1;
     });
-    when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+    when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(0);
     if (!event.equals("advanced"))
       when(db.queryForList(contains("for share"), eq(Long.class), eq(tenant), eq("pin"))).thenReturn(List.of(1L));
     if (event.equals("catalog")) {
       doAnswer(call -> {
         if (writes.contains("checkpoint")) {
           assertThat(writes).containsExactlyInAnyOrder("review", "checkpoint");
-          throw new RowModelCatalog.AdmissionFull(null);
+          throw new RowModelCatalog.Temporary();
         }
         return release;
       }).when(catalog).snapshot();
@@ -1233,9 +1640,9 @@ class RowModelV2Test {
         readReceipt.set(true);
         return List.of(canonical(receipt));
       });
-      when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(32);
+      when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(32);
       if (event.equals("crash")) {
-        when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+        when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(0);
         doAnswer(call -> {
           if (readReceipt.get() || !writes.isEmpty()) throw new AssertionError("replica stopped");
           return release;
@@ -1244,7 +1651,7 @@ class RowModelV2Test {
             .hasMessage("replica stopped");
       } else assertThat(dynamic.assess(request, tenant, id -> {})).isEqualTo(receipt);
       assertThat(writes).isEmpty();
-      verify(db, never()).queryForObject(contains("count(*)"), eq(Integer.class));
+      verify(db, never()).queryForObject(contains("count(*)"), eq(Integer.class), any());
     }
     verify(owner, never()).csvEvidence(any());
     verify(owner, never()).attest(any());
@@ -1265,7 +1672,7 @@ class RowModelV2Test {
     var delay = java.time.Duration.ofSeconds(6);
     when(csv.pause(eq(claim), any())).thenReturn(delay);
     doAnswer(call -> {
-      doThrow(new RowModelCatalog.AdmissionFull(null)).when(catalog).snapshot();
+      doThrow(new RowModelCatalog.Temporary()).when(catalog).snapshot();
       return null;
     }).when(csv).append(any(), any(), anyLong(), any());
     var dynamic = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), store, csv, pins);

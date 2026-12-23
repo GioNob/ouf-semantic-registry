@@ -53,10 +53,12 @@ class RowModelApiTest {
         arguments(new RuntimeException(timeout), 503),
         arguments(new DataAccessResourceFailureException("internal", socket), 503),
         arguments(pool, 503),
-        arguments(new RuntimeException(denied), 500),
-        arguments(new TransactionTimedOutException("internal", denied), 500),
-        arguments(new DataAccessResourceFailureException("internal", new javax.net.ssl.SSLHandshakeException("internal")), 500),
-        arguments(new CannotCreateTransactionException("internal", new SecurityException()), 500));
+        arguments(new RuntimeException(denied), 503),
+        arguments(new TransactionTimedOutException("internal", denied), 503),
+        arguments(new DataAccessResourceFailureException("internal", new javax.net.ssl.SSLHandshakeException("internal")), 503),
+        arguments(new CannotCreateTransactionException("internal", new SecurityException()), 503),
+        arguments(new org.springframework.dao.DataIntegrityViolationException("internal"), 500),
+        arguments(new TransactionTimedOutException("internal", new java.sql.SQLException("internal", "23505")), 500));
   }
 
   @ParameterizedTest
@@ -141,6 +143,33 @@ class RowModelApiTest {
 
   private static final Map<String,String> DRAFT = Map.of("sourceMode", "CSV", "sourceState", "DRAFT");
 
+  @Test void busyFirstCsvVerificationRegistersOnlyAuthorizedScopeForHead() throws Exception {
+    var config = new RowModelNegotiation(true,List.of(),false,true,List.of(),true);
+    var scopes = new HashSet<String>();
+    var service = CodelistExchangeTest.pressureFixture(config,scopes);
+    var controller = new RowModelApi(service,settings,config,reads);
+    var slots = (java.util.concurrent.Semaphore)org.springframework.test.util.ReflectionTestUtils
+        .getField(controller,"assessments");
+    slots.acquire(2);
+    var body = CodelistExchangeTest.V.at("/VERIFY_MIXED/request/body").deepCopy();
+    ((com.fasterxml.jackson.databind.node.ObjectNode)body.get("evidence")).put("tenant","tenant-a");
+    var scope = CodelistExchangeTest.probeScope(body);
+    var denied = draft(body.get("sourceId").asText(),DRAFT);
+    denied.setContent(new ObjectMapper().writeValueAsBytes(body));
+    assertThatThrownBy(() -> controller.codelist(denied)).isInstanceOf(SecurityException.class);
+    assertThat(scopes).isEmpty();
+    var allowed = draft(null,DRAFT);
+    allowed.setContent(new ObjectMapper().writeValueAsBytes(body));
+    assertThatThrownBy(() -> controller.codelist(allowed)).hasMessage("HTTP_429");
+    assertThat(slots.availablePermits()).isZero();
+    var head = request(client,"SERVICE",Set.of(PROBE));
+    assertThat(controller.ready(head,scope,"SOURCE_RATE_LIMITED")).isZero();
+    slots.release(2);
+    assertThat(controller.ready(head,scope,"SOURCE_RATE_LIMITED")).isEqualTo(7L);
+    assertThatThrownBy(() -> controller.ready(request("other","SERVICE",Set.of(PROBE)),scope,
+        "SOURCE_RATE_LIMITED")).isInstanceOf(SecurityException.class);
+  }
+
   @Test void singleDraftRuleAllowsTwoSourcesButHonoursDenialAndRevocation() throws Exception {
     var other = UUID.randomUUID().toString();
     var captured = new java.util.concurrent.atomic.AtomicReference<RowModelRemote.Authority>();
@@ -216,9 +245,9 @@ class RowModelApiTest {
       var actor = ServletAuthorization.principal(req).context();
       var runtime = (LocalAuthorization) req.getServletContext().getAttribute(ServletAuthorization.RUNTIME);
       var authority = deliveryAuthority(runtime, settings, actor);
-      if (deny) assertThatThrownBy(() -> authority.require(sourceId)).isInstanceOf(SecurityException.class);
+      if (deny) assertThatThrownBy(() -> authority.require(sourceId)).isExactlyInstanceOf(SecurityException.class);
       else authority.require(sourceId);
-      assertThatThrownBy(() -> authority.require("other")).isInstanceOf(SecurityException.class);
+      assertThatThrownBy(() -> authority.require("other")).isInstanceOf(RowModelRemote.NotPermitted.class);
       when(settings.onboardingClient()).thenReturn("different");
       assertThatThrownBy(() -> deliveryAuthority(runtime, settings, actor)).isInstanceOf(SecurityException.class);
     }

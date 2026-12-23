@@ -18,6 +18,8 @@ import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
@@ -582,6 +584,99 @@ class DiscoveryProviderLeaseTest {
     }finally{release.countDown();}
   }
 
+  @Test void slowOwnerSurvivesStartupAndPollingByAnotherReplica() throws Exception {
+    server.createContext("/search",x->respond(x,true,true,200));
+    server.createContext("/fetch",x->respond(x,false,false,200));
+    var first=worker();
+    var id=queue(first,"slow");
+    var running=pool.submit(first::executeOne);
+    await(entered);
+    try {
+      db.sql("update ouf_sem.discovery_execution set started_at=now()-interval '2 days'").update();
+      var second=worker();
+      second.initializeFrame();
+      assertThat(second.executeOne()).isZero();
+      assertThat(db.sql("select request_id from ouf_sem.discovery_execution").query(UUID.class).single()).isEqualTo(id);
+    } finally {release.countDown();}
+    assertThat(running.get(10,TimeUnit.SECONDS)).isOne();
+    assertThat(state(id)).isEqualTo("SUCCEEDED");
+    assertThat(count("select count(*) from ouf_sem.discovery_execution")).isZero();
+  }
+
+  @Test void startupRetiresOnlyUnarchivedMarkersAfterCompletion(){
+    server.createContext("/search",x->respond(x,true,false,200));
+    server.createContext("/fetch",x->respond(x,false,false,200));
+    var first=worker();
+    UUID id=queue(first,"completed");
+    assertThat(first.executeOne()).isOne();
+    assertThat(state(id)).isEqualTo("SUCCEEDED");
+    db.sql("""
+        insert into ouf_sem.discovery_execution(execution_id,request_id,worker_generation,frame_generation,stopped_by_decision)
+        select gen_random_uuid(),request_id,worker_generation,0,proof from ouf_sem.discovery_request
+        cross join (values (null),('prior-stop')) evidence(proof) where request_id=?
+        """).param(id).update();
+    worker().initializeFrame();
+    assertThat(db.sql("select stopped_by_decision from ouf_sem.discovery_execution").query(String.class).single())
+        .isEqualTo("prior-stop");
+    assertThat(db.sql("select ouf_sem.discovery_quiescent()").query(Boolean.class).single()).isTrue();
+  }
+
+  private DiscoveryService mirrorWorker(Path directory,String pin){
+    var mirror=OntopiaMirrorProviderTest.provider(directory,pin,OntopiaSnapshot.ONTO);
+    return new DiscoveryService(db,List.of(mirror,new SchemaGovProvider(config,json)),new SafeRdfParser(),json,tx);
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void restartResolvesRejectionsOnceForAllSubjects(boolean missing,@org.junit.jupiter.api.io.TempDir Path temp) throws Exception {
+    server.createContext("/search",x->respond(x,true,false,200));
+    server.createContext("/fetch",x->respond(x,false,false,200));
+    var directory=temp.resolve("mirror");
+    OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
+    var pin=OntopiaMirrorProviderTest.manifestPin(directory);
+    var artifact=directory.resolve(OntopiaSnapshot.ARTIFACT);
+    byte[] valid=Files.readAllBytes(artifact);
+    Files.writeString(artifact,"invalid");
+    var rejected=mirrorWorker(directory,pin);
+    UUID failed=queue(rejected,"mirror");
+    assertThat(rejected.executeOne()).isOne();
+    assertThat(state(failed)).isEqualTo("FAILED");
+    advance(901);
+    var stillRejected=mirrorWorker(directory,pin);
+    queue(stillRejected,"mirror");
+    stillRejected.executeOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_incident where state='OPEN' and code='ONTOPIA_SNAPSHOT_REJECTED'")).isOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_attempt")).isOne();
+    queue(rejected,"other");
+    rejected.executeOne();
+    Files.write(artifact,valid);
+    advance(901);
+    rejected.executeOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_dependency where state='BLOCKED'")).isEqualTo(2);
+    long generations=count("select sum(generation) from ouf_sem.discovery_dependency");
+    var path=missing?temp.resolve("absent"):directory;
+    var first=mirrorWorker(path,pin);
+    var second=mirrorWorker(path,pin);
+    first.initializeFrame();
+    assertThat(first.configurationDigest()).isNotEqualTo(rejected.configurationDigest());
+    drain();
+    rejected.executeOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_incident where state='OPEN'")).isEqualTo(2);
+    assertThat(activate(first.configurationDigest())).isTrue();
+    var start=new CyclicBarrier(2);
+    var one=pool.submit(()->{start.await(5,TimeUnit.SECONDS);return first.executeOne();});
+    var two=pool.submit(()->{start.await(5,TimeUnit.SECONDS);return second.executeOne();});
+    assertThat(one.get(10,TimeUnit.SECONDS)).isZero();
+    assertThat(two.get(10,TimeUnit.SECONDS)).isZero();
+    assertThat(count("select sum(generation) from ouf_sem.discovery_dependency where state='HEALTHY'")).isEqualTo(generations+2);
+    assertThat(count("select count(*) from ouf_sem.discovery_incident where state='RESOLVED'")).isEqualTo(2);
+    assertThat(count("select count(*) from ouf_sem.discovery_attempt")).isEqualTo(2);
+    var next=first.request("CLASS","comune",List.of("it"),"mirror");
+    assertThat(second.executeOne()).isOne();
+    assertThat(state(next)).isEqualTo("SUCCEEDED");
+    assertThat(searches).hasValue(missing?1:0);
+    assertThat(state(failed)).isEqualTo("FAILED");
+  }
+
   @Test @DisplayName("SEM-55F-02 lost process, uncertain reservation and explicit reconciliation on the original job")
   void crash() throws Exception {
     // Lose the worker after an actual HTTP response, before its release commit.
@@ -609,12 +704,20 @@ class DiscoveryProviderLeaseTest {
     });
     UUID id=queue(first,"tenant-a/subject-a");
     assertThatThrownBy(first::executeOne).isSameAs(crash);
+    // A hard kill skips finally. Restore the exact registration left by the claim.
+    db.sql("""
+        insert into ouf_sem.discovery_execution(execution_id,request_id,worker_generation,frame_generation)
+        select gen_random_uuid(),request_id,worker_generation,0 from ouf_sem.discovery_request where request_id=?
+        """).param(id).update();
+    worker().initializeFrame();
+    assertThat(count("select count(*) from ouf_sem.discovery_execution")).isOne();
     advance(121);
     var changed=worker(new ProviderCapacityProfile("default","SCHEMA_GOV_IT","2",1,2,60,300,30));
     assertThatThrownBy(changed::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
     var successor=worker();
     var waiting=pool.submit(successor::executeOne);
     awaitWaiters(1);
+    assertThat(count("select count(*) from ouf_sem.discovery_execution where worker_generation=1")).isZero();
     assertThat(count("select count(*) from ouf_sem.discovery_provider_capacity where profile_version='1'")).isOne();
     advance(31);
     assertThat(waiting.get(10,TimeUnit.SECONDS)).isOne();
@@ -635,6 +738,7 @@ class DiscoveryProviderLeaseTest {
     assertThat(count("select count(*) from ouf_sem.discovery_candidate")).isOne();
     assertThatThrownBy(()->abandoned.get().dispatch(Duration.ofSeconds(1),t->searches.incrementAndGet()))
         .isInstanceOf(RuntimeException.class);
+    assertThat(db.sql("select ouf_sem.discovery_quiescent()").query(Boolean.class).single()).isTrue();
     assertThat(searches).hasValue(2);
   }
 

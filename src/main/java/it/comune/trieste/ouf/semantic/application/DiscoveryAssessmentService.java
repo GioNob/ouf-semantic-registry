@@ -39,6 +39,8 @@ public class DiscoveryAssessmentService {
   private final RdfInterchangeCodec rdf;
 
   private RowModelPins pins;
+  @Autowired(required = false)
+  private RowModelNegotiation negotiation;
   private TransactionTemplate transactions;
 
   @Autowired
@@ -133,6 +135,10 @@ public class DiscoveryAssessmentService {
         throw new IllegalArgumentException("SEM_ASSESS_TARGET_CONTEXT_MISMATCH");
     }
     var selected = pins == null ? null : pins.discovery(principal.tenantId(), context.profile(), context.catalogHash());
+    if (request.target().transform().typed()) {
+      if (selected == null || selected.proofs() == null) throw new IllegalArgumentException(CsvReaderProofs.CONTEXT);
+      selected.proofs().check(request.target(), context.targetProfile());
+    }
     return transactions.execute(status -> evaluate(principal, generation, active, request, context, selected));
   }
 
@@ -168,6 +174,10 @@ public class DiscoveryAssessmentService {
           if (member != null && member.rdfHash() == null) {
             published = member;
             term = publishedTerm(member);
+          } else if (member != null && selected.codelists() != null) {
+            // Keep the candidate's provenance, but enforce the same RDF constraints as termRef.
+            term = new Term(term.iri(), term.type(), term.rdfTypes(), term.domain(), term.range(), term.release(),
+                publishedTerm(member).vocabularies());
           }
         } catch (NoSuchElementException notActive) { inactive = true; }
       }
@@ -178,11 +188,14 @@ public class DiscoveryAssessmentService {
     }
 
     var result = inactive ? new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, List.of(), INACTIVE, INACTIVE)
-        : AssessmentRules.evaluate(ontology, request, context, term, admitted);
+        : AssessmentRules.evaluate(ontology, request, context, term, admitted, selected == null ? null : selected.proofs(),
+            selected == null ? null : selected.codelists(),
+            selected == null || selected.codelists() == null || negotiation == null ? List.of()
+                : negotiation.applicable(selected.view(), term.iri()));
     List<CsvTerm> terms = List.of();
     if (selected != null && pins.live() && result.verdict() == Verdict.FIT) {
       terms = ontology.csvTerms(context.rowClassRef(), request.target().path(), context.targetProfile().valueClassRef(),
-          published == null ? null : term);
+          published == null ? null : term, result.conditional());
       if (terms.isEmpty()) result = new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, result.evidence(),
           List.of("CSV_PATH_UNRESOLVED"), List.of("CSV_PATH_UNRESOLVED"));
       else if (!publishedLinksHold(selected, request.target().path())) {
@@ -192,7 +205,9 @@ public class DiscoveryAssessmentService {
       }
     }
     String evidenceHash = hash(encode(ref.termRef() == null ? discovered : published));
-    var binding = new Binding(AssessmentRules.version(ontology, request.target(), term), scope, mirrorGeneration, generation, request, context,
+    String rules = result.conditional() ? AssessmentRules.CODELIST_VERSION
+        : AssessmentRules.version(ontology, request.target(), term);
+    var binding = new Binding(rules, scope, mirrorGeneration, generation, request, context,
         discovered, published, evidenceHash, result, expiresAt.toString(), selected == null ? null : selected.pinHash(), null);
     if (selected != null) {
       fenceRelease(principal.tenantId(), selected);
@@ -297,8 +312,21 @@ public class DiscoveryAssessmentService {
     var result = binding.result();
     var identity = new ArrayList<Object>(List.of(binding.scope(), request.analysisId(),
         request.expectedRevision(), request.target().ordinal(), request.candidate()));
-    // Two routes may reach the same term: each is its own question. Keys of a direct property stay as they were.
-    if (request.target().path().size() > 1) identity.add(request.target().path());
+    if (CsvReaderProofs.RULES.equals(binding.rules())) {
+      if (db.sql("""
+          insert into ouf_sem.csv_reader_practice as p(pin_hash,scope_ref,batch_id,expected_revision)
+          values (:pin,:scope,:batch,:revision) on conflict (pin_hash) do update set batch_id=p.batch_id
+          where p.scope_ref=excluded.scope_ref and p.batch_id=excluded.batch_id
+            and p.expected_revision=excluded.expected_revision
+          """).param("pin", binding.pinHash()).param("scope", binding.scope())
+          .param("batch", request.analysisId()).param("revision", request.expectedRevision()).update() != 1) throw stale();
+      identity.add(request.target().transform());
+      identity.add(request.target().path());
+      if (!pins.live()) identity.addAll(List.of(binding.rules(), binding.pinHash()));
+    } else if (request.target().path().size() > 1) {
+      // Two routes may reach the same term: each is its own question. Keys of a direct property stay as they were.
+      identity.add(request.target().path());
+    }
     if (pins.live()) {
       identity.add(binding.pinHash());
       // Never collide with an earlier receipt that proved the mirror definition instead.
@@ -385,10 +413,17 @@ public class DiscoveryAssessmentService {
         !binding.expiresAt().equals(receipt.expiresAt().toString()) ||
         !binding.authority().equals(generation) || !context.profile().profileDigest().equals(current.profileDigest()) ||
         !context.catalogHash().equals(current.catalogHash()) || !context.rowClassRef().equals(current.rowClassRef()) ||
-        !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION, AssessmentRules.AUTOMATIC_VERSION)
+        !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION, AssessmentRules.AUTOMATIC_VERSION,
+            AssessmentRules.CODELIST_VERSION, CsvReaderProofs.RULES)
             .contains(binding.rules())) throw stale();
     if (AssessmentRules.AUTOMATIC_VERSION.equals(binding.rules())
         && (selected == null || !selected.ontology().automatic())) throw stale();
+    if (AssessmentRules.CODELIST_VERSION.equals(binding.rules())
+        && (selected == null || selected.codelists() == null || !binding.result().conditional())) throw stale();
+    if (CsvReaderProofs.RULES.equals(binding.rules())) {
+      if (selected == null || selected.proofs() == null) throw stale();
+      selected.proofs().check(binding.request().target(), context.targetProfile());
+    }
     if (!Objects.equals(binding.pinHash(), selected == null ? null : selected.pinHash())) throw stale();
     if (selected != null) fenceRelease(tenant, selected);
     String mirrorGeneration;

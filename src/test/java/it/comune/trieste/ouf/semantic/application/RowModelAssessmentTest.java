@@ -18,6 +18,35 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 class RowModelAssessmentTest {
+  @Test void typedRangeIsIndependentOfHistoricalLookup() throws Exception {
+    var table = new TableOntology(RowModelMirror.synthetic( """
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        <urn:demo:Record> a owl:Class .
+        <urn:demo:amount> a owl:DatatypeProperty ; rdfs:domain <urn:demo:Record> ;
+          rdfs:range <http://www.w3.org/2001/XMLSchema#int> .
+        """, "a".repeat(64)));
+    var id = "urn:demo:Record";
+    var amount = "urn:demo:amount";
+    var hash = "a".repeat(64);
+    var transform = new Transform("INTEGER_V1",1,JSON.createObjectNode().put("proofHash","sha256:"+hash));
+    var target = new Target(0,id,List.of(amount),transform);
+    var request = new AssessRequest(hash,1L,new CandidateRef(null,null,UUID.randomUUID()),target);
+    var profile = new TargetProfile(0,id,DataType.INTEGER,2L,0L,null);
+    var context = new AssessContext(new Profile("p",1,"table:0",hash,hash),hash,id,hash,profile,null,null);
+    var s = JSON.createObjectNode();
+    s.putArray("columns").add(CsvReaderProofs.column(0,List.of("-2147483648","2147483647"))
+        .put("columnHash","sha256:"+hash));
+    var proofs = new CsvReaderProofs(s,"sha256:"+hash);
+    var result = AssessmentRules.evaluate(table,request,context,table.property(amount),true,proofs);
+    assertThat(result.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(result.evidence()).extracting(Evidence::code).contains("CSV_READER_PROVEN","ASSERTED_RANGE")
+        .doesNotContain("IDENTITY_TRANSFORM");
+    assertThatThrownBy(() -> AssessmentRules.evaluate(table,request,context,table.property(amount),true))
+        .hasMessage(CsvReaderProofs.CONTEXT);
+    assertThat(AssessmentRules.literalType(CsvReaderProofs.XSD+"int")).isEqualTo(DataType.UNKNOWN);
+    assertThat(AssessmentRules.version(table,target,table.property(amount))).isEqualTo(CsvReaderProofs.RULES);
+  }
   private static final Path ROOT = Path.of("contracts/ouf.row-model.v1");
   @TempDir static Path temp;
   private static byte[] catalog;

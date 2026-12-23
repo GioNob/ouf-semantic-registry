@@ -15,8 +15,10 @@ public class ReviewBatchGovernance {
   private final ObjectMapper json;
   private final ReviewBatchLocks locks;
   private final GovernanceService governance;
-  ReviewBatchGovernance(JdbcClient db,ObjectMapper json,ReviewBatchLocks locks,GovernanceService governance){
-    this.db=db;this.json=json;this.locks=locks;this.governance=governance;
+  private final TermGovernanceRules termRules;
+  ReviewBatchGovernance(JdbcClient db,ObjectMapper json,ReviewBatchLocks locks,GovernanceService governance,
+      TermGovernanceRules termRules){
+    this.db=db;this.json=json;this.locks=locks;this.governance=governance;this.termRules=termRules;
   }
   public boolean isBatch(UUID id,java.util.function.Supplier<String> tenant) {
     var matches=db.sql("""
@@ -107,7 +109,7 @@ public class ReviewBatchGovernance {
       throw new ReviewBatchProblem("DECISION_REQUIRED",Map.of("reviewBatchId",row.get()));
     }
   }
-  @Transactional(timeout=10)
+  @Transactional(timeout=10, noRollbackFor = TermGovernanceRules.PreWriteRejection.class)
   public Map<String,Object> decide(UUID id,Decision decision,String actor,String type,String auth,String correlation) {
     if(!"HUMAN".equals(type)) throw new GovernanceService.Forbidden("SEM_HUMAN_REQUIRED");
     String payload,digest;
@@ -148,6 +150,8 @@ public class ReviewBatchGovernance {
         and other.decision<>'APPROVED' order by 1,2
         """).param("id",id).param("payload",payload).query().listOfRows();
     if(!incompatible.isEmpty()) throw new ReviewBatchProblem("DEPENDENCY_NOT_APPROVED",Map.of("reviewBatchId",id,"items",incompatible));
+    termRules.requirePublishable(decision.items().stream().filter(choice -> "APPROVED".equals(choice.decision()))
+        .map(Choice::revisionId).toList());
     boolean applied=db.sql("select ouf_sem.decide_review_batch(:id,cast(:payload as jsonb),:hash,:actor,:auth,:cor)")
         .param("id",id).param("payload",payload).param("hash",digest).param("actor",actor).param("auth",auth)
         .param("cor",correlation).query(Boolean.class).single();

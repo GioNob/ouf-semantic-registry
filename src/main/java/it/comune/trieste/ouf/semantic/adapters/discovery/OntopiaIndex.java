@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import static it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshot.Kind.*;
 
+import it.comune.trieste.ouf.semantic.domain.ItalianTermLabel;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import org.apache.jena.rdf.model.*;
@@ -15,7 +16,7 @@ final class OntopiaIndex {
       "(?iu)(?:anche (?:dett[oaie]|chiamat[oaie]|not[oaie] come)|sinonimo di)\\s+" +
       "[\"\\u00ab\\u201c]([^\"\\u00bb\\u201d]{1,160})[\"\\u00bb\\u201d]");
 
-  record Entry(OntopiaSnapshot.Definition definition, DiscoveryLexicalRanking.Term term, String localName,
+  record Entry(OntopiaSnapshot.Definition definition, DiscoveryLexicalRanking.Term term, String localName, String italianLabel,
                Set<String> parents, ClassExpressions domain, ClassExpressions range, Set<String> schemes,
                Set<String> types, Set<String> values, List<String> versions) {
     String uri() { return definition.uri(); }
@@ -53,15 +54,19 @@ final class OntopiaIndex {
   private final Map<String, Set<String>> subclasses;
   private final Map<String, Entry> classes;
   private final Map<String, Set<String>> valuesByRange;
+  private final Set<String> iris;
   final String sha256;
 
-  OntopiaIndex(OntopiaSnapshot.Verified snapshot) {
+  OntopiaIndex(OntopiaSnapshot.Verified snapshot) { this(snapshot, Map.of()); }
+
+  OntopiaIndex(OntopiaSnapshot.Verified snapshot,
+      Map<OntopiaSnapshot.Key, OntopiaHistoricalLabels.Assertion> historical) {
     var kinds = new EnumMap<OntopiaSnapshot.Kind, List<Entry>>(OntopiaSnapshot.Kind.class);
     var children = new TreeMap<String, Set<String>>();
     var classEntries = new TreeMap<String, Entry>();
     var rangeValues = new HashMap<String, Set<String>>();
     for (var definition : snapshot.definitions()) {
-      var entry = project(definition);
+      var entry = project(definition, historical.get(new OntopiaSnapshot.Key(definition.uri(), definition.type())));
       kinds.computeIfAbsent(definition.type(), ignored -> new ArrayList<>()).add(entry);
       if (definition.type() == CLASS) {
         classEntries.put(entry.uri(), entry);
@@ -78,12 +83,16 @@ final class OntopiaIndex {
     classes = Map.copyOf(classEntries);
     subclasses = Map.copyOf(children);
     valuesByRange = Map.copyOf(rangeValues);
-    // The pinned artifact fixes every input byte. The recipe identifies the deterministic projection.
-    sha256 = OntopiaSnapshot.sha256(("ontopia-index-v3\n" + snapshot.manifest().artifactSha256())
+    iris = snapshot.definitions().stream().map(OntopiaSnapshot.Definition::uri)
+        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    // Keep the admitted structural projection and candidate companion pinned to v2.
+    // Class recall and display labels do not change the asserted RDF or catalog generation.
+    sha256 = OntopiaSnapshot.sha256(("ontopia-index-v2\n" + snapshot.manifest().artifactSha256())
         .getBytes(StandardCharsets.UTF_8));
   }
 
   Corpus corpus(String type) { return corpora.get(type); }
+  boolean contains(String iri) { return iris.contains(iri); }
   Entry classEntry(String iri) { return classes.get(iri); }
   Set<String> subclasses(String uri) { return Set.copyOf(subclasses.getOrDefault(uri, Set.of())); }
 
@@ -172,15 +181,18 @@ final class OntopiaIndex {
 
   private static String valueKey(String value) { return String.join(" ", ItalianDiscoveryText.tokens(value)); }
 
-  private static Entry project(OntopiaSnapshot.Definition definition) {
+  private static Entry project(OntopiaSnapshot.Definition definition, OntopiaHistoricalLabels.Assertion historical) {
     var model = ModelFactory.createDefaultModel();
     try {
       parse(model, definition.rdf());
-      if (definition.ontologyRdf() != null) parse(model, definition.ontologyRdf());
       var subject = model.getResource(definition.uri());
+      String italian = ItalianTermLabel.select(subject, definition.type().name());
+      if (definition.ontologyRdf() != null) parse(model, definition.ontologyRdf());
       var labels = new ArrayList<DiscoveryLexicalRanking.Label>();
       new TreeMap<>(definition.labels()).forEach((lang, texts) ->
           texts.forEach(text -> labels.add(new DiscoveryLexicalRanking.Label(text, lang))));
+      if (italian == null && historical != null)
+        labels.add(new DiscoveryLexicalRanking.Label(historical.value(), "it"));
       String localName = ItalianDiscoveryText.localName(definition.uri());
       var comments = new TreeSet<String>();
       var forms = new HashSet<Set<String>>();
@@ -202,7 +214,11 @@ final class OntopiaIndex {
       var schemes = new TreeSet<>(iris(subject, SKOS.inScheme));
       schemes.addAll(iris(subject, SKOS.topConceptOf));
       var versions = new TreeSet<String>();
-      if (definition.ontology() != null) {
+      if (definition.type() == VOCABULARY) {
+        versions.addAll(strings(subject, OWL.versionInfo));
+        versions.addAll(iris(subject, OWL2.versionIRI));
+      }
+      if (versions.isEmpty() && definition.ontology() != null) {
         var owner = model.getResource(definition.ontology());
         versions.addAll(strings(owner, OWL.versionInfo));
         versions.addAll(iris(owner, model.createProperty(OWL.NS + "versionIRI")));
@@ -212,7 +228,7 @@ final class OntopiaIndex {
         labels.forEach(label -> values.add(valueKey(label.text())));
         strings(subject, SKOS.notation).forEach(notation -> values.add(valueKey(notation)));
       }
-      return new Entry(definition, term, localName, iris(subject, RDFS.subClassOf),
+      return new Entry(definition, term, localName, italian, iris(subject, RDFS.subClassOf),
           ClassExpressions.read(subject, RDFS.domain), ClassExpressions.read(subject, RDFS.range),
           Set.copyOf(schemes), iris(subject, RDF.type), Set.copyOf(values), List.copyOf(versions));
     } finally {

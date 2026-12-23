@@ -7,7 +7,29 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /** Validate the negotiated reader tuple and unit. Only legacy collections use installed sources. */
 @ConfigurationProperties("ouf.semantic.row-model")
-public record RowModelNegotiation(boolean v2Enabled, List<Source> sources, boolean csvLocalKeyEnabled) {
+public record RowModelNegotiation(boolean v2Enabled, List<Source> sources, boolean csvLocalKeyEnabled,
+    boolean codelistV1Enabled, List<Vocabulary> vocabularies, boolean csvReaderProofsV1) {
+  public RowModelNegotiation(boolean v2, List<Source> sources, boolean local, boolean codes, List<Vocabulary> vocabularies) {
+    this(v2, sources, local, codes, vocabularies, false);
+  }
+
+  List<Vocabulary> applicable(RowModelCatalog.View view, String property) {
+    if (vocabularies == null) return List.of();
+    return vocabularies.stream().filter(v -> view.catalog().hash().equals(v.catalogHash())
+        && view.generation().equals(v.generation()) && property.equals(v.propertyIri())).toList();
+  }
+
+  public boolean supportsReaderProofs() { return v2Enabled; }
+
+  public record Vocabulary(String catalogHash, String generation, String propertyIri, String rangeIri,
+      String schemeIri, String edition, UUID revisionId, String branchIri, String localMapRef,
+      LocalMap localMap, String levelPredicate, String fromPredicate, String untilPredicate) {}
+  public record LocalMap(String authority, String schemeIri, String edition, UUID revisionId, List<Entry> entries) {}
+  public record Entry(String code, String concept) {}
+
+  public RowModelNegotiation(boolean v2Enabled, List<Source> sources, boolean csvLocalKeyEnabled) {
+    this(v2Enabled, sources, csvLocalKeyEnabled, false, List.of());
+  }
   @org.springframework.boot.context.properties.bind.ConstructorBinding
   public RowModelNegotiation {}
 

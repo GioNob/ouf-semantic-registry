@@ -16,6 +16,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class TableOntology {
   private final OntopiaMirrorProvider mirror;
+  public OntopiaMirrorProvider mirror() { return mirror; }
   private final boolean live;
   public record Proof(UUID revision, ClassExpressions domain, ClassExpressions range,
                       Map<String,List<String>> derivation) {}
@@ -59,8 +60,32 @@ public class TableOntology {
   }
 
   public record Release(String ref, String sourceRef, String contentHash, String companionHash) {}
+  public record Vocabularies(Set<String> schemes, boolean valid) {
+    public static final Vocabularies ANY = new Vocabularies(Set.of(), true);
+    private static final Set<String> PREDICATES = Set.of("controlledVocabulary", "hasControlledVocabulary", "inScheme");
+
+    public static Vocabularies read(Resource term) {
+      var schemes = new HashSet<String>();
+      for (var statement : term.listProperties().toList()) {
+        if (!PREDICATES.contains(Objects.toString(statement.getPredicate().getLocalName(), ""))) continue;
+        if (!statement.getObject().isURIResource()) return new Vocabularies(Set.of(), false);
+        schemes.add(statement.getResource().getURI());
+      }
+      return schemes.isEmpty() ? ANY : new Vocabularies(Set.copyOf(schemes), true);
+    }
+
+    public boolean allows(String scheme) {
+      return valid && (schemes.isEmpty() || schemes.equals(Set.of(scheme)));
+    }
+  }
+
   public record Term(String iri, String type, Set<String> rdfTypes, ClassExpressions domain, ClassExpressions range,
-                     Release release) {
+                     Release release, Vocabularies vocabularies) {
+    public Term(String iri, String type, Set<String> rdfTypes, ClassExpressions domain, ClassExpressions range,
+                Release release) {
+      this(iri, type, rdfTypes, domain, range, release, Vocabularies.ANY);
+    }
+
     /** Named declarations only. A union is never one of these. */
     public Set<String> domains() { return domain.named(); }
     public Set<String> ranges() { return range.named(); }
@@ -69,7 +94,7 @@ public class TableOntology {
 
   public String generation() {
     if (mirror.tableIndex() == null) throw new GovernanceService.Conflict("SEM_DISCOVERY_MIRROR_UNAVAILABLE");
-    return mirror.checkpointIdentity();
+    return mirror.catalogIdentity();
   }
 
   public boolean hasClass(String ref) {
@@ -133,6 +158,10 @@ public class TableOntology {
   }
 
   public List<CsvTerm> csvTerms(String row, List<String> path, String valueClass, Term published) {
+    return csvTerms(row, path, valueClass, published, false);
+  }
+
+  public List<CsvTerm> csvTerms(String row, List<String> path, String valueClass, Term published, boolean conditional) {
     var terms = new LinkedHashMap<String,CsvTerm>();
     if (!append(terms, row, "CLASS", "ROW_CLASS")) return List.of();
     for (int i = 0; i < path.size(); i++) {
@@ -151,6 +180,10 @@ public class TableOntology {
         step = property(iri);
       }
       if (!last && !step.objectProperty()) return List.of();
+      if (last && conditional) {
+        if (!"COLUMN".equals(terms.get(iri).role())) return List.of();
+        continue;
+      }
       if (step.objectProperty()) for (String range : new TreeSet<>(step.ranges()))
         if (!OWL.Thing.getURI().equals(range) && !append(terms, range, "CLASS", "RANGE_CLASS")) return List.of();
     }
@@ -171,7 +204,19 @@ public class TableOntology {
   public static Term assertedTerm(Model model, String ref, String type, Release release) {
     var subject = model.getResource(ref);
     return new Term(ref, type, iris(objects(subject, RDF.type)), ClassExpressions.read(subject, RDFS.domain),
-        ClassExpressions.read(subject, RDFS.range), release);
+        ClassExpressions.read(subject, RDFS.range), release, Vocabularies.read(subject));
+  }
+
+  public static Set<String> assertedParents(Model model, String ref) {
+    return iris(objects(model.getResource(ref), RDFS.subClassOf));
+  }
+
+  public String classRelease() { return mirror.tableRelease(); }
+
+  public Map<String,Set<String>> classParents() {
+    var parents = new HashMap<String,Set<String>>();
+    entries("CLASS").forEach((iri, entry) -> parents.put(iri,entry.parents()));
+    return Map.copyOf(parents);
   }
 
   private static List<RDFNode> objects(Resource subject, Property predicate) {
@@ -246,22 +291,41 @@ public class TableOntology {
       });
     }
     var hinted = new HashSet<String>();
-    var asked = new HashSet<String>();
+    var hintRank = new HashMap<String, Double>();
+    var definitions = new HashMap<String, Evidence>();
     for (String hint : request.hints()) {
-      var matches = classMatches(hint, historical);
-      var named = historical ? Set.<String>of() : names.named(hint);
+      var matches = names.match(hint);
+      if (historical) {
+        var historicalMatches = names.historical(hint);
+        matches.forEach((iri, match) -> {
+          if (match == EXACT) historicalMatches.put(iri, match);
+        });
+        matches = historicalMatches;
+      }
+      var named = names.named(hint);
       if (!named.isEmpty()) {
         matches = new HashMap<>();
         for (String iri : named) matches.put(iri, EXACT);
       }
+      boolean uniqueContained = matches.values().stream().filter(match -> match == EXACT_CONTAINED).count() == 1;
       matches.forEach((iri, match) -> {
         boolean scored = historical || match != WEAK;
-        boolean exact = !historical && match == EXACT;
-        if (exact) asked.add(iri);
+        boolean exact = match == EXACT;
+        if (exact || uniqueContained && match == EXACT_CONTAINED) hintRank.merge(iri, exact ? 3.0 : 2.0, Math::max);
         if (scored && !hinted.add(iri)) return;
         labels.add(iri, scored, new Evidence("HINT_CLASS_LABEL", null,
             exact ? Map.of("hint", hint, "match", EXACT.name()) : Map.of("hint", hint)));
       });
+      if (named.isEmpty()) {
+        var intent = ItalianDiscoveryText.concepts(hint, 48);
+        for (var entry : corpus.matching(intent)) {
+          if (!mirror.admits(entry.uri())) continue;
+          double match = DiscoveryLexicalRanking.definitionMatch(intent, entry.term(), corpus.weights());
+          if (match == 0) continue;
+          hintRank.merge(entry.uri(), match, Math::max);
+          definitions.putIfAbsent(entry.uri(), new Evidence("HINT_CLASS_DEFINITION", null, Map.of()));
+        }
+      }
     }
 
     var specificDomains = new HashSet<String>();
@@ -281,7 +345,7 @@ public class TableOntology {
       // An incompatible range lowers the score, but the domain remains a proposal.
       var hit = new Ranked(entry, evidence, gaps, score, named);
       if (score > 0 || domains.exact.containsKey(entry.uri())) ranked.add(hit);
-      else if (labels.weak.containsKey(entry.uri())) extraNames.put(entry.uri(), hit);
+      else if (labels.weak.containsKey(entry.uri()) || definitions.containsKey(entry.uri())) extraNames.put(entry.uri(), hit);
       else if (domains.weak.containsKey(entry.uri())) extraDomains.put(entry.uri(), hit);
     }
     ranked.sort(Comparator.comparing(Ranked::named).thenComparingInt(Ranked::score).reversed()
@@ -294,14 +358,14 @@ public class TableOntology {
     while (position < ranked.size() && ranked.get(position).named()) position++;
     ranked.addAll(position, extraNames.values());
     ranked.addAll(extraDomains.values());
-    // A class that the person names exactly always comes first, whatever the
-    // headings suggest. The order is not a choice and recommends nothing.
-    // Then reserve the historical shortlist. CSV evidence may describe the
-    // same class, but a new IRI can only occupy a free slot.
+    // Reserve room for the person's description before carrying forward heading evidence.
+    var byHint = ranked.stream().filter(hit -> hintRank.containsKey(hit.entry().uri()))
+        .sorted(Comparator.comparingDouble((Ranked hit) -> hintRank.get(hit.entry().uri())).reversed()
+            .thenComparing(hit -> hit.entry().uri())).limit(5).toList();
+    if (!byHint.isEmpty() && !byHint.getFirst().entry().uri().equals(recommended)) recommended = null;
     var selected = new LinkedHashMap<String, RowClass>();
-    for (var hit : ranked)
-      if (selected.size() < 5 && asked.contains(hit.entry().uri()))
-        selected.put(hit.entry().uri(), new RowClass(hit.entry().uri(), definition(hit.entry()), List.of(), List.of()));
+    for (var hit : byHint)
+      selected.put(hit.entry().uri(), new RowClass(hit.entry().uri(), definition(hit.entry()), List.of(), List.of()));
     for (var prior : previous)
       if (selected.size() < 5 || selected.containsKey(prior.classRef())) selected.put(prior.classRef(), prior);
     for (var hit : ranked) {
@@ -309,6 +373,7 @@ public class TableOntology {
       if (selected.size() == 5 && !selected.containsKey(iri)) continue;
       var definition = selected.containsKey(iri) ? selected.get(iri).definition() : definition(hit.entry());
       if (definition.predicate().equals(RDF.type.getURI())) hit.gaps().add("CLASS_DESCRIPTION_MISSING");
+      if (definitions.containsKey(iri)) hit.evidence().addFirst(definitions.get(iri));
       hit.evidence().addAll(labels.weak.getOrDefault(iri, List.of()));
       hit.evidence().addAll(domains.weak.getOrDefault(iri, List.of()));
       selected.put(iri, new RowClass(iri, definition, hit.evidence().stream().limit(12).toList(), List.copyOf(hit.gaps())));
@@ -461,12 +526,16 @@ public class TableOntology {
     try {
       RDFParser.fromString(entry.definition().rdf()).lang(Lang.NTRIPLES).parse(model);
       var subject = model.getResource(entry.uri());
+      var historical = mirror.historicalLabel(entry);
       for (var predicate : List.of(SKOS.definition, RDFS.comment, DCTerms.description, DC.description,
           SKOS.prefLabel, RDFS.label, DCTerms.title, DC.title, SKOS.altLabel)) {
         var quote = objects(subject, predicate).stream().filter(RDFNode::isLiteral).map(RDFNode::asLiteral)
             .filter(value -> !value.getLexicalForm().isBlank())
             .min(Comparator.comparingInt(TableOntology::languagePriority).thenComparing(Literal::getLexicalForm)
                 .thenComparing(Literal::getLanguage));
+        if (historical != null && predicate.getURI().equals(historical.predicate()))
+          return new Definition(historical.value(), predicate.getURI(),
+              historical.sourceRef(), mirror.tableRelease(), historical.fileSha256());
         if (quote.isPresent()) return citation(entry, predicate, quote.get().getLexicalForm());
       }
       return citation(entry, RDF.type, entry.definition().type() == OntopiaSnapshot.Kind.CLASS

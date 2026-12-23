@@ -128,6 +128,45 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
   }
 
   @Test @org.springframework.transaction.annotation.Transactional
+  void conditionalReceiptReopensOnlyWithNegotiatedPin() throws Exception {
+    var set = publishClass("Corpo");
+    var mirror = RowModelMirror.load(temp.resolve("codes"), CodelistDiscoveryTest.LIVE_RDF);
+    var ontology = new TableOntology(mirror,true);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("v1",set,"sha256:"+ANALYSIS),ontology.generation());
+    var pins = mock(RowModelPins.class);
+    var profile = new Profile(key(),1,"table:0","b".repeat(64),"d".repeat(64));
+    var plain = new RowModelPins.Selection(view,ontology,"sha256:"+"9".repeat(64));
+    var selected = new RowModelPins.Selection(view,ontology,plain.pinHash(),null,new RowModelIndex(mirror).forV2());
+    when(pins.live()).thenReturn(true);
+    when(pins.current(TENANT)).thenReturn(view);
+    when(pins.discovery(TENANT,profile,ANALYSIS)).thenReturn(plain,selected);
+    discovery.configure(tx.getTransactionManager(),Optional.of(pins));
+    var target = new TargetProfile(1,"row",DataType.STRING,3L,0L,null);
+    var fields = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(target);
+    fields.remove("valueClassRef");
+    var context = new AssessContext(profile,ANALYSIS,NS+"Occultazione",hash(fields).substring(7),target,null,null);
+    var scope = SemanticDiscoveryDelegation.jobSubject(HUMAN,json);
+    var property = NS+"osservataCon";
+    var candidate = adoption.capture(ontology.csvCandidate(property,"PROPERTY"),scope,Instant.now().plusSeconds(600));
+    var request = new AssessRequest(ANALYSIS,1L,candidate,new Target(1,"row",List.of(property),
+        new Transform("IDENTITY",1,JSON.createObjectNode())));
+    assertThat(discovery.assess(HUMAN,AUTH,()->AUTH,request,context).gaps()).containsExactly("OBJECT_RESOLUTION_REQUIRED");
+    var fit = discovery.assess(HUMAN,AUTH,()->AUTH,request,context);
+    assertThat(fit.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(fit.terms()).extracting(AssessedTerm::role).containsExactly("ROW_CLASS","COLUMN");
+    assertThat(discovery.assess(HUMAN,AUTH,()->AUTH,request,context)).isEqualTo(fit);
+    var renewed = discovery.assess(HUMAN,AUTH,()->AUTH,new AssessRequest(ANALYSIS,2L,candidate,request.target()),context);
+    assertThat(renewed.evidence()).isEqualTo(fit.evidence());
+    var current = new CurrentContext(profile.profileDigest(),ANALYSIS,context.rowClassRef());
+    for (var term : fit.terms()) {
+      assertThat(discovery.requireFit(term.assessRef(),ANALYSIS,scope,current,TENANT,selected,AUTH,()->AUTH).ref())
+          .isEqualTo(term.assessRef());
+      assertThatThrownBy(() -> discovery.requireFit(term.assessRef(),ANALYSIS,scope,current,TENANT,plain,AUTH,()->AUTH))
+          .hasMessage("SEM_ASSESS_BINDING_STALE");
+    }
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
   void twoPathsToTheSameTermAreTwoAssessments() throws Exception {
     var ns = NS.replace("/Orbite/", "/Percorsi/");
     var set = publish(new CreateArtifact(ns+"Corpo", "CLASS", ns, "Corpo", "owner", "authority", "1.0.0",
@@ -490,6 +529,132 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     var revision = id(commands.create(TENANT, ACTOR, "HUMAN", key(), nativeTerm, ANALYSIS).get("revisionId"));
     assertThat(commands.validate(TENANT, ACTOR, key(), revision, 0).get("issues").toString())
         .contains("VAL-002", "VAL-003");
+  }
+
+  private void install(String suffix, int epoch, UUID set) throws Exception {
+    var dir = temp.resolve("mirror");
+    if (!Files.exists(dir)) RowModelMirror.load(dir, LiveCatalogTest.TURTLE);
+    var data = JSON.createObjectNode().put("version", "v" + epoch).put("publicationSetId", set.toString());
+    data.put("turtle", "").putArray("valueMaps");
+    Files.writeString(temp.resolve("catalog" + suffix), canonical(data));
+    Files.writeString(temp.resolve("release" + suffix), JSON.createObjectNode().put("epoch", epoch).put("catalogHash", hash(data))
+        .put("mirrorManifestSha256", RowModelMirror.settings(dir).manifestSha256()).toString());
+  }
+
+  private void deliver(it.comune.trieste.ouf.semantic.ports.RowModelGateway owner, RowModelCatalog.Release release, long later) {
+    new RowModelOutbox(db, tx, TENANT, "e".repeat(64), Clock.offset(Clock.systemUTC(), Duration.ofSeconds(later)))
+        .deliver(owner, release.revision());
+  }
+
+  /** R-104: a missing grant at activation refused the notice of the installed release, and live mode waited for it. */
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"READY", "BLOCKED", "EXHAUSTED"})
+  @org.springframework.transaction.annotation.Transactional
+  void noticeLeftBeforeTheActivationDoesNotHoldTheLiveCatalog(String left) throws Exception {
+    var set = publishClass("Attivazione" + left);
+    install("", 1, set);
+    install("-2", 2, set);
+    restart("release", "catalog", false).poll();
+    restart("release-2", "catalog-2", false).poll();
+    db.update("update ouf_sem.row_model_catalog_outbox set state=?,attempts=3 where tenant_id=? and epoch=2", left, TENANT);
+    var live = restart("release-2", "catalog-2", true).poll();
+    assertThat(live.view().catalog().publicationSetId()).isEqualTo(set);
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    deliver(owner, live, 1);
+    verify(owner).catalogChanged(any());
+    var next = publishClass("DopoAttivazione" + left);
+    assertThat(restart("release-2", "catalog-2", true).poll().view().catalog().publicationSetId()).isEqualTo(next);
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void permissionGrantedReleasesTheSameNoticeAndMakesTheNewTermSearchable() throws Exception {
+    install("", 1, publishClass("Origine"));
+    var replica = restart();
+    replica.poll();
+    publishClass("Intermedio");
+    var pending = replica.poll();
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    doThrow(new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(Duration.ZERO, "HTTP_403"))
+        .doNothing().when(owner).catalogChanged(any());
+    deliver(owner, pending, 1);
+    var set = publishClass("Astrolabio");
+    assertThat(replica.poll().pins().epoch()).isEqualTo(pending.pins().epoch());
+    assertThat(db.queryForObject("select last_error from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=? and state='READY'",
+        String.class, TENANT, pending.pins().epoch())).isEqualTo("HTTP_403");
+    deliver(owner, pending, 2000);
+    deliver(owner, pending, 4000);
+    var events = org.mockito.ArgumentCaptor.forClass(byte[].class);
+    verify(owner, times(2)).catalogChanged(events.capture());
+    assertThat(events.getAllValues().getFirst()).isEqualTo(events.getValue());
+    assertThat(db.queryForObject("select state from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=?",
+        String.class, TENANT, pending.pins().epoch())).isEqualTo("ACKED");
+    var current = replica.poll();
+    assertThat(current.pins().epoch()).isGreaterThan(pending.pins().epoch());
+    assertThat(current.view().catalog().publicationSetId()).isEqualTo(set);
+    assertThat(replica.poll().pins().epoch()).isEqualTo(current.pins().epoch());
+    var filter = new PublishedBatchSearch.Filter(PublishedBatchSearch.ArtifactType.CLASS, NS, null, null);
+    var intents = List.of(new PublishedBatchSearch.Intent("csv", PublishedBatchSearch.normalize("Astrolabio"), List.of("it"), filter));
+    assertThat(search.search(intents, 5, ignored -> true, set).results().getFirst().hits())
+        .extracting(PublishedBatchSearch.Hit::semanticId).contains(NS+"Astrolabio");
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void unacknowledgedNoticeHoldsNewTermsForHalfAnHourAtMost() throws Exception {
+    install("", 1, publishClass("PrimoTetto"));
+    restart().poll();
+    var second = publishClass("SecondoTetto");
+    var held = restart().poll();
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    doThrow(new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(java.time.Duration.ofHours(23)))
+        .when(owner).catalogChanged(any());
+    deliver(owner, held, 1);
+    var third = publishClass("TerzoTetto");
+    db.update("update ouf_sem.row_model_catalog_outbox set created_at=now()-interval '29 minutes' where tenant_id=?", TENANT);
+    assertThat(restart().poll().view().catalog().publicationSetId()).isEqualTo(second);
+    db.update("update ouf_sem.row_model_catalog_outbox set created_at=now()-interval '31 minutes' where tenant_id=?", TENANT);
+    assertThat(restart().poll().view().catalog().publicationSetId()).isEqualTo(third);
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void unacknowledgedNoticeHoldsNewTermsOnlyForTheFirstAttempts() throws Exception {
+    install("", 1, publishClass("Primo"));
+    var first = restart().poll();
+    var second = publishClass("Secondo");
+    var held = restart().poll();
+    assertThat(held.view().catalog().publicationSetId()).isEqualTo(second);
+    var third = publishClass("Terzo");
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    doThrow(new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(Duration.ZERO)).when(owner).catalogChanged(any());
+    for (int i = 0; i < 5; i++) {
+      assertThat(restart().poll().view()).isEqualTo(held.view());
+      deliver(owner, held, i * 2000L);
+    }
+    verify(owner, times(5)).catalogChanged(any());
+    var advanced = restart().poll();
+    assertThat(advanced.view().catalog().publicationSetId()).isEqualTo(third);
+    assertThat(advanced.pins().epoch()).isGreaterThan(first.pins().epoch());
+    reset(owner);
+    deliver(owner, advanced, 1);
+    verify(owner).catalogChanged(any());
+    assertThat(new RowModelOutbox(db, tx, TENANT, "e".repeat(64), Clock.systemUTC()).pending()).isZero();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(it.comune.trieste.ouf.semantic.ports.RowModelGateway.Denial.class)
+  @org.springframework.transaction.annotation.Transactional
+  void explicitDenialSurvivesRestart(it.comune.trieste.ouf.semantic.ports.RowModelGateway.Denial reason) throws Exception {
+    install("", 1, publishClass("Origine"));
+    var replica = restart();
+    replica.poll();
+    publishClass("Astrolabio");
+    var pending = replica.poll();
+    var owner = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    doThrow(new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Rejected(reason)).when(owner).catalogChanged(any());
+    deliver(owner, pending, 1);
+    deliver(owner, restart().poll(), 90000);
+    verify(owner).catalogChanged(any());
+    assertThat(db.queryForObject("select last_error from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=? and state='BLOCKED'",
+        String.class, TENANT, pending.pins().epoch())).isEqualTo("HELD_" + reason);
   }
 
   @Test void oneHumanDecisionThenRestartConcurrentPublicationsAndLateReplica() throws Exception {

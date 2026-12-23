@@ -65,7 +65,17 @@ prima di decidere, senza reiterare il cambio o modificare la scadenza.
    congela anche i produttori storici. Restano leggibili stato e replay idempotenti.
 2. Lasciare il poller del frame uscente in funzione. Durante `DRAINING` smaltisce i job
    con i budget originali. Le esecuzioni si registrano nel commit del claim e si
-   deregistrano all'uscita. Una registrazione orfana impedisce la certificazione.
+   deregistrano all'uscita. All'avvio e a ogni ciclo il servizio ritira fino a 64
+   registrazioni orfane sotto lock del job e della registrazione con SKIP LOCKED.
+   Conta la titolarità del job in PostgreSQL. Una generazione superata, una lease
+   scaduta o un job uscito da RUNNING senza lease provano che quell'esecuzione
+   non può più pubblicare. L'età della riga non conta. Una replica lenta con
+   lease valida mantiene la propria registrazione. Restano anche le righe archiviate
+   con stopped_by_decision e i casi ambigui come RUNNING senza lease.
+   Il ritiro non certifica l'arresto fisico del processo e non modifica slot,
+   tentativi, checkpoint o budget. Il claim e la manutenzione riconciliano il
+   job interrotto con le regole ordinarie. Per il ritorno urgente resta necessaria
+   la prova di arresto descritta sotto.
    Prima di certificare, il controllo acquisisce il lock esclusivo del frame e verifica
    l'assenza di job PENDING o RUNNING, lease, esecuzioni, owner, dipendenze attive,
    tentativi non chiusi, attese di slot e slot RESERVED, IN_FLIGHT o UNCERTAIN.
@@ -145,6 +155,22 @@ L'astensione locale salva `mirrorResidual` e prosegue verso il nazionale.
 Un risultato locale definitivo esclude solo il ripiego nazionale.
 La ripresa controlla il digest JSONB dei passi e l'identità del mirror.
 Il commit di pubblicazione comprende candidati, conteggi ed evento univoco.
+
+### Copia OntoPiA rifiutata
+
+Il processo mantiene per tutta la sua vita l'identità della copia rilevata
+all'avvio. Con ONTOPIA_SNAPSHOT_REJECTED la dipendenza resta BLOCKED e
+l'incidente resta OPEN anche dopo il backoff. Le nuove richieste dello stesso
+soggetto non consumano tentativi. Per sostituire la copia occorre riavviare
+Semantic e seguire il normale cambio di frame se cambia il digest.
+
+Prima del claim, anche a coda vuota, il worker del frame ACTIVE usa lo stato
+d'avvio senza rileggere i file. Con copia verificata, assente o disabilitata,
+una sola istruzione transazionale risolve questi incidenti per tutti i soggetti
+e riporta le dipendenze a HEALTHY. Solo la replica che trova ancora il blocco
+incrementa la generazione. I job falliti restano terminali e la riapertura
+non consuma tentativi. Con copia assente MIRROR_THEN_NATIONAL consente alle
+nuove richieste di proseguire sul nazionale.
 
 ## Ordine e proprietà
 

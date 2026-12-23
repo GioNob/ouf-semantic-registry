@@ -14,9 +14,15 @@ final class RowModelCsv {
   /** Only called on a negotiated, owner-pinned basis, after collecting the entire CSV. */
   static RowModelAssessmentService.Receipt assessLocal(ObjectNode basis, RowModelCatalog.Release release,
       Map<String, List<String>> columns, RowModelCodelist codes) {
+    return assessPinned(basis, release, columns, codes, null, Map.of());
+  }
+
+  static RowModelAssessmentService.Receipt assessPinned(ObjectNode basis, RowModelCatalog.Release release,
+      Map<String,List<String>> columns, RowModelCodelist codes, CsvReaderProofs proofs,
+      Map<String,CsvReaderBinding.Selection> selections) {
     require(!basis.has("result") && V2.equals(basis.path("contract").textValue())
-        && RowModelLocalKey.present(basis.path("plan")), "ROW_MODEL_NEGOTIATION");
-    validate(basis, true);
+        && (proofs != null || RowModelLocalKey.present(basis.path("plan"))), "ROW_MODEL_NEGOTIATION");
+    validate(basis, true, codes.negotiated());
     var manifest = read(release.manifest());
     var catalog = basis.get("catalog");
     var digest = hash(manifest);
@@ -27,6 +33,7 @@ final class RowModelCsv {
         && catalog.get("version").equals(manifest.get("version")), "CATALOG_HASH");
     var binding = RowModelAssessmentService.binding(basis);
     var profile = new RowModelProfile(basis, columns);
+    if (proofs != null) profile.verifyReaders(proofs, selections);
     codes.verify(basis, profile);
     var evaluator = release.evaluator();
     var result = new RowModelRules(evaluator.second(), profile, manifest).evaluate(binding);
@@ -34,7 +41,7 @@ final class RowModelCsv {
   }
 
   static RowModelAssessmentService.Receipt assess(RowModelGateway gateway, ObjectNode command, String profileHash,
-      RowModelProfile profile, Runnable fence, RowModelCsvStore store, String generation, String policyHash,
+      RowModelProfile profile, Runnable fence, RowModelCsvStore store, String generation, String sourceHash,
       Function<Map<String, List<String>>, RowModelAssessmentService.Receipt> evaluate) {
     require(!profile.schema, "SCHEMA_INSTANCES");
     if (profile.rowCount == 0 || profile.included.isEmpty()) return evaluate.apply(Map.of());
@@ -42,11 +49,11 @@ final class RowModelCsv {
     var basis = request.remove("basis");
     var scope = request.deepCopy().put("tenant", basis.path("tenant").asText());
     var pin = scope.deepCopy().put("profileHash", profileHash).put("generation", generation)
-        .put("fileHash", basis.at("/source/observed/fileHash").asText()).put("policyHash", policyHash)
+        .put("fileHash", basis.at("/source/observed/fileHash").asText()).put("sourceHash", sourceHash)
         .put("basisHash", hash(basis));
     pin.set("columns", JSON.valueToTree(new TreeSet<>(profile.included)));
     fence.run();
-    var claim = store.open(hash(scope), hash(pin));
+    var claim = store.open(hash(scope), RowModelCsvStore.intent(pin));
     return store.attempt(claim, () -> {
       var result = collect(gateway::csvEvidence, request.put("profileHash", profileHash).put("limit", PAGE),
           profileHash, profile, fence, store, claim);
@@ -110,7 +117,12 @@ final class RowModelCsv {
       var next = response.get("nextOffset");
       offset += size;
       if (next.isNull()) {
-        require(!cached, "CSV_CURSOR");
+        if (claim.typed()) {
+          require(offset == profile.rowCount, CsvReaderProofs.MISMATCH);
+          if (!cached) store.append(claim, cursor, offset, raw);
+          else require(page+1 == claim.cursor().pages() && offset == claim.cursor().offset()
+              && bytes == claim.cursor().bytes(), "CSV_CURSOR");
+        } else require(!cached, "CSV_CURSOR");
         return offset == profile.rowCount ? result : Map.of();
       }
       require(size > 0 && offset < profile.rowCount && next.isIntegralNumber() && next.asLong() == offset, "CSV_OFFSET");

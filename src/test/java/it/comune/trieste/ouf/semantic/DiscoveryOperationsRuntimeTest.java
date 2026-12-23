@@ -48,6 +48,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 })
 @AutoConfigureMockMvc
 @DirtiesContext
+@org.junit.jupiter.api.TestMethodOrder(org.junit.jupiter.api.MethodOrderer.OrderAnnotation.class)
 class DiscoveryOperationsRuntimeTest {
   private static final IsolatedSemanticDatabase DATABASE=new IsolatedSemanticDatabase();
   private static final String PATH="/api/semantic/v1/operations/discovery";
@@ -194,6 +195,137 @@ class DiscoveryOperationsRuntimeTest {
         """).param("r",request).query().singleRow())
         .containsEntry("state","PENDING").containsEntry("recovery_state","PAUSED_EXHAUSTED")
         .containsEntry("attempt_count",4).containsEntry("budget_seconds",70L);
+  }
+
+  private void age(String interval) {
+    db.sql("""
+        update ouf_sem.discovery_incident i set first_seen_at=first_seen_at-cast(:t as interval),last_seen_at=last_seen_at-cast(:t as interval)
+        from ouf_sem.discovery_dependency d where d.incident_id=i.incident_id and d.scope_subject=:caller
+        """).param("t",interval).param("caller",caller).update();
+  }
+
+  /** D-155: no operator and no restart. One request at a time asks again, then the provider serves or waits again. */
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"PROVIDER_HTTP_401","PROVIDER_HTTP_403","GATEWAY_TOKEN_INVALID","PROVIDER_HTTP_400"})
+  void suspendedProviderIsAskedAgainByTheNextSearch(String cause) {
+    var calls=new AtomicInteger();
+    var healthy=new java.util.concurrent.atomic.AtomicBoolean();
+    var provider=new SemanticDiscoveryProvider(){
+      public String providerId(){return "OPS_TEST";}
+      public List<Candidate> search(Query query){
+        calls.incrementAndGet();
+        if(!healthy.get())throw new ProviderFailure(cause);
+        return List.of();
+      }
+    };
+    enqueue(worker(provider));
+    assertThat(worker(provider).executeOne()).isOne();
+    var incident=dependency().get("incident_id");
+    assertThat(dependency()).containsEntry("state","BLOCKED");
+    // Within the wait a new search is denied without a call.
+    enqueue(worker(provider));
+    worker(provider).executeOne();
+    assertThat(calls).hasValue(1);
+    // Longer than a day of fault: one call for every wait, never more.
+    for(int i=2;i<5;i++){
+      age("1 day");
+      enqueue(worker(provider));
+      worker(provider).executeOne();
+      assertThat(calls).hasValue(i);
+      assertThat(dependency()).containsEntry("state","BLOCKED");
+      enqueue(worker(provider));
+      worker(provider).executeOne();
+      assertThat(calls).hasValue(i);
+    }
+    healthy.set(true);
+    age("6 seconds");
+    UUID request=enqueue(worker(provider));
+    worker(provider).executeOne();
+    assertThat(calls).hasValue(5);
+    assertThat(new DiscoveryJobService(db,worker(provider),List.of(provider),json).status(request,caller))
+        .containsEntry("state","SUCCEEDED");
+    assertThat(dependency()).containsEntry("state","HEALTHY");
+    assertThat(db.sql("select state from ouf_sem.discovery_incident where incident_id=:i")
+        .param("i",incident).query(String.class).single()).isEqualTo("RESOLVED");
+  }
+
+  // The idle worker selects across all subjects. Run before other fixtures leave suspended incidents.
+  @org.junit.jupiter.api.Order(1)
+  @Test void idleProbeAfter25HoursHonoursRetryAfterAndResolvesOnce() throws Exception {
+    var calls=new AtomicInteger();
+    var entered=new java.util.concurrent.CountDownLatch(1);
+    var release=new java.util.concurrent.CountDownLatch(1);
+    class Provider implements SemanticDiscoveryProvider, SemanticDiscoveryProvider.HealthProbe {
+      public String providerId(){return "OPS_TEST";}
+      public List<Candidate> search(Query query){
+        if(calls.incrementAndGet()!=1)throw new AssertionError("replayed search");
+        throw new ProviderFailure(ProviderFailurePolicy.http(503,"93600",Clock.systemUTC()));
+      }
+      public void probe(java.time.Instant deadline){
+        if(calls.incrementAndGet()==2){
+          entered.countDown();
+          try{assertThat(release.await(10,TimeUnit.SECONDS)).isTrue();}
+          catch(InterruptedException interrupted){throw new AssertionError(interrupted);}
+          throw new ProviderFailure(ProviderFailurePolicy.http(503,"7200",Clock.systemUTC()));
+        }
+      }
+    }
+    var provider=new Provider();
+    var service=worker(provider);
+    enqueue(service);
+    assertThat(service.executeOne()).isOne();
+    var incident=dependency().get("incident_id");
+    age("25 hours");
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=retry_not_before-interval '25 hours' where scope_subject=?")
+        .param(caller).update();
+    assertThat(service.executeOne()).isZero();
+    assertThat(calls).hasValue(1);
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now() where scope_subject=?").param(caller).update();
+    try(var pool=Executors.newSingleThreadExecutor()){
+      var first=pool.submit(service::executeOne);
+      try{
+        assertThat(entered.await(5,TimeUnit.SECONDS)).isTrue();
+        assertThat(service.executeOne()).isZero();
+        assertThat(calls).hasValue(2);
+      }finally{release.countDown();}
+      assertThat(first.get(10,TimeUnit.SECONDS)).isZero();
+    }
+    age("1 hour");
+    assertThat(service.executeOne()).isZero();
+    assertThat(calls).hasValue(2);
+    assertThat(dependency()).containsEntry("state","PAUSED_EXHAUSTED").containsEntry("incident_id",incident);
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now() where scope_subject=?").param(caller).update();
+    assertThat(service.executeOne()).isZero();
+    assertThat(service.executeOne()).isZero();
+    assertThat(calls).hasValue(3);
+    assertThat(dependency()).containsEntry("state","HEALTHY");
+    assertThat(db.sql("select state from ouf_sem.discovery_incident where incident_id=?")
+        .param(incident).query(String.class).single()).isEqualTo("RESOLVED");
+  }
+
+  @Test void exhaustedProviderRespectsRetryAfterBeforeItIsAskedAgain() {
+    var calls=new AtomicInteger();
+    var provider=new SemanticDiscoveryProvider(){
+      public String providerId(){return "OPS_TEST";}
+      public List<Candidate> search(Query query){
+        if(calls.incrementAndGet()==1)throw new ProviderFailure(ProviderFailurePolicy.http(503,"7200",Clock.systemUTC()));
+        return List.of();
+      }
+    };
+    enqueue(worker(provider));
+    assertThat(worker(provider).executeOne()).isOne();
+    assertThat(dependency()).containsEntry("state","PAUSED_EXHAUSTED");
+    age("1 hour");
+    enqueue(worker(provider));
+    worker(provider).executeOne();
+    assertThat(calls).hasValue(1);
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=clock_timestamp() where scope_subject=:caller")
+        .param("caller",caller).update();
+    UUID request=enqueue(worker(provider));
+    worker(provider).executeOne();
+    assertThat(calls).hasValue(2);
+    assertThat(new DiscoveryJobService(db,worker(provider),List.of(provider),json).status(request,caller))
+        .containsEntry("state","SUCCEEDED");
   }
 
   @Test void simultaneousOperatorCommandsGrantOnlyOneBudget() throws Exception {

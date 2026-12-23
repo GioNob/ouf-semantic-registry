@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.semantic.application;
 
 import com.fasterxml.jackson.databind.*;
+import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
 import it.comune.trieste.ouf.semantic.domain.*;
 import java.util.*;
 import org.apache.jena.rdf.model.Model;
@@ -11,8 +12,17 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class InterchangeService {
   private final JdbcClient db;private final SafeRdfParser parser;private final RdfInterchangeCodec codec;private final ObjectMapper json;
-  public InterchangeService(JdbcClient db,SafeRdfParser parser,RdfInterchangeCodec codec,ObjectMapper json){this.db=db;this.parser=parser;this.codec=codec;this.json=json;}
-  @Transactional public Map<String,Object> importDraft(String semanticId,String type,String namespace,String localName,String owner,String authority,String version,String mediaType,byte[] bytes,String actor){var parsed=parser.parse(bytes,mediaType);codec.validateImportedIdentity(codec.parse(bytes,mediaType),semanticId,type);UUID artifact=UUID.randomUUID(),revision=UUID.randomUUID();db.sql("insert into ouf_sem.semantic_artifact(artifact_id,semantic_id,artifact_type,namespace,local_name,owner_ref,authority_ref,origin_kind) values(:a,:s,:t,:n,:l,:o,:u,'IMPORTED')").param("a",artifact).param("s",semanticId).param("t",type).param("n",namespace).param("l",localName).param("o",owner).param("u",authority).update();db.sql("insert into ouf_sem.artifact_revision(revision_id,artifact_id,revision_no,lifecycle_status,semantic_version,created_by_subject) values(:r,:a,1,'DRAFT',:v,:x)").param("r",revision).param("a",artifact).param("v",version).param("x",actor).update();db.sql("insert into ouf_sem.revision_interchange_snapshot values(:r,:m,:h,:b,:c,:a,transaction_timestamp())").param("r",revision).param("m",mediaType).param("h",parsed.contentHash()).param("b",bytes).param("c",parsed.statementCount()).param("a",actor).update();return Map.of("artifactId",artifact,"revisionId",revision,"semanticId",semanticId,"status","DRAFT","contentHash",parsed.contentHash(),"statementCount",parsed.statementCount());}
+  private final OntopiaMirrorProvider mirror;
+  public InterchangeService(JdbcClient db,SafeRdfParser parser,RdfInterchangeCodec codec,ObjectMapper json) {
+    this(db,parser,codec,json,null);
+  }
+  @org.springframework.beans.factory.annotation.Autowired
+  public InterchangeService(JdbcClient db,SafeRdfParser parser,RdfInterchangeCodec codec,ObjectMapper json,
+      OntopiaMirrorProvider mirror) {
+    this.db=db;this.parser=parser;this.codec=codec;this.json=json;this.mirror=mirror;
+  }
+  @Transactional(noRollbackFor = TermGovernanceRules.PreWriteRejection.class)
+  public Map<String,Object> importDraft(String semanticId,String type,String namespace,String localName,String owner,String authority,String version,String mediaType,byte[] bytes,String actor){TermGovernanceRules.requireUnreserved(mirror,semanticId);var parsed=parser.parse(bytes,mediaType);codec.validateImportedIdentity(codec.parse(bytes,mediaType),semanticId,type);UUID artifact=UUID.randomUUID(),revision=UUID.randomUUID();db.sql("insert into ouf_sem.semantic_artifact(artifact_id,semantic_id,artifact_type,namespace,local_name,owner_ref,authority_ref,origin_kind) values(:a,:s,:t,:n,:l,:o,:u,'IMPORTED')").param("a",artifact).param("s",semanticId).param("t",type).param("n",namespace).param("l",localName).param("o",owner).param("u",authority).update();db.sql("insert into ouf_sem.artifact_revision(revision_id,artifact_id,revision_no,lifecycle_status,semantic_version,created_by_subject) values(:r,:a,1,'DRAFT',:v,:x)").param("r",revision).param("a",artifact).param("v",version).param("x",actor).update();db.sql("insert into ouf_sem.revision_interchange_snapshot values(:r,:m,:h,:b,:c,:a,transaction_timestamp())").param("r",revision).param("m",mediaType).param("h",parsed.contentHash()).param("b",bytes).param("c",parsed.statementCount()).param("a",actor).update();return Map.of("artifactId",artifact,"revisionId",revision,"semanticId",semanticId,"status","DRAFT","contentHash",parsed.contentHash(),"statementCount",parsed.statementCount());}
   public Representation export(UUID publicationSet,UUID artifact,String accept) {
     var row=JsonbRows.decode(json,db.sql("""
         select a.semantic_id,a.artifact_id,a.artifact_type,a.namespace,a.local_name,r.revision_id,

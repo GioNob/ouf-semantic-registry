@@ -19,6 +19,8 @@ import org.springframework.web.bind.annotation.*;
     "ouf.iam.enabled"}, havingValue = "true")
 public final class RowModelApi implements RowModelDatabaseErrors {
   static final String SOURCE = RowModelApi.class.getName() + ".source";
+  static final String ARTIFACT = "ouf.semantic.codelist.artifact.read";
+  static final String PROBE = "ouf.semantic.row-model.assess.probe";
   static final String READ = "ouf.semantic.row-model.read";
   static final String ASSESS = "ouf.semantic.row-model.assess";
   // Onboarding CsvDraftRule.compile publishes one member per capability.
@@ -28,21 +30,39 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   private final RowModelRemote remote;
   private final SemanticReadService reads;
   private final RowModelRemoteProperties settings;
-  private final boolean v2;
+  private final boolean v2, codes;
+  @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.index-readers:}")
+  private String indexReaders = "";
   private final Semaphore assessments = new Semaphore(2);
 
   public RowModelApi(RowModelRemote remote, RowModelRemoteProperties settings, RowModelNegotiation negotiation,
       SemanticReadService reads) {
     this.reads = reads;
+    this.codes = negotiation.codelistV1Enabled();
     this.v2 = negotiation.v2Enabled();
     this.remote = remote;
     this.settings = settings;
   }
 
+  RowModelRemote.Authority probeAuthority(HttpServletRequest request, boolean assessment) {
+    var authority = authorize(request, READ);
+    if (assessment && assessments.availablePermits() == 0) throw new Busy();
+    return authority;
+  }
+
+  private PrincipalContext principal(HttpServletRequest request) {
+    try {
+      return OwnerAuthorization.bind(request).principal();
+    } catch (SecurityException failure) {
+      if (codes && CodelistExchangeFilter.exchangeRoute(request)
+          && RowModelFailure.policyMissing(failure)) throw new RowModelRemote.PolicyUnavailable();
+      throw failure;
+    }
+  }
+
   private RowModelRemote.Authority authorize(HttpServletRequest request, String capability) {
     if (v2 && request.getHeader("Idempotency-Key") != null) throw new IllegalArgumentException();
-    var owner = OwnerAuthorization.bind(request);
-    var actor = owner.principal();
+    var actor = principal(request);
     if (actor.actorType() != PrincipalContext.ActorType.SERVICE
         || !settings.onboardingClient().equals(actor.servicePrincipalId())
         || !settings.tenant().equals(actor.tenantId()) || !actor.scopes().contains(capability))
@@ -51,31 +71,45 @@ public final class RowModelApi implements RowModelDatabaseErrors {
       if (!actor.scopes().equals(java.util.Set.of(capability))) throw new SecurityException();
       requirePeer(request);
     }
-    var pinned = TableDiscoveryDelegation.pinned(request);
     return new RowModelRemote.Authority() {
-      @Override public String policyPin() { return pinned.sha256(); }
+      @Override public DiscoveryAssessmentService.AuthorityGeneration generation() {
+        return TableDiscoveryDelegation.active(request);
+      }
       @Override public PrincipalContext actor() { return actor; }
 
       @Override public void requireDraft(String sourceRef) {
         if (!v2 || !ASSESS.equals(capability) || request.getAttribute(SOURCE) != null)
           throw new SecurityException();
         requirePeer(request);
-        if (!pinned.equals(TableDiscoveryDelegation.active(request))) throw new SecurityException();
-        var resource = draftResource(actor, sourceRef);
-        owner.require(ASSESS, resource);
-        requireSourceGrant(ServletAuthorization.resolve(request).snapshot().bundle(), actor, resource, true);
+        requireSourceGrant(live(request), actor, draftResource(actor, sourceRef), true);
       }
 
       @Override public void require(String sourceRef) {
         if (v2 && ASSESS.equals(capability) && (sourceRef == null || !sourceRef.equals(request.getAttribute(SOURCE))))
           throw new SecurityException();
-        if (!pinned.equals(TableDiscoveryDelegation.active(request))) throw new SecurityException();
         var resource = new ResourceContext("semantic.row-model", sourceRef, actor.tenantId(), null,
             sourceRef == null ? Map.of("module", "SEMANTIC") : Map.of("module", "SEMANTIC", "sourceRef", sourceRef));
-        owner.require(capability, resource);
-        if (ASSESS.equals(capability)) requireSourceGrant(ServletAuthorization.resolve(request).snapshot().bundle(), actor, resource, false);
+        if (ASSESS.equals(capability)) requireSourceGrant(live(request), actor, resource, false);
+        else requireGrant(live(request), actor, resource, capability);
       }
     };
+  }
+
+  // Always the policy in force, not the one of the request: an unrelated change must not matter, a missing grant must.
+  private AuthorizationPolicy.PolicyBundle live(HttpServletRequest request) {
+    if (!(request.getServletContext().getAttribute(ServletAuthorization.RUNTIME) instanceof LocalAuthorization runtime)) {
+      if (codes && CodelistExchangeFilter.exchangeRoute(request)) throw new RowModelRemote.PolicyUnavailable();
+      throw new SecurityException();
+    }
+    return live(runtime);
+  }
+
+  private static AuthorizationPolicy.PolicyBundle live(LocalAuthorization runtime) {
+    try {
+      return runtime.currentSnapshot().bundle();
+    } catch (SecurityException stale) { // Nobody denied anything: the bundle is late.
+      throw new RowModelRemote.PolicyUnavailable();
+    }
   }
 
   // Gateway binds the workload to its client certificate. This peer is the TLS hop to Semantic.
@@ -85,8 +119,8 @@ public final class RowModelApi implements RowModelDatabaseErrors {
       throw new SecurityException();
     try {
       chain[0].checkValidity();
-    } catch (java.security.cert.CertificateException invalid) {
-      throw new SecurityException();
+    } catch (java.security.cert.CertificateException expired) {
+      throw new RowModelRemote.NotPermitted();
     }
   }
 
@@ -103,18 +137,17 @@ public final class RowModelApi implements RowModelDatabaseErrors {
         || !settings.onboardingClient().equals(actor.servicePrincipalId())
         || !settings.tenant().equals(actor.tenantId()) || !actor.scopes().equals(java.util.Set.of(ASSESS)))
       throw new SecurityException();
-    var policy = runtime.currentSnapshot().sha256();
     return new RowModelRemote.Authority() {
-      @Override public String policyPin() { return policy; }
+      @Override public DiscoveryAssessmentService.AuthorityGeneration generation() {
+        var policy = runtime.currentSnapshot();
+        return new DiscoveryAssessmentService.AuthorityGeneration(policy.bundle().bundleId(),
+            policy.bundle().version(), policy.sha256());
+      }
       @Override public void requireDraft(String sourceRef) {
-        var snapshot = runtime.currentSnapshot();
-        if (!policy.equals(snapshot.sha256())) throw new SecurityException();
-        requireSourceGrant(snapshot.bundle(), actor, draftResource(actor, sourceRef), true);
+        requireSourceGrant(live(runtime), actor, draftResource(actor, sourceRef), true);
       }
       @Override public void require(String sourceRef) {
-        var snapshot = runtime.currentSnapshot();
-        if (!policy.equals(snapshot.sha256())) throw new SecurityException();
-        requireSourceGrant(snapshot.bundle(), actor, new ResourceContext("semantic.row-model", sourceRef,
+        requireSourceGrant(live(runtime), actor, new ResourceContext("semantic.row-model", sourceRef,
             actor.tenantId(), null, Map.of("module", "SEMANTIC", "sourceRef", sourceRef)), false);
       }
     };
@@ -136,18 +169,25 @@ public final class RowModelApi implements RowModelDatabaseErrors {
     }).toList();
     var scoped = new AuthorizationPolicy.PolicyBundle(bundle.bundleId(), bundle.version(), bundle.publishedAt(),
         bundle.capabilities(), grants);
-    String operation = bundle.capabilities().stream().filter(c -> ASSESS.equals(c.capabilityId()))
-        .findFirst().orElseThrow(SecurityException::new).operation();
-    if (!AuthorizationPolicy.evaluate(scoped, actor, source, ASSESS, operation, Instant.now()).allowed())
-      throw new SecurityException();
+    requireGrant(scoped, actor, source, ASSESS);
+  }
+
+  // A DENY is the explicit refusal of a person. Everything else is a permission that is not there yet, or any more.
+  private static void requireGrant(AuthorizationPolicy.PolicyBundle bundle, PrincipalContext actor,
+      ResourceContext resource, String capability) {
+    String operation = bundle.capabilities().stream().filter(c -> capability.equals(c.capabilityId()))
+        .findFirst().orElseThrow(RowModelRemote.NotPermitted::new).operation();
+    var decision = AuthorizationPolicy.evaluate(bundle, actor, resource, capability, operation, Instant.now());
+    if ("EXPLICIT_DENY".equals(decision.decisionCode())) throw new SecurityException();
+    if (!decision.allowed()) throw new RowModelRemote.NotPermitted();
   }
 
   @PostMapping("/catalog")
   @SemanticCapability(READ)
-  public RowModelCatalog.View catalog(HttpServletRequest request) throws IOException {
+  public Object catalog(HttpServletRequest request) throws IOException {
     var authority = authorize(request, READ);
     if (request.getInputStream().read() != -1) throw new IllegalArgumentException();
-    return remote.catalog(authority);
+    return codes ? remote.catalogResponse(authority) : remote.catalog(authority);
   }
 
   @PostMapping(value = "/terms", consumes = "application/json")
@@ -169,6 +209,53 @@ public final class RowModelApi implements RowModelDatabaseErrors {
     return evaluate(request, false);
   }
 
+  @PostMapping(value = "/codelist/index", consumes = "application/json")
+  @SemanticCapability(READ)
+  public ObjectNode index(HttpServletRequest request) throws IOException {
+    return reader(request, false);
+  }
+
+  ObjectNode reader(HttpServletRequest request, boolean artifact) throws IOException {
+    if (codes && request.getHeader("Idempotency-Key") != null) throw new IllegalArgumentException();
+    var capability = artifact ? ARTIFACT : READ;
+    var actor = principal(request);
+    if (!v2 || actor.actorType() != PrincipalContext.ActorType.SERVICE
+        || !settings.tenant().equals(actor.tenantId()) || !actor.scopes().equals(java.util.Set.of(capability))
+        || codes && settings.onboardingClient().equals(actor.servicePrincipalId())
+        || actor.servicePrincipalId() == null || actor.servicePrincipalId().isBlank()
+        || java.util.Arrays.stream(indexReaders.split(",")).map(String::strip).noneMatch(actor.servicePrincipalId()::equals))
+      throw new SecurityException();
+    requirePeer(request);
+    byte[] body = request.getInputStream().readNBytes((codes ? 65536 : RowModelRemote.LIMIT) + 1);
+    RowModelRemote.Authority reader = ref -> {
+      requirePeer(request);
+      var bundle = live(request);
+      String key = artifact ? "digest" : "indexRef";
+      if (codes) {
+        var scoped = bundle.grants().stream().filter(g -> {
+          var rule = g.constraints();
+          return rule != null && ("DENY".equals(rule.effect()) || ref.equals(rule.resourceId())
+              || ref.equals(rule.resourceAttributes().get(key)));
+        }).toList();
+        bundle = new AuthorizationPolicy.PolicyBundle(bundle.bundleId(),bundle.version(),bundle.publishedAt(),
+            bundle.capabilities(),scoped);
+      }
+      requireGrant(bundle, actor, new ResourceContext("semantic.row-model", ref, actor.tenantId(), null,
+          Map.of("module", "SEMANTIC", key, ref)), capability);
+    };
+    return artifact ? remote.artifact(body, settings.tenant(), reader) : remote.indexPage(body, settings.tenant(), reader);
+  }
+
+  long ready(HttpServletRequest request, String scope, String cause) {
+    var authority = authorize(request, PROBE);
+    authority.require(scope);
+    if (assessments.availablePermits() == 0) return 0;
+    long epoch = remote.verificationEpoch(settings.tenant(), scope, cause);
+    requirePeer(request);
+    authority.require(scope);
+    return epoch;
+  }
+
   @PostMapping(value = "/codelist", consumes = "application/json")
   @SemanticCapability(ASSESS)
   public ObjectNode codelist(HttpServletRequest request) throws IOException {
@@ -177,8 +264,15 @@ public final class RowModelApi implements RowModelDatabaseErrors {
 
   private ObjectNode evaluate(HttpServletRequest request, boolean codelist) throws IOException {
     var authority = authorize(request, ASSESS);
-    if (!assessments.tryAcquire()) throw new Busy();
+    // Register the authorized source even when the first verification encounters pressure.
+    var prepared = codes && codelist ? remote.prepareCodelist(
+        request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1), settings.tenant(), authority) : null;
+    if (!assessments.tryAcquire()) {
+      if (codes && codelist) throw new RowModelGateway.Unavailable(java.time.Duration.ofSeconds(5), "HTTP_429");
+      throw new Busy();
+    }
     try {
+      if (prepared != null) return prepared.get();
       byte[] body = request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1);
       if (codelist) return remote.codelist(body, settings.tenant(), authority);
       return remote.assess(body, settings.tenant(), authority);
@@ -192,6 +286,17 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   ResponseEntity<Void> busy() { return ResponseEntity.status(429).build(); }
   @ExceptionHandler(SecurityException.class)
   ResponseEntity<Void> denied() { return ResponseEntity.status(403).build(); }
+  @ExceptionHandler(RowModelRemote.PolicyUnavailable.class)
+  ResponseEntity<Void> policy(HttpServletRequest request, RowModelRemote.PolicyUnavailable failure) {
+    return codes && CodelistExchangeFilter.exchangeRoute(request)
+        ? ResponseEntity.status(503).header("Retry-After","5").build() : waiting(failure);
+  }
+  @ExceptionHandler(RowModelRemote.NotPermitted.class)
+  ResponseEntity<Void> waiting(RowModelRemote.NotPermitted missing) {
+    var response = ResponseEntity.status(403);
+    if (missing.retryAfter != null) response.header("Retry-After", Long.toString(seconds(missing.retryAfter)));
+    return response.build();
+  }
   @ExceptionHandler({IllegalArgumentException.class, IOException.class})
   ResponseEntity<Void> invalid() { return ResponseEntity.badRequest().build(); }
   @ExceptionHandler(RowModelRemote.TooLarge.class)
@@ -202,9 +307,12 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   ResponseEntity<Void> rejected(RowModelGateway.Rejected failure) { return ProblemHandler.rowConflict(failure); }
   @ExceptionHandler(RowModelGateway.Unavailable.class)
   ResponseEntity<Void> paused(RowModelGateway.Unavailable failure) {
-    long seconds = failure.retryAfter.getSeconds();
-    if (failure.retryAfter.getNano() > 0 && seconds < Long.MAX_VALUE) seconds++;
-    return ResponseEntity.status(503).header("Retry-After", Long.toString(seconds)).build();
+    if (codes && "HTTP_429".equals(failure.getMessage()))
+      return ResponseEntity.status(429).header("Retry-After", Long.toString(Math.max(1,seconds(failure.retryAfter)))).build();
+    return ResponseEntity.status(503).header("Retry-After", Long.toString(seconds(failure.retryAfter))).build();
+  }
+  private static long seconds(java.time.Duration wait) {
+    return wait.getNano() > 0 && wait.getSeconds() < Long.MAX_VALUE ? wait.getSeconds() + 1 : wait.getSeconds();
   }
   @ExceptionHandler(RowModelCatalog.Unavailable.class)
   ResponseEntity<Void> unavailable(RowModelCatalog.Unavailable failure) {

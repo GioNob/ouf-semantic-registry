@@ -181,10 +181,9 @@ class DiscoveryFileMigrationContinuityTest {
         "      PREDECESSOR_IMAGE_ID: ${{ inputs.predecessor_image_id || 'sha256:d77278efa0844a640aa017b897a827edfe3817e7dc53f23e3c5611b62c556820' }}");
     assertThat(workflow).anyMatch(line -> line.startsWith(
         "      PREDECESSOR_DEPLOYED_IMAGE_ID: ${{ (inputs.predecessor_run || '49035049021') == '49035049021' && 'sha256:dd208755780e4038da2fb234288ee0bce0508901a153220b428bb5b818a9ae89'"));
-    assertThat(workflow).containsSequence(
-        "          if [[ \"$PREDECESSOR_RUN\" == 49035049021 ]]; then",
-        "            artifact=16642018991",
-        "            sha=d0fd4b2cf118efe8607f9e68ddccac41ec8afb50ea7994f1b7eb5b324f74e194");
+    // The image comes from the preserved release asset, pinned by digest.
+    assertThat(workflow).anyMatch(line -> line.startsWith(
+        "          PREDECESSOR_ZIP_SHA256: ${{ env.PREDECESSOR_RUN == '49035049021' && 'd0fd4b2cf118efe8607f9e68ddccac41ec8afb50ea7994f1b7eb5b324f74e194'"));
   }
   @Test void fileReceiptsHistoryAndDiscoveryBudgetsSurviveAdditiveUpgradeAndReconnect() throws Exception {
     String url=Objects.requireNonNull(System.getenv("OUF_SEM_DB_URL"),"isolated PostgreSQL fixture required");

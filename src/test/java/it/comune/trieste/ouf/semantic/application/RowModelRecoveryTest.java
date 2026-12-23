@@ -33,7 +33,7 @@ class RowModelRecoveryTest {
   }
 
   private RowModelCsvStore store(JdbcTemplate db, TransactionTemplate tx) {
-    when(db.queryForObject(contains("count(*)"), eq(Integer.class))).thenReturn(0);
+    when(db.queryForObject(contains("count(*)"), eq(Integer.class), any())).thenReturn(0);
     when(db.queryForList(contains("for share"), eq(Long.class), eq("tenant"), anyString())).thenReturn(List.of(2L));
     return new RowModelCsvStore(db, tx, new javax.crypto.spec.SecretKeySpec(new byte[32], "AES"), Clock.systemUTC());
   }
@@ -51,48 +51,24 @@ class RowModelRecoveryTest {
     })).isInstanceOfSatisfying(it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable.class,
         wait -> assertThat(wait.retryAfter).isBetween(Duration.ofSeconds(15), Duration.ofSeconds(18)));
     verify(db).update(contains("state='PAUSED'"), any(), eq("scope"), eq("pin"), eq(claim.session()),
-        eq(2), any(), any());
+        eq(2), eq(java.sql.Timestamp.from(claim.deadline())), any());
     verify(db, never()).update(contains("delete"), any(Object[].class));
   }
 
-  @Test void permanentDatabaseFailureStaysInfrastructureFailureOnReentry() throws Exception {
+  @Test void missingDatabasePermissionPausesTheReviewAndOnlyInvalidDataStopsIt() {
     var db = mock(JdbcTemplate.class);
-    var tx = new TransactionTemplate(mock(PlatformTransactionManager.class));
-    var initial = store(db, tx);
+    var store = store(db, new TransactionTemplate(mock(PlatformTransactionManager.class)));
     var claim = new RowModelCsvStore.Claim("scope", "intent", UUID.randomUUID(), 1, Instant.MAX,
         new RowModelCsvStore.Cursor(0, 0, 0));
+    when(db.update(anyString(), any(Object[].class))).thenReturn(1);
     var denied = new org.springframework.dao.PermissionDeniedDataAccessException("internal",
         new java.sql.SQLException("internal", "42501"));
-    var row = mock(java.sql.ResultSet.class);
-    when(row.getString("scope_hash")).thenReturn("scope");
-    when(row.getString("snapshot_hash")).thenReturn("intent");
-    when(row.getString("state")).thenReturn("BLOCKED");
-    when(row.getTimestamp(anyString())).thenReturn(java.sql.Timestamp.from(Instant.now()));
-    when(db.update(anyString(), any(Object[].class))).thenReturn(1);
-    when(db.update(contains("database_failure=?"), eq("BLOCKED"), anyBoolean(), eq("scope")))
-        .thenAnswer(call -> {
-          boolean blocked = call.getArgument(2);
-          when(row.getBoolean("database_failure")).thenReturn(blocked);
-          return 1;
-        });
-    assertThatThrownBy(() -> initial.attempt(claim, () -> { throw denied; })).isSameAs(denied);
-    when(db.query(contains("row_model_csv_checkpoint"), any(RowMapper.class), eq("scope")))
-        .thenAnswer(call -> List.of(call.getArgument(1, RowMapper.class).mapRow(row, 0)));
-    var restarted = store(db, tx);
-    assertThatThrownBy(() -> restarted.open("scope", "intent"))
-        .isInstanceOf(org.springframework.dao.NonTransientDataAccessException.class)
-        .hasNoCause().hasMessageNotContaining("internal");
-    var remote = mock(RowModelRemote.class);
-    when(remote.assess(any(), anyString(), any())).thenAnswer(call -> restarted.open("scope", "intent"));
-    var http = new RowModelV2Test.AssessmentHttp(UUID.randomUUID().toString());
-    var response = http.post(remote, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-    assertThat(response.getStatus()).isEqualTo(500);
-    assertThat(response.getHeader("Retry-After")).isNull();
-    assertThat(response.getContentAsByteArray()).isEmpty();
-    assertThatThrownBy(() -> restarted.open("scope", "other")).isInstanceOf(RowModelRemote.Stale.class);
-    when(row.getBoolean("database_failure")).thenReturn(false);
-    assertThatThrownBy(() -> restarted.open("scope", "intent")).isInstanceOf(RowModelRemote.Stale.class);
-    verify(db, never()).update(contains("attempt=attempt+1"), any(Object[].class));
+    assertThatThrownBy(() -> store.attempt(claim, () -> { throw denied; }))
+        .isInstanceOf(it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable.class);
+    verify(db).update(contains("state='PAUSED'"), any(Object[].class));
+    var invalid = new org.springframework.dao.DataIntegrityViolationException("internal");
+    assertThatThrownBy(() -> store.attempt(claim, () -> { throw invalid; })).isSameAs(invalid);
+    verify(db).update(contains("set state=?"), eq("BLOCKED"), eq("scope"));
   }
 
   @Test void sealedDeliveryAndReceiptStayOnTheirOriginalVersionAfterAdmission() {
@@ -200,12 +176,43 @@ class RowModelRecoveryTest {
         .withUserConfiguration(RowModelRemoteConfiguration.class);
   }
 
+  @Test void disabledCodelistsNeverClaimAnUnfilteredDelivery() throws Exception {
+    var db = mock(JdbcTemplate.class);
+    var tx = new TransactionTemplate(mock(PlatformTransactionManager.class));
+    var csv = store(db, tx);
+    var review = new RowModelCsvStore.Review("practice", 3, 1, "basis", "scope", "pin", "identity");
+    var claim = new RowModelCsvStore.Claim("scope", "intent", UUID.randomUUID(), 1, Instant.now().plusSeconds(600),
+        new RowModelCsvStore.Cursor(0, 0, 0));
+    when(db.update(anyString(), any(Object[].class))).thenReturn(1);
+    when(db.query(contains("order by expected_version"), any(RowMapper.class), eq("practice"))).thenReturn(List.of(review));
+    csv.sending(claim, review, """
+        {"model":{"plan":{"leaves":[{"codelist":{"rule":"test"}}]}}}
+        """.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    var sealed = org.mockito.ArgumentCaptor.forClass(byte[].class);
+    verify(db).update(contains("sealed_actor="), eq("SENDING"), sealed.capture(), any(), any(), any(), eq("scope"), eq("READING"));
+    when(db.queryForList(contains("select sealed"), eq(byte[].class), eq("scope"))).thenReturn(List.<byte[]>of(sealed.getValue()));
+    var row = mock(java.sql.ResultSet.class);
+    when(row.getString("scope_hash")).thenReturn(claim.scope());
+    when(row.getString("snapshot_hash")).thenReturn(claim.pin());
+    when(row.getString("state")).thenReturn("READING");
+    when(row.getObject("session_id", UUID.class)).thenReturn(claim.session());
+    when(row.getTimestamp("deadline")).thenReturn(java.sql.Timestamp.from(claim.deadline()));
+    when(row.getTimestamp("next_at")).thenReturn(java.sql.Timestamp.from(Instant.EPOCH));
+    when(db.query(contains("skip locked"), any(RowMapper.class), any(Object[].class)))
+        .thenAnswer(call -> List.of(call.<RowMapper<?>>getArgument(1).mapRow(row, 0))).thenReturn(List.of());
+    var remote = new RowModelRemote(null, null, new RowModelNegotiation(true, List.of()), null, store(db, tx), mock(RowModelPins.class));
+    remote.deliverPending(actor -> { throw new AssertionError("disabled callback claimed"); });
+    verify(db, never()).update(contains("attempt=?,"), any(Object[].class));
+    verify(db, never()).update(contains("state='BLOCKED'"), any(Object[].class));
+    verify(db).update(contains("requires_codelist=true"), eq("scope"));
+  }
+
   @Test void autonomousDeliveryChecksTheStoreWithoutAnOwnerRequest() {
     var csv = mock(RowModelCsvStore.class);
     var remote = new RowModelRemote(mock(RowModelCatalog.class), mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class),
         new RowModelNegotiation(true, List.of()), null, csv, mock(RowModelPins.class));
     remote.deliverPending(actor -> id -> fail("no pending delivery"));
-    verify(csv).due();
+    verify(csv).due(false);
   }
 
   @Test void reconciledPublicationHasOnlyB4FieldsAndHistoricalPublicationKeepsMetadata() throws Exception {

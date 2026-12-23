@@ -9,6 +9,16 @@ import java.util.*;
 final class RowModelProfile {
   final boolean schema, v2, localKey;
   boolean knownDataset;
+  Map<String,CsvReaderBinding.Selection> typed = Map.of();
+
+  void verifyReaders(CsvReaderProofs proofs, Map<String,CsvReaderBinding.Selection> selections) {
+    for (var selection : selections.values()) {
+      var cells = values.get(selection.field());
+      require(cells != null && cells.size() == rowCount, CsvReaderProofs.MISMATCH);
+      proofs.verify(selection.ordinal(), cells);
+    }
+    typed = selections;
+  }
   final long rowCount;
   final List<String> header;
   final Set<String> included = new HashSet<>();

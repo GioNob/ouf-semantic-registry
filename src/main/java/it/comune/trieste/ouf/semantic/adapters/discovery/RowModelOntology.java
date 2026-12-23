@@ -11,7 +11,7 @@ import org.apache.jena.vocabulary.*;
 /** Immutable projections of admitted definitions. Separate lists are conjunctive, members are alternatives. */
 final class RowModelOntology {
   record Facts(List<Set<String>> domains, List<Set<String>> ranges, Set<String> disjoint,
-               Set<String> notations, Set<String> labels, Set<String> broader, Set<String> vocabularies) {}
+               Set<String> notations, Set<String> labels, Set<String> broader, TableOntology.Vocabularies vocabularies) {}
   private final Map<OntopiaIndex.Entry, Facts> cache = new ConcurrentHashMap<>();
 
   private final Map<String,TableOntology.Proof> proofs;
@@ -28,22 +28,49 @@ final class RowModelOntology {
       var labels = new HashSet<String>();
       for (var predicate : List.of(SKOS.prefLabel, SKOS.altLabel, RDFS.label))
         labels.addAll(values(term, predicate, true));
-      var vocabularies = new HashSet<String>();
-      term.listProperties().forEachRemaining(statement -> {
-        if (Set.of("controlledVocabulary", "hasControlledVocabulary", "inScheme")
-            .contains(Objects.toString(statement.getPredicate().getLocalName(), ""))) {
-          if (!statement.getObject().isURIResource()) throw new Violation("VOCABULARY_UNRESOLVED", entry.uri());
-          vocabularies.add(statement.getResource().getURI());
-        }
-      });
+      var vocabularies = TableOntology.Vocabularies.read(term);
+      if (!vocabularies.valid()) throw new Violation("VOCABULARY_UNRESOLVED", entry.uri());
       var proof = proofs == null ? null : proofs.get(entry.uri());
       return new Facts(declarations(proof == null ? entry.domain() : proof.domain(), entry.uri()),
           declarations(proof == null ? entry.range() : proof.range(), entry.uri()),
           values(term, OWL.disjointWith, false), values(term, SKOS.notation, true), Set.copyOf(labels),
-          values(term, SKOS.broader, false), Set.copyOf(vocabularies));
+          values(term, SKOS.broader, false), vocabularies);
     } finally {
       model.close();
     }
+  }
+
+  // Additional predicates are supplied by the release owner. Never guess validity from local names.
+  static void project(OntopiaIndex.Entry entry, com.fasterxml.jackson.databind.node.ObjectNode concept,
+      String level, String from, String until) {
+    var model = ModelFactory.createDefaultModel();
+    try {
+      RDFParser.fromString(entry.definition().rdf()).lang(Lang.NTRIPLES).parse(model);
+      var term = model.getResource(entry.uri());
+      var labels = concept.putArray("labels");
+      for (var predicate : List.of(SKOS.prefLabel, SKOS.altLabel)) {
+        var ordered = new TreeMap<String,TreeSet<String>>();
+        term.listProperties(predicate).forEachRemaining(statement -> {
+          var literal = statement.getLiteral();
+          String language = literal.getLanguage();
+          ordered.computeIfAbsent(language.isEmpty() ? "und" : language, k -> new TreeSet<>())
+              .add(literal.getLexicalForm());
+        });
+        ordered.forEach((language, texts) -> texts.forEach(text -> labels.addObject()
+            .put("kind", predicate.equals(SKOS.prefLabel) ? "PREF" : "ALT")
+            .put("language", language).put("text", text)));
+      }
+      var levels = concept.putArray("levels");
+      if (level != null) new TreeSet<>(values(term, model.getProperty(level), true)).forEach(levels::add);
+      var validity = concept.putObject("validity");
+      for (String side : List.of("from", "until")) {
+        String predicate = side.equals("from") ? from : until;
+        if (predicate == null) continue;
+        var dates = values(term, model.getProperty(predicate), true);
+        if (dates.size() > 1) throw new Violation("VALIDITY_AMBIGUOUS", entry.uri());
+        dates.forEach(date -> validity.put(side, date));
+      }
+    } finally { model.close(); }
   }
 
   private static Set<String> values(Resource term, Property predicate, boolean literal) {

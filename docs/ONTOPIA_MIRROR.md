@@ -116,7 +116,7 @@ Le altre adozioni, i vocabolari e la conferma del caricamento seguono il percors
 Quando manca un ruolo si seguono soltanto proprietà nominate della copia ammessa. `inverseOf` scambia
 dominio e codominio, `subPropertyOf` conserva il ruolo. La prova separata riporta le asserzioni di origine.
 Una disgiunzione resta un gruppo di alternative, anche per tipi letterali nel percorso automatico.
-Le ricevute dipendenti dalle nuove regole usano `d129-assess-v4`. Restano esclusi i ruoli non risolti,
+Le ricevute dipendenti dalle nuove regole usano `d129-assess-v5`. Restano esclusi i ruoli non risolti,
 incluse le enumerazioni anonime `oneOf`. La discovery continua a consultare la copia completa.
 
 Le revisioni con RDF e prova invariati mantengono la provenienza della prima pubblicazione. La rimozione

@@ -46,6 +46,15 @@ def read(path):
 def inventory(root, original):
     hashes = read(root / "impronte.json")
     files = {f.relative_to(root).as_posix(): f for f in root.rglob("*.json") if f.name != "impronte.json"}
+    # CSV-130 pins the exact bytes of its schemas and examples in a separate inventory.
+    manifest = root / "csv-130/impronte.json"
+    check(digest(manifest.read_bytes()) == "sha256:7aabb1cc7a05feab2e8b6ca2ac4688175248d6141369d44295d6697893cb5c02",
+          "CSV-130 manifest")
+    csv = read(manifest)
+    check(len(csv) == 6, "CSV-130 inventory")
+    for name, expected in csv.items():
+        relative = name if name.endswith(".schema.json") else "csv-130/" + name
+        check(digest(files.pop(relative).read_bytes()) == expected, relative)
     check(len(hashes) == 51 and files.keys() == hashes.keys(), "inventory")
     for name, file in files.items():
         check(H(read(file)) == hashes[name], name)
@@ -127,8 +136,10 @@ def main():
         check(log.count("BUILD SUCCESS") == 1 and "BUILD FAILURE" not in log, "incomplete Maven run")
         for key, wanted, actual, status, errors, deferred in re.findall(
                 r"PARITY \| ([\w/-]+) \| (\w+) \| (\w+) \| (=|DIFF) \| errors=(\d+) deferred=(\d+)", log):
-            check(key not in observations and key in expected and wanted == expected[key][0], key)
-            observations[key] = actual, int(errors), int(deferred)
+            check(key in expected and wanted == expected[key][0], key)
+            # Several delivery scenarios exercise the same reference vector.
+            result = actual, int(errors), int(deferred)
+            check(observations.setdefault(key, result) == result, key)
             check(status == "=", key)
         check(observations.keys() == expected.keys(), "incomplete Java matrix")
     print("| Case | Python f286425 / errors / deferred | Java | Delta |")

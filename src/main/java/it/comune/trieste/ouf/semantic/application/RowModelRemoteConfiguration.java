@@ -28,6 +28,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class RowModelRemoteConfiguration {
   @Bean RowModelGateway rowModelGateway(RowModelRemoteProperties properties, ObjectMapper json,
       RowModelNegotiation negotiation) {
+    if (negotiation.codelistV1Enabled() && properties.pinUri() == null)
+      throw new IllegalArgumentException("ouf.semantic.row-model.remote.pin-uri required for codelist-v1-enabled");
     if (negotiation.v2Enabled() && (!properties.attestUri().getRawPath().endsWith("/api/internal/v2/onboarding/row-model/attest")
         || !properties.invalidateUri().getRawPath().endsWith("/api/internal/v2/onboarding/row-model/catalog-changed")))
       throw new IllegalArgumentException("ROW_MODEL_CALLBACK_CONFIGURATION");
@@ -35,10 +37,11 @@ public class RowModelRemoteConfiguration {
   }
 
   @Bean RowModelOutbox rowModelOutbox(JdbcTemplate db, PlatformTransactionManager manager,
-      RowModelRemoteProperties properties) {
+      RowModelRemoteProperties properties, RowModelNegotiation negotiation) {
     var destination = SemanticReadService.definitionSha256(String.join("\n", properties.clientId(),
         properties.onboardingClient(), properties.invalidateUri().toASCIIString(), properties.tokenEndpoint().toASCIIString()));
-    return new RowModelOutbox(db, new TransactionTemplate(manager), properties.tenant(), destination, Clock.systemUTC());
+    return new RowModelOutbox(db, new TransactionTemplate(manager), properties.tenant(), destination, Clock.systemUTC(),
+        negotiation.codelistV1Enabled());
   }
 
   @Bean RowModelCatalog rowModelCatalog(RowModelRemoteProperties properties, OntopiaMirrorProperties mirror,
@@ -67,8 +70,8 @@ public class RowModelRemoteConfiguration {
         super.doHealthCheck(builder);
         var phase = catalog.phase();
         builder.withDetail("catalog", phase);
-        if (catalog.databaseBlocked()) builder.withDetail("cause", "DATABASE_PERMANENT");
-        if (phase != RowModelCatalog.Phase.READY) builder.down();
+        if (phase != RowModelCatalog.Phase.READY)
+          builder.down().withDetail("cause", catalog.cause());
       }
     };
   }
@@ -101,18 +104,39 @@ public class RowModelRemoteConfiguration {
   @Bean
   @ConditionalOnProperty(name = "ouf.semantic.row-model.v2-enabled", havingValue = "true")
   RowModelPins rowModelPins(RowModelRemoteProperties settings, RowModelCatalog catalog, RowModelGateway gateway,
-      JdbcTemplate db, @Value("${ouf.semantic.row-model.csv.max-rows:10000}") int rows,
+      JdbcTemplate db, RowModelNegotiation negotiation, @Value("${ouf.semantic.row-model.csv.max-rows:10000}") int rows,
       @Value("${ouf.semantic.row-model.csv.max-columns:512}") int columns,
       @Value("${ouf.semantic.row-model.csv.max-cells:2000000}") int cells,
       @Value("${ouf.semantic.row-model.csv.page-rows:512}") int pageRows) {
     return new RowModelPins(settings.tenant(), catalog, gateway, db, Clock.systemUTC(),
-        new RowModelLimits(rows, columns, cells, pageRows));
+        new RowModelLimits(rows, columns, cells, pageRows), negotiation.csvReaderProofsV1(), negotiation.codelistV1Enabled());
   }
 
   @Bean RowModelRemote rowModelRemote(RowModelCatalog catalog, RowModelGateway gateway,
       RowModelNegotiation negotiation, JdbcTemplate db, RowModelCsvStore csv, java.util.Optional<RowModelPins> pins) {
     return new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db), csv,
         negotiation.v2Enabled() ? pins.orElseThrow() : null);
+  }
+
+  @Bean(destroyMethod = "close")
+  @ConditionalOnProperty(name = "ouf.semantic.row-model.v2-enabled", havingValue = "true")
+  @ConditionalOnProperty(name = "ouf.semantic.row-model.codelist-v1-enabled", havingValue = "true")
+  AutoCloseable codelistRecovery(RowModelRemote remote, RowModelRemoteProperties settings,
+      it.comune.trieste.ouf.authorization.LocalAuthorization runtime, MeterRegistry metrics, JdbcTemplate db) {
+    var worker = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("codelist-recovery").factory());
+    var failures = metrics.counter("ouf.semantic.row.model.codelist.recovery.errors");
+    var open = metrics.gauge("ouf.semantic.row.model.codelist.open", new AtomicInteger());
+    worker.scheduleWithFixedDelay(() -> {
+      try {
+        open.set(db.queryForObject("select count(*) from ouf_sem.codelist_session where tenant_id=? and state='OPEN'",
+            Integer.class, settings.tenant()));
+        remote.resumeVerification(settings.tenant(),
+            actor -> it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime, settings, actor));
+      } catch (RuntimeException failure) {
+        failures.increment();
+      }
+    }, 0, 5, TimeUnit.SECONDS);
+    return worker::shutdownNow;
   }
 
   @Bean(destroyMethod = "close")
@@ -124,7 +148,7 @@ public class RowModelRemoteConfiguration {
     worker.scheduleWithFixedDelay(() -> {
       try {
         remote.deliverPending(actor -> it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime, settings, actor));
-      } catch (RuntimeException unavailable) {
+      } catch (RuntimeException | Error unavailable) { // The executor would drop the schedule.
         failures.increment();
       }
     }, 0, 5, TimeUnit.SECONDS);
@@ -158,23 +182,20 @@ public class RowModelRemoteConfiguration {
       try {
         validated = catalog.poll().revision();
         legacyReady.set(1);
-      } catch (RowModelCatalog.AdmissionFull full) {
-        validated = full.validated;
-        legacyReady.set(0);
-      } catch (RuntimeException unavailable) {
+      } catch (RuntimeException | Error unavailable) { // The executor would drop the schedule.
         legacyReady.set(0);
       }
-      if (catalog.databaseBlocked()) return;
       try {
         if (validated != null) outbox.deliver(gateway, validated);
         pending.set(outbox.pending());
         stopped.set(outbox.stopped());
         if (negotiation.v2Enabled()) {
           csv.expire();
+          if (negotiation.csvReaderProofsV1()) csv.readers.poll(gateway, catalog);
           csvPaused.set(csv.paused());
           csvStopped.set(csv.stopped());
         }
-      } catch (RuntimeException unavailable) {
+      } catch (RuntimeException | Error unavailable) {
         failures.increment();
       }
     }, 0, 5, TimeUnit.SECONDS);

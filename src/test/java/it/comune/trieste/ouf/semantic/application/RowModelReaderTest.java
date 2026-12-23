@@ -12,6 +12,26 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 class RowModelReaderTest {
+  @Test void completePopulationAndExactRange() {
+    var limits = CsvReaderProofs.column(0, List.of("-2147483648", "+2147483647"));
+    assertThat(CsvReaderProofs.problem(limits, "INTEGER_V1", CsvReaderProofs.XSD+"int")).isNull();
+    for (String value : List.of("-2147483649","2147483648","9223372036854775808123")) {
+      var column = CsvReaderProofs.column(0, List.of(value));
+      assertThat(column.at("/INTEGER_V1/max").asText()).isEqualTo(value);
+      assertThat(CsvReaderProofs.problem(column,"INTEGER_V1",CsvReaderProofs.XSD+"int")).isEqualTo("CSV_INT32_OUT_OF_RANGE");
+      assertThat(CsvReaderProofs.problem(column,"INTEGER_V1",CsvReaderProofs.XSD+"integer")).isNull();
+    }
+    for (var pair : Map.of("2024-02-29","OK","2023-02-29","TARGET_VALUES_INVALID",
+        "0000-01-01","TARGET_VALUES_INVALID"," ","VALUE_EVIDENCE_MISSING","","VALUE_EVIDENCE_MISSING").entrySet()) {
+      var column = CsvReaderProofs.column(0, List.of(pair.getKey()));
+      assertThat(Objects.toString(CsvReaderProofs.problem(column,"DATE_ISO_V1",CsvReaderProofs.XSD+"date"),"OK"))
+          .isEqualTo(pair.getValue());
+    }
+    assertThat(CsvReaderProofs.problem(CsvReaderProofs.column(0,List.of("-0012")),"INTEGER_V1",
+        CsvReaderProofs.XSD+"integer")).isEqualTo("CSV_READER_LEADING_ZERO");
+    assertThat(CsvReaderProofs.problem(CsvReaderProofs.column(0,List.of("1".repeat(257))),"INTEGER_V1",
+        CsvReaderProofs.XSD+"integer")).isEqualTo("CSV_READER_LIMIT");
+  }
   @Test void inventoryCoversTheSchema() throws Exception {
     var readers = new TreeSet<String>();
     samples().forEach(sample -> readers.add((String) sample.get()[0]));

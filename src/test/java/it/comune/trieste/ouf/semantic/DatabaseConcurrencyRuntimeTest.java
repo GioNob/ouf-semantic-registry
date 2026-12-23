@@ -188,6 +188,7 @@ class DatabaseConcurrencyRuntimeTest extends DiscoveryInstallation {
   @Autowired it.comune.trieste.ouf.semantic.application.GovernanceService governance;
 
   @Test void publicationKeyBindsRevisionDecisionAndHashEvenForIdenticalPayloads() {
+    upgrade();
     var first=publicationFixture();
     var second=publicationFixture();
     assertThat(second.hash()).isEqualTo(first.hash());

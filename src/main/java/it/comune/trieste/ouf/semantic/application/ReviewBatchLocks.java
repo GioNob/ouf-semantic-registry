@@ -33,6 +33,10 @@ public class ReviewBatchLocks {
 
   // A savepoint releases *all* locks from the obsolete lookup before retrying.
   Locked revision(UUID revision,String tenant,String actor,String context,boolean create) {
+    return revision(revision,tenant,actor,context,create,()->{});
+  }
+
+  Locked revision(UUID revision,String tenant,String actor,String context,boolean create,Runnable beforeExpiry) {
     var tx=TransactionAspectSupport.currentTransactionStatus();
     for(int attempt=0;attempt<2;attempt++) {
       Object mark=tx.createSavepoint();
@@ -56,6 +60,7 @@ public class ReviewBatchLocks {
       if(Objects.equals(source,membership(revision)) && (context==null ||
           Objects.equals(destination,collecting(tenant,actor,context)) && (!create || destination!=null))) {
         tx.releaseSavepoint(mark);
+        beforeExpiry.run();
         if(source!=null && expire(source)) source=null;
         return new Locked(source,destination);
       }

@@ -220,7 +220,10 @@ public class DiscoveryJobService {
   }
   long trafficTotal(String metric,String route,String origin){
     return db.sql("""
-        select coalesce(sum(amount),0) from ouf_sem.discovery_job_traffic
+        select coalesce(sum(amount),0) from (
+          select metric,route,origin,amount from ouf_sem.discovery_job_traffic
+          union all select metric,route,origin,amount from ouf_sem.discovery_probe_traffic
+        ) traffic
         where metric=:metric and route=:route and origin=:origin
         """).param("metric",metric).param("route",route).param("origin",origin).query(Long.class).single();
   }

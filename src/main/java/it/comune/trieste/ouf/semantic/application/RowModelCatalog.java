@@ -7,6 +7,7 @@ import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import java.io.IOException;
 import java.nio.file.*;
 import java.time.*;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -14,11 +15,58 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class RowModelCatalog {
   public record Catalog(String version, UUID publicationSetId, String hash) {}
   public record View(Catalog catalog, String generation) {}
+  public record ExchangeView(Catalog catalog, String generation, List<String> extensions) {}
+  static ExchangeView exchangeView(View view) {
+    var result = new ExchangeView(view.catalog(), CodelistEvidenceReader.generation(view), List.of(CODELIST));
+    exchange(JSON.valueToTree(result), "release");
+    return result;
+  }
+
   record Pins(long epoch, String catalogHash, String mirrorManifestSha256) {}
   record Revision(long epoch, View view) {}
-  record Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator, Pins installed) {
+  record Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator, Pins installed, LiveCatalog live) {
     Release(Pins pins, View view, byte[] manifest, RowModelAssessmentService evaluator) {
-      this(pins, view, manifest, evaluator, pins);
+      this(pins, view, manifest, evaluator, pins, null);
+    }
+    String verificationBinding(RowModelNegotiation config, com.fasterxml.jackson.databind.JsonNode proposal,
+        String pinHash) {
+      return hash(JSON.createArrayNode().add(pinHash).add(hash(JSON.valueToTree(vocabularies(config, proposal)))));
+    }
+
+    // VERIFY receives the proposal, reconciliation receives its published rule.
+    private static String scheme(com.fasterxml.jackson.databind.JsonNode proposal) {
+      return proposal.has("schemeIri") ? proposal.get("schemeIri").textValue()
+          : proposal.at("/vocabulary/schemeIri").textValue();
+    }
+
+    List<RowModelNegotiation.Vocabulary> configuredVocabularies(RowModelNegotiation config,
+        com.fasterxml.jackson.databind.JsonNode proposal) {
+      String scheme = scheme(proposal);
+      return config.applicable(view, proposal.path("propertyIri").asText()).stream()
+          .filter(v -> !config.codelistV1Enabled() || java.util.Objects.equals(v.schemeIri(), scheme))
+          .filter(v -> proposal.path("rangeIri").asText().equals(v.rangeIri())).toList();
+    }
+
+    List<RowModelNegotiation.Vocabulary> vocabularies(RowModelNegotiation config,
+        com.fasterxml.jackson.databind.JsonNode proposal) {
+      var configured = configuredVocabularies(config, proposal);
+      if (!config.codelistV1Enabled() || evaluator == null || !evaluator.live()) return configured;
+      String scheme = scheme(proposal);
+      if (scheme == null) return List.of();
+      String property = proposal.path("propertyIri").asText(), range = proposal.path("rangeIri").asText();
+      if (live != null && !live.vocabularies(view.catalog().publicationSetId(), property).allows(scheme))
+        return List.of();
+      if (!configured.isEmpty()) return configured;
+      String catalog = view.catalog().hash();
+      var key = JSON.createArrayNode().add(scheme).add(catalog).add(view.generation());
+      UUID revision = UUID.nameUUIDFromBytes(canonical(key).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      try {
+        String edition = evaluator.second().edition(property, range, scheme, revision.toString());
+        return List.of(new RowModelNegotiation.Vocabulary(catalog, view.generation(), property, range,
+            scheme, edition, revision, null, null, null, null, null, null));
+      } catch (RowModelIndex.Violation incompatible) {
+        return List.of();
+      }
     }
     Revision revision() { return new Revision(pins.epoch(), view); }
   }
@@ -29,18 +77,24 @@ public final class RowModelCatalog {
     Temporary(Instant next) { this.next = next; }
     public long retrySeconds() { return Math.max(5, Duration.between(Instant.now(), next).toSeconds() + 1); }
   }
-  static final class Exhausted extends Unavailable {}
-  private static final class Advancing extends Temporary {}
-  // Only after load, pin recheck and destination verification. Reads still return 503.
-  static final class AdmissionFull extends Temporary {
-    final Revision validated;
-    AdmissionFull(Revision validated) { this.validated = validated; }
+  static final class Exhausted extends Unavailable {
+    final Instant next;
+    Exhausted() { this(RowModelCatalogAttempts.retryAt(Instant.now(), RowModelFailure.DELAYS.length)); }
+    Exhausted(Instant next) { this.next = next; }
   }
+  static final class Rejected extends Unavailable {
+    final Instant next;
+    Rejected(Instant next) { this.next = next; }
+  }
+  private static final class Advancing extends Temporary {}
 
+  /**
+   * BUILDING -> READY, else PAUSED until next. BLOCKED means that the installed files were refused, and every
+   * poll asks again: the durable reservation decides when. Only READY, or a live release still admitted, serves.
+   */
   enum Phase { BUILDING, READY, PAUSED, BLOCKED, EXHAUSTED }
   private record State(Phase phase, Release release, Instant next) {}
-  // Only a new service instance can clear a permanent database diagnosis.
-  private static final State DATABASE_BLOCKED = new State(Phase.BLOCKED, null, Instant.EPOCH);
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(RowModelCatalog.class);
   private final AtomicReference<State> state = new AtomicReference<>(new State(Phase.BUILDING, null, Instant.EPOCH));
   private final Path releaseFile, catalogFile;
   private final OntopiaMirrorProperties mirror;
@@ -53,6 +107,7 @@ public final class RowModelCatalog {
   private volatile Release current;
   private int storageFailures;
   private Instant storageDeadline;
+  private volatile String cause = "";
 
   public RowModelCatalog(Path releaseFile, Path catalogFile, OntopiaMirrorProperties mirror, RowModelOutbox outbox) {
     this(releaseFile, catalogFile, mirror, outbox, null, null);
@@ -77,7 +132,14 @@ public final class RowModelCatalog {
   }
 
   Phase phase() { return state.get().phase; }
-  boolean databaseBlocked() { return state.get() == DATABASE_BLOCKED; }
+  /** The last failed load, as a code. */
+  String cause() { return cause; }
+
+  private void waiting(Throwable failure, Instant next) {
+    cause = failure instanceof Temporary ? "RELEASE_CHANGING" : failure instanceof Unavailable ? "RELEASE_REFUSED"
+        : RowModelFailure.code(failure);
+    log.warn("row-model catalog not ready cause={} next={}", cause, next);
+  }
 
   private static byte[] bounded(Path path, int limit) throws IOException {
     if (!Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class).isRegularFile())
@@ -124,19 +186,21 @@ public final class RowModelCatalog {
     var evaluator = reuse != null && provider == reuse.evaluator().mirror()
         ? reuse.evaluator().rebind(pins.catalogHash()) : new RowModelAssessmentService(provider, pins.catalogHash(), live());
     var view = new View(new Catalog(version, id, pins.catalogHash()), evaluator.generation());
-    return new Release(pins, view, manifest, evaluator, installed);
+    return new Release(pins, view, manifest, evaluator, installed, live);
   }
 
   private static Unavailable classify(Exception error) {
     if (error instanceof Unavailable known) return known;
-    if (error instanceof NoSuchFileException || RowModelFailure.transientDatabase(error)) return new Temporary();
+    if (error instanceof it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable gateway)
+      return new Temporary(Instant.now().plus(gateway.retryAfter));
+    if (error instanceof NoSuchFileException || RowModelFailure.database(error)) return new Temporary();
     return new Unavailable();
   }
 
   Release snapshot() {
     var seen = state.get();
     if (attempts != null && seen.phase != Phase.READY && seen.release == null) {
-      if (seen == DATABASE_BLOCKED) throw new RowModelFailure.DatabaseBlocked();
+      if (seen.phase == Phase.EXHAUSTED) throw new Exhausted(seen.next);
       if (seen.phase == Phase.BLOCKED) throw new Unavailable();
       throw new Temporary(seen.next);
     }
@@ -156,10 +220,6 @@ public final class RowModelCatalog {
     } catch (IOException | RuntimeException error) {
       var failure = classify(error);
       if (failure instanceof Advancing) throw failure;
-      if (attempts != null && !(failure instanceof Temporary) && RowModelFailure.database(error)) {
-        state.compareAndSet(seen, DATABASE_BLOCKED);
-        throw new RowModelFailure.DatabaseBlocked();
-      }
       if (attempts != null) state.compareAndSet(seen, new State(Phase.BUILDING, null, Instant.EPOCH));
       throw failure;
     }
@@ -189,7 +249,7 @@ public final class RowModelCatalog {
         continue;
       }
       var next = withProofs(new Release(new Pins(revision.epoch(), catalog.hash(), base.mirrorManifestSha256()),
-          revision.view(), bytes, cached.evaluator().rebind(catalog.hash()), base));
+          revision.view(), bytes, cached.evaluator().rebind(catalog.hash()), base, live));
       if (state.compareAndSet(seen, new State(Phase.READY, next, Instant.EPOCH))) return next;
       var actual = state.get();
       if (actual.phase == Phase.READY && actual.release.revision().equals(revision)) return actual.release;
@@ -224,13 +284,13 @@ public final class RowModelCatalog {
     if (phase() == Phase.READY) {
       try { ready = snapshot(); }
       catch (Advancing advanced) { throw advanced; }
-      catch (RowModelFailure.DatabaseBlocked blocked) { throw new Unavailable(); }
       catch (Unavailable changed) { /* Validate again under a durable reservation. */ }
     }
     var seen = state.get();
-    if (seen == DATABASE_BLOCKED) throw new Unavailable();
-    if (seen.phase == Phase.EXHAUSTED) throw new Exhausted();
-    if (Instant.now().isBefore(seen.next)) throw new Temporary(seen.next);
+    if (Instant.now().isBefore(seen.next)) {
+      if (seen.phase == Phase.EXHAUSTED) throw new Exhausted(seen.next);
+      throw new Temporary(seen.next);
+    }
     try {
       // An empty registry is waiting for its first human publication, not a failed build.
       var head = live == null ? null : live.latest();
@@ -243,27 +303,30 @@ public final class RowModelCatalog {
           return ready;
       }
       return build(head);
-    } catch (Exhausted exhausted) {
-      state.set(new State(Phase.EXHAUSTED, null, Instant.EPOCH));
-      throw exhausted;
+    } catch (Exhausted spent) {
+      cause = "RETRY_EXHAUSTED";
+      state.set(new State(Phase.EXHAUSTED, null, spent.next));
+      throw spent;
     } catch (Temporary paused) {
       // Another replica may hold the reservation. Keep serving only the fenced, admitted release.
-      if (!(paused instanceof AdmissionFull)) state.updateAndGet(s -> s == DATABASE_BLOCKED ? s :
-          new State(Phase.PAUSED, live == null ? null : s.release, paused.next));
+      state.updateAndGet(s -> new State(Phase.PAUSED, live == null ? null : s.release, paused.next));
       throw paused;
     } catch (RuntimeException error) {
       if (!(classify(error) instanceof Temporary)) {
-        state.set(RowModelFailure.database(error) ? DATABASE_BLOCKED : new State(Phase.BLOCKED, null, Instant.EPOCH));
+        state.set(new State(Phase.BLOCKED, null, Instant.EPOCH));
         throw new Unavailable();
       }
       // If the budget store itself is offline, do not build. Its outstanding lease survives restart.
       var now = Instant.now();
       if (storageFailures == 0) storageDeadline = now.plus(Duration.ofHours(24));
       var next = RowModelCatalogAttempts.retryAt(now, ++storageFailures);
-      if (storageFailures >= 128 || !next.isBefore(storageDeadline)) {
-        state.set(new State(Phase.EXHAUSTED, null, Instant.EPOCH));
-        throw new Exhausted();
+      if (storageFailures >= 128 || !now.isBefore(storageDeadline)) {
+        cause = "RETRY_EXHAUSTED";
+        next = RowModelCatalogAttempts.retryAt(now, RowModelFailure.DELAYS.length);
+        state.set(new State(Phase.EXHAUSTED, null, next));
+        throw new Exhausted(next);
       }
+      waiting(error, next);
       state.set(new State(Phase.PAUSED, null, next));
       throw new Temporary(next);
     }
@@ -274,6 +337,16 @@ public final class RowModelCatalog {
     return head.previous() != null && head.previous().baseEpoch() > pins.epoch();
   }
 
+  // Only a hint to recheck a refused installation. Admission still verifies the actual digests.
+  private static String stamp(Path file) {
+    try {
+      var attributes = Files.readAttributes(file, java.nio.file.attribute.BasicFileAttributes.class);
+      return attributes.size() + ":" + attributes.lastModifiedTime();
+    } catch (IOException | SecurityException inaccessible) {
+      return "missing";
+    }
+  }
+
   private Release build(LiveCatalog.Head head) {
     Pins pins = null;
     Exception missing = null;
@@ -281,13 +354,12 @@ public final class RowModelCatalog {
     catch (IOException | RuntimeException failure) { missing = failure; }
     // A newer release is already admitted. This replica waits alone for a new installation.
     if (pins != null && superseded(pins, head)) throw new Unavailable();
-    String key = pins == null ? "invalid" : pins.toString();
+    String key = stamp(releaseFile) + "/" + stamp(catalogFile) + "/" + (pins == null ? "invalid" : pins);
     var attempt = attempts.begin(key);
     storageFailures = 0;
     var prior = state.get();
     boolean serving = live != null && prior.release != null && prior.release.installed().equals(pins);
     try {
-      if (prior == DATABASE_BLOCKED) throw new RowModelFailure.DatabaseBlocked();
       if (!serving) state.compareAndSet(prior, new State(Phase.BUILDING, null, Instant.EPOCH));
       if (missing != null) throw classify(missing);
       if (current != null && !current.installed().equals(pins) && pins.epoch() <= current.installed().epoch())
@@ -304,19 +376,21 @@ public final class RowModelCatalog {
       return admit(attempts, attempt, prepared, head, null);
     } catch (IOException | RuntimeException error) {
       var failure = classify(error);
-      // Do not reacquire the failed database or reject a valid pin. The existing lease survives restart.
-      if (!(failure instanceof Temporary) && RowModelFailure.database(error))
-        throw new RowModelFailure.DatabaseBlocked();
       if (!(failure instanceof Temporary) && pins != null && superseded(pins, live == null ? null : live.latest())) {
         attempts.withdraw(attempt);
         throw failure;
       }
-      var retry = attempts.failed(attempt, failure instanceof Temporary ? null : key);
-      if (failure instanceof AdmissionFull full) {
-        state.set(new State(Phase.PAUSED, null, retry));
-        throw full;
+      Instant retry;
+      if (failure instanceof Temporary wait) {
+        retry = wait.next.equals(Instant.EPOCH) ? attempts.failed(attempt, null) : attempts.failed(attempt, null, wait.next);
+      } else {
+        retry = attempts.refusedFile(attempt, key);
       }
-      if (failure instanceof Temporary) throw new Temporary(retry);
+      waiting(error, retry);
+      if (failure instanceof Temporary) {
+        if (attempt != null && attempt.expired(Instant.now())) throw new Exhausted(retry);
+        throw new Temporary(retry);
+      }
       throw failure;
     }
   }
@@ -336,7 +410,7 @@ public final class RowModelCatalog {
     if (publication == null) return next;
     var proofs = live.publisher.proofs(next.view().catalog().publicationSetId());
     return new Release(next.pins(), next.view(), next.manifest(),
-        new RowModelAssessmentService(next.evaluator(), proofs), next.installed());
+        new RowModelAssessmentService(next.evaluator(), proofs), next.installed(), next.live());
   }
 
   private Release admit(RowModelCatalogAttempts budget, RowModelCatalogAttempts.Attempt attempt, Release prepared,
@@ -344,13 +418,15 @@ public final class RowModelCatalog {
     var installed = prepared.installed();
     var result = new AtomicReference<>(prepared);
     budget.publish(attempt, () -> {
-      if (state.get() == DATABASE_BLOCKED) throw new RowModelFailure.DatabaseBlocked();
       if (live != null) {
         if (plan != null) live.publisher.boundTransaction();
         live.fence(head);
         var previous = head.previous();
-        if (previous != null && previous.set() == null && installed.epoch() == previous.epoch()
-            && !outbox.currentRevision().view().generation().equals(prepared.view().generation())) throw new Unavailable();
+        if (previous != null && previous.set() == null && installed.epoch() == previous.epoch()) {
+          // currentRevision checks the destination before observe can redirect the stream.
+          outbox.redirect();
+          if (!outbox.currentRevision().view().generation().equals(prepared.view().generation())) throw new Unavailable();
+        }
       }
       if (plan != null) {
         live.publisher.publish(plan, attempt.number());
@@ -369,13 +445,11 @@ public final class RowModelCatalog {
     var next = result.get();
     current = next;
     var active = state.updateAndGet(s -> {
-      if (s == DATABASE_BLOCKED) return s;
       // A request may already have followed this commit (or a newer one) on this replica.
       var admitted = live != null && s.release != null && s.release.pins().epoch() >= next.pins().epoch()
           ? s.release : next;
       return new State(Phase.READY, admitted, Instant.EPOCH);
     });
-    if (active == DATABASE_BLOCKED) throw new RowModelFailure.DatabaseBlocked();
     return active.release;
   }
 }

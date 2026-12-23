@@ -116,7 +116,7 @@ public class PublishedBatchApi {
         try {
           response = reads.search(intents,limit.intValue(),visible,set);
         } catch (DataAccessException | org.springframework.transaction.TransactionException failure) {
-          if (it.comune.trieste.ouf.semantic.application.RowModelFailure.transientDatabase(failure))
+          if (it.comune.trieste.ouf.semantic.application.RowModelFailure.temporaryDatabase(failure))
             return ResponseEntity.status(503).header("Retry-After","5").body(Map.of("code","SEM_BATCH_UNAVAILABLE"));
           return ResponseEntity.internalServerError().build();
         }

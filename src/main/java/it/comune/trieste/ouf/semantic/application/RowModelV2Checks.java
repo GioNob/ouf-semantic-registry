@@ -116,6 +116,21 @@ final class RowModelV2Checks {
       }
       require(seen.contains(field) && (!point || roles.equals(Set.of("lat", "lon"))), "INPUT_DEPENDENCY");
     }
+    if (indexed(leaf)) {
+      var rule = leaf.at("/codelist/rule");
+      require(field.equals(rule.path("field").textValue())
+          && rule.path("node").equals(leaf.at("/target/node"))
+          && rule.path("propertyIri").equals(leaf.at("/target/propertyIri"))
+          && rule.path("valueMapRef").equals(leaf.path("valueMapRef"))
+          && "FORWARD".equals(leaf.at("/target/direction").textValue())
+          && !leaf.has("constructor") && !leaf.has("transformations"), "CODELIST_TARGET");
+      CodelistEvidenceReader.dependencies(rule, deps);
+      for (var input : deps) {
+        dependency(field, input, deps);
+        require(text(input) && !RowModelLocalKey.technical(profile.leaves.get(input)), "CODELIST_DEPENDENCY");
+      }
+      return;
+    }
     if (leaf.has("codelist")) {
       var list = leaf.get("codelist");
       String id = list.get("evidenceRef").asText();

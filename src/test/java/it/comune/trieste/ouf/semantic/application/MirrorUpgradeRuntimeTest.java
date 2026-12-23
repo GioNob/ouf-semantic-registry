@@ -71,7 +71,16 @@ class MirrorUpgradeRuntimeTest extends IsolatedDiscoveryContext {
     var dir = temp.resolve("mirror");
     RowModelMirror.load(dir, LiveCatalogTest.TURTLE);
     var ontology = new TableOntology(new OntopiaMirrorProvider(RowModelMirror.settings(dir)));
-    var revision = adopt(ontology, "focale");
+    // Seed the predecessor draft through the V19 SQL contract available at V37.
+    var scope = SemanticDiscoveryDelegation.jobSubject(HUMAN, json);
+    var candidate = tx.execute(status -> adoption.capture(ontology.csvCandidate(NS+"focale", "PROPERTY"),
+        scope, Instant.now().plusSeconds(600)));
+    var artifact = db.queryForObject("""
+        select ouf_sem.adopt_or_find_candidate(?,?,?,'focale',?,'https://example.test/planetario',
+          null,'{}'::jsonb,'{}'::jsonb)
+        """, UUID.class, candidate.candidateId(), NS+"focale", NS, ACTOR);
+    var revision = db.queryForObject("select revision_id from ouf_sem.artifact_revision where artifact_id=?",
+        UUID.class, artifact);
     var initial = evidence(revision);
     assertThat(initial.get("revision").toString()).doesNotContain("domainRefs");
     flyway.migrate();

@@ -40,7 +40,7 @@ class JsonbProjectionTest {
     row.put("raw_definition", raw);
     when(db.sql(anyString()).params(anyMap()).query().listOfRows()).thenReturn(List.of(row));
     var reads = new SemanticReadService(db, json, 1024);
-    var results = reads.search("term", "ACTIVE", 1, null, null, null, null);
+    var results = reads.search("term", "ACTIVE", 1, "CLASS", null, null, null);
     assertThat(results.getFirst()).containsEntry("definition", Map.of("items", List.of(1, 2)));
     assertThat(json.readTree(json.writeValueAsBytes(results)).at("/0/raw_definition")).isEqualTo(json.readTree(raw.getValue()));
   }

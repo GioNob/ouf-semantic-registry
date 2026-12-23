@@ -47,13 +47,23 @@ public class RowModelCandidate {
     var retry = resumed.open("fixture", binding.basisHash());
     require(read(resumed.load(retry, 0)).equals(page) && retry.cursor().offset() == 1, "RESUME");
     resumed.complete(retry); // Drain the only readable prefix before losing the ephemeral key.
-    var denied = store.open("denied", binding.basisHash());
-    store.block(denied);
+    var intent = RowModelCsvStore.intent(JSON.valueToTree(binding));
+    store.block(store.open("denied", intent));
     try {
-      resumed.open("denied", binding.basisHash());
+      resumed.open("denied", intent);
       throw new AssertionError("Reopened a blocked assessment");
     } catch (RowModelRemote.Stale expected) {
       // The terminal fence must still be present after the previous binary runs.
+    }
+    // A stop written before V39 cannot be told from a true one: one full verification, then final.
+    store.block(store.open("inherited", binding.basisHash()));
+    var later = new RowModelCsvStore(db, tx, key, Clock.offset(clock, Duration.ofMinutes(12)));
+    resumed.block(resumed.open("inherited", intent));
+    try {
+      later.open("inherited", intent);
+      throw new AssertionError("Reopened an inherited stop twice");
+    } catch (RowModelRemote.Stale expected) {
+      // Final, as any other.
     }
     var sample = read(Files.readAllBytes(vectors.resolve("casi-riferimento/prima.json")));
     var proof = JSON.createObjectNode().put("profileHash", sample.at("/model/result/binding/profileHash").asText())

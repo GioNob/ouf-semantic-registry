@@ -5,6 +5,19 @@ import java.time.Duration;
 /** Only owner callbacks. No route allows a caller-selected destination or scope. */
 public interface RowModelGateway {
   default byte[] pin(java.util.UUID profileId, int profileVersion) { throw new Rejected(); }
+  record Selectors(java.util.UUID practiceRef, String batchId, java.util.UUID analysisId, int expectedRevision) {
+    public Selectors {
+      if (practiceRef == null || analysisId == null || batchId == null || !batchId.matches("[0-9a-f]{64}")
+          || expectedRevision < 0) throw new Rejected();
+    }
+  }
+
+  default byte[] verificationPin(java.util.UUID profile, int version, Runnable check, Selectors selectors) {
+    if (selectors != null) throw new Rejected();
+    return pin(profile, version, check, true);
+  }
+
+  default boolean readerProbe(String scope, String cause) { return false; }
   byte[] csvEvidence(byte[] body);
   byte[] attest(byte[] body);
   void catalogChanged(byte[] body);
@@ -27,8 +40,23 @@ public interface RowModelGateway {
 
   final class Unavailable extends RuntimeException {
     public final Duration retryAfter;
-    public Unavailable(Duration retryAfter) { this.retryAfter = retryAfter; }
+    public final String route;
+    public Unavailable(Duration retryAfter) { this(retryAfter, null); }
+    /** The code is safe to log, never issuer or recipient content. */
+    public Unavailable(Duration retryAfter, String code) {
+      this(retryAfter, code, "EVIDENCE");
+    }
+    public Unavailable(Duration retryAfter, String code, String route) {
+      super(code);
+      this.route = route;
+      this.retryAfter = retryAfter;
+    }
   }
 
-  final class Rejected extends RuntimeException {}
+  enum Denial { VETO, REVOKED, CONTENT_CHANGED, CONSENT_EXPIRED }
+  final class Rejected extends RuntimeException {
+    public final Denial denial;
+    public Rejected() { this(null); }
+    public Rejected(Denial denial) { this.denial = denial; }
+  }
 }

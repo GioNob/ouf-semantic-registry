@@ -120,6 +120,48 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
 
   @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
 
+  @Test void typedAndTextualReceiptsAreDistinctAndReconciled() throws Exception {
+    var member = importProperty("int");
+    UUID set = publish(member.revision(),key());
+    var pins = org.mockito.Mockito.mock(RowModelPins.class);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("release",set,"sha256:"+CATALOG),ontology.generation());
+    var vector = json.readTree(Files.readAllBytes(java.nio.file.Path.of("contracts/ouf.csv-reader-proofs.v1/01.json")));
+    var selected = DiscoveryFixtures.typed(view,ontology,"sha256:"+OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8)),
+        vector.get("transport"));
+    var profile = new Profile(key(),1,"table:0",PROFILE.schemaHash(),PROFILE.profileDigest());
+    org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(selected);
+    org.mockito.Mockito.when(pins.current(ACTOR.tenantId())).thenReturn(view);
+    var dynamic = new DiscoveryAssessmentService(db,json,new ReviewBatchProperties(true,10,
+        java.time.Duration.ofHours(1),1024),ontology,rdf);
+    dynamic.configure(transactions,Optional.of(pins));
+    var batch = OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    var candidate = new CandidateRef(null,null,member.revision());
+    var receipts = new ArrayList<Assessment>();
+    for (String id : List.of("IDENTITY","INTEGER_V1")) {
+      boolean typed = id.equals("INTEGER_V1");
+      var args = json.createObjectNode();
+      if (typed) args.set("proofHash",vector.get("proofHash"));
+      var request = new AssessRequest(batch,1L,candidate,new Target(0,ROW_CLASS,List.of(member.iri()),new Transform(id,1,args)));
+      var type = typed ? DataType.INTEGER : DataType.STRING;
+      var target = new TargetProfile(0,ROW_CLASS,type,3L,0L,null);
+      var fields = new TreeMap<String,Object>(Map.of("ordinal",0,"subjectRef",ROW_CLASS,"dataType",type,
+          "nonNullCount",3,"invalidCount",0));
+      var context = new AssessContext(profile,CATALOG,ROW_CLASS,OntopiaSnapshot.sha256(json.writeValueAsBytes(fields)),target,null,null);
+      var receipt = dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context);
+      assertThat(dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context)).isEqualTo(receipt);
+      if (typed) {
+        assertThat(db.sql("select expected_revision from ouf_sem.csv_reader_practice where pin_hash=:pin")
+            .param("pin",selected.pinHash()).query(Long.class).single()).isEqualTo(1L);
+        var foreign = new AssessRequest(batch,2L,candidate,request.target());
+        assertThatThrownBy(() -> dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,foreign,context)).hasMessage(STALE);
+      }
+      receipts.add(receipt);
+    }
+    assertThat(receipts.getLast().verdict()).isEqualTo(Verdict.FIT);
+    assertThat(receipts.getFirst().bindingHash()).isNotEqualTo(receipts.getLast().bindingHash());
+    assertThat(receipts.getFirst().assessRef()).isNotEqualTo(receipts.getLast().assessRef());
+  }
+
   @Test void manifestMembershipAndStableAssessmentUnderContention() throws Exception {
     var member = importProperty();
     var other = importProperty();
@@ -129,10 +171,9 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
     String analysis = "a".repeat(64);
     publish(member.revision(), key());
     String iri = CLV + "Region";
-    var cls = interchange.importDraft(iri, "CLASS", CLV, "Region", "owner", "authority", "1.0.0",
-        "text/turtle", ("<" + iri + "> a <http://www.w3.org/2002/07/owl#Class> .").getBytes(StandardCharsets.UTF_8),
-        ACTOR.subjectId());
-    UUID classRevision = (UUID) cls.get("revisionId");
+    var cls = seed(ontology.csvCandidate(iri,"CLASS"), "Regione");
+    var adoptedClass = commands.adopt(ACTOR,key(),cls.requestId(),cls.candidateId());
+    UUID classRevision = UUID.fromString(adoptedClass.get("revisionId").toString());
     UUID set = publish(classRevision, key());
     publish(other.revision(), key());
     var pins = org.mockito.Mockito.mock(RowModelPins.class);
@@ -327,18 +368,27 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
 
   private record ImportedProperty(UUID revision, String iri) {}
 
-  private ImportedProperty importProperty() {
+  private ImportedProperty importProperty() { return importProperty("string"); }
+
+  private ImportedProperty importProperty(String datatype) {
     String namespace = "https://example.test/imported/";
     String local = "property-" + key();
     String iri = namespace + local;
     byte[] turtle = """
         <%s> a <http://www.w3.org/2002/07/owl#DatatypeProperty> ;
           <http://www.w3.org/2000/01/rdf-schema#domain> <%s> ;
-          <http://www.w3.org/2000/01/rdf-schema#range> <http://www.w3.org/2001/XMLSchema#string> .
-        """.formatted(iri, ROW_CLASS).getBytes(StandardCharsets.UTF_8);
+          <http://www.w3.org/2000/01/rdf-schema#range> <http://www.w3.org/2001/XMLSchema#%s> .
+        """.formatted(iri, ROW_CLASS, datatype).getBytes(StandardCharsets.UTF_8);
     var draft = interchange.importDraft(iri, "PROPERTY", namespace, local, "owner", "authority", "1.0.0",
         "text/turtle", turtle, ACTOR.subjectId());
-    return new ImportedProperty((UUID) draft.get("revisionId"), iri);
+    return new ImportedProperty(labelImportedFixture(draft), iri);
+  }
+
+  private UUID labelImportedFixture(Map<String,Object> draft) {
+    var revision = (UUID) draft.get("revisionId");
+    db.sql("update ouf_sem.artifact_revision set label_json = '{\"it\": \"Termine di prova\"}' where revision_id = ?")
+        .param(revision).update();
+    return revision;
   }
 
   private Map<String,Object> adopt(String analysis, Assessment receipt, String key) {
@@ -346,19 +396,24 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
   }
 
   private CandidateRef seed(String search, String localName) {
-    UUID request = UUID.randomUUID(), candidate = UUID.randomUUID();
     var term = mirror.search(new Query("PROPERTY", search, List.of("it"))).stream()
         .filter(result -> result.canonicalUri().equals(CLV + localName)).findFirst().orElseThrow();
-    DiscoveryFixtures.completed(db,frameService,request,"PROPERTY","source ordinal 26: " + search,SemanticDiscoveryDelegation.jobSubject(ACTOR,json));
+    return seed(term,search);
+  }
+
+  private CandidateRef seed(it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate term, String search) {
+    UUID request = UUID.randomUUID(), candidate = UUID.randomUUID();
+    DiscoveryFixtures.completed(db,frameService,request,term.artifactType(),search,SemanticDiscoveryDelegation.jobSubject(ACTOR,json));
     db.sql("""
         insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,
-          artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,ontology_rdf,ontology_sha256,expires_at)
-        values(:candidate,:request,:provider,:iri,:source,'PROPERTY','HIGH',1,'{}',:hash,:media,:bytes,:ontology,:companion,
-          clock_timestamp()+interval '1 hour')
+          artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,ontology_rdf,ontology_sha256,expires_at,discovery_labels)
+        values(:candidate,:request,:provider,:iri,:source,:kind,'HIGH',1,'{}',:hash,:media,:bytes,:ontology,:companion,
+          clock_timestamp()+interval '1 hour',cast(:labels as jsonb))
         """).param("candidate", candidate).param("request", request).param("provider", mirror.providerId())
         .param("iri", term.canonicalUri()).param("source", term.sourceLocation()).param("hash", OntopiaSnapshot.sha256(term.content()))
         .param("media", term.mediaType()).param("bytes", term.content()).param("ontology", term.ontologyProvenance())
-        .param("companion", OntopiaSnapshot.sha256(term.ontologyProvenance())).update();
+        .param("companion", OntopiaSnapshot.sha256(term.ontologyProvenance())).param("kind",term.artifactType())
+        .param("labels",json.valueToTree(term.labels()).toString()).update();
     return new CandidateRef(request, candidate, null);
   }
 
@@ -373,7 +428,10 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
   static class Fixture {
     @Bean @Primary OntopiaMirrorProvider tableMirror() throws Exception {
       try (var in = Objects.requireNonNull(getClass().getResourceAsStream("/discovery/ontopia/schools-index-v1.ttl"))) {
-        String metadata = "\nclv:coordinateSystem <http://purl.org/dc/terms/publisher> <https://example.test/ontology-owner> .\n";
+        String metadata = """
+            clv:coordinateSystem <http://purl.org/dc/terms/publisher> <https://example.test/ontology-owner> .
+            clv:Region <http://purl.org/dc/terms/publisher> <https://example.test/ontology-owner> .
+            """;
         byte[] turtle = (new String(in.readAllBytes(), StandardCharsets.UTF_8)
             .replace(OntopiaSnapshot.ONTO + "CLV/", CLV) + metadata).getBytes(StandardCharsets.UTF_8);
         var temp = Files.createTempDirectory("d129-ontopia");

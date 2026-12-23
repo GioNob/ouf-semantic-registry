@@ -89,7 +89,7 @@ public class OntopiaPublicationStatus {
             // BLOCKED is specific to the serialized RowModelCatalog.Pins. Backoff is tenant-wide.
             String rejected = rs.getString(3);
             if ("BLOCKED".equals(state) && rejected != null &&
-                (rejected.equals("invalid") || rejected.endsWith(", mirrorManifestSha256=" + manifest + "]")))
+                (rejected.equals("invalid") || rejected.endsWith("/invalid") || rejected.endsWith(", mirrorManifestSha256=" + manifest + "]")))
               return Map.of("status","REJECTED","reason","CATALOG_REJECTED");
           }
           return Map.of("status","PENDING");

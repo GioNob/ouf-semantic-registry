@@ -41,6 +41,7 @@ final class DiscoveryFrame {
   }
 
   void initialize(){
+    retireExecutions();
     bootstrap();
     // A control-only successor may inspect the outgoing frame before activation.
     db.sql("""
@@ -94,6 +95,24 @@ final class DiscoveryFrame {
   void stopped(UUID execution){
     db.sql("delete from ouf_sem.discovery_execution where execution_id=? and stopped_by_decision is null")
         .param(execution).update();
+  }
+
+  // The job row serializes this proof with claim, cancellation and completion.
+  // Never infer expiry from the age of the marker, or touch archived evidence.
+  void retireExecutions(){
+    db.sql("""
+        with retired as (
+          select x.execution_id from ouf_sem.discovery_execution x
+          join ouf_sem.discovery_request r using(request_id)
+          where x.stopped_by_decision is null and (
+            x.worker_generation<r.worker_generation or
+            (x.worker_generation=r.worker_generation and
+              (r.lease_until<=clock_timestamp() or (r.lease_until is null and r.state<>'RUNNING'))))
+          order by x.execution_id limit 64 for update of r,x skip locked
+        )
+        delete from ouf_sem.discovery_execution x using retired
+        where x.execution_id=retired.execution_id and x.stopped_by_decision is null
+        """).update();
   }
 
   // Recheck under an exclusive fence in a fresh statement, after all competing

@@ -252,7 +252,7 @@ async function publishValueMap() {
   const entries = [{code: 'b', concept}, {code: 'B', concept}];
   const labels = {it: 'Codici servizio'};
   const sourceColumn = {fieldName: 'codice_servizio', sourceId: 'source-1'};
-  const ref = await publishNative({semanticId: 'https://example.org/mappe/CodiciServizio', artifactType: 'VALUE_MAP',
+  const ref = await publishNative({semanticId: 'https://example.org/mappe/CodiciServizio', artifactType: 'VALUE_MAP', labels,
     definition: {targetVocabulary, entries, labels}, rationale: {sourceColumn}}, card => {
     const review = card.valueMapReview;
     assert.equal(review.name, labels.it);

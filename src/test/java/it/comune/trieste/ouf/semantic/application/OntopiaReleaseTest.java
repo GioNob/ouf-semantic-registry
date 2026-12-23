@@ -157,13 +157,14 @@ class OntopiaReleaseTest {
     };
     serving.run();
     if (interruption.startsWith("ONTOPIA_")) {
-      doThrow(new IllegalStateException(interruption)).when(publisher).prepare(any(),any(),any());
+      when(attempts.failed(attempt,interruption)).thenReturn(java.time.Instant.EPOCH);
+      doThrow(new IllegalStateException(interruption)).doCallRealMethod().when(publisher).prepare(any(),any(),any());
       assertThat(worker.poll()).isSameAs(base);
       assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.REJECTED);
       verify(attempts).failed(attempt,interruption);
-      for (int i = 0; i < 3; i++) assertThat(worker.poll()).isSameAs(base);
-      verify(publisher).prepare(any(),any(),any());
       serving.run();
+      assertThat(worker.poll()).isNotSameAs(base);
+      assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
       return;
     }
     var failure = new org.springframework.dao.QueryTimeoutException("temporary");
@@ -192,11 +193,14 @@ class OntopiaReleaseTest {
         return;
       }
       case "exhausted" -> {
-        when(attempts.begin(anyString())).thenThrow(new RowModelCatalog.Exhausted());
-        for (int i = 0; i < 3; i++) assertThat(worker.poll()).isSameAs(base);
+        when(attempts.begin(anyString())).thenThrow(new RowModelCatalog.Exhausted(java.time.Instant.EPOCH))
+            .thenReturn(attempt);
+        assertThat(worker.poll()).isSameAs(base);
         assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.EXHAUSTED);
         verify(publisher,never()).prepare(any(),any(),any());
         serving.run();
+        assertThat(worker.poll()).isNotSameAs(base);
+        assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
         return;
       }
       case "prepare" -> doThrow(failure).doCallRealMethod().when(publisher).prepare(any(),any(),any());

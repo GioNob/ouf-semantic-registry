@@ -4,9 +4,12 @@ import static org.assertj.core.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.semantic.api.SemanticConsultationApi;
 import it.comune.trieste.ouf.semantic.application.SemanticReadService;
+import java.nio.file.Path;
 import java.util.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -56,6 +59,88 @@ class SemanticReadRuntimeTest {
     assertThat(reads.search(f.label,"ACTIVE",20,"CLASS",null,null,null)).isEmpty();
     assertThat(reads.search(f.label,"ACTIVE",20,null,null,"wrong",null)).isEmpty();
     assertThat(reads.search(f.label,"ACTIVE",20,null,null,null,"wrong")).isEmpty();
+  }
+
+  @Test void consultationFollowsPublishedClassHierarchyAndKeepsDeclaredReferences(@TempDir Path temp) throws Exception {
+    String ns = "https://example.test/" + UUID.randomUUID() + "/";
+    String leaf = ns + "Specimen", middle = ns + "Collection", root = ns + "Resource";
+    String thing = "http://www.w3.org/2002/07/owl#Thing";
+    publishSearchTerm(ns, "Resource", "CLASS", Map.of());
+    publishSearchTerm(ns, "Collection", "CLASS", Map.of("superClassRefs", List.of(root)));
+    publishSearchTerm(ns, "Specimen", "CLASS", Map.of("superClassRefs", List.of(middle)));
+    publishSearchTerm(ns, "aInherited", "RELATIONSHIP", Map.of("domainRefs", List.of(root), "rangeRefs", List.of(root)));
+    publishSearchTerm(ns, "zDirect", "RELATIONSHIP", Map.of("domainRefs", List.of(leaf), "rangeRefs", List.of(leaf)));
+    publishSearchTerm(ns, "mixed", "RELATIONSHIP", Map.of(
+        "domainRefs", List.of(leaf), "rangeRefs", List.of(root)));
+    publishSearchTerm(ns, "Universal", "PROPERTY", Map.of("domainRefs", List.of(thing)));
+    publishSearchTerm(ns, "Unrestricted", "PROPERTY", Map.of("rangeRefs", List.of(root)));
+    publishSearchTerm(ns, "Unrelated", "PROPERTY", Map.of("domainRefs", List.of(ns+"Other")));
+    var delegated = new SemanticConsultationTest();
+    delegated.tmp = temp;
+    var api = new SemanticConsultationApi(delegated.verifier(),reads,json);
+
+    var ordered = delegatedSearch(delegated, api, Map.of("q","legame","type","RELATIONSHIP",
+        "namespace",ns,"domain",leaf,"range",leaf,"limit",3));
+    assertThat(ordered).extracting(r -> r.get("semantic_id")).containsExactly(ns+"zDirect",ns+"mixed",ns+"aInherited");
+    assertThat(ordered.get(1)).containsEntry("applicableViaByRole",Map.of("domain",leaf,"range",root));
+    assertThat(ordered.getFirst()).containsEntry("applicableVia",leaf);
+    assertThat(ordered.getLast()).containsEntry("domainRefs",List.of(root))
+        .containsEntry("rangeRefs",List.of(root)).containsEntry("applicableVia",root);
+    assertThat(delegatedSearch(delegated,api,Map.of("q","legame","type","RELATIONSHIP","namespace",ns,"range",root)))
+        .extracting(r -> r.get("semantic_id")).containsExactly(ns+"aInherited",ns+"mixed");
+    for (String q : List.of(root, "Resource")) {
+      assertThat(delegatedSearch(delegated,api,Map.of("q",q,"type","RELATIONSHIP","namespace",ns)))
+          .extracting(r -> r.get("semantic_id")).containsExactlyInAnyOrder(ns+"aInherited",ns+"mixed");
+    }
+    assertThat(delegatedSearch(delegated,api,Map.of("q","legame","type","PROPERTY","namespace",ns,"domain",leaf)))
+        .anySatisfy(r -> assertThat(r).containsEntry("semantic_id",ns+"Universal").containsEntry("applicableVia",thing))
+        .anySatisfy(r -> assertThat(r).containsEntry("semantic_id",ns+"Unrestricted")
+            .containsEntry("domainRefs",List.of()).containsEntry("applicableVia",null))
+        .noneSatisfy(r -> assertThat(r).containsEntry("semantic_id",ns+"Unrelated"));
+    assertThat(delegatedSearch(delegated,api,Map.of("q","legame","type","PROPERTY","namespace",ns,"domain",leaf,"range",leaf)))
+        .singleElement().satisfies(r -> assertThat(r).containsEntry("semantic_id",ns+"Unrestricted")
+            .containsEntry("applicableVia",root));
+    assertThatThrownBy(() -> delegatedSearch(delegated,api,Map.of("namespace",ns,"domain",leaf)))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test void searchRefreshesAfterPublicationAndClassDeprecation() throws Exception {
+    String ns = "https://example.test/" + UUID.randomUUID() + "/";
+    String child = ns+"Detail", parent = ns+"Record";
+    publishSearchTerm(ns,"Record","CLASS",Map.of());
+    publishSearchTerm(ns,"field","PROPERTY",Map.of("domainRefs",List.of(parent)));
+    assertThat(reads.search("legame","ACTIVE",8,"PROPERTY",ns,child,null)).isEmpty();
+    UUID revision = publishSearchTerm(ns,"Detail","CLASS",Map.of("superClassRefs",List.of(parent)));
+    for (int i=0; i<2; i++)
+      assertThat(reads.search("legame","ACTIVE",8,"PROPERTY",ns,child,null))
+          .singleElement().satisfies(r -> assertThat(r).containsEntry("applicableVia",parent));
+    db.sql("select ouf_sem.govern_revision_lifecycle(:r,'DEPRECATED','tester','fixture','fixture')")
+        .param("r",revision).query(String.class).single();
+    assertThat(reads.search("legame","ACTIVE",8,"PROPERTY",ns,child,null)).isEmpty();
+  }
+
+  @SuppressWarnings("unchecked")
+  private List<Map<String,Object>> delegatedSearch(SemanticConsultationTest fixture, SemanticConsultationApi api,
+      Map<String,Object> arguments) throws Exception {
+    byte[] body = fixture.body(arguments);
+    String proof = fixture.sign(fixture.receipt(body));
+    return (List<Map<String,Object>>) api.search(body,fixture.request(proof,Set.of(fixture.cap)));
+  }
+
+  private UUID publishSearchTerm(String ns, String name, String type, Map<String,Object> definition) throws Exception {
+    UUID artifact = UUID.randomUUID(), revision = UUID.randomUUID();
+    db.sql("""
+      insert into ouf_sem.semantic_artifact values(:a,:s,:t,:ns,:n,'owner','authority','OUF',transaction_timestamp(),null)
+      """).param("a",artifact).param("s",ns+name).param("t",type).param("ns",ns).param("n",name).update();
+    db.sql("""
+      insert into ouf_sem.artifact_revision(revision_id,artifact_id,revision_no,lifecycle_status,semantic_version,
+        label_json,description_json,definition_json,created_by_subject,published_at)
+      values(:r,:a,1,'ACTIVE','1.0.0','{"it":"Legame"}','{}',cast(:definition as jsonb),'tester',transaction_timestamp())
+      """).param("r",revision).param("a",artifact).param("definition",json.writeValueAsString(definition)).update();
+    db.sql("insert into ouf_sem.artifact_active_revision values(:a,:r,transaction_timestamp(),'tester')")
+        .param("a",artifact).param("r",revision).update();
+    publication(UUID.randomUUID(),revision,ns+name);
+    return revision;
   }
 
   @Test void currentSearchDoesNotReturnSupersededRevisionAndExactReadRetainsHistory() {

@@ -195,7 +195,7 @@ class RowModelLocalKeyTest {
         .isInstanceOf(RowModelGateway.Unavailable.class);
     var saved = pending.getFirst();
     verify(store).pause(saved.claim(), wait);
-    when(store.due()).thenReturn(saved);
+    when(store.due(false)).thenReturn(saved);
     var next = remote(!mode.equals("disabled"), store, owner, pins, basis);
     if (mode.equals("resume")) {
       next.deliverPending(actor -> id -> {});

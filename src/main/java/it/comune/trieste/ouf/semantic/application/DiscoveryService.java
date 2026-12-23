@@ -33,6 +33,7 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
   private static final String NO_CANDIDATE="NO_CREDIBLE_CANDIDATE";
   private final DiscoveryRecovery machine;
   private final DiscoveryFrame frame;
+  private final boolean mirrorRejected;
   private final ProviderCapacityProfile capacity;
   private final TransactionTemplate transactions;
   private final DiscoverySourcePolicy sourcePolicy;
@@ -82,6 +83,9 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     this.db=db;this.providers=List.copyOf(providers);this.parser=parser;this.json=json;
     this.machine=new DiscoveryRecovery(db,recovery,workerVersion);
     this.transactions=transactions;this.sourcePolicy=sourcePolicy;
+    // A missing snapshot has an explicit checkpoint identity and permits fallback.
+    mirrorRejected=providers.stream().anyMatch(p->p instanceof OntopiaMirrorProvider mirror
+        && mirror.enabled() && mirror.checkpointIdentity()==null);
     var inventory=providers.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId))
         .map(p->List.of(p.providerId(),p.enabled(),p.configurationIdentity())).toList();
     // Preserve the historical digest when off. Changing D-180 authority requires a D-141 frame transition.
@@ -103,6 +107,8 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
   ActiveRecovery activeRecovery(){
     return new ActiveRecovery(frame.digest(),requireActiveFrame(),recovery);
   }
+
+  DiscoveryRecoveryPolicy recoveryPolicy(){return recovery;}
 
   public String configurationDigest(){return frame.digest();}
   private List<SemanticDiscoveryProvider> enabledProviders(List<SemanticDiscoveryProvider> configured){
@@ -438,6 +444,37 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     return new Run(machine.admit(job,phase(plan),resume),plan);
   }
 
+  private void probeIdle(long generation){
+    for(var provider:enabledProviders(providers)){
+      if(!(provider instanceof SemanticDiscoveryProvider.HealthProbe health))continue;
+      var probe=transactions.execute(tx->{
+        var gate=frame.enter();
+        return gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && gate.generation()==generation
+            ? machine.reserveProbe(provider.providerId()) : null;
+      });
+      if(probe==null)continue;
+      ProviderFailurePolicy.Decision result;
+      try{
+        var traffic=new ProbeDiscoveryTraffic(db,transactions,capacity,frame,generation,provider.providerId(),
+            probe,recovery.slotRetry());
+        health.probe(java.time.Instant.now().plus(recovery.backoffCap()).minusMillis(100),probe.route(),traffic);
+        result=null;
+      }catch(ProbeDiscoveryTraffic.Deferred | JobDiscoveryTraffic.Stale | JobDiscoveryTraffic.ProfileDrift ignored){
+        // Local capacity says nothing about the provider: keep the incident code, so probes stay due.
+        return;
+      }catch(RuntimeException failure){
+        result=ProviderFailurePolicy.exception(failure);
+      }
+      var outcome=result;
+      transactions.executeWithoutResult(tx->{
+        var gate=frame.enter();
+        if(gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && gate.generation()==generation)
+          machine.finishProbe(probe,outcome==null?null:outcome.code(),outcome==null?0:outcome.retrySeconds());
+      });
+      return;
+    }
+  }
+
   private static List<String> phase(Plan plan){
     var remaining=plan.remaining();
     if(plan.localFirst() && DiscoverySourcePolicy.mirror(remaining.getFirst()))
@@ -452,6 +489,8 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     try{
       var initial=transactions.execute(tx->{
         var gate=frame.start();
+        frame.retireExecutions();
+        if(gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && !mirrorRejected)machine.resolveMirrorRejections();
         if(gate.runnable())db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
         return gate;
       });
@@ -472,6 +511,7 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
       if(run==null){
         if(initial.state()==DiscoveryFrame.State.ACTIVE){
           transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.reconcileDeferred();});
+          probeIdle(initial.generation());
         }else{
           transactions.executeWithoutResult(tx->frame.progress(machine,initial.generation()));
         }
@@ -500,8 +540,9 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
       var provider=plan.remaining().removeFirst();
       boolean local=plan.localFirst() && DiscoverySourcePolicy.mirror(provider);
       Reading reading;
+      var traffic=new JobDiscoveryTraffic(db,transactions,capacity,recovery,lease);
       try{
-        reading=readProvider(lease,provider,local);
+        reading=readProvider(lease,provider,local,traffic);
         if(reading.step().size()>64 || plan.completed().stream().mapToInt(Step::size).sum()+reading.step().size()>256)
           throw new IllegalArgumentException("candidate bound");
       }catch(JobDiscoveryTraffic.Stale stale){
@@ -523,6 +564,7 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
         transition(lease,()->{
           DiscoveryRecovery.started(db,recovery,lease,true);
           var outcome=finishProvider(lease,decision);
+          machine.recordFailureRoute(lease,traffic.operation());
           machine.pause(lease.job(),outcome.get("state").toString(),(String)outcome.get("code"),retryAt(outcome.get("next")));
         });
         return;
@@ -536,7 +578,10 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
       var checkpoint=last?null:checkpoint(plan,fallback?step:null);
       transition(lease,()->{
         if(local && !fallback)DiscoveryRecovery.started(db,recovery,lease,true);
-        finishProvider(lease,reading.optionalFailure());
+        if(reading.optionalFailure()!=null || !(provider instanceof SchemaGovProvider gateway)
+            || !machine.releaseUnproven(lease,route->traffic.covers(gateway.requiredRoutes(route))))
+          finishProvider(lease,reading.optionalFailure());
+        if(reading.optionalFailure()!=null)machine.recordFailureRoute(lease,traffic.operation());
         machine.release(job);
         if(last)publish(job,plan.completed());
         else machine.checkpoint(job,checkpoint);
@@ -576,7 +621,7 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     return write(payload);
   }
 
-  private Reading readProvider(Lease lease,SemanticDiscoveryProvider provider,boolean local){
+  private Reading readProvider(Lease lease,SemanticDiscoveryProvider provider,boolean local,JobDiscoveryTraffic traffic){
     Job job=lease.job();
     if(Thread.currentThread().isInterrupted())
       throw new it.comune.trieste.ouf.semantic.adapters.discovery.BoundedGatewayClient.ProviderFailure("PROVIDER_INTERRUPTED");
@@ -595,7 +640,6 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     var row=job.row();
     var query=new SemanticDiscoveryProvider.Query(row.get("requested_artifact_type").toString(),row.get("intent").toString(),
         languages(row.get("preferred_languages")),started.plusMillis(remaining),discoveryContext(row.get("provider_policy")));
-    var traffic=new JobDiscoveryTraffic(db,transactions,capacity,recovery,lease);
     var response=provider instanceof NamespaceFilteredDiscoveryProvider filtered
         ?filtered.searchWithNamespaceFilter(query,traffic)
         :new NamespaceFilteredDiscoveryProvider.FilteredResult(provider.searchWithExclusions(query),0);

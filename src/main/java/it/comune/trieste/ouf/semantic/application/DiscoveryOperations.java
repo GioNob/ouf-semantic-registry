@@ -36,7 +36,8 @@ public class DiscoveryOperations {
   public Snapshot snapshot(int limit) {
     var rows = db.sql("""
         select d.dependency_id,d.provider_id,d.state,d.generation,d.attempts,d.cumulative_attempts,
-          d.next_attempt_at,d.budget_deadline,i.incident_id,i.code,i.first_seen_at,i.last_seen_at,
+          case when d.state in ('BLOCKED','PAUSED_EXHAUSTED') then %s else d.next_attempt_at end as next_attempt_at,
+          d.budget_deadline,i.incident_id,i.code,i.first_seen_at,i.last_seen_at,
           case when isfinite(d.retry_not_before) then d.retry_not_before end as retry_not_before,
           coalesce(not isfinite(d.retry_not_before),false) as retry_hold_indefinite,
           i.attempts as incident_attempts,ouf_sem.discovery_operator_recoverable(d.state,i.code)
@@ -47,7 +48,8 @@ public class DiscoveryOperations {
                       when i.incident_id is not null then 2 else 3 end,
           i.last_seen_at desc nulls last,d.dependency_id
         limit :fetch
-        """).param("fetch",limit+1).query((rs, row) -> {
+        """.formatted(DiscoveryRecovery.PROBE_AT)).param("fetch",limit+1)
+        .param("cap",service.recoveryPolicy().backoffCap().getSeconds()).query((rs, row) -> {
           UUID incidentId=rs.getObject("incident_id",UUID.class);
           Incident incident=incidentId==null?null:new Incident(incidentId,rs.getString("code"),
               rs.getObject("first_seen_at",OffsetDateTime.class),rs.getObject("last_seen_at",OffsetDateTime.class),

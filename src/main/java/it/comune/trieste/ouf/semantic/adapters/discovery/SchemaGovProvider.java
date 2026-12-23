@@ -25,7 +25,42 @@ import org.springframework.stereotype.Component;
 
 @Component
 @EnableConfigurationProperties({SchemaGovProperties.class,GatewayOAuthProperties.class})
-public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
+public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider,
+    it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.HealthProbe {
+  private static final String PROBE_RESOURCE="https://w3id.org/italia/onto/CLV/lat";
+
+  @Override public void probe(Instant deadline){probe(deadline,null);}
+
+  public Set<DiscoveryTraffic.Route> requiredRoutes(DiscoveryTraffic.Route route){
+    // An installation that never admits the sample can only prove the search route.
+    // A refusal here would keep the incident open forever.
+    if(!cfg.admits(PROBE_RESOURCE))return Set.of(DiscoveryTraffic.Route.search);
+    return route==null?java.util.EnumSet.allOf(DiscoveryTraffic.Route.class):Set.of(route);
+  }
+
+  @Override public void probe(Instant deadline,DiscoveryTraffic.Route route){
+    probe(deadline,route,DiscoveryTraffic.NONE);
+  }
+
+  @Override public void probe(Instant deadline,DiscoveryTraffic.Route route,DiscoveryTraffic traffic){
+    var required=requiredRoutes(route);
+    if(required.contains(DiscoveryTraffic.Route.search))probeSearch(deadline,traffic);
+    if(required.contains(DiscoveryTraffic.Route.fetch)){
+      var rdf=fetch(PROBE_RESOURCE,deadline,traffic);
+      var model=new SafeRdfParser().model(rdf.body(),rdf.mediaType());
+      try{
+        if(!model.containsResource(model.getResource(PROBE_RESOURCE)))
+          throw new BoundedGatewayClient.ProviderFailure("PROVIDER_REQUEST_REJECTED");
+      }finally{model.close();}
+    }
+  }
+
+  private void probeSearch(Instant deadline,DiscoveryTraffic traffic){
+    var rows=new QueryCalls(deadline,traffic).select("SELECT (1 AS ?ok) WHERE {} LIMIT 1");
+    if(rows.size()!=1 || !"1".equals(rows.path(0).path("ok").path("value").asText()))
+      throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
+  }
+
   public static final String ID="SCHEMA_GOV_IT";
   public static final String FETCH_DENIED="CANDIDATE_FETCH_DENIED";
   private static final Logger LOG=LoggerFactory.getLogger(SchemaGovProvider.class);
@@ -206,10 +241,14 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
       sent++;
       URI endpoint=underGateway(cfg.searchPath());
       String form="query="+enc(query)+"&format="+enc("application/sparql-results+json");
+      traffic.operation(DiscoveryTraffic.Route.search);
       var response=client.postForm(cfg.gatewayBaseUrl(),endpoint,form,timeout(deadline),cfg.maxResponseBytes(),JSON,traffic);
       try {
         JsonNode root=json.readTree(response.body());
-        if(root!=null && root.path("results").path("bindings").isArray())return root.path("results").path("bindings");
+        if(root!=null && root.path("results").path("bindings").isArray()){
+          traffic.succeeded(DiscoveryTraffic.Route.search);
+          return root.path("results").path("bindings");
+        }
       }catch(java.io.IOException invalid){
         throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID",invalid);
       }
@@ -260,8 +299,11 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
         && namespace.codePoints().noneMatch(Character::isISOControl) ? namespace : null;
   }
   private BoundedGatewayClient.Response fetch(String resource,Instant deadline,DiscoveryTraffic traffic){
-    return client.get(cfg.gatewayBaseUrl(),underGateway(cfg.fetchPath()+"?uri="+enc(resource)),
+    traffic.operation(DiscoveryTraffic.Route.fetch);
+    var response=client.get(cfg.gatewayBaseUrl(),underGateway(cfg.fetchPath()+"?uri="+enc(resource)),
         timeout(deadline),cfg.maxResponseBytes(),RDF,traffic,resource);
+    traffic.succeeded(DiscoveryTraffic.Route.fetch);
+    return response;
   }
   private Duration timeout(Instant deadline){
     if(Thread.currentThread().isInterrupted())throw new BoundedGatewayClient.ProviderFailure("PROVIDER_INTERRUPTED");

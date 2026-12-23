@@ -8,34 +8,48 @@ import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.sql.Timestamp;
 import java.time.*;
 import java.util.*;
-import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** An ordered stream per tenant. A failed head keeps its budget even when later releases arrive. */
+/**
+ * One announcement per tenant: the current release. Onboarding acknowledges an event only while it equals
+ * the catalog served by Semantic, and then invalidates every practice bound to any other release. An older
+ * event therefore can never be acknowledged, and the newer one has its whole effect: it takes its place.
+ *
+ * READY -> CLAIMED -> ACKED. A failure that can pass returns to READY. A rejected event is BLOCKED: it holds
+ * neither the catalog nor the next release, and is checked again at the same pace. No state waits for a person.
+ * EXHAUSTED is only read, from the previous version.
+ */
 public final class RowModelOutbox {
   private static final String PENDING = """
       from ouf_sem.row_model_catalog_outbox
       where tenant_id=? and state not in ('BASELINE','ACKED')
       """;
-  private static final int[] DELAYS = {5, 15, 60, 300, 900};
-  private static final int CAPACITY = 256;
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(RowModelOutbox.class);
   private static final int LEASE = 30;
+  private static final Duration WINDOW = Duration.ofHours(24);
   private final JdbcTemplate db;
   private final TransactionTemplate tx;
   private final String tenant, destination;
   private final Clock clock;
+  private final boolean codelists;
 
   record Event(UUID eventId, Catalog catalog, String generation) {}
   private record Entry(long epoch, Event event, String destination, String state,
                        int attempts, Instant deadline, Instant next, long session) {}
 
   public RowModelOutbox(JdbcTemplate db, TransactionTemplate tx, String tenant, String destination, Clock clock) {
+    this(db, tx, tenant, destination, clock, false);
+  }
+
+  public RowModelOutbox(JdbcTemplate db, TransactionTemplate tx, String tenant, String destination, Clock clock,
+      boolean codelists) {
     this.db = db;
     this.tx = tx;
     this.tenant = tenant;
     this.destination = destination;
     this.clock = clock;
+    this.codelists = codelists;
   }
 
   private Entry first(String query) {
@@ -79,6 +93,23 @@ public final class RowModelOutbox {
     db.query("select pg_advisory_xact_lock(hashtextextended(?, 0))", rs -> { }, "row-model:" + tenant);
   }
 
+  // The configuration of the replica that loads the catalog decides the recipient. What is still unconfirmed
+  // goes to the new one with the same eventId, at once: the old waits belonged to the old recipient.
+  void redirect() {
+    tx.executeWithoutResult(ignored -> {
+      lockStream();
+      var prior = latest();
+      if (prior == null || destination.equals(prior.destination)) return;
+      // The head may be a BASELINE with the announcement still waiting below it.
+      db.update("""
+          update ouf_sem.row_model_catalog_outbox set destination_hash=?,next_at=?,
+            state=case when starts_with(last_error,'HELD_') then 'BLOCKED' when state in ('BASELINE','ACKED') then state else 'READY' end
+          where tenant_id=? and (epoch=? or state not in ('BASELINE','ACKED'))
+          """, destination, Timestamp.from(clock.instant()), tenant, prior.epoch);
+      log.warn("row-model notifications have a new recipient epoch={}", prior.epoch);
+    });
+  }
+
   void observe(Release release) { observe(release, false); }
 
   // First D-180 publication must invalidate Onboarding's installed base too.
@@ -87,6 +118,7 @@ public final class RowModelOutbox {
   private void observe(Release release, boolean notifyFirst) {
     tx.executeWithoutResult(ignored -> {
       lockStream();
+      redirect();
       var prior = latest();
       long epoch = release.pins().epoch();
       if (prior != null) {
@@ -94,9 +126,8 @@ public final class RowModelOutbox {
           requireCurrent(release);
           return;
         }
-        if (!destination.equals(prior.destination)) throw new Unavailable();
-        if (pending() >= CAPACITY) throw new AdmissionFull(release.revision());
       }
+      boolean unchanged = prior == null ? !notifyFirst : matches(prior, release);
       var catalog = release.view().catalog();
       Instant now = clock.instant();
       db.update("""
@@ -104,10 +135,19 @@ public final class RowModelOutbox {
           (tenant_id,epoch,event_id,catalog_version,publication_set_id,catalog_hash,generation,
            destination_hash,state,deadline,next_at) values (?,?,?,?,?,?,?,?,?,?,?)
           """, tenant, epoch, UUID.randomUUID(), catalog.version(), catalog.publicationSetId(), catalog.hash(),
-          release.view().generation(), destination,
-          (prior == null ? !notifyFirst : matches(prior, release)) ? "BASELINE" : "READY",
-          Timestamp.from(now.plus(Duration.ofHours(24))), Timestamp.from(now));
+          release.view().generation(), destination, unchanged ? "BASELINE" : "READY",
+          Timestamp.from(now.plus(WINDOW)), Timestamp.from(now));
+      if (!unchanged) supersede(epoch);
     });
+  }
+
+  // The predecessor reads ACKED as delivered, so a return does not send an event nobody can accept.
+  private void supersede(long epoch) {
+    db.update("""
+        update ouf_sem.row_model_catalog_outbox set state='ACKED'
+        where tenant_id=? and epoch<? and state not in ('BASELINE','ACKED')
+          and not starts_with(coalesce(last_error,''),'HELD_')
+        """, tenant, epoch);
   }
 
   int pending() { return db.queryForObject("select count(*) " + PENDING, Integer.class, tenant); }
@@ -161,59 +201,84 @@ public final class RowModelOutbox {
   private Entry claim(Revision validated) {
     return tx.execute(ignored -> {
       lockStream();
-      var head = first(PENDING + " order by epoch limit 1 for update");
-      if (head == null || !Set.of("READY", "CLAIMED").contains(head.state)) return null;
-      // Check the stream's latest revision, not the historical event at the FIFO head.
-      // A newer validated release can drain a full stream while awaiting admission.
-      var current = currentRevision();
-      if (!current.equals(validated) && (current.epoch() >= validated.epoch() || pending() < CAPACITY))
-        return null;
+      var event = first(PENDING + " order by epoch desc limit 1 for update");
+      // Onboarding reads back /catalog: announce only what this replica validated as current.
+      // After a change of destination, wait for redirect.
+      if (event == null || !destination.equals(event.destination) || !currentRevision().equals(validated)) return null;
       var now = clock.instant();
-      if (now.isBefore(head.next)) return null;
-      if (!destination.equals(head.destination) || head.attempts >= 128 || now.plusSeconds(LEASE).isAfter(head.deadline)) {
-        db.update("update ouf_sem.row_model_catalog_outbox set state=? where event_id=?",
-            destination.equals(head.destination) ? "EXHAUSTED" : "BLOCKED", head.event.eventId);
-        return null;
+      if (now.isBefore(event.next)) return null;
+      if ("BLOCKED".equals(event.state) && Boolean.TRUE.equals(db.queryForObject(
+          "select starts_with(last_error,'HELD_') from ouf_sem.row_model_catalog_outbox where event_id=?",
+          Boolean.class, event.event.eventId))) return null;
+      int attempts = event.attempts;
+      long session = event.session;
+      var deadline = event.deadline;
+      if (attempts >= 128 || now.plusSeconds(LEASE).isAfter(deadline)) {
+        // The window bounds the counter, not the delivery. The new one keeps the slowest pace reached.
+        attempts = Math.min(attempts, RowModelFailure.DELAYS.length);
+        session++;
+        deadline = now.plus(WINDOW);
+        log.warn("row-model notification still pending event={} epoch={} window={}", event.event.eventId, event.epoch, session);
       }
       // A crashed sender consumes an attempt. Reconciliation uses the original eventId at the owner.
       var lease = now.plusSeconds(LEASE);
       db.update("""
-          update ouf_sem.row_model_catalog_outbox set state='CLAIMED', attempts=attempts+1, next_at=?
-          where event_id=?
-          """, Timestamp.from(lease), head.event.eventId);
-      return new Entry(head.epoch, head.event, destination, "CLAIMED", head.attempts + 1, head.deadline, lease, head.session);
+          update ouf_sem.row_model_catalog_outbox set state='CLAIMED', previous_attempts=previous_attempts+attempts-?,
+            attempts=?+1, recovery_session=?, deadline=?, next_at=? where event_id=?
+          """, attempts, attempts, session, Timestamp.from(deadline), Timestamp.from(lease), event.event.eventId);
+      return new Entry(event.epoch, event.event, destination, "CLAIMED", attempts + 1, deadline, lease, session);
     });
   }
 
-  private void finish(Entry claim, String state, Instant next) {
-    db.update("""
+  private boolean finish(Entry claim, String state, Instant next) {
+    return db.update("""
         update ouf_sem.row_model_catalog_outbox set state=?, next_at=?
         where event_id=? and state='CLAIMED' and attempts=? and recovery_session=? and next_at>?
-        """, state, Timestamp.from(next), claim.event.eventId, claim.attempts, claim.session, Timestamp.from(clock.instant()));
+        """, state, Timestamp.from(next), claim.event.eventId, claim.attempts, claim.session,
+        Timestamp.from(clock.instant())) == 1;
+  }
+
+  // The recipient compares the notice with the catalog it reads: both must name the generation the same way.
+  private Event notice(Event event) {
+    return codelists ? new Event(event.eventId, event.catalog,
+        CodelistEvidenceReader.generation(new View(event.catalog, event.generation))) : event;
   }
 
   void deliver(RowModelGateway gateway, Revision validated) {
     var claim = claim(validated);
     if (claim == null) return;
     try {
-      gateway.catalogChanged(canonical(JSON.valueToTree(claim.event)).getBytes(UTF_8));
+      gateway.catalogChanged(canonical(JSON.valueToTree(notice(claim.event))).getBytes(UTF_8));
     } catch (RuntimeException failure) {
       var requested = RowModelFailure.retryAfter(failure);
-      if (requested == null) {
-        finish(claim, "BLOCKED", clock.instant());
+      var delay = RowModelFailure.backoff(claim.attempts);
+      if (requested != null && requested.compareTo(delay) > 0)
+        // Honour the recipient, but a wait beyond a day would stop the stream for good.
+        delay = requested.compareTo(WINDOW) > 0 ? WINDOW : requested;
+      var next = clock.instant().plus(delay);
+      var denial = failure instanceof RowModelGateway.Rejected rejected ? rejected.denial : null;
+      String cause = denial != null ? "HELD_" + denial : RowModelFailure.code(failure);
+      tx.executeWithoutResult(ignored -> {
+        if (finish(claim, requested == null ? "BLOCKED" : "READY", next)) db.update("""
+            update ouf_sem.row_model_catalog_outbox set last_error=?, failing_since=coalesce(failing_since,?) where event_id=?
+            """, cause, Timestamp.from(clock.instant()), claim.event.eventId);
+      });
+      if (denial != null) {
+        log.warn("row-model notification HELD event={} cause={} action=REQUEST_NEW_THS_CONFIRMATION",
+            claim.event.eventId, cause);
         return;
       }
-      long base = DELAYS[Math.min(claim.attempts, DELAYS.length) - 1] * 1000L;
-      Duration delay = Duration.ofMillis(base + ThreadLocalRandom.current().nextLong(base / 5 + 1));
-      if (requested.compareTo(delay) > 0) delay = requested;
-      var now = clock.instant();
-      if (claim.attempts >= 128 || delay.compareTo(Duration.between(now, claim.deadline.minusSeconds(LEASE))) > 0) {
-        // An unrepresentable hold must never be shortened into a renewable budget.
-        if (delay.compareTo(Duration.ofDays(365000)) > 0) finish(claim, "BLOCKED", now);
-        else finish(claim, "EXHAUSTED", now.plus(delay));
-      } else finish(claim, "READY", now.plus(delay));
+      log.warn("row-model notification waiting event={} cause={} attempts={} next={}", claim.event.eventId,
+          cause, claim.attempts, next);
       return;
     }
-    finish(claim, "ACKED", clock.instant());
+    tx.executeWithoutResult(ignored -> {
+      // Rows left behind by the predecessor share the fate of the release that replaced them.
+      if (!finish(claim, "ACKED", clock.instant())) return;
+      db.update("""
+          update ouf_sem.row_model_catalog_outbox set last_error=null, failing_since=null where event_id=?
+          """, claim.event.eventId);
+      supersede(claim.epoch);
+    });
   }
 }

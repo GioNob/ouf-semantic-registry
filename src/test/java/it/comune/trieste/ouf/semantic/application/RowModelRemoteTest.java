@@ -25,6 +25,22 @@ class RowModelRemoteTest {
   private RowModelRemote remote;
   private final Onboarding owner = new Onboarding();
 
+  @Test void pinConfiguration() {
+    var base = java.net.URI.create("https://ordinary.invalid/api/internal/v2/onboarding/row-model/");
+    java.util.function.Function<java.net.URI, RowModelRemoteProperties> settings = pin ->
+        new RowModelRemoteProperties("tenant", "owner", temp, temp, base.resolve("attest"),
+            base.resolve("catalog-changed"), base.resolve("token"), "consumer", temp, pin);
+    var config = new RowModelRemoteConfiguration();
+    var codes = new RowModelNegotiation(true, List.of(), false, true, List.of());
+    assertThatIllegalArgumentException().isThrownBy(() -> config.rowModelGateway(settings.apply(null),
+        new com.fasterxml.jackson.databind.ObjectMapper(), codes)).withMessageContaining("pin-uri");
+    for (String invalid : List.of("http://codes.invalid" + base.getPath() + "pin", "pin?x", "pin#x",
+        "pin/", "../row-model/pin", "https://user@codes.invalid" + base.getPath() + "pin")) {
+      var uri = invalid.startsWith("http") ? java.net.URI.create(invalid) : java.net.URI.create(base + invalid);
+      assertThatIllegalArgumentException().isThrownBy(() -> settings.apply(uri)).withMessageContaining("pin-uri");
+    }
+  }
+
   private final class Onboarding implements RowModelGateway {
     RowModelCatalog.View pinned;
     final List<ObjectNode> received = new ArrayList<>();

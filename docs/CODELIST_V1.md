@@ -1,0 +1,49 @@
+# Verifica dei vocabolari D-158
+
+Prima di attivare i vocabolari impostare `ouf.semantic.row-model.remote.pin-uri` (`OUF_SEM_ROW_MODEL_PIN_URI`) sull?indirizzo HTTPS del Gateway dedicato agli scambi, ad esempio `https://vocabolari.example.org/api/internal/v2/onboarding/row-model/pin`. Il percorso deve terminare come nell?esempio, senza credenziali, query o frammento. Letture, verifiche di permesso e sonde HEAD usano questo indirizzo. Attest, csv-evidence e catalog-changed restano sul Gateway ordinario. Senza la propriet?, il profilo remoto con vocabolari attivi fallisce all?avvio. A vocabolari spenti, se manca la propriet?, Semantic sostituisce `attest` con `pin` in `attest-uri`.
+
+Le migrazioni V41 e V44 sono additive. Il profilo richiede IAM, row-model remoto v2, la chiave CSV e la configurazione di Onboarding già in uso. Il flag `ouf.semantic.row-model.codelist-v1-enabled` parte spento. Abilitarlo sul banco dopo aver installato il contratto. Verificare poi i lettori di Ingestion e UDP, il primo lotto riservato e infine Onboarding e MCP. Nessuna conversione delle mappe esistenti. Spegnere il flag impedisce verifiche e nuove approvazioni del profilo e sospende il worker. Conservare le chiavi, le sessioni e i lettori autorizzati fino al ritiro governato delle pubblicazioni.
+
+## Configurazione della release
+
+Ogni elemento di `ouf.semantic.row-model.vocabularies` associa `catalog-hash`, `generation` nativa del catalogo, `property-iri`, `range-iri`, `scheme-iri`, `edition`, `revision-id` e l'eventuale `branch-iri`. Il ramo predefinito è lo schema intero. I predicati RDF per livello e date sono configurabili con `level-predicate`, `from-predicate`, `until-predicate`. Ometterli solo quando il vocabolario non ha quel vincolo. Usare nuove revisioni per modifiche governate. Più scelte per la stessa proprietà e range provocano astensione. L'indice deriva dai concetti ammessi della release, con notazioni, antenati, etichette SKOS e intervalli. Le etichette senza lingua sono marcate `und`.
+
+Per LOCAL_MAP configurare `local-map-ref` e `local-map` con autorità, schema, edizione, revisione ed entries come nel vettore 08. Il digest riguarda l'intero oggetto. La distribuzione della mappa locale ai runtime è separata dall'indice. Nessun aggiornamento automatico della regola o delega THS è implicito.
+
+## Scambio con Onboarding
+
+Il trasporto è [ouf.codelist-exchange.v1](../contracts/ouf.codelist-exchange.v1/CONTRATTO.md). La CI esegue `node contracts/ouf.codelist-exchange.v1/verify.mjs` e Maven verifica il manifesto del proprietario, il profilo e lo schema incluso nel JAR. Usare Node 22 o successivo.
+
+Con il flag acceso il POST vuoto a `/api/internal/v1/semantic/row-model/catalog` restituisce catalog, generation ed extensions. I digest esadecimali nativi prendono il prefisso `sha256:` al confine HTTP. Le rotte di questo profilo escludono Idempotency-Key e rispondono con Cache-Control no-store.
+
+Il POST `/api/internal/v1/semantic/row-model/codelist` ammette VERIFY, VERIFY_PAGE e VERIFY_FINAL. Le pratiche CSV con prove richiedono anche il supporto esistente `csv-reader-proofs-v1`. I selettori practiceRef, batchId, analysisId ed expectedRevision formano un gruppo indivisibile, ripetuto nell'ordine indicato dopo profileId e profileVersion nella query del pin. La revisione della discovery può essere zero. Onboarding controlla batch e revisione contro il mandato della pratica. Semantic controlla pratica, analisi, profilo, file, unità e digest delle prove ridotte.
+
+Il digest stabile esclude evidenceHashes. A ogni uso verificare anche la presenza dell'attestazione della foglia. La V44 registra il legame accanto alla ricevuta, senza modificarne l'impronta. Una ricevuta storica priva del legame non può dimostrare la verifica corrente. Le astensioni senza regola restituiscono solo summary. Con una ricevuta negativa si aggiunge solo receipt. I dati esecutivi restano tra i servizi autorizzati.
+
+La V44 salva pagina cifrata e prossimo offset nella stessa transazione. Una ripetizione identica restituisce lo stesso ACK. Il completamento ricostruisce la prova ordinata, ricontrolla conteggio e digest e usa la stessa operazione della richiesta diretta. Al riavvio basta il comando finale cifrato con il prefisso durevole. Conservare la chiave CSV e la configurazione della destinazione per tutta la durata del materiale.
+
+### Lettori e sonda
+
+Configurare `index-readers` con i due client di servizio distinti da Onboarding, mTLS e grant correnti per riferimento. Entrambi usano POST sotto `/api/internal/v1/semantic/row-model/codelist`.
+
+* `/index` richiede `ouf.semantic.row-model.read` sul riferimento dell'indice. L'ordinale −1 seleziona il manifesto. Verificare H(concepts) di ogni pagina in ordine IRI_UTF16 e H dell'indice ricostruito. Il manifesto viene sigillato dopo la ricostruzione e la lettura richiede una ricevuta collegata.
+* `/artifact` richiede `ouf.semantic.codelist.artifact.read` sul digest. Le chiavi comprendono tenant, fonte, generazione, tipo e digest. La transazione della ricevuta salva anche evidenza, ricevuta ed eventuale mappa locale cifrate. La lettura ricontrolla il candidato e H(content).
+* HEAD sulla rotta di verifica richiede l'identità di Onboarding autenticata dal Gateway e il solo scope `ouf.semantic.row-model.assess.probe` associato al certificato. Verificare sul banco il legame mTLS con il principal IAM. Semantic registra l'ambito dopo la validazione della richiesta e dei grant, prima di controllare gli slot di verifica. Anche una prima richiesta CSV respinta per pressione può quindi usare HEAD senza locator. La sonda controlla catalogo, ambito della fonte, disponibilità del registro e capacità. Per SOURCE_OUTCOME_UNKNOWN considera anche una prenotazione rimasta RUNNING. Il 204 ripete ambito e causa con il profilo e un epoch crescente PostgreSQL. Non avvia verifiche.
+
+## Ripresa e limiti
+
+Il worker riprende una richiesta dovuta ogni cinque secondi. Attese di 5, 15, 60, 300 e 900 secondi più jitter fino al 20%, rispettando Retry-After. Massimo 128 tentativi o 24 ore. Una prenotazione interrotta consuma il tentativo. Dopo l'esaurimento la sonda usa la stessa lettura idempotente del pin con grant e catalogo attuali. Solo un esito positivo consente la nuova sessione automatica con storico e contatori cumulativi. Dopo una sonda negativa attendere almeno un'ora e rispettare eventuali attese maggiori. Revoca e divergenze impediscono la ripresa.
+
+Limiti locali di 8 richieste pendenti per fonte, 64 per tenant, 2 MiB per richiesta di verifica, 64 MiB per sessione di pagine cifrate e 1 GiB per tenant per pagine di evidenza e artefatti. La quota locale richiede dimensionamento e ritiro governato. Nessuna eliminazione automatica. Restano da qualificare memoria per l'indice completo, chiavi, riavvio reale multiprocesso e integrazione IAM con Gateway e lettori. Nessun alert reale.
+
+### Vincoli da riallineare con il proprietario
+
+* `exchange.schema.json:10515,10669,10839` ammette profileVersion fino a 9007199254740991, mentre il selettore del pin a riga 9513 si ferma a 2147483647. Uniformare i tre ingressi al massimo del selettore. Semantic rifiuta i valori non rileggibili prima della prenotazione.
+
+Per D-174 il PIN dei vocabolari e il rinnovo del suo token condividono la classificazione di 408, 429 e ogni 5xx. Semantic rispetta Retry-After valido. Se l'emittente rifiuta la credenziale, il chiamante riceve ancora l'errore e la sessione conserva il pendente con motivo CREDENTIAL. La ripresa rilegge la credenziale entro il budget della sessione. RowModelFailure.exchangeRetry distingue le attese dai rifiuti definitivi.
+
+Sulle rotte dello scambio, una policy IAM assente o scaduta produce 503 anche prima della prenotazione. Un diniego esplicito produce 403. Se la prima registrazione CSV fallisce prima di lasciare una traccia, HEAD verifica comunque identit?, certificato e permesso sull'ambito. Senza una fonte risolvibile pu? attestare solo la capacit? del tenant e la disponibilit? del catalogo e del database. La sonda non registra fonti e non autorizza VERIFY, che ricontrolla i limiti per fonte.
+
+Il controllo dell'artefatto evidence comprende l'involucro JSON canonico e usa lo stesso limite di 64 MiB prima della prenotazione, al deposito e alla lettura. CodelistExchangeTest verifica 8.192 osservazioni per 2.335.024 byte. Il limite di 2 MiB vale per la singola richiesta in ingresso.
+
+Le prove di modulo comprendono CodelistExchangeTest, CodelistExchangeApiTest, CodelistPinClientTest, CodelistIndexTest e CodelistVerificationTest. CodelistPersistenceRuntimeTest richiede PostgreSQL e verifica anche la ripresa su nuova istanza, i conflitti di pagina e il deposito collegato alla ricevuta.

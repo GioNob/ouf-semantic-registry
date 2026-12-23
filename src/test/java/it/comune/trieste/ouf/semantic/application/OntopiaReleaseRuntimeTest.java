@@ -143,6 +143,21 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
     assertThat(queue().pending()).isZero();
     assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_publication_attempt",Integer.class)).isEqualTo(2);
     assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_catalog_load",Integer.class)).isZero();
+    // Upgrade an incident stopped by the predecessor, then cross both limits again.
+    db.update("""
+        update ouf_sem.ontopia_publication_attempt set next_at=now(), state='EXHAUSTED', attempts=128,
+          deadline=now()-interval '1 day', failing_since=now()-interval '2 days'
+        """);
+    var since = db.queryForObject("select failing_since from ouf_sem.ontopia_publication_attempt",java.sql.Timestamp.class).toInstant();
+    var delayed = worker(first,1,broken);
+    assertThat(delayed.poll().revision()).isEqualTo(base.revision());
+    serving(delayed,base);
+    assertThat(delayed.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.EXHAUSTED);
+    assertThat(db.queryForObject("""
+        select state='EXHAUSTED' and attempts=129 and failing_since=? and next_at > now()+interval '14 minutes'
+        from ouf_sem.ontopia_publication_attempt
+        """,Boolean.class,java.sql.Timestamp.from(since))).isTrue();
+    assertThat(worker(first,1,queue()).poll().revision()).isEqualTo(base.revision());
     db.update("update ouf_sem.ontopia_publication_attempt set next_at=now()");
     var leader = spy(publisher(first));
     var preparing = new CountDownLatch(1);
@@ -167,7 +182,8 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
     serving(primary,release);
     serving(replica,release);
     assertThat(replica.poll().evaluator().table().property(B+"inversa").domains()).containsExactly(A+"Strumento");
-    assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_release",Integer.class)).isEqualTo(3);
+    assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_release",Integer.class)).isEqualTo(130);
+    assertThat(db.queryForObject("select count(*) from ouf_sem.ontopia_publication_attempt",Integer.class)).isZero();
     assertThatThrownBy(() -> attempts.publish(lost, () -> fail("expired worker"))).isInstanceOf(RowModelCatalog.Temporary.class);
     var set = release.view().catalog().publicationSetId();
     var before = member(set, A+"focale");

@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.semantic.application;
 import static it.comune.trieste.ouf.semantic.application.RowModelCatalog.*;
 
 import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
+import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.io.IOException;
 import java.nio.file.NoSuchFileException;
 import java.time.*;
@@ -33,8 +34,8 @@ final class OntopiaPublicationWorker {
   Release advance(RowModelCatalog catalog, Release ready) {
     try {
       switch (phase) {
-        case REJECTED, EXHAUSTED, PUBLISHED -> { return ready; }
-        case PAUSED -> { if (Instant.now().isBefore(next)) return ready; }
+        case PUBLISHED -> { return ready; }
+        case REJECTED, EXHAUSTED, PAUSED -> { if (Instant.now().isBefore(next)) return ready; }
         case WAITING_FOR_FRAME -> publisher.checkFrame();
         case WAITING_FOR_ACK -> { if (live.latest().pending()) return ready; }
         case PENDING, FOLLOWING -> { }
@@ -44,20 +45,29 @@ final class OntopiaPublicationWorker {
       storageFailures = 0;
       return run(catalog, ready, ticket);
     } catch (Exhausted spent) {
+      next = spent.next;
       phase = Phase.EXHAUSTED;
+    } catch (Rejected refused) {
+      next = refused.next;
+      phase = Phase.REJECTED;
     } catch (Temporary busy) {
       next = busy.next;
       phase = next.equals(Instant.EPOCH) ? Phase.FOLLOWING : Phase.PAUSED;
     } catch (ArtifactService.Conflict denied) {
+      next = RowModelCatalogAttempts.retryAt(Instant.now(), RowModelFailure.DELAYS.length);
       phase = DiscoveryFrame.DENIED.equals(denied.getMessage()) ? Phase.WAITING_FOR_FRAME : Phase.REJECTED;
     } catch (RuntimeException unavailable) {
       // The store itself is unreachable. Leave any outstanding durable lease intact.
-      if (!RowModelFailure.transientDatabase(unavailable)) phase = Phase.REJECTED;
+      if (!RowModelFailure.temporaryDatabase(unavailable)) {
+        next = RowModelCatalogAttempts.retryAt(Instant.now(), RowModelFailure.DELAYS.length);
+        phase = Phase.REJECTED;
+      }
       else {
         var now = Instant.now();
         if (storageFailures == 0) storageDeadline = now.plus(Duration.ofHours(24));
         next = RowModelCatalogAttempts.retryAt(now, ++storageFailures);
-        phase = storageFailures >= 128 || !next.isBefore(storageDeadline) ? Phase.EXHAUSTED : Phase.PAUSED;
+        phase = storageFailures >= 128 || !now.isBefore(storageDeadline) ? Phase.EXHAUSTED : Phase.PAUSED;
+        if (phase == Phase.EXHAUSTED) next = RowModelCatalogAttempts.retryAt(now, RowModelFailure.DELAYS.length);
       }
     }
     return ready;
@@ -73,7 +83,11 @@ final class OntopiaPublicationWorker {
       publisher.checkFrame();
       phase = Phase.PREPARING;
       var plan = publisher.prepare(ready.installed(), head, discovery);
-      if (plan == null) return waitFor(ticket, ready, Phase.PUBLISHED);
+      if (plan == null) {
+        budget.publish(ticket, () -> {});
+        phase = Phase.PUBLISHED;
+        return ready;
+      }
       phase = Phase.PUBLISHING;
       var result = catalog.publish(budget, ticket, ready, head, plan);
       phase = Phase.PUBLISHED;
@@ -82,9 +96,13 @@ final class OntopiaPublicationWorker {
       if (failure instanceof ArtifactService.Conflict && DiscoveryFrame.DENIED.equals(failure.getMessage()))
         return waitFor(ticket, ready, Phase.WAITING_FOR_FRAME);
       boolean transientFailure = failure instanceof Temporary || failure instanceof NoSuchFileException
-          || RowModelFailure.transientDatabase(failure);
-      next = budget.failed(ticket, transientFailure ? null : rejection(failure));
-      phase = transientFailure ? Phase.PAUSED : Phase.REJECTED;
+          || failure instanceof RowModelGateway.Unavailable || RowModelFailure.transientDatabase(failure);
+      if (failure instanceof RowModelGateway.Unavailable gateway)
+        next = budget.failed(ticket, null, Instant.now().plus(gateway.retryAfter));
+      else if (failure instanceof Temporary wait && !wait.next.equals(Instant.EPOCH))
+        next = budget.failed(ticket, null, wait.next);
+      else next = budget.failed(ticket, transientFailure ? null : rejection(failure));
+      phase = !transientFailure ? Phase.REJECTED : ticket.expired(Instant.now()) ? Phase.EXHAUSTED : Phase.PAUSED;
       return ready;
     }
   }

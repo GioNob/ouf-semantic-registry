@@ -7,6 +7,7 @@ import it.comune.trieste.ouf.semantic.adapters.discovery.ClassExpressions;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Term;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Triple;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
 import java.util.*;
 import org.apache.jena.vocabulary.*;
 
@@ -19,9 +20,10 @@ public final class AssessmentRules {
   private final Set<String> gaps = new LinkedHashSet<>();
   private final Set<String> reasons = new LinkedHashSet<>();
   // Generic literals and class unions. Historical receipts never admitted either.
-  static final String AUTOMATIC_VERSION = "d129-assess-v4";
+  static final String AUTOMATIC_VERSION = "d129-assess-v5";
   private final boolean live;
   private boolean incompatible;
+  private com.fasterxml.jackson.databind.JsonNode column;
   private int domainDistance = Integer.MAX_VALUE;
   private int rangeDistance = Integer.MAX_VALUE;
 
@@ -53,7 +55,12 @@ public final class AssessmentRules {
     return new Match(domain == null ? 0 : rules.domainDistance, range == null ? 0 : rules.rangeDistance);
   }
 
-  record Result(Verdict verdict, List<Evidence> evidence, List<String> gaps, List<String> reasons) {}
+  static final String CODELIST_VERSION = "d129-assess-v4";
+  private static final String REQUIRED = "CODELIST_RESOLUTION_REQUIRED";
+
+  record Result(Verdict verdict, List<Evidence> evidence, List<String> gaps, List<String> reasons) {
+    boolean conditional() { return evidence.stream().anyMatch(e -> REQUIRED.equals(e.code())); }
+  }
 
   // A row-model result never qualifies as a D-129 FIT receipt.
   static RowModelAssessmentService.Status rowModelStatus(boolean schema, boolean failed) {
@@ -63,6 +70,7 @@ public final class AssessmentRules {
   }
 
   static String version(TableOntology ontology, Target target, Term candidate) {
+    if (target.transform().typed()) return CsvReaderProofs.RULES;
     if (!ontology.live()) return VERSION;
     var terms = new ArrayList<Term>(List.of(candidate));
     for (String link : target.path().subList(0, target.path().size() - 1)) {
@@ -76,8 +84,54 @@ public final class AssessmentRules {
 
   static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
                          boolean releaseAdmitted) {
+    return evaluate(ontology, request, context, candidate, releaseAdmitted, null);
+  }
+
+  static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
+                         boolean releaseAdmitted, CsvReaderProofs proofs) {
+    return evaluate(ontology, request, context, candidate, releaseAdmitted, proofs, null);
+  }
+
+  static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
+                         boolean releaseAdmitted, CsvReaderProofs proofs, RowModelIndex index) {
+    return evaluate(ontology, request, context, candidate, releaseAdmitted, proofs, index, List.of());
+  }
+
+  static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
+                         boolean releaseAdmitted, CsvReaderProofs proofs, RowModelIndex index,
+                         List<RowModelNegotiation.Vocabulary> configured) {
     var rules = new AssessmentRules(ontology.live());
+    if (request.target().transform().typed()) {
+      if (proofs == null) throw new IllegalArgumentException(CsvReaderProofs.CONTEXT);
+      rules.column = proofs.check(request.target(), context.targetProfile());
+    }
     rules.check(ontology, request.target(), context, candidate, releaseAdmitted);
+    if (index != null && ontology.live() && "table:0".equals(context.profile().unitRef())
+        && context.targetProfile().dataType() == DataType.STRING
+        && rules.reasons.equals(Set.of("OBJECT_RESOLUTION_REQUIRED"))) {
+      // A published terminal may have the same IRI but different constraints from the mirror.
+      var mirrored = ontology.property(candidate.iri());
+      if (mirrored != null && candidate.domain().declarations().equals(mirrored.domain().declarations())
+          && candidate.range().declarations().equals(mirrored.range().declarations())) {
+        var schemes = index.schemes(candidate.iri()).stream()
+            .filter(s -> candidate.vocabularies().allows(s.schemeIri())).toList();
+        if (schemes.size() > 20 && !configured.isEmpty()) {
+          // Stable partition preserves the index order within each group.
+          record Pair(String scheme, String range) {}
+          var preferred = new HashSet<Pair>();
+          for (var v : configured) preferred.add(new Pair(v.schemeIri(), v.rangeIri()));
+          schemes = schemes.stream().sorted(Comparator.comparing(s ->
+              !preferred.contains(new Pair(s.schemeIri(), s.rangeIri())))).toList();
+        }
+        if (!schemes.isEmpty()) {
+          rules.gaps.remove("OBJECT_RESOLUTION_REQUIRED");
+          rules.reasons.remove("OBJECT_RESOLUTION_REQUIRED");
+          rules.evidence.add(new Evidence(REQUIRED, request.target().ordinal(), Map.of(
+              "propertyIri", candidate.iri(), "schemes", schemes.stream().limit(20).sorted(RowModelIndex.Scheme.ORDER).toList(),
+              "truncated", schemes.size() > 20)));
+        }
+      }
+    }
     return new Result(rules.verdict(), List.copyOf(rules.evidence), List.copyOf(rules.gaps), List.copyOf(rules.reasons));
   }
 
@@ -87,7 +141,8 @@ public final class AssessmentRules {
     if (!propertyType(candidate.type())) reject("CANDIDATE_TYPE_INCOMPATIBLE");
     if (!releaseAdmitted) gap("CANDIDATE_RELEASE_UNPROVEN");
     if (!ontology.hasClass(context.rowClassRef())) gap("ROW_CLASS_UNRESOLVED");
-    if (!"IDENTITY".equals(target.transform().id()) || target.transform().version() != 1
+    if (column != null) typed(target, candidate, profile);
+    else if (!"IDENTITY".equals(target.transform().id()) || target.transform().version() != 1
         || !target.transform().args().isEmpty()) gap("TRANSFORM_UNSUPPORTED");
     else evidence.add(new Evidence("IDENTITY_TRANSFORM", target.ordinal(), Map.of("version", 1)));
     if (missingValues(profile.nonNullCount())) gap("VALUE_EVIDENCE_MISSING");
@@ -115,7 +170,41 @@ public final class AssessmentRules {
       }
       subjects = step.ranges();
     }
-    terminal(ontology, subjects, candidate, profile.dataType(), profile.valueClassRef(), profile.ordinal());
+    if (column == null) terminal(ontology, subjects, candidate, profile.dataType(), profile.valueClassRef(), profile.ordinal());
+    else {
+      domainsHold(ontology, subjects, candidate);
+      rangesKnown(ontology, candidate, false);
+    }
+  }
+
+  private void typed(Target target, Term term, TargetProfile profile) {
+    if (!"PROPERTY".equals(term.type()) || term.objectProperty()
+        || !term.rdfTypes().contains(OWL.DatatypeProperty.getURI())) {
+      reject("RANGE_TYPE_INCOMPATIBLE");
+      return;
+    }
+    triple("ASSERTED_PROPERTY_TYPE", term, RDF.type, OWL.DatatypeProperty.getURI());
+    if (term.range().declarations(false) == null || term.ranges().size() != 1) {
+      gap("DATATYPE_RANGE_UNSUPPORTED");
+      return;
+    }
+    String range = term.ranges().iterator().next();
+    String reader = target.transform().id();
+    String error = CsvReaderProofs.problem(column, reader, range);
+    if (error != null) {
+      switch (error) {
+        case "VALUE_EVIDENCE_MISSING", "DATATYPE_RANGE_UNSUPPORTED", "CSV_READER_LIMIT" -> gap(error);
+        default -> reject(error);
+      }
+      return;
+    }
+    evidence.add(new Evidence("CSV_READER_PROVEN", target.ordinal(), Map.ofEntries(
+        Map.entry("contract", CsvReaderProofs.CONTRACT), Map.entry("reader", reader), Map.entry("readerVersion", 1),
+        Map.entry("physicalType", "string"), Map.entry("dataType", profile.dataType()), Map.entry("rangeIri", range),
+        Map.entry("nonNullCount", profile.nonNullCount()), Map.entry("invalidCount", profile.invalidCount()),
+        Map.entry("validCount", column.get(reader).get("validCount").intValue()),
+        Map.entry("proofHash", target.transform().args().get("proofHash").textValue()),
+        Map.entry("columnHash", column.get("columnHash").textValue()))));
   }
 
   private void terminal(TableOntology ontology, Set<String> subjects, Term term,
