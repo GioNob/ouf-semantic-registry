@@ -227,6 +227,90 @@ class ColumnMeaningTest {
     }
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.MethodSource("interruptions")
+  void everyInterruptedBuildRecoversAlone(Throwable cause) throws Exception {
+    var builds=new java.util.concurrent.atomic.AtomicInteger();
+    try (var service=new ColumnSearch(null,RowModelJson.JSON,Optional.of(liveCatalog()),
+        ColumnMeasureTest.GENERICS.name(),ColumnMeasureTest.GENERICS.identifier()) {
+      @Override ColumnIndex load(Key scope) {
+        if (builds.incrementAndGet()==1) {
+          if (cause instanceof Error error) throw error;
+          throw (RuntimeException)cause;
+        }
+        return index;
+      }
+    }) {
+      var key=new ColumnSearch.Key(ColumnMeasureTest.SET,Map.of());
+      long limit=System.nanoTime()+15_000_000_000L;
+      while (System.nanoTime()<limit) {
+        try {
+          assertThat(service.acquire(key)).isSameAs(index);
+          assertThat(builds.get()).isEqualTo(2);
+          return;
+        } catch (RowModelCatalog.Temporary building) { Thread.sleep(20); }
+      }
+      fail("index did not recover, builds="+builds.get());
+    }
+  }
+
+  @Test void manyFailingProjectionsShareTheSamePace() throws Exception {
+    var builds=new java.util.concurrent.atomic.AtomicInteger();
+    try (var service=new ColumnSearch(null,RowModelJson.JSON,Optional.of(liveCatalog()),
+        ColumnMeasureTest.GENERICS.name(),ColumnMeasureTest.GENERICS.identifier()) {
+      @Override ColumnIndex load(Key scope) {
+        builds.incrementAndGet();
+        throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
+      }
+    }) {
+      var keys=new ArrayList<ColumnSearch.Key>();
+      for (int i=0;i<12;i++) keys.add(new ColumnSearch.Key(ColumnMeasureTest.SET,Map.of("urn:test:"+i,new UUID(0,i))));
+      for (var key : keys.subList(0,4)) assertThatThrownBy(() -> service.acquire(key))
+          .isInstanceOf(RowModelCatalog.Temporary.class);
+      for (int i=0;i<200 && builds.get()<4;i++) Thread.sleep(10);
+      Thread.sleep(200);
+      for (int round=0;round<5;round++) for (var key : keys) assertThatThrownBy(() -> service.acquire(key))
+          .isInstanceOf(RowModelCatalog.Temporary.class);
+      Thread.sleep(500);
+      assertThat(builds.get()).isEqualTo(4);
+      // The second failure of the same slots lengthens the wait.
+      for (int i=0;i<800 && builds.get()<8;i++) Thread.sleep(10);
+      Thread.sleep(200);
+      assertThat(builds.get()).isEqualTo(8);
+      for (var key : keys) assertThatThrownBy(() -> service.acquire(key))
+          .isInstanceOfSatisfying(RowModelCatalog.Temporary.class,
+              wait -> assertThat(wait.retrySeconds()).isBetween(10L,20L));
+    }
+  }
+
+  static java.util.stream.Stream<Throwable> interruptions() {
+    // The last one also breaks its own handling, before the next attempt is recorded.
+    var twice=new RowModelCatalog.Temporary() {
+      private boolean thrown;
+      @Override public long retrySeconds() {
+        if (thrown) return super.retrySeconds();
+        thrown=true;
+        throw new OutOfMemoryError("synthetic");
+      }
+    };
+    return java.util.stream.Stream.of(
+        new org.springframework.jdbc.CannotGetJdbcConnectionException("synthetic",
+            new java.sql.SQLException("synthetic","28P01")),
+        new org.springframework.jdbc.UncategorizedSQLException("synthetic",null,
+            new java.sql.SQLException("synthetic","57014")),
+        new IllegalStateException("SEM_BATCH_CATALOG_INVALID"),
+        new OutOfMemoryError("synthetic"),twice);
+  }
+
+  private static RowModelCatalog liveCatalog() {
+    var catalog=org.mockito.Mockito.mock(RowModelCatalog.class);
+    var pins=new RowModelCatalog.Pins(1,"hash","mirror");
+    var view=new RowModelCatalog.View(new RowModelCatalog.Catalog("v1",ColumnMeasureTest.SET,"hash"),"g");
+    org.mockito.Mockito.when(catalog.live()).thenReturn(true);
+    org.mockito.Mockito.when(catalog.snapshot()).thenReturn(new RowModelCatalog.Release(pins,view,new byte[0],null));
+    return catalog;
+  }
+
   private static Result ready(ColumnSearch service,Request query,java.util.function.Predicate<UUID> visible)
       throws Exception {
     for (int i=0;i<500;i++) {

@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
-import java.time.Instant;
+import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Predicate;
@@ -38,18 +38,21 @@ public class ColumnSearch implements AutoCloseable {
       left join ouf_sem.ontopia_revision o on o.revision_id=r.revision_id
       """ + FILTER;
   record Key(UUID set, Map<String,UUID> revisions) {}
+  /** Queued or building until ready. A failure of any kind only pauses it until next. */
   private static final class Job {
     volatile ColumnIndex ready;
-    volatile Instant next = Instant.EPOCH;
-    volatile boolean invalid;
+    Instant next = Instant.EPOCH;
+    boolean paused;
     int failures;
+    Future<?> task;
   }
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ColumnSearch.class);
 
   private final JdbcTemplate db;
   private final ObjectMapper json;
   private final RowModelCatalog catalog;
   private final ColumnLexicon.Generics generics;
-  private final ScheduledExecutorService builder = Executors.newSingleThreadScheduledExecutor(
+  private final ScheduledThreadPoolExecutor builder = new ScheduledThreadPoolExecutor(1,
       Thread.ofPlatform().daemon().name("semantic-columns").factory());
   private final Map<Key,Job> recent = new LinkedHashMap<>(4,.75f,true);
 
@@ -60,6 +63,7 @@ public class ColumnSearch implements AutoCloseable {
     this.json = json;
     this.catalog = catalog.orElse(null);
     this.generics = new ColumnLexicon.Generics(name,identifier);
+    builder.setRemoveOnCancelPolicy(true);
   }
 
   private void current(UUID set) {
@@ -94,24 +98,52 @@ public class ColumnSearch implements AutoCloseable {
   synchronized ColumnIndex acquire(Key key) {
     var job = recent.get(key);
     if (job==null) {
+      // The caller has just checked the publication: the indexes of any other one are garbage.
+      for (var old : List.copyOf(recent.keySet())) if (!old.set.equals(key.set)) evict(old);
+      job = new Job();
       if (recent.size()>=4) {
-        var victim = recent.entrySet().stream().filter(e -> e.getValue().ready!=null
-            || e.getValue().invalid || !e.getKey().set.equals(key.set)).findFirst();
+        var victim = recent.entrySet().stream().filter(e -> e.getValue().ready!=null || e.getValue().paused).findFirst();
         if (victim.isEmpty()) throw new RowModelCatalog.Temporary();
-        recent.remove(victim.get().getKey());
+        var old = evict(victim.get().getKey());
+        // The pace belongs to the slot, or many projections would rebuild without a pause.
+        if (old.ready==null) {
+          job.failures = old.failures;
+          job.next = old.next;
+          job.paused = true;
+        }
       }
-      var newJob = new Job();
-      recent.put(key,newJob);
-      builder.execute(() -> build(key,newJob));
-      throw new RowModelCatalog.Temporary();
-    }
-    if (job.invalid) throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
+      schedule(key,job);
+      recent.put(key,job);
+    } else if (job.task.isDone() && job.ready==null) pause(key,job,Duration.ZERO); // not even the pause was recorded
     if (job.ready==null) throw new RowModelCatalog.Temporary(job.next);
     return job.ready;
   }
 
+  private Job evict(Key key) {
+    var job = recent.remove(key);
+    job.task.cancel(false);
+    return job;
+  }
+
+  private void schedule(Key key, Job job) {
+    long delay = Math.max(0,Duration.between(Instant.now(),job.next).toMillis());
+    job.task = builder.schedule(() -> build(key,job),delay,TimeUnit.MILLISECONDS);
+  }
+
+  private synchronized void pause(Key key, Job job, Duration hint) {
+    if (recent.get(key)!=job) return;
+    job.failures = Math.min(job.failures+1,RowModelFailure.DELAYS.length);
+    var delay = RowModelFailure.backoff(job.failures);
+    job.next = Instant.now().plus(hint.compareTo(delay)>0 ? hint : delay);
+    job.paused = true;
+    schedule(key,job);
+  }
+
   private void build(Key key, Job job) {
-    synchronized (this) { if (recent.get(key)!=job) return; }
+    synchronized (this) {
+      if (recent.get(key)!=job) return;
+      job.paused = false;
+    }
     try {
       current(key.set);
       var index = load(key);
@@ -119,17 +151,12 @@ public class ColumnSearch implements AutoCloseable {
       job.ready = index;
     } catch (RowModelRemote.Stale stale) {
       synchronized (this) { recent.remove(key,job); }
-    } catch (RuntimeException failure) {
-      if (!(failure instanceof RowModelCatalog.Temporary) && !RowModelFailure.transientDatabase(failure)) {
-        job.invalid = true;
-        return;
-      }
-      job.failures = Math.min(job.failures+1,RowModelFailure.DELAYS.length);
-      var delay = RowModelFailure.backoff(job.failures);
-      if (failure instanceof RowModelCatalog.Temporary wait && wait.retrySeconds()>delay.toSeconds())
-        delay = java.time.Duration.ofSeconds(wait.retrySeconds());
-      job.next = Instant.now().plus(delay);
-      builder.schedule(() -> build(key,job),delay.toMillis(),TimeUnit.MILLISECONDS);
+    } catch (Throwable failure) {
+      // Nobody restarts the service (D-155). Unreadable data and an exhausted heap are tried again too.
+      pause(key,job,failure instanceof RowModelCatalog.Temporary wait
+          ? Duration.ofSeconds(wait.retrySeconds()) : Duration.ZERO);
+      log.warn("column index not ready cause={} temporary={}",RowModelFailure.code(failure),
+          failure instanceof RowModelCatalog.Unavailable || RowModelFailure.temporaryDatabase(failure));
     }
   }
 
