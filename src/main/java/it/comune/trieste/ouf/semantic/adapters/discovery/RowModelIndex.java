@@ -262,6 +262,7 @@ public final class RowModelIndex {
     var labels = new HashMap<String, Optional<String>>();
     var found = new HashSet<Scheme>();
     var invalid = new HashSet<Scheme>();
+    var visited = new HashMap<String, SortedSet<String>>();
     for (var entry : terms.get("CONCEPT").values()) for (String id : entry.schemes()) {
       var name = labels.computeIfAbsent(id, key -> {
         try { return Optional.of(label(scheme(iri, facts, key))); }
@@ -274,7 +275,7 @@ public final class RowModelIndex {
         try {
           if (member(entry, range, id, id) == null) continue;
           // An index needs the whole hierarchy: offer only what the builder can use.
-          branches(entry.uri(), id);
+          hierarchy(entry.uri(), id, visited.computeIfAbsent(id, key -> new TreeSet<>()));
           found.add(pair);
         } catch (Violation incompatible) {
           invalid.add(pair);
@@ -302,17 +303,25 @@ public final class RowModelIndex {
   public CodelistIndexBuilder builder(String iri, String range, String scheme, String branch) {
     var members = vocabulary(iri, range, scheme, branch);
     if (members.isEmpty()) throw new Violation("VOCABULARY_EMPTY", scheme);
-    members.keySet().forEach(key -> branches(key, scheme));
+    var visited = new TreeSet<String>();
+    members.keySet().forEach(key -> hierarchy(key, scheme, visited));
     return new CodelistIndexBuilder(new TreeSet<>(members.keySet()), key -> active("CONCEPT", key),
         ontology, key -> branches(key, scheme));
   }
 
-  // Follow only active paths in this mirror. A shared ancestor is valid, a back edge is not.
   private SortedSet<String> branches(String root, String scheme) {
+    var result = new TreeSet<String>();
+    hierarchy(root, scheme, result);
+    result.add(scheme);
+    return result;
+  }
+
+  // Follow only active paths in this mirror. A shared ancestor is valid, a back edge is not.
+  // Nodes already in result are proven: sharing it across roots visits each edge once.
+  private void hierarchy(String root, String scheme, SortedSet<String> result) {
     record Visit(String iri, boolean leaving) {}
     var pending = new ArrayDeque<Visit>();
     var path = new HashSet<String>();
-    var result = new TreeSet<String>();
     pending.push(new Visit(root, false));
     while (!pending.isEmpty()) {
       var visit = pending.pop();
@@ -330,8 +339,6 @@ public final class RowModelIndex {
       pending.push(new Visit(iri, true));
       for (var parent : ontology.facts(node).broader()) pending.push(new Visit(parent, false));
     }
-    result.add(scheme);
-    return result;
   }
 
   public void concept(String iri, Subject owner, boolean inverse, String scheme, String concept) {
