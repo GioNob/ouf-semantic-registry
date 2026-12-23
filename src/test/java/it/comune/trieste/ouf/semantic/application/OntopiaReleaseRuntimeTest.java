@@ -80,12 +80,22 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
 
   private void emptyExclusionsAndDurableRejection(RowModelGateway gateway) throws Exception {
     var dir = temp.resolve("clean");
-    RowModelMirror.load(dir, LiveCatalogTest.TURTLE);
+    RowModelMirror.load(dir, LiveCatalogTest.TURTLE + """
+        @prefix cv: <https://w3id.org/italia/controlled-vocabulary/test/> .
+        @prefix clv: <https://w3id.org/italia/onto/CLV/> .
+        cv:item a <http://www.w3.org/2004/02/skos/core#Concept> ; clv:hasIdentifier cv:id .
+        cv:id clv:identifierType "test" ; <https://w3id.org/italia/onto/l0/identifier> "001" .
+        """);
     assertThat(publication(dir)).isEqualTo(Map.of("status","PENDING"));
     var corrected = worker(dir,4,queue());
     acknowledgeBase(corrected, gateway);
     var published = corrected.poll();
     serving(corrected, published);
+    assertThat(db.queryForObject("""
+        select count(*) from ouf_sem.semantic_publication_member where publication_set_id=? and semantic_id in (?,?)
+        """, Integer.class, published.view().catalog().publicationSetId(),
+        "https://w3id.org/italia/controlled-vocabulary/test/item",
+        "https://w3id.org/italia/controlled-vocabulary/test/id")).isZero();
     assertThat(publication(dir)).isEqualTo(Map.of("status","PUBLISHED","commit","a".repeat(40),
         "manifestSha256",RowModelMirror.settings(dir).manifestSha256(),
         "classes",2L,"properties",2L,"relations",0L,"excluded",List.of()));

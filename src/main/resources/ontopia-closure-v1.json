@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "maxDepth": 4,
+  "maxFacts": 128,
+  "maxNodeBytes": 65536,
+  "maxNodes": 250000,
+  "maxBytes": 268435456,
+  "predicates": {
+    "https://w3id.org/italia/onto/CLV/hasIdentifier": "IDENTIFIER",
+    "https://w3id.org/italia/onto/CLV/hasSOValidity": "INTERVAL",
+    "https://w3id.org/italia/onto/CLV/identifierType": "DECLARATION",
+    "https://w3id.org/italia/onto/l0/identifier": "VALUE",
+    "https://w3id.org/italia/onto/TI/startTime": "START",
+    "https://w3id.org/italia/onto/TI/endTime": "END",
+    "http://www.w3.org/2004/02/skos/core#notation": "NOTATION",
+    "http://www.w3.org/2004/02/skos/core#prefLabel": "LABEL",
+    "http://www.w3.org/2004/02/skos/core#altLabel": "LABEL",
+    "http://www.w3.org/2004/02/skos/core#hiddenLabel": "LABEL",
+    "http://www.w3.org/2004/02/skos/core#exactMatch": "REFERENCE",
+    "http://www.w3.org/2004/02/skos/core#closeMatch": "REFERENCE",
+    "http://www.w3.org/2000/01/rdf-schema#label": "LABEL",
+    "http://www.w3.org/2002/07/owl#sameAs": "REFERENCE",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type": "TYPE"
+  },
+  "follow": [
+    "IDENTIFIER",
+    "INTERVAL"
+  ]
+}
