@@ -1,5 +1,7 @@
 # Verifica dei vocabolari D-158
 
+Prima di attivare i vocabolari impostare `ouf.semantic.row-model.remote.pin-uri` (`OUF_SEM_ROW_MODEL_PIN_URI`) sull?indirizzo HTTPS del Gateway dedicato agli scambi, ad esempio `https://vocabolari.example.org/api/internal/v2/onboarding/row-model/pin`. Il percorso deve terminare come nell?esempio, senza credenziali, query o frammento. Letture, verifiche di permesso e sonde HEAD usano questo indirizzo. Attest, csv-evidence e catalog-changed restano sul Gateway ordinario. Senza la propriet?, il profilo remoto con vocabolari attivi fallisce all?avvio. A vocabolari spenti, se manca la propriet?, Semantic sostituisce `attest` con `pin` in `attest-uri`.
+
 Le migrazioni V41 e V44 sono additive. Il profilo richiede IAM, row-model remoto v2, la chiave CSV e la configurazione di Onboarding già in uso. Il flag `ouf.semantic.row-model.codelist-v1-enabled` parte spento. Abilitarlo sul banco dopo aver installato il contratto. Verificare poi i lettori di Ingestion e UDP, il primo lotto riservato e infine Onboarding e MCP. Nessuna conversione delle mappe esistenti. Spegnere il flag impedisce verifiche e nuove approvazioni del profilo e sospende il worker. Conservare le chiavi, le sessioni e i lettori autorizzati fino al ritiro governato delle pubblicazioni.
 
 ## Configurazione della release

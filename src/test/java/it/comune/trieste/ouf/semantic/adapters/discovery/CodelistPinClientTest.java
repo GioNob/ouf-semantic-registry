@@ -19,6 +19,7 @@ class CodelistPinClientTest {
       java.nio.file.Files.setPosixFilePermissions(secret,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
     var settings = new RowModelRemoteProperties("tenant","owner",dir,dir,endpoint.resolve("attest"),
         endpoint.resolve("catalog-changed"),endpoint.resolve("token"),"service",secret);
+    assertEquals(endpoint.resolve("pin"),settings.pinEndpoint());
     var gateway = new RowModelGatewayClient(settings,new ObjectMapper(),true);
     HttpResponse<byte[]> response = mock(HttpResponse.class);
     when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("7200")),(k,v)->true));
@@ -50,8 +51,14 @@ class CodelistPinClientTest {
     var json = new ObjectMapper();
     var endpoint = URI.create("https://gateway.invalid/api/internal/v2/onboarding/row-model/");
     var dir = java.nio.file.Path.of(".").toAbsolutePath();
-    var settings = new RowModelRemoteProperties("tenant","owner",dir,dir,endpoint.resolve("attest"),
-        endpoint.resolve("catalog-changed"),endpoint.resolve("token"),"service",dir);
+    var properties = new org.springframework.boot.context.properties.source.MapConfigurationPropertySource(Map.of(
+        "remote.tenant","tenant","remote.onboarding-client","owner","remote.release-file",dir,
+        "remote.catalog-file",dir,"remote.attest-uri",endpoint.resolve("attest"),
+        "remote.invalidate-uri",endpoint.resolve("catalog-changed"),"remote.token-endpoint",endpoint.resolve("token"),
+        "remote.client-id","service","remote.client-secret-file",dir,
+        "remote.pin-uri","https://codes.invalid/api/internal/v2/onboarding/row-model/pin"));
+    var settings = new org.springframework.boot.context.properties.bind.Binder(properties)
+        .bind("remote",RowModelRemoteProperties.class).get();
     Map<ClientCredentialsTokenSource,String> scopes = new IdentityHashMap<>();
     try (var tokens = mockConstruction(ClientCredentialsTokenSource.class, (source, context) -> {
         scopes.put(source,((GatewayOAuthProperties)context.arguments().getFirst()).scope());
@@ -87,6 +94,15 @@ class CodelistPinClientTest {
         assertEquals(vector.at("/response/body"),json.readTree(bytes));
         var request = captured.get();
         assertEquals("GET",request.method());
+        assertEquals("codes.invalid",request.uri().getHost());
+        gateway.pin(UUID.randomUUID(),1);
+        assertEquals("codes.invalid",captured.get().uri().getHost());
+        http.when(() -> BoundedResponseBody.send(any(),any(),eq(1024))).thenAnswer(call -> {
+          captured.set(call.getArgument(1)); return response;
+        });
+        gateway.readerProbe("scope","PIN");
+        assertEquals("HEAD",captured.get().method());
+        assertEquals(settings.pinUri(),captured.get().uri());
         assertEquals(vector.at("/request/path").asText(),request.uri().getPath());
         assertTrue(request.headers().allValues("Idempotency-Key").isEmpty());
         assertTrue(request.bodyPublisher().isEmpty());

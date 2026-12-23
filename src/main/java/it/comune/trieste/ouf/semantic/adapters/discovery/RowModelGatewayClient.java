@@ -49,8 +49,12 @@ public final class RowModelGatewayClient implements RowModelGateway {
 
   @Override public byte[] pin(java.util.UUID profileId, int profileVersion, Runnable check, boolean durable) {
     if (!v2 || profileId == null || profileVersion < 1) throw new Rejected();
-    return exchange(config.attestUri().resolve("pin?profileId=" + profileId + "&profileVersion=" + profileVersion),
+    return exchange(pinRequest(profileId, profileVersion, null),
         pin, null, durable, check);
+  }
+
+  private URI pinRequest(java.util.UUID profile, int version, Selectors group) {
+    return URI.create(config.pinEndpoint().toASCIIString() + "?" + pinQuery(profile, version, group));
   }
 
   static String pinQuery(java.util.UUID profile, int version, Selectors group) {
@@ -64,7 +68,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
 
   @Override public byte[] verificationPin(java.util.UUID profile, int version, Runnable check, Selectors group) {
     if (!v2) throw new Rejected();
-    return dispatch(config.attestUri().resolve("pin?" + pinQuery(profile, version, group)), pin, null, true, check, true);
+    return dispatch(pinRequest(profile, version, group), pin, null, true, check, true);
   }
 
   static byte[] acceptPin(HttpResponse<byte[]> response) {
@@ -115,7 +119,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
     var route = switch (cause) {
       case "EVIDENCE" -> new Route(config.attestUri().resolve("csv-evidence"), evidence);
       case "ATTEST" -> new Route(config.attestUri(), attest);
-      case "PIN" -> new Route(config.attestUri().resolve("pin"), pin);
+      case "PIN" -> new Route(config.pinEndpoint(), pin);
       default -> throw new Rejected();
     };
     var request = HttpRequest.newBuilder(route.uri()).timeout(Duration.ofSeconds(5))

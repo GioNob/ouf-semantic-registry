@@ -28,6 +28,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 public class RowModelRemoteConfiguration {
   @Bean RowModelGateway rowModelGateway(RowModelRemoteProperties properties, ObjectMapper json,
       RowModelNegotiation negotiation) {
+    if (negotiation.codelistV1Enabled() && properties.pinUri() == null)
+      throw new IllegalArgumentException("ouf.semantic.row-model.remote.pin-uri required for codelist-v1-enabled");
     if (negotiation.v2Enabled() && (!properties.attestUri().getRawPath().endsWith("/api/internal/v2/onboarding/row-model/attest")
         || !properties.invalidateUri().getRawPath().endsWith("/api/internal/v2/onboarding/row-model/catalog-changed")))
       throw new IllegalArgumentException("ROW_MODEL_CALLBACK_CONFIGURATION");
