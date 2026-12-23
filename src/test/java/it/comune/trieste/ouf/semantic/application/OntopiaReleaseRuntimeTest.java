@@ -19,7 +19,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties = {"ouf.semantic.row-model.live-catalog=true",
     "ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.providers.schema-gov.enabled=false"})
-@org.junit.jupiter.api.TestMethodOrder(org.junit.jupiter.api.MethodOrderer.OrderAnnotation.class)
 class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;
@@ -46,10 +45,35 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
         UUID.class,set,iri);
   }
 
-  // First: it needs a database without publications.
-  @Test @org.junit.jupiter.api.Order(1) void restartFencesRollbackDeltaHistoryAndOneNotification() throws Exception {
+  private Map<String,Object> publication(Path dir) throws Exception {
+    return new OntopiaPublicationStatus(db, RowModelMirror.settings(dir), true, TENANT).read();
+  }
+
+  private void emptyExclusionsAndDurableRejection() throws Exception {
+    var dir = temp.resolve("clean");
+    RowModelMirror.load(dir, LiveCatalogTest.TURTLE);
+    assertThat(publication(dir)).isEqualTo(Map.of("status","PENDING"));
+    worker(dir,3,queue()).poll();
+    assertThat(publication(dir)).isEqualTo(Map.of("status","PUBLISHED","commit","a".repeat(40),
+        "manifestSha256",RowModelMirror.settings(dir).manifestSha256(),
+        "classes",2L,"properties",2L,"relations",0L,"excluded",List.of()));
+    var changed = temp.resolve("changed");
+    RowModelMirror.load(changed, TTL.replace("Focale","Successiva"));
+    var attempts = new RowModelCatalogAttempts(db,tx,TENANT,clock);
+    var pin = new RowModelCatalog.Pins(4,"sha256:"+"b".repeat(64),RowModelMirror.settings(changed).manifestSha256());
+    attempts.failed(attempts.begin(pin.toString()),pin.toString());
+    assertThat(publication(changed)).isEqualTo(Map.of("status","REJECTED","reason","CATALOG_REJECTED"));
+    var other = temp.resolve("other");
+    RowModelMirror.load(other, TTL.replace("Focale","Nuova"));
+    assertThat(publication(other)).isEqualTo(Map.of("status","PENDING"));
+    db.update("update ouf_sem.row_model_catalog_load set state='EXHAUSTED',rejected_pin=null where tenant_id=?",TENANT);
+    assertThat(publication(other)).isEqualTo(Map.of("status","REJECTED","reason","RETRY_EXHAUSTED"));
+  }
+
+  @Test void restartFencesRollbackDeltaHistoryAndOneNotification() throws Exception {
     var first = temp.resolve("first");
     RowModelMirror.load(first, TTL);
+    assertThat(publication(first)).isEqualTo(Map.of("status","PENDING"));
     var attempts = new RowModelCatalogAttempts(db,tx,TENANT,clock);
     var lost = attempts.begin("test");
     assertThatThrownBy(() -> worker(first,1,queue()).poll()).isInstanceOf(RowModelCatalog.Temporary.class);
@@ -60,6 +84,10 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
       throw new RowModelCatalog.Temporary();
     }).when(broken).observePublication(any());
     assertThatThrownBy(() -> worker(first,1,broken).poll()).isInstanceOf(RowModelCatalog.Temporary.class);
+    var retry = db.queryForObject("select next_at from ouf_sem.row_model_catalog_load where tenant_id=?",
+        java.sql.Timestamp.class,TENANT);
+    assertThat(publication(first)).isEqualTo(Map.of("status","WAITING","reason","CATALOG_PAUSED",
+        "retryAt",retry.toInstant().toString()));
     assertThat(db.queryForObject("select count(*) from ouf_sem.semantic_publication_set",Integer.class)).isZero();
     assertThat(queue().pending()).isZero();
     assertThat(db.queryForObject("select attempts from ouf_sem.row_model_catalog_load where tenant_id=?",Integer.class,TENANT)).isEqualTo(2);
@@ -82,7 +110,16 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
         insert into ouf_sem.semantic_artifact(artifact_id,semantic_id,artifact_type,namespace,local_name,
           owner_ref,authority_ref,origin_kind) values(gen_random_uuid(),?,'CLASS',?,'locale','owner','owner','LOCAL')
         """,B+"locale", B);
+    assertThat(publication(second)).isEqualTo(Map.of("status","PENDING"));
     var next = worker(second,2,queue()).poll();
+    assertThat(publication(second)).isEqualTo(Map.of("status","PUBLISHED","commit","a".repeat(40),
+        "manifestSha256",RowModelMirror.settings(second).manifestSha256(),
+        "classes",3L,"properties",6L,"relations",0L,"excluded",List.of(
+            Map.of("iri",B+"ciclo","reason","Dominio mancante"),
+            Map.of("iri",B+"incompleta","reason","Codominio mancante"),
+            Map.of("iri",B+"locale","reason","IRI già presente nel catalogo"),
+            Map.of("iri",B+"orfana","reason","Dominio mancante"))));
+    assertThat(publication(first)).doesNotContainEntry("status","PUBLISHED");
     var updated = next.view().catalog().publicationSetId();
     assertThat(updated).isNotEqualTo(set);
     assertThat(member(updated,A+"focale")).isNotEqualTo(before);
@@ -100,10 +137,11 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
     assertThat(queue().pending()).isOne();
     queue().deliver(gateway, next.revision());
     assertThat(queue().pending()).isZero();
+    emptyExclusionsAndDurableRejection();
   }
 
+  // Measured on request, alone: it needs a database without publications.
   @Test @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="mirror.db.dir", matches=".+")
-  @org.junit.jupiter.api.Order(2)
   void measurePostgres() throws Exception {
     var before = size();
     long start = System.nanoTime();

@@ -16,6 +16,14 @@ public class SemanticAuthorizationBoundary implements WebMvcConfigurer {
    if(!(handler instanceof HandlerMethod method))return true;
    var rule=method.getMethodAnnotation(SemanticCapability.class);
    if(rule==null)throw new Forbidden("SEM_ROUTE_CAPABILITY_UNDECLARED");
+   if(rule.challenge()){
+     try{ServletAuthorization.principal(request);}
+     catch(SecurityException missing){
+       response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+       response.setHeader("WWW-Authenticate","Bearer");
+       return false;
+     }
+   }
    try{
     var owner=OwnerAuthorization.bind(request);String id=null;
     Object raw=request.getAttribute(HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE);
