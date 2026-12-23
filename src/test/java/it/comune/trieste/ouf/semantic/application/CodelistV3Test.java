@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.application;
 
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import static org.junit.jupiter.api.Assertions.*;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import static it.comune.trieste.ouf.semantic.application.CodelistV2Contract.*;
 import java.nio.file.*;
@@ -154,7 +155,7 @@ class CodelistV3Test {
     assertThrows(RowModelRemote.UnsupportedProfile.class,() -> CodelistV2Exchange.validate(f.request,f.tenant));
   }
 
-  @Test void duplicateMissingDependenciesAndLimitCannotPublish() throws Exception {
+  @Test void duplicateMissingDependenciesCannotPublish() throws Exception {
     var f = new CodelistV2ExchangeTest();
     f.useThird();
     var sample = f.fixture;
@@ -162,16 +163,121 @@ class CodelistV3Test {
     copy.withArray("input").addObject().put("field","aux").putNull("original");
     sample.observations.add(copy);
     assertThrows(IllegalArgumentException.class,() -> sample.verify(sample.base));
-    sample.observations.removeAll();
-    ((ObjectNode)sample.pages.at("/0/concepts/0")).withArray("labels").addObject()
-        .put("kind","PREF").put("language","it").put("value","Example");
-    CodelistV2SelectionTest.seal(sample.base);
-    sample.observe("x".repeat(513),1);
-    var response = sample.verify(sample.base);
-    assertEquals("G14_LIMIT",response.at("/summary/reason").asText());
-    assertFalse(response.has("published") || response.has("receipt"));
-    CodelistV2Verification.prepareResponse(response,sample.proposal,sample.evidence);
-    closedAbstention(response.get("summary"),1,1);
+  }
+
+  private static CodelistV2SelectionTest third(String... labels) throws Exception {
+    var f = new CodelistV2SelectionTest();
+    f.proposal.put("contract","ouf.codelist.proposal.v3");
+    f.manifest.put("contract","ouf.codelist.manifest.v3");
+    for (int i=0;i<labels.length;i++) {
+      var c = f.concept(i);
+      c.withArray("notations").add("CODICE"+i);
+      c.withArray("labels").addObject().put("kind","PREF").put("language","it").put("value",labels[i]);
+    }
+    ((ObjectNode)f.pages.get(0)).put("contract","ouf.codelist.page.v3");
+    CodelistV2SelectionTest.seal(f.base);
+    return f;
+  }
+
+  static String words(String stem, int n) {
+    var out = new StringJoiner(" ");
+    // Distinct words of letters only, all far from each other and from the labels.
+    for (int i=0;i<n;i++) out.add(stem+(char)('a'+i%26)+(char)('a'+i/26)+stem);
+    return out.toString();
+  }
+
+  /** The other modules resolve the same file. OUF_CODELIST_LONG_CELLS names the file to write again. */
+  @Test void longCellsKeepTheColumnAndOnlyTheirOwnOutcome() throws Exception {
+    String title = words("zeb",40);
+    var f = third("Rosso","Blu","Verde",title);
+    var cells = new LinkedHashMap<String,String>();
+    cells.put("rosso","POSITIVE EXACT");
+    cells.put("CODICE1","POSITIVE EXACT");
+    cells.put(title,"POSITIVE EXACT");
+    cells.put("tavolino","NEGATIVE NONE");
+    cells.put("","NEGATIVE FIELD_MISSING");
+    cells.put(" ".repeat(30),"NEGATIVE EMPTY");
+    cells.put("x".repeat(513),"NEGATIVE NONE");
+    cells.put("w".repeat(4096),"NEGATIVE NONE");
+    cells.put(words("qua",65),"NEGATIVE NONE");
+    cells.put(words("qua",450),"NEGATIVE NONE");
+    cells.put(title+" "+words("qua",30),"DOUBT WEAK");
+    cells.put("il ".repeat(70)+"rosso","DOUBT WEAK");
+    cells.put("verde "+"il ".repeat(70)+"blu","DOUBT MULTIPLE");
+    int n = 1;
+    for (var cell : cells.keySet()) f.observe(cell,n++);
+    var result = f.verify(f.base);
+    assertEquals("VERIFIED_PARTIAL",result.at("/summary/status").asText());
+    for (String group : List.of("rows","distinct")) {
+      var expected = new TreeMap<String,Integer>();
+      n = 1;
+      for (var outcome : cells.values()) {
+        int weight = "rows".equals(group) ? n++ : 1;
+        expected.merge(outcome.endsWith("FIELD_MISSING") ? "missing" : outcome.split(" ")[0].toLowerCase(Locale.ROOT),weight,Integer::sum);
+        expected.merge("total",weight,Integer::sum);
+      }
+      assertEquals(JSON.valueToTree(expected),JSON.readTree(canonical(result.at("/receipt/"+group))),group);
+    }
+    f.base.set("published",result.get("published"));
+    f.base.set("receipt",result.get("receipt"));
+    var engine = checked(f.base);
+    var file = f.base.deepCopy().retain("manifest","pages","published","receipt","evidence");
+    var cases = file.putArray("cases");
+    var outcomes = cells.values().iterator();
+    for (var observation : f.observations) {
+      var value = engine.resolve(observation.get("input"));
+      assertEquals(outcomes.next(),value.path("class").asText()+" "+value.path("reason").asText());
+      cases.addObject().<ObjectNode>set("input",observation.get("input")).set("expected",value);
+    }
+    String target = System.getenv("OUF_CODELIST_LONG_CELLS");
+    if (target!=null) Files.writeString(Path.of(target),canonical(file));
+    var saved = read(Files.readAllBytes(Path.of("src/test/resources/codelist-v3-long-cells.json")));
+    engine = checked(saved);
+    for (var c : saved.get("cases")) assertEquals(canonical(c.get("expected")),canonical(engine.resolve(c.get("input"))));
+    assertEquals(result.at("/published/rule"),saved.at("/published/rule"));
+  }
+
+  @Test void aVocabularyBeyondTheProjectionAbstains() throws Exception {
+    var f = new CodelistV2SelectionTest();
+    f.proposal.put("contract","ouf.codelist.proposal.v3");
+    f.manifest.put("contract","ouf.codelist.manifest.v3");
+    for (int i=0;i<=100000;i++) f.concept(i);
+    for (var page : f.pages) ((ObjectNode)page).put("contract","ouf.codelist.page.v3");
+    CodelistV2SelectionTest.seal(f.base);
+    f.observe("K1",3);
+    var result = f.verify(f.base);
+    assertEquals("G14_LIMIT",result.at("/summary/reason").asText());
+    assertFalse(result.has("published") || result.has("receipt"));
+    CodelistV2Verification.prepareResponse(result,f.proposal,f.evidence);
+    closedAbstention(result.get("summary"),1,3);
+  }
+
+  /** A long cell weighs on the choice of the vocabulary exactly as any other cell without a match. */
+  @Test void longCellsNeverSupportTheRule() throws Exception {
+    for (int unmatched : List.of(1,2)) {
+      JsonNode plain = null;
+      for (String cell : List.of("tavolino ","x".repeat(600),words("qua",70),"il ".repeat(70)+"rosso ")) {
+        var f = third("Rosso","Blu","Verde","Giallo","Viola","Bianco","Nero","Grigio");
+        for (int i=0;i<5;i++) f.observe("K"+i,1);
+        for (int i=0;i<unmatched;i++) f.observe(cell+(char)('a'+i),1000);
+        var result = f.verify(f.base);
+        assertEquals(unmatched==1,result.has("published"));
+        assertEquals(unmatched==1 ? "" : "INSUFFICIENT_SUPPORT",result.at("/summary/reason").asText());
+        assertEquals(5,result.at("/summary/rows/positive").asInt());
+        assertEquals(1000*unmatched,result.at("/summary/rows/negative").asInt()+result.at("/summary/rows/doubt").asInt());
+        if (plain==null) plain = result;
+        assertEquals(plain.at("/published/ruleHash"),result.at("/published/ruleHash"));
+      }
+      // Alone they cannot even name a vocabulary.
+      var f = third("Rosso");
+      f.observe("il ".repeat(70)+"rosso",9);
+      var result = f.verify(f.base);
+      assertEquals("INCOMPATIBLE",result.at("/summary/reason").asText());
+      assertFalse(result.has("published"));
+      CodelistV2Verification.prepareResponse(result,f.proposal,f.evidence);
+      assertEquals(9,result.at("/summary/rows/total").asInt());
+      assertEquals(0,result.at("/summary/rows/positive").asInt());
+    }
   }
 
   // The shared exchange closes the summary. Without a rule no row may look linked.

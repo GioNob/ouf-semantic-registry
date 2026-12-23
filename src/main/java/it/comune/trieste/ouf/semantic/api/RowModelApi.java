@@ -323,7 +323,16 @@ public final class RowModelApi implements RowModelDatabaseErrors {
     return response.build();
   }
   @ExceptionHandler({IllegalArgumentException.class, IOException.class})
-  ResponseEntity<Void> invalid() { return ResponseEntity.badRequest().build(); }
+  ResponseEntity<Void> invalid(Exception refused) {
+    // The caller learns nothing more. The operator needs the failed check: fixed codes and positions, never content.
+    String code = refused.getMessage();
+    var where = java.util.Arrays.stream(refused.getStackTrace())
+        .filter(f -> f.getClassName().startsWith("it.comune.trieste.ouf.") && !f.getMethodName().equals("require"))
+        .findFirst().map(f -> f.getFileName() + ":" + f.getLineNumber()).orElse("UNKNOWN");
+    org.slf4j.LoggerFactory.getLogger(RowModelApi.class).warn("ROW_MODEL_REQUEST_REJECTED code={} at={}",
+        code != null && code.matches("[A-Z][A-Z0-9_]{2,63}") ? code : refused.getClass().getSimpleName(), where);
+    return ResponseEntity.badRequest().build();
+  }
   @ExceptionHandler(RowModelRemote.TooLarge.class)
   ResponseEntity<Void> tooLarge() { return ResponseEntity.status(413).build(); }
   @ExceptionHandler(RowModelRemote.Stale.class)
