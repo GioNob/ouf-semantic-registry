@@ -259,7 +259,7 @@ public final class RowModelPins {
   // A search does not use the codelist exchange, so it accepts whichever known profile the practice froze.
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify, boolean search) {
-    return fetch(profile, version, release, durable, admission, verify, false, false, null, false, search);
+    return fetch(profile, version, release, durable, admission, verify, false, false, null, CODELIST, search);
   }
 
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
