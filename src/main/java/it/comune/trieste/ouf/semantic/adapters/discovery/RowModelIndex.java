@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import org.apache.jena.rdf.model.ModelFactory;
@@ -196,7 +197,12 @@ public final class RowModelIndex {
 
   public record Tokens(Set<String> notations, Set<String> labels) {}
 
-  public record Scheme(String rangeIri, String schemeIri, String label) {}
+  public record Scheme(String rangeIri, String schemeIri, String label) {
+    private static final Comparator<String> UTF8 = (a, b) ->
+        Arrays.compareUnsigned(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
+    public static final Comparator<Scheme> ORDER = Comparator.comparing(Scheme::schemeIri, UTF8)
+        .thenComparing(Scheme::rangeIri, UTF8);
+  }
 
   private OntopiaIndex.Entry scheme(String iri, RowModelOntology.Facts facts, String scheme) {
     var entry = active("VOCABULARY", scheme);
@@ -214,7 +220,7 @@ public final class RowModelIndex {
   private Tokens member(OntopiaIndex.Entry entry, String range, String scheme, String branch) {
     if (!entry.schemes().contains(scheme) || deprecated.computeIfAbsent(entry, RowModelIndex::deprecated)
         || entry.types().stream().noneMatch(t -> subtype(t, range))
-        || !scheme.equals(branch) && !inBranch(entry, scheme, branch)) return null;
+        || !scheme.equals(branch) && !branches(entry.uri(), scheme).contains(branch)) return null;
     consistent(entry.types());
     var tokens = ontology.facts(entry);
     return new Tokens(tokens.notations(), tokens.labels());
@@ -266,14 +272,17 @@ public final class RowModelIndex {
         var pair = new Scheme(range, id, name.get());
         if (invalid.contains(pair)) continue;
         try {
-          if (member(entry, range, id, id) != null) found.add(pair);
+          if (member(entry, range, id, id) == null) continue;
+          // An index needs the whole hierarchy: offer only what the builder can use.
+          branches(entry.uri(), id);
+          found.add(pair);
         } catch (Violation incompatible) {
           invalid.add(pair);
           found.remove(pair);
         }
       }
     }
-    return found.stream().sorted(Comparator.comparing(Scheme::schemeIri).thenComparing(Scheme::rangeIri)).toList();
+    return found.stream().sorted(Scheme.ORDER).toList();
   }
 
   /** Check the proposed release coordinates before binding. The builder proves non-empty membership. */
@@ -293,23 +302,36 @@ public final class RowModelIndex {
   public CodelistIndexBuilder builder(String iri, String range, String scheme, String branch) {
     var members = vocabulary(iri, range, scheme, branch);
     if (members.isEmpty()) throw new Violation("VOCABULARY_EMPTY", scheme);
+    members.keySet().forEach(key -> branches(key, scheme));
     return new CodelistIndexBuilder(new TreeSet<>(members.keySet()), key -> active("CONCEPT", key),
-        ontology, scheme);
+        ontology, key -> branches(key, scheme));
   }
 
-  private boolean inBranch(OntopiaIndex.Entry entry, String scheme, String branch) {
-    var queue = new ArrayDeque<String>();
-    var seen = new HashSet<String>();
-    queue.add(entry.uri());
-    while (!queue.isEmpty()) {
-      var iri = queue.removeFirst();
-      if (!seen.add(iri)) continue;
-      var node = active("CONCEPT", iri);
-      if (!node.schemes().contains(scheme)) continue;
-      if (iri.equals(branch)) return true;
-      queue.addAll(ontology.facts(node).broader());
+  // Follow only active paths in this mirror. A shared ancestor is valid, a back edge is not.
+  private SortedSet<String> branches(String root, String scheme) {
+    record Visit(String iri, boolean leaving) {}
+    var pending = new ArrayDeque<Visit>();
+    var path = new HashSet<String>();
+    var result = new TreeSet<String>();
+    pending.push(new Visit(root, false));
+    while (!pending.isEmpty()) {
+      var visit = pending.pop();
+      var iri = visit.iri();
+      if (visit.leaving()) {
+        path.remove(iri);
+        result.add(iri);
+        continue;
+      }
+      if (result.contains(iri)) continue;
+      var node = terms.get("CONCEPT").get(iri);
+      if (node == null) throw new Violation("CONCEPT_UNRESOLVED", iri);
+      if (!node.schemes().contains(scheme) || deprecated.computeIfAbsent(node, RowModelIndex::deprecated)) continue;
+      if (!path.add(iri)) throw new Violation("CONCEPT_CYCLE", iri);
+      pending.push(new Visit(iri, true));
+      for (var parent : ontology.facts(node).broader()) pending.push(new Visit(parent, false));
     }
-    return false;
+    result.add(scheme);
+    return result;
   }
 
   public void concept(String iri, Subject owner, boolean inverse, String scheme, String concept) {

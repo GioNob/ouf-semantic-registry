@@ -124,7 +124,7 @@ public final class AssessmentRules {
           rules.gaps.remove("OBJECT_RESOLUTION_REQUIRED");
           rules.reasons.remove("OBJECT_RESOLUTION_REQUIRED");
           rules.evidence.add(new Evidence(REQUIRED, request.target().ordinal(), Map.of(
-              "propertyIri", candidate.iri(), "schemes", schemes.stream().limit(20).toList(),
+              "propertyIri", candidate.iri(), "schemes", schemes.stream().limit(20).sorted(RowModelIndex.Scheme.ORDER).toList(),
               "truncated", schemes.size() > 20)));
         }
       }

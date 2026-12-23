@@ -26,11 +26,15 @@ class CodelistDiscoveryTest {
   static final RowModelNegotiation ENABLED = new RowModelNegotiation(true, List.of(), false, true, List.of());
 
   static RowModelCatalog.Release release(ObjectNode vector) {
+    return release(vector, RDF);
+  }
+
+  private static RowModelCatalog.Release release(ObjectNode vector, String rdf) {
     var hash = vector.at("/evidence/catalogHash").asText();
     var generation = vector.at("/evidence/generation").asText();
     var catalog = new RowModelCatalog.Catalog("1", UUID.fromString(vector.at("/index/publicationSetId").asText()), hash);
     return new RowModelCatalog.Release(null, new RowModelCatalog.View(catalog, generation), null,
-        new RowModelAssessmentService(RowModelMirror.synthetic(RDF, generation), hash, true));
+        new RowModelAssessmentService(RowModelMirror.synthetic(rdf, generation), hash, true));
   }
 
   private AssessmentRules.Result assess(String rdf, String row, boolean codes) {
@@ -123,24 +127,63 @@ class CodelistDiscoveryTest {
   @Test void configuredSchemeSurvivesTruncationAndOtherSchemesRemainVerifiable() throws Exception {
     var vector = CodelistVerificationTest.vector(1);
     var view = release(vector).view();
-    var rdf = new StringBuilder(RDF);
-    for (int i=0;i<20;i++) rdf.append(":a"+i+" a s:ConceptScheme . :item s:inScheme :a"+i+" . ");
+    var rdf = new StringBuilder(RDF.replace(":s ",":S21 "));
+    for (int i=1;i<=20;i++) rdf.append(":S%1$02d a s:ConceptScheme . :item s:inScheme :S%1$02d . ".formatted(i));
     var mirror = RowModelMirror.synthetic(rdf.toString(),view.generation());
     var release = new RowModelCatalog.Release(null,view,null,
         new RowModelAssessmentService(mirror,view.catalog().hash(),true));
     var v = new RowModelNegotiation.Vocabulary(view.catalog().hash(),view.generation(),NS+"p",NS+"range",
-        NS+"s","manual",UUID.randomUUID(),null,null,null,null,null,null);
+        NS+"S21","manual",UUID.randomUUID(),null,null,null,null,null,null);
     var config = new RowModelNegotiation(true,List.of(),false,true,List.of(v));
     var result = assess(rdf.toString(),"row",true,null,config.applicable(view,NS+"p"));
     var details = JSON.valueToTree(result.evidence().getLast().details());
     assertTrue(details.path("truncated").asBoolean());
     assertEquals(20,details.path("schemes").size());
-    assertEquals(NS+"s",details.at("/schemes/0/schemeIri").asText());
+    for (int i=0;i<20;i++)
+      assertEquals(NS+"S%02d".formatted(i==19 ? 21 : i+1),details.path("schemes").get(i).path("schemeIri").asText());
     var proposal = (ObjectNode) vector.get("proposal");
+    proposal.put("schemeIri",v.schemeIri());
     assertEquals(List.of(v),release.vocabularies(config,proposal));
     for (var pair : details.path("schemes")) {
       proposal.put("schemeIri",pair.path("schemeIri").asText());
       assertEquals(pair.path("schemeIri").asText(),release.vocabularies(config,proposal).getFirst().schemeIri());
+    }
+  }
+
+  @Test void ordersByUtf8AcrossPlanes() {
+    var rdf = RDF;
+    for (String suffix : List.of("\uD800\uDC00","\uF900")) {
+      var id = "<"+NS+suffix+">";
+      rdf += id+" a s:ConceptScheme . :item s:inScheme "+id+" . ";
+    }
+    var details = JSON.valueToTree(assess(rdf,"row",true).evidence().getLast().details());
+    assertEquals(NS+"\uF900",details.at("/schemes/1/schemeIri").asText());
+  }
+
+  @Test void deprecatedParentStopsOnlyItsPath() throws Exception {
+    var rdf = RDF + ":item s:broader :old, :live . :old a s:Concept ; s:inScheme :s ; o:deprecated true . "
+        + ":live a s:Concept ; s:inScheme :s .";
+    assertEquals(Verdict.FIT,assess(rdf,"row",true).verdict());
+    var vector = CodelistVerificationTest.vector(1);
+    verifyVector(vector,release(vector,rdf));
+    var index = new RowModelIndex(RowModelMirror.synthetic(rdf,"g")).forV2();
+    for (var branch : List.of("s","live")) {
+      var builder = index.builder(NS+"p",NS+"range",NS+"s",NS+branch);
+      assertEquals(1,builder.size());
+      var item = builder.page(0,1,null,null,null).get(0);
+      assertEquals("X-A",item.at("/notations/0").asText());
+      assertEquals(JSON.valueToTree(List.of(NS+"item",NS+"live",NS+"s")),item.get("branches"));
+    }
+  }
+
+  @Test void unresolvedOrCyclicHierarchyRejectsPair() {
+    for (var edge : List.of(":item s:broader :missing .",":item s:broader :item .")) {
+      var rdf = RDF + edge;
+      assertEquals(List.of("OBJECT_RESOLUTION_REQUIRED"),assess(rdf,"row",true).gaps());
+      var index = new RowModelIndex(RowModelMirror.synthetic(rdf,"g")).forV2();
+      assertThrows(RowModelIndex.Violation.class,()->index.builder(NS+"p",NS+"range",NS+"s",NS+"s"));
+      // The value map path reads a whole scheme and never depended on its hierarchy.
+      assertEquals(java.util.Set.of(NS+"item"),index.vocabulary(NS+"p",NS+"range",NS+"s",NS+"s").keySet());
     }
   }
 
@@ -237,6 +280,10 @@ class CodelistDiscoveryTest {
   }
 
   private ObjectNode verifyVector(ObjectNode vector) {
+    return verifyVector(vector,release(vector));
+  }
+
+  private ObjectNode verifyVector(ObjectNode vector, RowModelCatalog.Release release) {
     var store = mock(CodelistIndexStore.class);
     when(store.build(anyString(),any(),any(),any(),any())).thenAnswer(call -> {
       RowModelNegotiation.Vocabulary v = call.getArgument(2);
@@ -246,7 +293,7 @@ class CodelistDiscoveryTest {
       index.set("concepts",builder.page(0,builder.size(),v.levelPredicate(),v.fromPredicate(),v.untilPredicate()));
       return index;
     });
-    var result = CodelistVerification.evaluate(vector,release(vector),ENABLED,store,()->{});
+    var result = CodelistVerification.evaluate(vector,release,ENABLED,store,()->{});
     assertEquals("VERIFIED",result.at("/receipt/status").asText());
     return (ObjectNode) result.at("/candidate/rule");
   }
