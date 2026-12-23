@@ -234,13 +234,20 @@ public final class RowModelApi implements RowModelDatabaseErrors {
       throw new SecurityException();
     requirePeer(request);
     byte[] body = request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1);
-    RowModelRemote.Authority reader = ref -> {
-      requirePeer(request);
-      var bundle = live(request);
-      String key = artifact ? "digest" : "indexRef";
-      if (codes) bundle = readerGrants(bundle, actor, key, ref);
-      requireGrant(bundle, actor, new ResourceContext("semantic.row-model", ref, actor.tenantId(), null,
-          Map.of("module", "SEMANTIC", key, ref)), capability);
+    var reader = new RowModelRemote.Authority() {
+      @Override public void require(String ref) { check(ref, Map.of("module", "SEMANTIC", "indexRef", ref)); }
+
+      @Override public void requireArtifact(String ref, String source) {
+        check(ref, Map.of("module", "SEMANTIC", "digest", ref, "sourceRef", source));
+      }
+
+      private void check(String ref, Map<String, String> attributes) {
+        requirePeer(request);
+        var bundle = live(request);
+        if (codes) bundle = readerGrants(bundle, actor, artifact ? "digest" : "indexRef", ref);
+        requireGrant(bundle, actor, new ResourceContext("semantic.row-model", ref, actor.tenantId(), null, attributes),
+            capability);
+      }
     };
     return artifact ? remote.artifact(body, settings.tenant(), reader) : remote.indexPage(body, settings.tenant(), reader);
   }

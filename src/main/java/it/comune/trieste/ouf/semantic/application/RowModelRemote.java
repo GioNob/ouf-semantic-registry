@@ -28,6 +28,8 @@ public final class RowModelRemote {
   public interface Authority {
     void require(String sourceRef);
     default void requireDraft(String sourceRef) { require(sourceRef); }
+    /** A proof belongs to one source: a refusal can name either of them. */
+    default void requireArtifact(String digest, String sourceRef) { require(digest); }
     default DiscoveryAssessmentService.AuthorityGeneration generation() { return null; }
     default PrincipalContext actor() { return null; }
   }
@@ -181,10 +183,10 @@ public final class RowModelRemote {
       exchange(request,"artifact");
     }
     if (!tenant.equals(request.get("tenant").textValue())) throw new SecurityException();
-    String digest = request.get("digest").asText();
-    authority.require(digest);
+    String digest = request.get("digest").asText(), source = request.get("sourceId").textValue();
+    authority.requireArtifact(digest, source);
     var result = proofs.exchangeStore(csv).artifact(tenant, request);
-    authority.require(digest);
+    authority.requireArtifact(digest, source);
     return result;
   }
 
