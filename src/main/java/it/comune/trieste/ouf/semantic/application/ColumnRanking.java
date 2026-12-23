@@ -21,8 +21,9 @@ final class ColumnRanking {
   private final Title title;
   private final Node root;
   private final Map<Node,List<Candidate>> candidates = new IdentityHashMap<>();
-  private final Map<Term,Match> matches = new IdentityHashMap<>();
-  private final List<Hit> hits = new ArrayList<>();
+  private final Map<Term,Match> matches = new IdentityHashMap<>(), own = new IdentityHashMap<>();
+  // Texts and vocabularies are ranked apart. Neither may push the other kind out of the proposals.
+  private final List<Hit> texts = new ArrayList<>(), vocabularies = new ArrayList<>();
   private int evaluations;
   private boolean truncated;
 
@@ -58,7 +59,7 @@ final class ColumnRanking {
         if (path.steps.size()+1==request.maxDepth() && !path.steps.isEmpty()) {
           boolean possibleHit = false;
           for (var ranking : rankings) {
-            if (!ranking.truncated && ranking.competitive(1-.04*request.maxDepth()-.08*extra)
+            if (!ranking.truncated && ranking.promising(1-.04*request.maxDepth()-.08*extra)
                 && ranking.named(edge)) { possibleHit = true; break; }
           }
           if (!possibleHit) continue;
@@ -75,9 +76,20 @@ final class ColumnRanking {
   }
 
   private Result result(boolean complete,int limit) {
-    var best = hits.stream().filter(h -> h.score() >= hits.getFirst().score()-WINDOW).limit(limit+1).toList();
-    String state = !complete ? "INCOMPLETE" : best.isEmpty() ? "NONE" : "PROPOSALS";
-    return new Result(intent.id(),state,best.size()>limit,complete,best.stream().limit(limit).toList());
+    int best = vocabularies.isEmpty() ? 0 : vocabularies.getFirst().score();
+    if (!texts.isEmpty()) best = Math.max(best,texts.getFirst().score());
+    int first = best;
+    // A vocabulary slightly above the texts of its own link must not shorten their window.
+    var all = java.util.stream.Stream.concat(vocabularies.stream().filter(h -> h.score() >= first-WINDOW),
+        texts.stream().filter(h -> h.score() >= texts.getFirst().score()-WINDOW)).sorted(ORDER).toList();
+    var chosen = new ArrayList<>(all.subList(0,Math.min(limit,all.size())));
+    // The values decide between the two kinds, so the best of each stays among the proposals.
+    if (limit > 1) for (var kind : List.of(vocabularies,texts))
+      if (!kind.isEmpty() && all.contains(kind.getFirst()) && !chosen.contains(kind.getFirst()))
+        chosen.set(limit-1,kind.getFirst());
+    chosen.sort(ORDER);
+    String state = !complete ? "INCOMPLETE" : chosen.isEmpty() ? "NONE" : "PROPOSALS";
+    return new Result(intent.id(),state,all.size()>limit,complete,List.copyOf(chosen));
   }
 
   private static DataType expected(String range) {
@@ -162,6 +174,11 @@ final class ColumnRanking {
     return matches.computeIfAbsent(term,t -> title.best(t.forms(),Set.of()));
   }
 
+  /** A title does not repeat what the row is: on a row "station", "type" alone means the type of station. */
+  private Match match(Term term, boolean first) {
+    return first ? own.computeIfAbsent(term,t -> title.best(t.forms(),root.words())) : match(term);
+  }
+
   private static void merge(Map<Integer,Double> into, Match match) {
     match.used().forEach((i,m) -> into.merge(i,m,Math::max));
   }
@@ -172,24 +189,64 @@ final class ColumnRanking {
     return false;
   }
 
-  // We need at most five hits and the witness for hasMore. Breadth-first
+  private boolean promising(double score) { return competitive(texts,score) || competitive(vocabularies,score); }
+
+  // We need at most five hits of a kind and the witness for hasMore. Breadth-first
   // traversal visits equal-score ties in their final (length, IRI) order.
-  private boolean competitive(double score) {
+  private static boolean competitive(List<Hit> hits, double score) {
     if (score < THRESHOLD) return false;
     long points = Math.round(score*10000);
     if (!hits.isEmpty() && points < hits.getFirst().score()-WINDOW) return false;
     return hits.size()<6 || points > hits.get(5).score();
   }
 
+  private static void keep(List<Hit> hits, Hit hit) {
+    hits.add(hit);
+    hits.sort(ORDER);
+    if (hits.size()>6) hits.removeLast();
+  }
+
+  /** The same destination reached from the row without the first links, when the title says nothing of them. */
+  private boolean detour(Path path) {
+    for (int i=0; i+1<path.steps.size(); i++) {
+      var step = path.steps.get(i);
+      if (match(step.link()).touched()) return false;
+      for (var c : index.nodes.get(step.targets()).classes()) if (match(c).touched()) return false;
+      if (root.edges().contains(path.steps.get(i+1))) return true;
+    }
+    return false;
+  }
+
+  /** The destination itself, when an active vocabulary lists its instances. Codes and names identify the entries:
+   * a title that asks for them asks for the entry. A link the title barely names is worth no more than its best
+   * text, and equal scores put the shorter path first. Only the values can tell whether the column uses that vocabulary. */
+  private void consider(Path path, Map<Integer,Double> used, double fraction, double cost, List<String> reasons) {
+    if (intent.type()!=DataType.STRING || intent.shape()==Shape.DATE || !competitive(vocabularies,1-cost)) return;
+    if (++evaluations > MAX_EVALUATIONS) { truncated=true; return; }
+    boolean named = fraction>=.4;
+    double identity = named ? .3+.7*fraction : 0;
+    double best = title.coverage(used,null)*identity;
+    for (var candidate : candidates.computeIfAbsent(path.node,this::candidates)) if (candidate.role!=null) {
+      var explained = new HashMap<>(used);
+      merge(explained,candidate.match);
+      double direct = candidate.match.touched() ? .3+.7*candidate.match.fraction() : 0;
+      best = Math.max(best,title.coverage(explained,candidate.role)*Math.max(identity,direct)
+          -(named ? 0 : candidate.penalty));
+    }
+    if (competitive(vocabularies,best-cost))
+      keep(vocabularies,hit(path,path.steps.getLast().link(),false,best-cost,reasons,"IDENTITY"));
+  }
+
   private void consider(Path path) {
     if (path.steps.size()>=2 && !named(path.steps.getLast())) return;
-    if (!competitive(1-.04*path.steps.size()-.08*path.extra)) return;
+    if (detour(path)) return;
+    if (!promising(1-.04*path.steps.size()-.08*path.extra)) return;
     boolean row = path.steps.isEmpty();
     var used = new HashMap<Integer,Double>();
     boolean link = false, category = false, abbreviated = false;
     double fraction = 0;
     for (var step : path.steps) {
-      var m = match(step.link());
+      var m = match(step.link(),step==path.steps.getFirst());
       if (m.touched()) {
         link = true;
         merge(used,m);
@@ -200,7 +257,7 @@ final class ColumnRanking {
     for (int i=0; i<=path.steps.size(); i++) {
       var node = i==0 ? root : index.nodes.get(path.steps.get(i-1).targets());
       for (var term : node.classes()) {
-        var m = match(term);
+        var m = match(term,i==1);
         if (!m.touched()) continue;
         category = true;
         merge(used,m);
@@ -212,12 +269,20 @@ final class ColumnRanking {
     int depth = path.steps.size();
     double cost = (named ? .04*depth : .12*(4*depth-3)) + .08*path.extra;
     if (cost > 1-THRESHOLD) return;
+    if (!row && fraction > 0 && path.steps.getLast().link().vocabulary()) {
+      var reasons = new ArrayList<String>();
+      if (link) reasons.add("LINK_LABEL");
+      if (category) reasons.add("CLASS_LABEL");
+      if (abbreviated) reasons.add("ABBREVIATION");
+      if (intent.shape()==Shape.CODE) reasons.add("CODE_SHAPE");
+      consider(path,used,fraction,cost,reasons);
+      if (truncated) return;
+    }
     for (var candidate : candidates.computeIfAbsent(path.node,this::candidates)) {
       var leaf = candidate.leaf;
       var p = leaf.property();
       if (!named && leaf.distance()>=Integer.MAX_VALUE-1) continue;
       if (!candidate.match.touched() && (!named || leaf.identification()==null)) continue;
-      if (p.kind()==Kind.LINK && path.steps.stream().anyMatch(edge -> edge.link()==p)) continue;
       double direct = candidate.match.touched() ? .3+.7*candidate.match.fraction() : 0;
       double identity = named && leaf.identification()!=null ? .3+.7*(row ? 1 : fraction) : 0;
       double silent = candidate.penalty>0 ? 0 : .20*candidate.match.silent()+.03*leaf.distance();
@@ -225,13 +290,13 @@ final class ColumnRanking {
       double penalty = cost + candidate.penalty;
       if (candidate.role!=null && intent.shape()!=Shape.UNCERTAIN && !(candidate.role==Role.IDENTIFIER && code))
         penalty += .12;
-      if (!competitive(Math.max(direct,identity-silent)-penalty)) continue;
+      if (!competitive(texts,Math.max(direct,identity-silent)-penalty)) continue;
       if (++evaluations > MAX_EVALUATIONS) { truncated=true; return; }
       var explained = new HashMap<>(used);
       merge(explained,candidate.match);
       double coverage = title.coverage(explained,candidate.role);
       double score = Math.max(coverage*direct,coverage*identity-silent)-penalty;
-      if (!competitive(score)) continue;
+      if (!competitive(texts,score)) continue;
       var reasons = new ArrayList<String>();
       if (candidate.match.touched()) reasons.add("PROPERTY_LABEL");
       if (link) reasons.add("LINK_LABEL");
@@ -240,21 +305,18 @@ final class ColumnRanking {
       if (abbreviated || candidate.match.abbreviated()) reasons.add("ABBREVIATION");
       if (intent.shape()==Shape.CODE) reasons.add("CODE_SHAPE");
       if (candidate.fit.compatible && reasons.size()<6) reasons.add("TYPE_COMPATIBLE");
-      var ids = new ArrayList<String>();
-      var labels = new ArrayList<String>();
-      for (var step : path.steps) {
-        ids.add(step.link().iri());
-        labels.add(step.link().label(intent.languages()));
-      }
-      ids.add(p.iri());
-      labels.add(p.label(intent.languages()));
-      String label = String.join(" → ",labels).replaceAll("[\\p{Cc}\\s]+"," ").strip();
-      if (label.codePointCount(0,label.length())>90) label = label.substring(0,label.offsetByCodePoints(0,89))+"…";
-      var hit = new Hit(p.iri(),p.version(),p.revision(),List.copyOf(ids),label,(int)Math.round(score*10000),
-          List.copyOf(reasons),candidate.fit.reader);
-      hits.add(hit);
-      hits.sort(ORDER);
-      if (hits.size()>6) hits.removeLast();
+      keep(texts,hit(path,p,true,score,reasons,candidate.fit.reader));
     }
+  }
+
+  private Hit hit(Path path, Term p, boolean leaf, double score, List<String> reasons, String reader) {
+    var steps = new ArrayList<Term>();
+    for (var step : path.steps) steps.add(step.link());
+    if (leaf) steps.add(p);
+    String label = String.join(" → ",steps.stream().map(t -> t.label(intent.languages())).toList())
+        .replaceAll("[\\p{Cc}\\s]+"," ").strip();
+    if (label.codePointCount(0,label.length())>90) label = label.substring(0,label.offsetByCodePoints(0,89))+"…";
+    return new Hit(p.iri(),p.version(),p.revision(),steps.stream().map(Term::iri).toList(),label,
+        (int)Math.round(score*10000),List.copyOf(reasons),reader);
   }
 }

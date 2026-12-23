@@ -100,6 +100,9 @@ public final class AssessmentRules {
     return evaluate(ontology, request, context, candidate, releaseAdmitted, proofs, index, List.of());
   }
 
+  /** An assessment never lists more vocabularies than these for one property. */
+  static final int MAX_SCHEMES = 20;
+
   static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
                          boolean releaseAdmitted, CsvReaderProofs proofs, RowModelIndex index,
                          List<RowModelNegotiation.Vocabulary> configured) {
@@ -118,7 +121,7 @@ public final class AssessmentRules {
           && candidate.range().declarations().equals(mirrored.range().declarations())) {
         var schemes = index.schemes(candidate.iri()).stream()
             .filter(s -> candidate.vocabularies().allows(s.schemeIri())).toList();
-        if (schemes.size() > 20 && !configured.isEmpty()) {
+        if (schemes.size() > MAX_SCHEMES && !configured.isEmpty()) {
           // Stable partition preserves the index order within each group.
           record Pair(String scheme, String range) {}
           var preferred = new HashSet<Pair>();
@@ -130,8 +133,8 @@ public final class AssessmentRules {
           rules.gaps.remove("OBJECT_RESOLUTION_REQUIRED");
           rules.reasons.remove("OBJECT_RESOLUTION_REQUIRED");
           rules.evidence.add(new Evidence(REQUIRED, request.target().ordinal(), Map.of(
-              "propertyIri", candidate.iri(), "schemes", schemes.stream().limit(20).sorted(RowModelIndex.Scheme.ORDER).toList(),
-              "truncated", schemes.size() > 20)));
+              "propertyIri", candidate.iri(), "schemes", schemes.stream().limit(MAX_SCHEMES).sorted(RowModelIndex.Scheme.ORDER).toList(),
+              "truncated", schemes.size() > MAX_SCHEMES)));
         }
       }
     }

@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.semantic.application;
 import static it.comune.trieste.ouf.semantic.application.ColumnMeaning.*;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import java.util.*;
+import java.util.function.Function;
 import org.apache.jena.rdf.model.*;
 import org.apache.jena.vocabulary.*;
 
@@ -22,7 +23,8 @@ final class ColumnIndex {
   }
 
   static Term project(String iri, UUID revision, String version, String type, Map<String,String> labels,
-                      Model model, TableOntology.Proof proof, Set<String> visible) {
+                      Model model, TableOntology.Proof proof, Set<String> visible,
+                      Function<String,List<RowModelIndex.Scheme>> schemes) {
     if (!ColumnMeaning.iri(iri) || !PublishedBatchSearch.boundedText(version,128))
       throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
     var subject = model.getResource(iri);
@@ -77,7 +79,14 @@ final class ColumnIndex {
     return new Term(iri,revision,version,kind,subject.getNameSpace(),Map.copyOf(display),
         ColumnLexicon.Forms.of(forms,local),Set.copyOf(parents),
         kind == Kind.CLASS ? List.of() : freeze(domain), kind == Kind.CLASS ? List.of() : freeze(range),
-        !asserted.vocabularies().schemes().isEmpty() && asserted.vocabularies().valid());
+        kind == Kind.LINK && selective(schemes.apply(iri),asserted.vocabularies()));
+  }
+
+  /** The values of a column can choose between the active vocabularies of a category. A range that admits more
+   * of them than an assessment can list (for instance any entity) does not state a category. */
+  private static boolean selective(List<RowModelIndex.Scheme> schemes, TableOntology.Vocabularies declared) {
+    long allowed = schemes.stream().map(RowModelIndex.Scheme::schemeIri).filter(declared::allows).distinct().count();
+    return allowed > 0 && allowed <= AssessmentRules.MAX_SCHEMES;
   }
 
   private static List<Set<String>> freeze(ClassExpressions role) {
@@ -122,6 +131,7 @@ final class ColumnIndex {
     return nearest;
   }
 
+  /** A text. A link with a vocabulary needs none, because its destination node is already an answer. */
   record Leaf(Term property, int distance, String identification) {}
   record Edge(Term link, Set<String> targets, int extra) {}
   record Node(List<Term> classes, Set<String> words, List<Edge> edges, List<Leaf> leaves) {}
@@ -173,9 +183,9 @@ final class ColumnIndex {
       int d = distance(term.domains(),ancestors);
       if (d < 0) continue;
       if (links.containsKey(term.iri())) edges.add(links.get(term.iri()));
-      if (term.kind()==Kind.LITERAL || term.vocabulary()) {
+      if (term.kind()==Kind.LITERAL) {
         terminals.put(term.iri(),d);
-        if (d == 0 && term.kind()==Kind.LITERAL) own++;
+        if (d == 0) own++;
       }
     }
     var leaves = new ArrayList<Leaf>();
@@ -185,11 +195,9 @@ final class ColumnIndex {
       String reason = null;
       var generic = lexicon.generics.role(p.iri());
       if (generic != null) reason = generic == ColumnLexicon.Role.NAME ? "GENERIC_NAME" : "GENERIC_IDENTIFIER";
-      else if (p.kind()==Kind.LITERAL) {
-        if (d <= 3 && lexicon.role(p.iri()) != null && !p.parents().isEmpty()) reason = "IDENTIFYING_SUBPROPERTY";
-        else if (d==0 && own==1) reason = "SOLE_PROPERTY";
-        else if (d==0 && !Collections.disjoint(words,p.forms().words())) reason = "CLASS_NAMED_PROPERTY";
-      }
+      else if (d <= 3 && lexicon.role(p.iri()) != null && !p.parents().isEmpty()) reason = "IDENTIFYING_SUBPROPERTY";
+      else if (d==0 && own==1) reason = "SOLE_PROPERTY";
+      else if (d==0 && !Collections.disjoint(words,p.forms().words())) reason = "CLASS_NAMED_PROPERTY";
       leaves.add(new Leaf(p,d,reason));
     }
     return new Node(classes,Set.copyOf(words),List.copyOf(edges),List.copyOf(leaves));

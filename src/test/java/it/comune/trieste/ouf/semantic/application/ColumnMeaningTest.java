@@ -222,11 +222,11 @@ class ColumnMeaningTest {
     var gate=new java.util.concurrent.CountDownLatch(1);
     var builds=new java.util.concurrent.atomic.AtomicInteger();
     try (var service=new ColumnSearch(null,RowModelJson.JSON,Optional.of(catalog),
-        ColumnMeasureTest.GENERICS.name(),id) {
+        ColumnMeasureTest.GENERICS.name(),id,false) {
       @Override Key key(UUID pin,java.util.function.Predicate<UUID> visible) {
         var revisions=new HashMap<String,UUID>();
         terms.forEach((iri,term) -> { if (visible.test(term.revision())) revisions.put(iri,term.revision()); });
-        return new Key(pin,Map.copyOf(revisions));
+        return new Key(pin,"g",Map.copyOf(revisions));
       }
       @Override ColumnIndex load(Key key) {
         builds.incrementAndGet();
@@ -261,9 +261,9 @@ class ColumnMeaningTest {
     org.mockito.Mockito.when(catalog.snapshot()).thenReturn(new RowModelCatalog.Release(pins,view,new byte[0],null));
     var builds=new java.util.concurrent.atomic.AtomicInteger();
     var resumed=new java.util.concurrent.CountDownLatch(1);
-    var key=new ColumnSearch.Key(set,Map.of());
+    var key=new ColumnSearch.Key(set,"g",Map.of());
     try (var service=new ColumnSearch(null,RowModelJson.JSON,Optional.of(catalog),
-        ColumnMeasureTest.GENERICS.name(),ColumnMeasureTest.GENERICS.identifier()) {
+        ColumnMeasureTest.GENERICS.name(),ColumnMeasureTest.GENERICS.identifier(),false) {
       @Override ColumnIndex load(Key scope) {
         if (builds.incrementAndGet()==1) throw new org.springframework.dao.QueryTimeoutException("pause");
         resumed.countDown();
@@ -289,7 +289,7 @@ class ColumnMeaningTest {
   void everyInterruptedBuildRecoversAlone(Throwable cause) throws Exception {
     var builds=new java.util.concurrent.atomic.AtomicInteger();
     try (var service=new ColumnSearch(null,RowModelJson.JSON,Optional.of(liveCatalog()),
-        ColumnMeasureTest.GENERICS.name(),ColumnMeasureTest.GENERICS.identifier()) {
+        ColumnMeasureTest.GENERICS.name(),ColumnMeasureTest.GENERICS.identifier(),false) {
       @Override ColumnIndex load(Key scope) {
         if (builds.incrementAndGet()==1) {
           if (cause instanceof Error error) throw error;
@@ -298,7 +298,7 @@ class ColumnMeaningTest {
         return index;
       }
     }) {
-      var key=new ColumnSearch.Key(ColumnMeasureTest.SET,Map.of());
+      var key=new ColumnSearch.Key(ColumnMeasureTest.SET,"g",Map.of());
       long limit=System.nanoTime()+15_000_000_000L;
       while (System.nanoTime()<limit) {
         try {
@@ -314,14 +314,14 @@ class ColumnMeaningTest {
   @Test void manyFailingProjectionsShareTheSamePace() throws Exception {
     var builds=new java.util.concurrent.atomic.AtomicInteger();
     try (var service=new ColumnSearch(null,RowModelJson.JSON,Optional.of(liveCatalog()),
-        ColumnMeasureTest.GENERICS.name(),ColumnMeasureTest.GENERICS.identifier()) {
+        ColumnMeasureTest.GENERICS.name(),ColumnMeasureTest.GENERICS.identifier(),false) {
       @Override ColumnIndex load(Key scope) {
         builds.incrementAndGet();
         throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
       }
     }) {
       var keys=new ArrayList<ColumnSearch.Key>();
-      for (int i=0;i<12;i++) keys.add(new ColumnSearch.Key(ColumnMeasureTest.SET,Map.of("urn:test:"+i,new UUID(0,i))));
+      for (int i=0;i<12;i++) keys.add(new ColumnSearch.Key(ColumnMeasureTest.SET,"g",Map.of("urn:test:"+i,new UUID(0,i))));
       for (var key : keys.subList(0,4)) assertThatThrownBy(() -> service.acquire(key))
           .isInstanceOf(RowModelCatalog.Temporary.class);
       for (int i=0;i<200 && builds.get()<4;i++) Thread.sleep(10);
