@@ -10,6 +10,7 @@ import java.nio.file.*;
 import static it.comune.trieste.ouf.semantic.application.CodelistVerificationTest.*;
 import static org.mockito.Mockito.*;
 import it.comune.trieste.ouf.semantic.adapters.discovery.CodelistIndexBuilder;
+import it.comune.trieste.ouf.semantic.adapters.discovery.CodelistValues;
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.time.*;
 import org.junit.jupiter.api.AfterEach;
@@ -28,9 +29,60 @@ class CodelistPersistenceRuntimeTest {
   }
 
   @AfterEach void cleanup() {
+    db.update("delete from ouf_sem.codelist_value_page where tenant_id=?",tenant);
+    db.update("delete from ouf_sem.codelist_value_index where tenant_id=?",tenant);
     db.update("delete from ouf_sem.row_model_pin_locator where tenant_id=?", tenant);
     for (String table : List.of("artifact","chunk","upload","scope","receipt","evaluation","session","pending","page","index"))
       db.update("delete from ouf_sem.codelist_" + table + " where tenant_id=?", tenant);
+  }
+
+  @Test void directPagesSharedByPropertiesAndRecheckedOnRestart() throws Exception {
+    var request = vector(1);
+    ((ObjectNode)request.get("evidence")).put("tenant",tenant);
+    var rdf = CodelistDiscoveryTest.RDF + """
+        :q a o:ObjectProperty ; r:domain :row ; r:range :range .
+        :item s:broader :missing .
+        """;
+    var release = CodelistDiscoveryTest.release(request,rdf);
+    for (String property : List.of("p","q")) {
+      ((ObjectNode)request.get("proposal")).put("propertyIri",CodelistDiscoveryTest.NS+property);
+      var result = CodelistVerification.evaluate(request,release,CodelistDiscoveryTest.ENABLED,
+          new CodelistIndexStore(db),()->{});
+      assertEquals("VERIFIED",result.at("/receipt/status").asText());
+    }
+    assertEquals(1,db.queryForObject("""
+        select count(*) from ouf_sem.codelist_value_index where tenant_id=? and ready
+        """,Integer.class,tenant));
+    assertEquals(1,db.update("""
+        update ouf_sem.codelist_value_page set content='[]'::jsonb where tenant_id=? and ordinal=0
+        """,tenant));
+    assertThrows(IllegalArgumentException.class, () -> CodelistVerification.evaluate(request,
+        CodelistDiscoveryTest.release(request,rdf),CodelistDiscoveryTest.ENABLED,new CodelistIndexStore(db),()->{}));
+  }
+
+  @Test void directSealRequiresEveryPageAndFreshFence() {
+    var store = new CodelistIndexStore(db);
+    var members = new ArrayList<CodelistValues.Member>();
+    for (int i=0;i<257;i++) members.add(new CodelistValues.Member(
+        "urn:fixture:%03d".formatted(i),List.of(),List.of(),List.of(),List.of(),List.of(),List.of()));
+    var source = CodelistIndexStore.direct("urn:fixture:scheme",members);
+    var count = new java.util.concurrent.atomic.AtomicInteger();
+    assertThrows(RowModelRemote.Stale.class, () -> store.materialize(tenant,"g",source,()->{
+      if (count.incrementAndGet()==3) throw new RowModelRemote.Stale();
+    }));
+    assertEquals(1,db.queryForObject("select count(*) from ouf_sem.codelist_value_page where tenant_id=?",
+        Integer.class,tenant));
+    assertEquals(0,db.queryForObject("select count(*) from ouf_sem.codelist_value_index where tenant_id=? and ready",
+        Integer.class,tenant));
+    new CodelistIndexStore(db).materialize(tenant,"g",source,()->{});
+    store.materialize(tenant,"g",source,()->{});
+    assertEquals(2,db.queryForObject("select count(*) from ouf_sem.codelist_value_page where tenant_id=?",
+        Integer.class,tenant));
+    assertEquals(1,db.queryForObject("select count(*) from ouf_sem.codelist_value_index where tenant_id=? and ready",
+        Integer.class,tenant));
+    var other = CodelistIndexStore.direct("urn:fixture:scheme",List.of());
+    assertThrows(IllegalArgumentException.class, () -> store.materialize(tenant,"g",other,()->{}));
+    store.materialize(tenant,"next",other,()->{});
   }
 
   @Test void derivedIndexReopensAndChangesWithCatalog() throws Exception {
@@ -89,6 +141,7 @@ class CodelistPersistenceRuntimeTest {
     when(evaluator.second()).thenReturn(index);
     when(index.builder(anyString(),anyString(),anyString(),anyString())).thenReturn(builder);
     when(builder.size()).thenReturn(3);
+    when(builder.source()).thenReturn(fixture(entry.schemeIri(),v.at("/index/concepts")));
     when(builder.page(0,3,null,null,null)).thenReturn((com.fasterxml.jackson.databind.node.ArrayNode) v.at("/index/concepts"));
     var release = new RowModelCatalog.Release(null, view, null, evaluator);
     when(catalog.snapshot()).thenReturn(release);
@@ -270,6 +323,13 @@ class CodelistPersistenceRuntimeTest {
     assertThrows(RowModelRemote.Stale.class, () -> store.complete(claim, () -> fail("late worker")));
   }
 
+  private static CodelistIndexStore.Direct fixture(String scheme, JsonNode items) {
+    var members = new ArrayList<CodelistValues.Member>();
+    for (var item : items) members.add(new CodelistValues.Member(item.get("iri").asText(),List.of(),
+        strings(item.get("notations")),List.of(),List.of(),List.of(),List.of()));
+    return CodelistIndexStore.direct(scheme,members);
+  }
+
   @Test void V20V38ResumeAfterFirstPageAndRefuseCorruption() throws Exception {
     var sample = vector(1).at("/index/concepts/0");
     var first = JSON.createArrayNode();
@@ -280,8 +340,9 @@ class CodelistPersistenceRuntimeTest {
     var builder = mock(CodelistIndexBuilder.class);
     when(builder.size()).thenReturn(257);
     when(builder.page(0,256,null,null,null)).thenReturn(first);
-    when(builder.page(256,257,null,null,null)).thenThrow(new RowModelRemote.Stale())
-        .thenReturn(JSON.createArrayNode().add(((ObjectNode)sample.deepCopy()).put("iri",sample.get("iri").asText()+"-256")));
+    var last = JSON.createArrayNode().add(((ObjectNode)sample.deepCopy()).put("iri",sample.get("iri").asText()+"-256"));
+    when(builder.page(256,257,null,null,null)).thenThrow(new RowModelRemote.Stale()).thenReturn(last);
+    when(builder.source()).thenReturn(fixture(sample.at("/branches/0").asText(),first.deepCopy().addAll(last)));
     var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("1",UUID.randomUUID(),"hash"),"g");
     var v = new RowModelNegotiation.Vocabulary("hash","g","p","r",sample.at("/branches/0").asText(),
         "1", UUID.randomUUID(),null,null,null,null,null,null);

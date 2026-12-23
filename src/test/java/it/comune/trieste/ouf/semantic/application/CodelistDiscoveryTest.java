@@ -29,7 +29,7 @@ class CodelistDiscoveryTest {
     return release(vector, RDF);
   }
 
-  private static RowModelCatalog.Release release(ObjectNode vector, String rdf) {
+  static RowModelCatalog.Release release(ObjectNode vector, String rdf) {
     var hash = vector.at("/evidence/catalogHash").asText();
     var generation = vector.at("/evidence/generation").asText();
     var catalog = new RowModelCatalog.Catalog("1", UUID.fromString(vector.at("/index/publicationSetId").asText()), hash);
@@ -176,15 +176,34 @@ class CodelistDiscoveryTest {
     }
   }
 
-  @Test void unresolvedOrCyclicHierarchyRejectsPair() {
+  @Test void unresolvedOrCyclicHierarchyKeepsDirectKeysAndIndependentPaths() throws Exception {
     for (var edge : List.of(":item s:broader :missing .",":item s:broader :item .")) {
-      var rdf = RDF + edge;
-      assertEquals(List.of("OBJECT_RESOLUTION_REQUIRED"),assess(rdf,"row",true).gaps());
+      var rdf = RDF + edge + """
+          :item s:broader :live ; s:prefLabel "Zero"@it ; s:altLabel "Alias"@it ; :level "1" .
+          :live a s:Concept ; s:topConceptOf :s .
+          :good a s:Concept, :child ; s:inScheme :s ; :level "1" ; s:notation "002" .
+          """;
+      assertEquals(Verdict.FIT,assess(rdf,"row",true).verdict());
       var index = new RowModelIndex(RowModelMirror.synthetic(rdf,"g")).forV2();
-      assertThrows(RowModelIndex.Violation.class,()->index.builder(NS+"p",NS+"range",NS+"s",NS+"s"));
-      // The value map path reads a whole scheme and never depended on its hierarchy.
-      assertEquals(java.util.Set.of(NS+"item"),index.vocabulary(NS+"p",NS+"range",NS+"s",NS+"s").keySet());
+      var direct = index.builder(NS+"p",NS+"range",NS+"s",NS+"s");
+      var page = direct.page(0,2,NS+"level",null,null);
+      assertEquals("1",page.at("/0/levels/0").asText());
+      assertTrue(page.at("/1/levels").isEmpty());
+      assertEquals("X-A",page.at("/1/notations/0").asText());
+      assertEquals("Alias",page.at("/1/labels/1/text").asText());
+      assertEquals(Set.of(NS+"item"),index.vocabulary(NS+"p",NS+"range",NS+"s",NS+"live").keySet());
+      assertThrows(RowModelIndex.Violation.class,()->index.builder(NS+"p",NS+"range",NS+"s",NS+"missing"));
+      var vector = CodelistVerificationTest.vector(1);
+      verifyVector(vector,release(vector,rdf));
     }
+  }
+
+  @Test void frozenHealthyProjection() throws Exception {
+    var vector = CodelistVerificationTest.vector(1);
+    var rule = verifyVector(vector);
+    assertEquals("sha256:6f53d3039dbbf07ef49b0e002ae28be9bdc7705b8738856b62b5c40ac4dbff5d",hash(rule));
+    assertEquals("sha256:ca3272fb81377e014281e6d970e7c247532f892cdaf603f9a6ddbed7dc649d91",
+        rule.at("/vocabulary/indexHash").asText());
   }
 
   @Test void requiresOnlyObjectGapAndActiveCompatibleMembers() {

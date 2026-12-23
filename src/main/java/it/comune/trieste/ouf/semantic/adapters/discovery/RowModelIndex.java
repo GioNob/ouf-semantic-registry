@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
+import it.comune.trieste.ouf.semantic.adapters.discovery.CodelistValues.Member;
+import it.comune.trieste.ouf.semantic.application.CodelistIndexStore.Direct;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -15,7 +17,24 @@ public final class RowModelIndex {
   private final String generation;
   private final RowModelOntology ontology;
 
+  private final RowModelIndex mirrorIndex;
+  private final CodelistValues.LinkedFacts linked;
+  private volatile CodelistValues values;
+
+  public CodelistValues values() {
+    if (mirrorIndex != this) return mirrorIndex.values();
+    var current = values;
+    if (current != null) return current;
+    synchronized (this) {
+      if (values == null) values = new CodelistValues(terms.get("VOCABULARY"),terms.get("CONCEPT"),
+          entry -> deprecated.computeIfAbsent(entry,RowModelIndex::deprecated),linked,64L * 1024 * 1024);
+      return values;
+    }
+  }
+
   private RowModelIndex(RowModelIndex base, Map<String, TableOntology.Proof> proofs) {
+    mirrorIndex = base.mirrorIndex;
+    linked = base.linked;
     terms.putAll(base.terms);
     generation = base.generation;
     ontology = new RowModelOntology(proofs);
@@ -25,6 +44,12 @@ public final class RowModelIndex {
   public RowModelIndex forV2(Map<String, TableOntology.Proof> proofs) { return new RowModelIndex(this, proofs); }
 
   public RowModelIndex(OntopiaMirrorProvider mirror) {
+    this(mirror, (iri, rdf) -> List.of());
+  }
+
+  public RowModelIndex(OntopiaMirrorProvider mirror, CodelistValues.LinkedFacts linked) {
+    this.mirrorIndex = this;
+    this.linked = Objects.requireNonNull(linked);
     ontology = null;
     var index = mirror.tableIndex();
     generation = mirror.catalogIdentity();
@@ -227,25 +252,33 @@ public final class RowModelIndex {
     if (range.equals(OWL.Thing.getURI())) throw new Violation("RANGE_UNSPECIFIC", iri);
   }
 
-  private Tokens member(OntopiaIndex.Entry entry, String range, String scheme, String branch) {
-    if (!entry.schemes().contains(scheme) || deprecated.computeIfAbsent(entry, RowModelIndex::deprecated)
-        || entry.types().stream().noneMatch(t -> subtype(t, range))
-        || !scheme.equals(branch) && !branches(entry.uri(), scheme).contains(branch)) return null;
-    consistent(entry.types());
-    var tokens = ontology.facts(entry);
-    return new Tokens(tokens.notations(), tokens.labels());
+  private Direct compatible(String iri, String range, String scheme) {
+    var facts = ontology.facts(property(iri, true));
+    scheme(iri, facts, scheme);
+    range(iri, facts, range);
+    return values().scheme(scheme);
+  }
+
+  private boolean matches(List<String> types, String range) {
+    return types.stream().anyMatch(t -> subtype(t, range));
+  }
+
+  private List<Member> select(Direct source, String range, String branch) {
+    boolean all = source.manifest().schemeIri().equals(branch);
+    var result = new ArrayList<Member>();
+    var checked = new HashSet<List<String>>();
+    for (var entry : source.members()) {
+      if (!matches(entry.types(),range) || !all && !CodelistHierarchy.branches(source,entry).contains(branch)) continue;
+      if (checked.add(entry.types())) consistent(Set.copyOf(entry.types()));
+      result.add(entry);
+    }
+    return result;
   }
 
   /** Inspect the entire branch, including concepts omitted by the proposed map. */
   public Map<String, Tokens> vocabulary(String iri, String range, String scheme, String branch) {
-    var facts = ontology.facts(property(iri, true));
-    scheme(iri, facts, scheme);
-    range(iri, facts, range);
     var members = new HashMap<String, Tokens>();
-    for (var entry : terms.get("CONCEPT").values()) {
-      var tokens = member(entry, range, scheme, branch);
-      if (tokens != null) members.put(entry.uri(), tokens);
-    }
+    for (var entry : select(compatible(iri,range,scheme),range,branch)) members.put(entry.iri(),entry.tokens());
     return members;
   }
 
@@ -256,7 +289,7 @@ public final class RowModelIndex {
     return value.substring(0, value.offsetByCodePoints(0, Math.min(256, value.codePointCount(0, value.length()))));
   }
 
-  /** One pass over memberships. A late violation invalidates the entire pair, just as in vocabulary. */
+  /** Validate all applicable type combinations, independently of hierarchy and value observations. */
   public List<Scheme> schemes(String iri) {
     RowModelOntology.Facts facts;
     try {
@@ -269,28 +302,21 @@ public final class RowModelIndex {
       catch (Violation incompatible) { return true; }
     });
     if (ranges.isEmpty()) return List.of();
-    var labels = new HashMap<String, Optional<String>>();
-    var found = new HashSet<Scheme>();
-    var invalid = new HashSet<Scheme>();
-    var visited = new HashMap<String, SortedSet<String>>();
-    for (var entry : terms.get("CONCEPT").values()) for (String id : entry.schemes()) {
-      var name = labels.computeIfAbsent(id, key -> {
-        try { return Optional.of(label(scheme(iri, facts, key))); }
-        catch (Violation incompatible) { return Optional.empty(); }
-      });
-      if (name.isEmpty()) continue;
+    var found = new ArrayList<Scheme>();
+    for (var id : values().schemes()) {
+      String name;
+      try { name = label(scheme(iri, facts, id)); }
+      catch (Violation unavailable) { continue; }
       for (String range : ranges) {
-        var pair = new Scheme(range, id, name.get());
-        if (invalid.contains(pair)) continue;
         try {
-          if (member(entry, range, id, id) == null) continue;
-          // An index needs the whole hierarchy: offer only what the builder can use.
-          hierarchy(entry.uri(), id, visited.computeIfAbsent(id, key -> new TreeSet<>()));
-          found.add(pair);
-        } catch (Violation incompatible) {
-          invalid.add(pair);
-          found.remove(pair);
-        }
+          boolean compatible = false;
+          for (var types : values().types(id)) {
+            if (!matches(types,range)) continue;
+            consistent(Set.copyOf(types));
+            compatible = true;
+          }
+          if (compatible) found.add(new Scheme(range,id,name));
+        } catch (Violation incompatible) { /* Another scheme/range can still be proven. */ }
       }
     }
     return found.stream().sorted(Scheme.ORDER).toList();
@@ -311,44 +337,10 @@ public final class RowModelIndex {
   }
 
   public CodelistIndexBuilder builder(String iri, String range, String scheme, String branch) {
-    var members = vocabulary(iri, range, scheme, branch);
+    var source = compatible(iri,range,scheme);
+    var members = select(source,range,branch);
     if (members.isEmpty()) throw new Violation("VOCABULARY_EMPTY", scheme);
-    var visited = new TreeSet<String>();
-    members.keySet().forEach(key -> hierarchy(key, scheme, visited));
-    return new CodelistIndexBuilder(new TreeSet<>(members.keySet()), key -> active("CONCEPT", key),
-        ontology, key -> branches(key, scheme));
-  }
-
-  private SortedSet<String> branches(String root, String scheme) {
-    var result = new TreeSet<String>();
-    hierarchy(root, scheme, result);
-    result.add(scheme);
-    return result;
-  }
-
-  // Follow only active paths in this mirror. A shared ancestor is valid, a back edge is not.
-  // Nodes already in result are proven: sharing it across roots visits each edge once.
-  private void hierarchy(String root, String scheme, SortedSet<String> result) {
-    record Visit(String iri, boolean leaving) {}
-    var pending = new ArrayDeque<Visit>();
-    var path = new HashSet<String>();
-    pending.push(new Visit(root, false));
-    while (!pending.isEmpty()) {
-      var visit = pending.pop();
-      var iri = visit.iri();
-      if (visit.leaving()) {
-        path.remove(iri);
-        result.add(iri);
-        continue;
-      }
-      if (result.contains(iri)) continue;
-      var node = terms.get("CONCEPT").get(iri);
-      if (node == null) throw new Violation("CONCEPT_UNRESOLVED", iri);
-      if (!node.schemes().contains(scheme) || deprecated.computeIfAbsent(node, RowModelIndex::deprecated)) continue;
-      if (!path.add(iri)) throw new Violation("CONCEPT_CYCLE", iri);
-      pending.push(new Visit(iri, true));
-      for (var parent : ontology.facts(node).broader()) pending.push(new Visit(parent, false));
-    }
+    return new CodelistIndexBuilder(source, members, key -> active("CONCEPT", key));
   }
 
   public void concept(String iri, Subject owner, boolean inverse, String scheme, String concept) {

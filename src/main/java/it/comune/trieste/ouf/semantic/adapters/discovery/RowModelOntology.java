@@ -11,7 +11,7 @@ import org.apache.jena.vocabulary.*;
 /** Immutable projections of admitted definitions. Separate lists are conjunctive, members are alternatives. */
 final class RowModelOntology {
   record Facts(List<Set<String>> domains, List<Set<String>> ranges, Set<String> disjoint,
-               Set<String> notations, Set<String> labels, Set<String> broader, TableOntology.Vocabularies vocabularies) {}
+               TableOntology.Vocabularies vocabularies) {}
   private final Map<OntopiaIndex.Entry, Facts> cache = new ConcurrentHashMap<>();
 
   private final Map<String,TableOntology.Proof> proofs;
@@ -25,16 +25,16 @@ final class RowModelOntology {
     try {
       RDFParser.fromString(entry.definition().rdf()).lang(Lang.NTRIPLES).parse(model);
       var term = model.getResource(entry.uri());
-      var labels = new HashSet<String>();
-      for (var predicate : List.of(SKOS.prefLabel, SKOS.altLabel, RDFS.label))
-        labels.addAll(values(term, predicate, true));
+      // Preserve the v1 shape checks on properties and classes. Concept edges are diagnosed separately.
+      for (var predicate : List.of(SKOS.prefLabel, SKOS.altLabel, RDFS.label, SKOS.notation))
+        values(term, predicate, true);
+      values(term, SKOS.broader, false);
       var vocabularies = TableOntology.Vocabularies.read(term);
       if (!vocabularies.valid()) throw new Violation("VOCABULARY_UNRESOLVED", entry.uri());
       var proof = proofs == null ? null : proofs.get(entry.uri());
       return new Facts(declarations(proof == null ? entry.domain() : proof.domain(), entry.uri()),
           declarations(proof == null ? entry.range() : proof.range(), entry.uri()),
-          values(term, OWL.disjointWith, false), values(term, SKOS.notation, true), Set.copyOf(labels),
-          values(term, SKOS.broader, false), vocabularies);
+          values(term, OWL.disjointWith, false), vocabularies);
     } finally {
       model.close();
     }
@@ -47,19 +47,6 @@ final class RowModelOntology {
     try {
       RDFParser.fromString(entry.definition().rdf()).lang(Lang.NTRIPLES).parse(model);
       var term = model.getResource(entry.uri());
-      var labels = concept.putArray("labels");
-      for (var predicate : List.of(SKOS.prefLabel, SKOS.altLabel)) {
-        var ordered = new TreeMap<String,TreeSet<String>>();
-        term.listProperties(predicate).forEachRemaining(statement -> {
-          var literal = statement.getLiteral();
-          String language = literal.getLanguage();
-          ordered.computeIfAbsent(language.isEmpty() ? "und" : language, k -> new TreeSet<>())
-              .add(literal.getLexicalForm());
-        });
-        ordered.forEach((language, texts) -> texts.forEach(text -> labels.addObject()
-            .put("kind", predicate.equals(SKOS.prefLabel) ? "PREF" : "ALT")
-            .put("language", language).put("text", text)));
-      }
       var levels = concept.putArray("levels");
       if (level != null) new TreeSet<>(values(term, model.getProperty(level), true)).forEach(levels::add);
       var validity = concept.putObject("validity");
@@ -73,7 +60,7 @@ final class RowModelOntology {
     } finally { model.close(); }
   }
 
-  private static Set<String> values(Resource term, Property predicate, boolean literal) {
+  static Set<String> values(Resource term, Property predicate, boolean literal) {
     var result = new HashSet<String>();
     term.listProperties(predicate).forEachRemaining(s -> {
       if (literal && s.getObject().isLiteral()) result.add(s.getLiteral().getLexicalForm());
