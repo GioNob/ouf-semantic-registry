@@ -172,7 +172,7 @@ public final class RowModelPins {
       require((group != null) == (pin.proofs() != null), CsvReaderProofs.BINDING);
       if (pin.proofs() != null) pin.proofs().checkSource(basis.path("source"));
       authority.requireDraft(pin.source().sourceId());
-    }, false, links != null, group, codeProfile(basis));
+    }, false, links != null, group, codeProfile(basis), !extended(basis));
   }
 
   Pin codelist(String actual, String sourceId, String profileHash, RowModelCatalog.Release release,
@@ -256,7 +256,8 @@ public final class RowModelPins {
     return fetch(profile, version, release, durable, admission, verify, false, false, null);
   }
 
-  // A search does not use the codelist exchange, so it accepts whichever known profile the practice froze.
+  // A search, or a model without vocabularies, does not use the codelist exchange: it accepts whichever known profile
+  // the practice froze.
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify, boolean search) {
     return fetch(profile, version, release, durable, admission, verify, false, false, null, CODELIST, search);

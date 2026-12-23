@@ -294,6 +294,22 @@ class CodelistDiscoveryTest {
     assertSame(release.evaluator().second(),pins.discovery("tenant",profile,hash).codelists());
     pin.putArray("extensions").add(CodelistV2Contract.PROFILE);
     assertSame(release.evaluator().second(),pins.discovery("tenant",profile,hash).codelists());
+    // A model without vocabularies is verified whichever known profile its practice froze.
+    when(gateway.pin(any(),eq(1),any(),eq(true))).thenAnswer(call -> JSON.writeValueAsBytes(pin));
+    var command = JSON.createObjectNode().put("practiceRef",pin.get("practiceRef").textValue())
+        .put("analysisId",UUID.randomUUID().toString()).put("expectedVersion",0);
+    var basis = command.putObject("basis").put("tenant","tenant");
+    var origin = basis.putObject("source");
+    origin.set("unitProfileRef",pin.get("unitProfileRef"));
+    origin.put("sourceId","source").putObject("observed").put("fileHash",pin.get("fileHash").textValue());
+    pin.put("profileHash",hash(origin));
+    basis.putObject("plan").putArray("leaves").addObject().put("field","titolo").put("reader","IDENTITY");
+    for (var frozen : List.of(CODELIST,CodelistV2Contract.PROFILE,CodelistV2Contract.THIRD)) {
+      pin.putArray("extensions").add(frozen);
+      assertNotNull(pins.model(command,release,ref -> {}),frozen);
+    }
+    pin.put("profileHash","sha256:"+profile.profileDigest());
+    pin.putArray("extensions").add(CodelistV2Contract.PROFILE);
     pin.withArray("extensions").add(CODELIST);
     assertThrows(IllegalArgumentException.class,() -> pins.discovery("tenant",profile,hash));
     pin.putArray("extensions").add("ouf.codelist.v9");
