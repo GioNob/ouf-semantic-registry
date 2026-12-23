@@ -7,26 +7,24 @@ import java.util.*;
 import static it.comune.trieste.ouf.semantic.application.CodelistV2Contract.*;
 import java.time.LocalDate;
 import java.io.IOException;
+import ouf.codelist.bounds.CellIndex;
 import ouf.codelist.v3.*;
 import ouf.codelist.v3.Projection.*;
 
-/** Only authenticated entries enter the projection. A search visits adjacent dates together. */
+/** Only authenticated entries enter the projection. A cell beyond the search limits is only its own outcome. */
 final class CodelistV3Resolver {
-  private static final G14.Tables TABLES = tables();
-  private static G14.Tables tables() {
+  private static final byte[] LISTS = lists();
+  private static final G14.Tables TABLES = G14.tables(LISTS);
+  private static byte[] lists() {
     try (var in = CodelistV3Resolver.class.getResourceAsStream("/contracts/g14.txt")) {
-      return G14.tables(Objects.requireNonNull(in).readAllBytes());
+      return Objects.requireNonNull(in).readAllBytes();
     } catch (IOException failure) { throw new IllegalStateException("CODELIST_TABLES",failure); }
   }
 
   private final JsonNode rule;
   private final String dateField, fixed;
-  private final Set<String> optional;
-  private final RowIndex.Period bounds;
-  private final List<RowIndex.Route> routes;
-  private final List<RowIndex.Concept> concepts;
   private final Map<String,Entry> entries = new HashMap<>();
-  private RowIndex index;
+  private final CellIndex index;
 
   private static LocalDate day(String value) { return date(value) ? LocalDate.parse(value) : null; }
 
@@ -59,8 +57,8 @@ final class CodelistV3Resolver {
     var validity = rule.get("validity");
     dateField = validity.path("field").textValue();
     fixed = validity.path(validity.has("date") ? "date" : "observedDate").textValue();
-    bounds = new RowIndex.Period(day(validity.get("from").textValue()),day(validity.get("until").textValue()));
-    optional = Set.copyOf(strings(rule.at("/combination/ignoreEmpty")));
+    var period = new RowIndex.Period(day(validity.get("from").textValue()),day(validity.get("until").textValue()));
+    var optional = Set.copyOf(strings(rule.at("/combination/ignoreEmpty")));
     var filters = new ArrayList<Filter>();
     for (var r : rule.get("routes")) {
       var route = new RowIndex.Route(r.get("field").asText(),RowIndex.Criterion.valueOf(r.get("criterion").asText()),
@@ -68,7 +66,7 @@ final class CodelistV3Resolver {
       filters.add(new Filter(route,type(r.path("identifierType")),texts(r.at("/labelPolicy/languages")),
           texts(r.at("/labelPolicy/kinds"))));
     }
-    routes = filters.stream().map(Filter::route).toList();
+    var routes = filters.stream().map(Filter::route).toList();
     var t = rule.get("target");
     var target = new Target(t.get("rangeIri").asText(),t.get("branchIri").textValue(),t.get("level").textValue());
     boolean required = validity.get("requireInterval").asBoolean();
@@ -77,7 +75,8 @@ final class CodelistV3Resolver {
       entries.put(e.iri(),e);
       items.add(item(e,required));
     }
-    concepts = Projection.project(target,filters,items);
+    index = new CellIndex(TABLES,LISTS,rule.get("field").asText(),routes,optional,period,
+        Projection.project(target,filters,items));
   }
 
   private String reference(Map<String,String> input) { return dateField==null ? fixed : input.get(dateField); }
@@ -88,8 +87,6 @@ final class CodelistV3Resolver {
     if (date==null) return new RowIndex.Outcome(new G14.Result(G14.Kind.NEGATIVE,null,
         raw==null || raw.isEmpty() ? G14.Reason.REFERENCE_DATE_MISSING : G14.Reason.REFERENCE_DATE_INVALID,
         List.of()),List.of());
-    if (index==null || !index.covers(date))
-      index = new RowIndex(TABLES,rule.get("field").asText(),routes,optional,bounds,concepts,date);
     return index.resolve(input,date);
   }
 

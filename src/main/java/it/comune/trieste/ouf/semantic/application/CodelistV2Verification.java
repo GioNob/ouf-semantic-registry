@@ -140,7 +140,8 @@ final class CodelistV2Verification {
         var summary = limited.putObject("summary").put("contract","ouf.codelist.summary.v3")
             .put("status","ABSTAINED").put("reason","G14_LIMIT").put("route","")
             .put("meaning","Nessun collegamento pubblicato").put("explanation","Limite di ricerca raggiunto.");
-        // The search stopped before an answer: every row stays in doubt.
+        // Never because of a cell: here the vocabulary exceeds the projection before any cell is read.
+        // Every row stays in doubt.
         var counts = new Counts();
         for (var obs : search.observations) {
           counts.distinct.add("AMBIGUOUS",1);
