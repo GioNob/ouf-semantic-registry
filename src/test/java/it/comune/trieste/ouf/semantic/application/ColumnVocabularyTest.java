@@ -26,7 +26,7 @@ class ColumnVocabularyTest {
       l:name a owl:DatatypeProperty ; rdfs:label "nome"@it ; rdfs:isDefinedBy l: ; rdfs:domain owl:Thing ; rdfs:range rdfs:Literal .
       l:identifier a owl:DatatypeProperty ; rdfs:label "codice"@it ; rdfs:isDefinedBy l: ; rdfs:domain owl:Thing ; rdfs:range rdfs:Literal .
       f: a owl:Ontology ; dct:publisher <https://example.test/fari> .
-      f:Faro a owl:Class ; rdfs:label "Faro"@it ; rdfs:isDefinedBy f: .
+      f:Faro a owl:Class ; rdfs:label "Faro costiero presidiato"@it ; rdfs:isDefinedBy f: .
       f:Molo a owl:Class ; rdfs:label "Molo"@it ; rdfs:isDefinedBy f: .
       f:Approdo a owl:Class ; rdfs:label "Approdo"@it ; rdfs:isDefinedBy f: .
       f:Porto a owl:Class ; rdfs:label "Porto"@it ; rdfs:isDefinedBy f: .
@@ -39,6 +39,9 @@ class ColumnVocabularyTest {
         rdfs:domain [ owl:unionOf (f:Faro f:Molo) ] ; rdfs:range f:Approdo .
       f:haPorto a owl:ObjectProperty ; rdfs:label "ha porto"@it ; rdfs:isDefinedBy f: ; rdfs:domain f:Approdo ; rdfs:range f:Porto .
       f:haLampada a owl:ObjectProperty ; rdfs:label "ha tipologia lampada"@it ; rdfs:isDefinedBy f: ; rdfs:domain f:Faro ; rdfs:range f:Lampada .
+      f:Pattern a owl:Class ; rdfs:label "Modello di faro costiero presidiato"@it ; rdfs:isDefinedBy f: .
+      f:hasPattern a owl:ObjectProperty ; rdfs:label "ha modello di faro costiero presidiato"@it ; rdfs:isDefinedBy f: ;
+        rdfs:domain f:Faro ; rdfs:range f:Pattern .
       f:haOttica a owl:ObjectProperty ; rdfs:label "ha ottica"@it ; rdfs:isDefinedBy f: ; rdfs:domain f:Faro ; rdfs:range f:Ottica ;
         f:hasControlledVocabulary v:altrove .
       f:haGuardiano a owl:ObjectProperty ; rdfs:label "ha guardiano"@it ; rdfs:isDefinedBy f: ; rdfs:domain f:Faro ; rdfs:range f:Guardiano .
@@ -50,6 +53,8 @@ class ColumnVocabularyTest {
       v:p1 a skos:Concept, f:Porto ; skos:inScheme v:porti ; skos:prefLabel "Uno"@it ; skos:notation "1" .
       v:lampade a skos:ConceptScheme ; rdfs:label "Lampade"@it .
       v:l1 a skos:Concept, f:Lampada ; skos:inScheme v:lampade ; skos:prefLabel "Due"@it ; skos:notation "2" .
+      v:modelli a skos:ConceptScheme ; rdfs:label "Modelli"@it .
+      v:m1 a skos:Concept, f:Pattern ; skos:inScheme v:modelli ; skos:prefLabel "Quattro"@it ; skos:notation "4" .
       v:ottiche a skos:ConceptScheme ; rdfs:label "Ottiche"@it .
       v:o1 a skos:Concept, f:Ottica ; skos:inScheme v:ottiche ; skos:prefLabel "Tre"@it ; skos:notation "3" .
       """;
@@ -80,7 +85,7 @@ class ColumnVocabularyTest {
 
   @Test void onlyActiveSelectiveVocabulariesMakeADestination() {
     assertThat(terms.values()).filteredOn(ColumnIndex.Term::vocabulary).extracting(ColumnIndex.Term::iri)
-        .containsExactlyInAnyOrder(F+"haPorto",F+"haLampada");
+        .containsExactlyInAnyOrder(F+"haPorto",F+"haLampada",F+"hasPattern");
   }
 
   @Test void aCategoryIsProposedBeforeItsTexts() {
@@ -91,6 +96,11 @@ class ColumnVocabularyTest {
     assertThat(hits.getFirst().reader()).isEqualTo("IDENTITY");
     assertThat(hits.getFirst().reasons()).contains("LINK_LABEL","CLASS_LABEL");
     assertThat(hits).extracting(Hit::path).contains(List.of(F+"haLampada",GENERICS.name()),List.of(F+"haLampada",GENERICS.identifier()));
+  }
+
+  @Test void theTitleNeedNotRepeatWhatTheRowIs() {
+    assertThat(paths("modello")).startsWith(List.of(F+"hasPattern"));
+    assertThat(paths("modello di faro costiero presidiato")).startsWith(List.of(F+"hasPattern"));
   }
 
   @Test void aLinkedObjectIsProposedOnceBeforeItsTexts() {

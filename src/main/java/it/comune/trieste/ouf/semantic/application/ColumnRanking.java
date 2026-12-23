@@ -21,7 +21,7 @@ final class ColumnRanking {
   private final Title title;
   private final Node root;
   private final Map<Node,List<Candidate>> candidates = new IdentityHashMap<>();
-  private final Map<Term,Match> matches = new IdentityHashMap<>();
+  private final Map<Term,Match> matches = new IdentityHashMap<>(), own = new IdentityHashMap<>();
   // Texts and vocabularies are ranked apart. Neither may push the other kind out of the proposals.
   private final List<Hit> texts = new ArrayList<>(), vocabularies = new ArrayList<>();
   private int evaluations;
@@ -174,6 +174,11 @@ final class ColumnRanking {
     return matches.computeIfAbsent(term,t -> title.best(t.forms(),Set.of()));
   }
 
+  /** A title does not repeat what the row is: on a row "station", "type" alone means the type of station. */
+  private Match match(Term term, boolean first) {
+    return first ? own.computeIfAbsent(term,t -> title.best(t.forms(),root.words())) : match(term);
+  }
+
   private static void merge(Map<Integer,Double> into, Match match) {
     match.used().forEach((i,m) -> into.merge(i,m,Math::max));
   }
@@ -241,7 +246,7 @@ final class ColumnRanking {
     boolean link = false, category = false, abbreviated = false;
     double fraction = 0;
     for (var step : path.steps) {
-      var m = match(step.link());
+      var m = match(step.link(),step==path.steps.getFirst());
       if (m.touched()) {
         link = true;
         merge(used,m);
@@ -252,7 +257,7 @@ final class ColumnRanking {
     for (int i=0; i<=path.steps.size(); i++) {
       var node = i==0 ? root : index.nodes.get(path.steps.get(i-1).targets());
       for (var term : node.classes()) {
-        var m = match(term);
+        var m = match(term,i==1);
         if (!m.touched()) continue;
         category = true;
         merge(used,m);
