@@ -282,4 +282,28 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     assertEquals(1,store.index(scheme,next.view().generation()).pages().size());
     assertEquals(0,db.queryForObject("select count(*) from ouf_sem.approval_decision",Integer.class));
   }
+
+  @org.junit.jupiter.api.Order(5)
+  @Test void dualPublicationKeepsV2SealAndReusesOneGeneration() throws Exception {
+    var release = publish(7);
+    var generation = release.view().generation();
+    var scheme = OntopiaReleaseTest.B+"elenco";
+    restart().advance(release);
+    var store = new CodelistV2Store(db,TENANT);
+    var original = store.index(scheme,generation);
+    var config = new RowModelNegotiation(true,List.of(),false,true,List.of(),false,true);
+    new CodelistV2Worker(db,tx,TENANT,config).advance(release);
+    assertEquals(original,store.index(scheme,generation));
+    var current = store.index(scheme,generation,true);
+    assertEquals(CodelistV2Contract.MANIFEST3,current.manifest().get("contract").asText());
+    assertNotEquals(original.manifest().get("indexHash"),current.manifest().get("indexHash"));
+    assertTrue(current.pages().getFirst().at("/concepts/0/parents").isArray());
+    assertEquals(1,db.queryForObject("""
+        select count(distinct r.id) from ouf_sem.codelist_v2_run r
+        join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
+        where r.serving and r.publication_set_id=? and s.scheme=? and s.state='READY'
+        """,Integer.class,release.view().catalog().publicationSetId(),scheme));
+    new CodelistV2Worker(db,tx,TENANT,config).advance(release);
+    assertEquals(current,store.index(scheme,generation,true));
+  }
 }

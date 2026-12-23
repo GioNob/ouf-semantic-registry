@@ -9,18 +9,40 @@ import java.time.DateTimeException;
 
 final class CodelistV2Contract {
   static final String PROFILE = "ouf.codelist.v2";
+  static final String THIRD = "ouf.codelist.v3";
+  static final String RULE3 = "ouf.codelist.rule.v3";
+  static final String RECEIPT3 = "ouf.codelist.receipt.v3";
+  static final String MANIFEST3 = "ouf.codelist.manifest.v3";
+  static final String PROPOSAL3 = "ouf.codelist.proposal.v3";
+
+  private static class Third { static final JsonNode ROOT = schema("contracts/"+THIRD); }
+  static JsonNode schemaFor(boolean third) { return third ? Third.ROOT : ROOT; }
+  static boolean third(JsonNode message) { return THIRD.equals(message.at("/extensions/0").textValue()); }
+  static boolean thirdManifest(JsonNode manifest) { return MANIFEST3.equals(manifest.path("contract").textValue()); }
+  static boolean thirdRule(JsonNode rule) { return rule.has("engineHash"); }
+
   static final String VERSION = "CODELIST_VERSION_UNSUPPORTED";
   private static final JsonNode ROOT = schema(PROFILE);
 
   static void shape(JsonNode value, String kind) {
-    require(value != null && violation(ROOT, value, ROOT.path("$defs").required(kind), "$") == null, "SCHEMA");
+    shape(value,kind,false);
+  }
+
+  static void shape(JsonNode value, String kind, boolean third) {
+    var root = schemaFor(third);
+    require(value != null && violation(root, value, root.path("$defs").required(kind), "$") == null, "SCHEMA");
   }
 
   static void negotiate(JsonNode message, String stage, String pinned, boolean enabled) {
-    if (!(violation(ROOT, message, ROOT.at("/$defs/negotiation"), "$") == null
+    negotiate(message,stage,pinned,enabled,false);
+  }
+
+  static void negotiate(JsonNode message, String stage, String pinned, boolean second, boolean third) {
+    var root = schemaFor(third);
+    if (!(violation(root, message, root.at("/$defs/negotiation"), "$") == null
         && stage.equals(message.path("stage").textValue())
         && message.at("/extensions/0").asText().equals(pinned)
-        && (CODELIST.equals(pinned) || enabled && PROFILE.equals(pinned)))) throw new RowModelRemote.UnsupportedProfile();
+        && (CODELIST.equals(pinned) || second && PROFILE.equals(pinned) || third && THIRD.equals(pinned)))) throw new RowModelRemote.UnsupportedProfile();
   }
 
   static boolean date(String value) {
@@ -62,7 +84,7 @@ final class CodelistV2Contract {
   }
 
   static void manifest(JsonNode manifest) {
-    shape(manifest, "manifest");
+    shape(manifest, "manifest",thirdManifest(manifest));
     var unsigned = ((ObjectNode)manifest).deepCopy();
     require(unsigned.remove("indexHash").asText().equals(hash(unsigned)), "CODELIST_INDEX_HASH");
   }
@@ -81,7 +103,7 @@ final class CodelistV2Contract {
     for (int i=0;i<pages.size();i++) {
       var page = pages.get(i);
       var ref = refs.get(i);
-      shape(page,"page");
+      shape(page,"page",thirdManifest(m));
       require(hash(page).equals(ref.get("pageHash").textValue()), "CODELIST_PAGE_HASH");
       same(page,m,"indexRef","revisionId","generation");
       int size = page.get("concepts").size();
@@ -115,7 +137,7 @@ final class CodelistV2Contract {
   }
 
   static void rule(JsonNode rule, JsonNode context, JsonNode manifest) {
-    shape(rule,"rule");
+    shape(rule,"rule",thirdManifest(manifest));
     same(rule,manifest,"indexHash","snapshotHash","indexRef","revisionId","generation","publicationSetId","edition");
     same(rule.get("target"),manifest,"schemeIri");
     same(rule,context,"generation");
@@ -143,13 +165,18 @@ final class CodelistV2Contract {
 
   record Observation(Map<String,String> fields, long frequency) {}
   static List<Observation> observations(JsonNode evidence) {
-    shape(evidence,"evidence");
+    return observations(evidence,false);
+  }
+
+  static List<Observation> observations(JsonNode evidence, boolean third) {
+    shape(evidence,"evidence",third);
     var seen = new HashSet<Map<String,String>>();
     var values = new ArrayList<Observation>();
     long total = 0;
     for (var item : evidence.get("observations")) {
       long count = item.get("frequency").longValue();
       var fields = input(item.get("input"));
+      if (third) fields.values().removeIf(Objects::isNull);
       require(count <= (1L<<53)-1-total && seen.add(fields), "CODELIST_EVIDENCE");
       total += count;
       values.add(new Observation(fields,count));

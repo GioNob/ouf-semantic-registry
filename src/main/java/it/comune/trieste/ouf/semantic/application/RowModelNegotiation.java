@@ -8,7 +8,12 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 /** Validate the negotiated reader tuple and unit. Only legacy collections use installed sources. */
 @ConfigurationProperties("ouf.semantic.row-model")
 public record RowModelNegotiation(boolean v2Enabled, List<Source> sources, boolean csvLocalKeyEnabled,
-    boolean codelistV1Enabled, List<Vocabulary> vocabularies, boolean csvReaderProofsV1) {
+    boolean codelistV1Enabled, List<Vocabulary> vocabularies, boolean csvReaderProofsV1,
+    boolean codelistV3Enabled) {
+  public RowModelNegotiation(boolean v2, List<Source> sources, boolean local, boolean codes,
+      List<Vocabulary> vocabularies, boolean readers) {
+    this(v2,sources,local,codes,vocabularies,readers,false);
+  }
   public RowModelNegotiation(boolean v2, List<Source> sources, boolean local, boolean codes, List<Vocabulary> vocabularies) {
     this(v2, sources, local, codes, vocabularies, false);
   }

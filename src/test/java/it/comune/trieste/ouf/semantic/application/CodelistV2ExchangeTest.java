@@ -53,10 +53,20 @@ class CodelistV2ExchangeTest {
     when(gateway.verificationPinV2(eq(id),eq(1),any(),isNull())).thenAnswer(call -> JSON.writeValueAsBytes(owner));
   }
 
+  void useThird() {
+    fixture.proposal.put("contract",PROPOSAL3);
+    fixture.manifest.put("contract",MANIFEST3);
+    for (var page : fixture.pages) ((ObjectNode)page).put("contract","ouf.codelist.page.v3");
+    CodelistV2SelectionTest.seal(fixture.base);
+    request.put("contract",THIRD).putArray("extensions").add(THIRD);
+    owner.putArray("extensions").add(THIRD);
+    owner.putArray("evidenceHashes").add(CodelistV2Exchange.attestation(request));
+  }
+
   RowModelRemote remote(JdbcTemplate db, RowModelProofs proofs) {
     var remote = new RowModelRemote(catalog,gateway,config,proofs,new RowModelCsvStore(db,null,key,Clock.systemUTC()),
         new RowModelPins(tenant,catalog,gateway,db,Clock.systemUTC()));
-    remote.enable(new CodelistV2Exchange((t,v,p,r) -> List.of(fixture.base),db));
+    remote.enable(new CodelistV2Exchange((t,v,p,r) -> List.of(fixture.base),db,CodelistV2Identities.NONE,third(request)));
     return remote;
   }
 
@@ -149,7 +159,10 @@ class CodelistV2ExchangeTest {
     assertThrows(IllegalArgumentException.class, () -> CodelistV2Exchange.validate(request,tenant));
   }
 
-  @Test void verifyPinAndFenceWithNoDatabase() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void verifyPinAndFenceWithNoDatabase(boolean third) throws Exception {
+    if (third) useThird();
     var db = mock(JdbcTemplate.class);
     when(db.update(anyString(),any(Object[].class))).thenReturn(1);
     when(db.queryForList(contains("pin_hash from"),eq(String.class),eq(tenant),anyString())).thenReturn(List.of("pin"));
@@ -158,13 +171,15 @@ class CodelistV2ExchangeTest {
     when(proofs.sessions()).thenReturn(sessions);
     when(sessions.reserve(eq(tenant),anyString(),anyString(),any(),eq(true))).thenAnswer(call ->
         new CodelistSessions.Claim(tenant,call.getArgument(1),1,1,1,1,Instant.MAX,"RUNNING",Instant.MAX));
+    when(sessions.reserve(eq(tenant),anyString(),anyString(),any(),eq(true),eq(true))).thenAnswer(call ->
+        new CodelistSessions.Claim(tenant,call.getArgument(1),1,1,1,1,Instant.MAX,"RUNNING",Instant.MAX));
     when(sessions.evaluate(any(),anyString(),any())).thenAnswer(call -> call.<Supplier<ObjectNode>>getArgument(2).get());
     when(sessions.failedV2(any(),any())).thenAnswer(call -> call.getArgument(1));
     var remote = remote(db,proofs);
     var result = remote.codelist(JSON.writeValueAsBytes(request),tenant,ref -> {});
-    assertEquals("ouf.codelist.summary.v2",result.at("/summary/contract").asText());
+    assertEquals(third ? "ouf.codelist.summary.v3" : "ouf.codelist.summary.v2",result.at("/summary/contract").asText());
     assertEquals(7,result.get("summary").size());
-    assertEquals(16,result.at("/receipt/rows/matched").asInt());
+    assertEquals(16,result.at(third ? "/receipt/rows/positive" : "/receipt/rows/matched").asInt());
     verify(gateway,times(2)).verificationPinV2(any(),eq(1),any(),isNull());
     verify(sessions).complete(any(),any());
     var page = page();

@@ -24,8 +24,11 @@ class CodelistV2PersistenceRuntimeTest {
       db.update("delete from ouf_sem.codelist_"+table+" where tenant_id=?",tenant);
   }
 
-  @Test void pageReplayRestartReadersAndCorruption() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void pageReplayRestartReadersAndCorruption(boolean third) throws Exception {
     var f = new CodelistV2ExchangeTest();
+    if (third) f.useThird();
     try {
       var service = f.remote(db,new RowModelProofs(db));
       var page = f.page();
@@ -40,7 +43,7 @@ class CodelistV2PersistenceRuntimeTest {
       assertTrue(CodelistV2Exchange.attestation(f.request).equals(db.queryForObject(
           "select attestation from ouf_sem.codelist_receipt where tenant_id=?",String.class,f.tenant)));
       var query = JSON.createObjectNode();
-      query.putArray("extensions").add(PROFILE);
+      query.putArray("extensions").add(third ? THIRD : PROFILE);
       for (String k : List.of("indexRef","indexHash")) query.set(k,f.fixture.manifest.get(k));
       for (int ordinal : List.of(-1,0)) {
         var answer = reopen.indexPage(JSON.writeValueAsBytes(query.put("ordinal",ordinal)),f.tenant,ref -> {});
@@ -49,7 +52,7 @@ class CodelistV2PersistenceRuntimeTest {
       for (String kind : List.of("receipt","evidence")) {
         var content = kind.equals("receipt") ? result.get("receipt") : f.fixture.evidence;
         var artifact = JSON.createObjectNode().put("kind",kind).put("digest",hash(content));
-        artifact.putArray("extensions").add(PROFILE);
+        artifact.putArray("extensions").add(third ? THIRD : PROFILE);
         for (String k : List.of("tenant","sourceId","generation")) artifact.set(k,result.get("receipt").get(k));
         var answer = reopen.artifact(JSON.writeValueAsBytes(artifact),f.tenant,ref -> {});
         assertEquals(3,answer.size());
@@ -121,6 +124,36 @@ class CodelistV2PersistenceRuntimeTest {
       db.update("update ouf_sem.codelist_session set next_at=now() where tenant_id=?",f.tenant);
       assertThrows(SecurityException.class, () -> restart.resumeVerification(f.tenant,actor -> ref -> {throw new SecurityException();}));
       assertEquals("BLOCKED",db.queryForObject("select state from ouf_sem.codelist_session where tenant_id=?",String.class,f.tenant));
+    } finally { cleanup(f.tenant); }
+  }
+
+  @Test void thirdBlockSurvivesRestartAndFencesStaleWriter() throws Exception {
+    var f = new CodelistV2ExchangeTest();
+    f.useThird();
+    try {
+      var vault = new RowModelCsvStore(db,null,f.key,Clock.systemUTC());
+      var sessions = new RowModelProofs(db).sessions();
+      var operation = hash(f.request);
+      var claim = sessions.reserve(f.tenant,operation,hash(f.request.get("sourceId")),new byte[]{1},true,true);
+      var binding = hash(f.owner);
+      var first = sessions.blocks(claim,binding,vault);
+      var rule = hash(f.fixture.proposal);
+      var proof = new ouf.codelist.v3.RowIndex.Proof(f.fixture.proposal.get("field").asText(),0,
+          ouf.codelist.v3.RowIndex.Criterion.NOTATION);
+      var result = new ouf.codelist.v3.G14.Result(ouf.codelist.v3.G14.Kind.POSITIVE,
+          f.fixture.pages.at("/0/concepts/0/iri").asText(),ouf.codelist.v3.G14.Reason.EXACT,List.of());
+      var block = List.of(new ouf.codelist.v3.RowIndex.Outcome(result,List.of(proof)));
+      first.save(rule,0,block);
+      db.update("update ouf_sem.codelist_session set next_at=now() where tenant_id=?",f.tenant);
+      sessions = new RowModelProofs(db).sessions();
+      assertNull(sessions.due(f.tenant,true,false));
+      assertNotNull(sessions.due(f.tenant,false,true));
+      var next = sessions.reserve(f.tenant,operation);
+      assertThrows(RowModelRemote.Stale.class,() -> first.save(rule,512,block));
+      assertEquals(block,sessions.blocks(next,binding,vault).read(rule,0));
+      assertNull(sessions.blocks(next,hash(f.request),vault).read(rule,0));
+      sessions.complete(next,() -> {});
+      assertNull(first.read(rule,0));
     } finally { cleanup(f.tenant); }
   }
 }

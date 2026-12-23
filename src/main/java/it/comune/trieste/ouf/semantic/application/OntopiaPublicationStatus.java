@@ -13,6 +13,8 @@ import org.springframework.transaction.annotation.Transactional;
 public class OntopiaPublicationStatus {
   private static final int MAX_EXCLUDED = 10_000;
   private final JdbcTemplate db;
+  @Value("${ouf.semantic.row-model.codelist-v3-enabled:false}")
+  private boolean valuesV3;
   private final boolean valuesV2;
   private final String manifest, scope, tenant;
 
@@ -65,6 +67,7 @@ public class OntopiaPublicationStatus {
         release.set(), MAX_EXCLUDED + 1);
     if (excluded.size() > MAX_EXCLUDED) throw new RowModelCatalog.Unavailable();
     var result = new LinkedHashMap<String,Object>();
+    if (valuesV3) result.put("codelistV3",CodelistV2Store.status(db,tenant,release.set(),true));
     if (valuesV2) result.put("codelistV2",CodelistV2Store.status(db,tenant,release.set()));
     result.putAll(Map.of("status","PUBLISHED","commit",release.commit(),"manifestSha256",manifest,
         "classes",counts.get("classes"),"properties",counts.get("properties"),

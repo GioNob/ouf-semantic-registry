@@ -175,7 +175,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
         else {
           var request = json.readTree(body);
           selector = request.required("practiceRef").textValue();
-          joint = "ouf.codelist.v2".equals(request.at("/extensions/0").textValue());
+          joint = java.util.Set.of("ouf.codelist.v2","ouf.codelist.v3").contains(request.at("/extensions/0").asText());
         }
         if (selector == null || selector.isBlank()) throw new Rejected();
       }

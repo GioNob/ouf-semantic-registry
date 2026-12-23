@@ -52,6 +52,10 @@
       <directory>contracts/ouf.codelist.v2</directory>
       <includes><include>ouf.codelist.v2.schema.json</include></includes>
     </resource>
+      <resource>
+        <directory>contracts/ouf.codelist.v3</directory><targetPath>contracts</targetPath>
+        <includes><include>*.schema.json</include><include>g14.txt</include></includes>
+      </resource>
   </resources>
   <plugins><plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId>
     <executions><execution><goals><goal>build-info</goal></goals></execution></executions>

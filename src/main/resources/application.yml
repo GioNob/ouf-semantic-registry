@@ -33,6 +33,7 @@ ouf:
       enabled: ${OUF_ONTOPIA_PUBLICATION_ENABLED:false}
       policy-ref: ${OUF_ONTOPIA_PUBLICATION_POLICY_REF:}
     row-model:
+      codelist-v3-enabled: ${OUF_SEM_ROW_MODEL_CODELIST_V3_ENABLED:false}
       codelist-v2-enabled: ${OUF_SEM_ROW_MODEL_CODELIST_V2_ENABLED:false}
       codelist-v2-identities-file: ${OUF_SEM_ROW_MODEL_CODELIST_V2_IDENTITIES_FILE:}
       codelist-v2-cache-bytes: ${OUF_SEM_ROW_MODEL_CODELIST_V2_CACHE_BYTES:67108864}

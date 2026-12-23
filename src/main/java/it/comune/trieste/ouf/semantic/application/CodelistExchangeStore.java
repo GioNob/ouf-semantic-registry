@@ -169,7 +169,8 @@ final class CodelistExchangeStore {
   }
 
   private void save(CodelistSessions.Claim c, JsonNode receipt, String kind, JsonNode digest, JsonNode content) {
-    var result = result(kind, digest.asText(), content,"ouf.codelist.receipt.v2".equals(receipt.path("contract").asText()));
+    var result = result(kind, digest.asText(), content,CodelistV2Contract.RECEIPT3.equals(receipt.path("contract").asText())
+        || "ouf.codelist.receipt.v2".equals(receipt.path("contract").asText()));
     var sealed = vault.material("artifact/" + c.operation() + "/" + kind, canonical(result).getBytes(UTF_8), true);
     capacity(c.tenant(), sealed.length);
     db.update("insert into ouf_sem.codelist_artifact values (?,?,?,?,?,?,?)", c.tenant(), c.operation(),
@@ -184,7 +185,7 @@ final class CodelistExchangeStore {
     require(hash(content).equals(digest), "CODELIST_CONTENT");
     var result = envelope(kind,digest,content);
     if (second) {
-      CodelistV2Contract.shape(content,kind);
+      CodelistV2Contract.shape(content,kind,CodelistV2Contract.RECEIPT3.equals(content.path("contract").asText()));
       CodelistV2Exchange.bounded(result);
     } else {
       exchange(result, "artifactResult");
@@ -204,7 +205,7 @@ final class CodelistExchangeStore {
     var rows = db.query("""
         select a.operation,a.sealed,r.pin_hash from ouf_sem.codelist_artifact a join ouf_sem.codelist_receipt r
         using(tenant_id,operation) where tenant_id=? and source_hash=? and generation=? and kind=? and digest=?
-          and (r.receipt->>'contract'='ouf.codelist.receipt.v2')=?
+          and r.receipt->>'contract'=?
         order by a.operation limit 1
         """, (rs,i) -> {
           String op = rs.getString(1);
@@ -219,7 +220,8 @@ final class CodelistExchangeStore {
           var stored = read(vault.material("artifact/" + op + "/" + kind, rs.getBytes(2), false));
           return result(kind, digest, stored.required("content"),proof.has("published"));
         }, tenant, hash(request.get("sourceId")), request.get("generation").asText(), kind, digest,
-        CodelistV2Exchange.selected(request));
+        CodelistV2Contract.third(request) ? CodelistV2Contract.RECEIPT3
+            : CodelistV2Exchange.selected(request) ? "ouf.codelist.receipt.v2" : "ouf.codelist.receipt.v1");
     if (rows.isEmpty()) throw new RowModelRemote.Stale();
     return rows.getFirst();
   }

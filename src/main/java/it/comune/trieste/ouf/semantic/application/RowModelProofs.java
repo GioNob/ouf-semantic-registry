@@ -47,7 +47,8 @@ final class RowModelProofs {
         """, (rs,i) -> {
           var receipt = read(rs.getBytes(1));
           require(hash(receipt).equals(rs.getString(2)), "CODELIST_RECEIPT_HASH");
-          if ("ouf.codelist.receipt.v2".equals(receipt.path("contract").asText())) {
+          if ("ouf.codelist.receipt.v2".equals(receipt.path("contract").asText())
+              || CodelistV2Contract.RECEIPT3.equals(receipt.path("contract").asText())) {
             var saved = JSON.createObjectNode();
             if (rs.getString(3) != null) {
               var published = read(rs.getBytes(3));

@@ -72,4 +72,32 @@ class OntopiaValuesV2Test {
     assertEquals(1,row.path("identities").size());
     assertEquals(3,row.path("branches").size());
   }
+
+  @Test void sharedProjectionIncludesOnlyDirectParentsAndDatedRetirements(@TempDir Path temp) throws Exception {
+    var mirror = RowModelMirror.load(temp.resolve("fixture"),OntopiaClosureTest.TTL + """
+        cv:s a s:ConceptScheme .
+        cv:c s:inScheme cv:s ; s:broader cv:p .
+        cv:p a s:Concept ; s:inScheme cv:s ; s:broader cv:r .
+        cv:r a s:Concept ; s:inScheme cv:s .
+        cv:x a s:Concept ; s:inScheme cv:s ; owl:deprecated true ; s:prefLabel "X" ; a:hasSOValidity cv:end .
+        cv:end ti:endTime "2020-03-01" .
+        cv:y a s:Concept ; s:inScheme cv:s ; owl:deprecated true .
+        """);
+    var values = new RowModelIndex(mirror).forV2().values();
+    var prefix = OntopiaSnapshot.CV+"test/";
+    var projection = OntopiaValuesV2.read(mirror,values);
+    var active = projection.active(prefix+"s");
+    var before = new java.util.ArrayList<com.fasterxml.jackson.databind.JsonNode>();
+    projection.concepts(active,null,false).forEach(before::add);
+    assertEquals(3,before.size());
+    assertFalse(before.getFirst().has("parents"));
+    var third = new java.util.ArrayList<com.fasterxml.jackson.databind.JsonNode>();
+    projection.concepts(active,null,true).forEach(third::add);
+    assertEquals(4,third.size());
+    assertEquals(1,third.getFirst().get("parents").size());
+    assertEquals(prefix+"p",third.getFirst().at("/parents/0").asText());
+    assertEquals(prefix+"x",third.getLast().get("iri").asText());
+    assertEquals("2020-03-01",third.getLast().at("/intervals/0/until").asText());
+    assertEquals(before.getFirst(),projection.concepts(active,null,false).iterator().next());
+  }
 }

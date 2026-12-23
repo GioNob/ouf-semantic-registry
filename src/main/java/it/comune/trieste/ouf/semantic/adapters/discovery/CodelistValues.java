@@ -105,6 +105,21 @@ public final class CodelistValues {
   // Distinguish an absent language from an explicit und tag without changing the v1 cache or its pins.
   Direct directV2(String scheme) { return project(scheme,groups.get(scheme),true); }
 
+  // V3 only. Decode historical members from this release without reading active members again.
+  Direct historical(Direct active, Predicate<OntopiaIndex.Entry> ended) {
+    String scheme = active.manifest().schemeIri();
+    var rows = new TreeMap<String,Member>();
+    quarantine.forEach((iri,reason) -> {
+      if (!"IRI_DEPRECATED".equals(reason)) return;
+      var entry = concepts.get(iri);
+      if (entry.schemes().contains(scheme) && ended.test(entry)) rows.put(iri,read(entry,true));
+    });
+    if (rows.isEmpty()) return active;
+    for (var member : active.members()) rows.put(member.iri(),member);
+    CodelistHierarchy.classify(rows,concepts.keySet());
+    return CodelistIndexStore.direct(scheme,List.copyOf(rows.values()));
+  }
+
   private Direct project(String scheme, Group group, boolean v2) {
     var rows = new TreeMap<String,Member>();
     for (var entry : group.entries) rows.put(entry.uri(),read(entry,v2));

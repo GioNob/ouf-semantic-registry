@@ -38,6 +38,12 @@ class CodelistV2BridgeTest {
       assertTrue(ctx.getBeansOfType(CodelistV2Indexes.class).isEmpty());
       assertFalse(ctx.containsBean("codelistV2Worker"));
     });
+    context.withPropertyValues("ouf.semantic.row-model.codelist-v3-enabled=true").run(ctx -> {
+      assertNull(ctx.getStartupFailure());
+      assertTrue(ctx.getBean(RowModelNegotiation.class).codelistV3Enabled());
+      assertEquals(1,ctx.getBeansOfType(CodelistV2Indexes.class).size());
+      assertTrue(ctx.containsBean("codelistV2Worker"));
+    });
     var enabled = context.withPropertyValues("ouf.semantic.row-model.codelist-v2-enabled=true");
     enabled.run(ctx -> {
       assertNull(ctx.getStartupFailure());

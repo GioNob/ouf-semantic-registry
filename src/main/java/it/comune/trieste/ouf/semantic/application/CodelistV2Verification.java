@@ -4,12 +4,14 @@ import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import java.util.*;
+import ouf.codelist.v3.G14;
+import ouf.codelist.v3.RowIndex;
 import static it.comune.trieste.ouf.semantic.application.CodelistV2Contract.*;
 import static it.comune.trieste.ouf.semantic.application.CodelistV2Resolver.*;
 
 /** Search only the fields attested for this terminal property. No inferred joins. */
 final class CodelistV2Verification {
-  private record Candidate(ObjectNode rule, Counts counts, int first) {}
+  private record Candidate(ObjectNode rule, Counts counts, int first, boolean exact) {}
   private static final Comparator<Candidate> ORDER = Comparator
       .comparingLong((Candidate c) -> -c.counts.distinct.matched)
       .thenComparingLong(c -> -c.counts.rows.matched)
@@ -22,6 +24,13 @@ final class CodelistV2Verification {
       .thenComparingInt(Candidate::first)
       .thenComparing(c -> canonical(c.rule));
 
+  interface Blocks {
+    List<RowIndex.Outcome> read(String rule, int offset);
+    void save(String rule, int offset, List<RowIndex.Outcome> outcomes);
+  }
+  private final boolean third;
+  private final Blocks blocks;
+  private final Runnable fence;
   private final JsonNode proposal;
   private final List<Observation> observations;
   private final String[] agreement;
@@ -29,15 +38,32 @@ final class CodelistV2Verification {
   private final Set<String> shortKeys = new HashSet<>();
   private final long start = System.nanoTime();
   private long work;
+  private boolean advanced;
+
+  // A durable search yields between blocks. Keep v2's hard work and time bounds for one attempt.
+  private void checkTime() {
+    long elapsed = System.nanoTime()-start;
+    if (advanced && elapsed>=100_000_000_000L)
+      throw new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(
+          java.time.Duration.ZERO,"VERIFY_PROGRESS");
+    require(elapsed<120_000_000_000L,"CODELIST_SEARCH_LIMIT");
+  }
   private Candidate best, diagnostic;
   private Set<String> stable = Set.of();
   private ObjectNode policy;
   private boolean divergent;
 
-  private CodelistV2Verification(JsonNode proposal, JsonNode evidence) {
+  private CodelistV2Verification(JsonNode proposal, JsonNode evidence, Runnable fence, Blocks blocks) {
+    this.fence = fence;
+    this.blocks = blocks;
+    third = PROPOSAL3.equals(proposal.path("contract").textValue());
     this.proposal = proposal;
     validate(proposal,evidence.get("context"));
-    observations = observations(evidence);
+    observations = observations(evidence,third);
+    if (third && proposal.get("validity").has("field")) {
+      var field = proposal.at("/validity/field").asText();
+      observations.sort(Comparator.comparing(o -> o.fields().getOrDefault(field,"")));
+    }
     agreement = new String[observations.size()];
     confidenceKeys = new String[observations.size()];
     for (int i=0;i<observations.size();i++) {
@@ -49,12 +75,14 @@ final class CodelistV2Verification {
   }
 
   static void validate(JsonNode p, JsonNode context) {
+    boolean third = PROPOSAL3.equals(p.path("contract").textValue());
+    if (third) shape(p,"proposal",true);
     shape(context,"context");
     shape(p.get("field"),"field");
     shape(p.get("target"),"target");
     shape(p.get("labelPolicy"),"labelPolicy");
     validity(p.path("validity"),context);
-    require(p.size() == 7 && "ouf.codelist.proposal.v2".equals(p.path("contract").textValue())
+    require(p.size() == 7 && (third || "ouf.codelist.proposal.v2".equals(p.path("contract").textValue()))
         && p.path("fields").isArray() && p.get("fields").size() <= 32
         && p.path("ignoreEmpty").isArray(),"CODELIST_PROPOSAL");
     var fields = new HashSet<String>();
@@ -77,7 +105,12 @@ final class CodelistV2Verification {
 
   static ObjectNode evaluate(JsonNode proposal, JsonNode evidence, CodelistV2Indexes.Selection selection,
                              CodelistV2Identities identities, Runnable fence) {
-    var search = new CodelistV2Verification(proposal,evidence);
+    return evaluate(proposal,evidence,selection,identities,fence,null);
+  }
+
+  static ObjectNode evaluate(JsonNode proposal, JsonNode evidence, CodelistV2Indexes.Selection selection,
+                             CodelistV2Identities identities, Runnable fence, Blocks blocks) {
+    var search = new CodelistV2Verification(proposal,evidence,fence,blocks);
     boolean proposed = false;
     for (var index : selection.ready()) {
       fence.run();
@@ -85,7 +118,19 @@ final class CodelistV2Verification {
       proposed |= proposal.at("/target/schemeIri").equals(m.get("schemeIri"));
       same(m,evidence.get("context"),"generation");
       search.policy = identities.policy(m.get("schemeIri").asText());
-      index.compare(search);
+      require(thirdManifest(m)==search.third,VERSION);
+      try { index.compare(search); }
+      catch (IllegalArgumentException ex) {
+        if (!search.third || !"G14_LIMIT".equals(ex.getMessage())) throw ex;
+        var limited = JSON.createObjectNode();
+        limited.putArray("extensions").add(THIRD);
+        var summary = limited.putObject("summary").put("contract","ouf.codelist.summary.v3")
+            .put("status","ABSTAINED").put("reason","G14_LIMIT").put("route","")
+            .put("meaning","Nessun collegamento pubblicato").put("explanation","Limite di ricerca raggiunto.");
+        summary.set("distinct",new Coverage().json(true));
+        summary.set("rows",new Coverage().json(true));
+        return limited;
+      }
     }
     fence.run();
     var result = search.result(evidence,proposed);
@@ -109,6 +154,16 @@ final class CodelistV2Verification {
     }
     long degraded = 0;
     for (var count : summary.path("degraded")) degraded += count.asLong();
+    if (third(result)) {
+      var d = summary.path("distinct");
+      var r = summary.path("rows");
+      String message = summary.path("explanation").asText();
+      summary.put("explanation",message + (message.endsWith(".") ? "" : ".")
+          + " Positivi, negativi, dubbi e mancanti tra le righe (" + totals(r)
+          + ") e tra le combinazioni distinte (" + totals(d) + "). Vocabolari non verificabili (" + degraded + ").");
+      summary.retain("contract","status","reason","distinct","rows","route","meaning","explanation");
+      return;
+    }
     var missing = summary.path("notFound");
     var stable = summary.path("stableReference");
     String explanation = summary.path("explanation").asText();
@@ -119,6 +174,11 @@ final class CodelistV2Verification {
         + (result.has("published") ? " Valori con riferimento stabile (distinti "
             + stable.path("distinct").asLong() + ", righe " + stable.path("rows").asLong() + ")." : ""));
     summary.retain("contract","status","reason","distinct","rows","route","meaning","explanation");
+  }
+
+  private static String totals(JsonNode counts) {
+    return String.join(", ",List.of("positive","negative","doubt","missing").stream()
+        .map(k -> counts.path(k).asText()).toList());
   }
 
   private static ObjectNode route(JsonNode field, String criterion, JsonNode detail) {
@@ -149,6 +209,11 @@ final class CodelistV2Verification {
       for (var type : identifiers.values()) specs.add(route(field,"IDENTIFIER",type));
       specs.add(route(field,"LABEL",proposal.get("labelPolicy")));
       for (var spec : specs) {
+        if (third) {
+          boolean label = "LABEL".equals(spec.get("criterion").asText());
+          ((ObjectNode)spec).put("comparison",label ? "G14" : "EXACT");
+          if (label) ((ObjectNode)spec.get("normalization")).put("algorithm","G14");
+        }
         var route = new Route(spec,entries);
         // An empty dictionary cannot increase any intersection. Keep one for negative diagnostics.
         if (route.keys.isEmpty() && !candidates.isEmpty()) continue;
@@ -156,19 +221,27 @@ final class CodelistV2Verification {
         require(candidates.size() <= 13, "CODELIST_SEARCH_LIMIT");
       }
     }
+    if (third && candidates.stream().anyMatch(r -> !r.keys.isEmpty() && r.field.equals(proposal.get("field").asText())))
+      candidates.removeIf(r -> r.keys.isEmpty());
     int primary = (int)candidates.stream().filter(r -> r.field.equals(proposal.get("field").asText())).count();
     for (int mask=1;mask<(1<<candidates.size());mask++) {
       if ((mask & ((1<<primary)-1)) == 0) continue;
       var routes = new ArrayList<Route>();
       for (int i=0;i<candidates.size();i++) if ((mask & (1<<i)) != 0) routes.add(candidates.get(i));
       work += (long)routes.size()*observations.size();
-      require(work <= 32_000_000L && System.nanoTime()-start < 120_000_000_000L,"CODELIST_SEARCH_LIMIT");
-      score(ruleFor(m,routes),routes);
+      require(work <= 32_000_000L,"CODELIST_SEARCH_LIMIT");
+      checkTime();
+      score(ruleFor(m,routes),routes,entries);
     }
   }
 
   private ObjectNode ruleFor(JsonNode m, List<Route> routes) {
     var rule = JSON.createObjectNode().put("ruleVersion",1).put("unmatchedPolicy","PENDING");
+    if (third) {
+      rule.put("unmatchedPolicy","CONTINUE");
+      for (String key : List.of("engineHash","listsHash"))
+        rule.set(key,schemaFor(true).at("/$defs/rule/properties/"+key+"/const"));
+    }
     for (String name : List.of("indexRef","indexHash","snapshotHash","publicationSetId","generation","revisionId","edition"))
       rule.set(name,m.get(name));
     var target = (ObjectNode)proposal.get("target").deepCopy();
@@ -191,8 +264,13 @@ final class CodelistV2Verification {
         .put("valueMapRef","urn:ouf:codelist:map:"+id+"@"+m.get("publicationSetId").asText());
   }
 
-  private void score(ObjectNode rule, List<Route> routes) {
-    var resolver = new CodelistV2Resolver(rule,routes);
+  private void score(ObjectNode rule, List<Route> routes, List<Entry> entries) {
+    var resolver = third ? null : new CodelistV2Resolver(rule,routes);
+    CodelistV3Resolver engine = null;
+    boolean exact = false;
+    String digest = third ? hash(rule) : null;
+    List<RowIndex.Outcome> block = null;
+    final int size = 512;
     var counts = new Counts();
     var iris = new String[observations.size()];
     var codes = new HashSet<String>();
@@ -201,12 +279,41 @@ final class CodelistV2Verification {
     var resolvedShort = new HashSet<String>();
     int index = 0;
     for (var obs : observations) {
-      if ((index & 8191) == 0)
-        require(System.nanoTime()-start < 120_000_000_000L,"CODELIST_SEARCH_LIMIT");
-      var outcome = resolver.apply(obs.fields());
-      counts.add(outcome,obs.frequency());
-      if (outcome.entry() != null) {
-        if (stable.contains(outcome.entry().iri())) {
+      if ((index & 8191) == 0) checkTime();
+      String iri;
+      List<Integer> usedRoutes;
+      if (third) {
+        if (index%size==0) {
+          fence.run();
+          int end = Math.min(index+size,observations.size());
+          block = blocks==null ? null : blocks.read(digest,index);
+          if (block==null) {
+            if (engine==null) engine = new CodelistV3Resolver(rule,entries);
+            block = new ArrayList<>(end-index);
+            for (int i=index;i<end;i++) block.add(engine.apply(observations.get(i).fields()));
+            if (blocks!=null) {
+              blocks.save(digest,index,block);
+              advanced = true;
+            }
+            checkTime();
+          }
+          require(block.size()==end-index,"CODELIST_CHECKPOINT");
+        }
+        var outcome = block.get(index%size);
+        var result = outcome.result();
+        counts.distinct.add(result,1);
+        counts.rows.add(result,obs.frequency());
+        iri = result.iri();
+        exact |= result.kind()==G14.Kind.POSITIVE && result.reason()==G14.Reason.EXACT;
+        usedRoutes = outcome.routesUsed().stream().map(RowIndex.Proof::route).toList();
+      } else {
+        var outcome = resolver.apply(obs.fields());
+        counts.add(outcome,obs.frequency());
+        iri = outcome.entry()==null ? null : outcome.entry().iri();
+        usedRoutes = outcome.used();
+      }
+      if (iri != null) {
+        if (stable.contains(iri)) {
           counts.stableDistinct++;
           counts.stableRows += obs.frequency();
         }
@@ -214,19 +321,20 @@ final class CodelistV2Verification {
         if (code.codePointCount(0,code.length())<=4) resolvedShort.add(code);
         else if (longKeys.size()<5) longKeys.add(code);
         if (codes.size() < 5) codes.add(code);
-        if (outcome.used().size()>1 && confirmed.size()<2) {
-          for (int used : outcome.used().subList(1,outcome.used().size())) {
+        if (usedRoutes.size()>1 && confirmed.size()<2) {
+          for (int used : usedRoutes.subList(1,usedRoutes.size())) {
             String other = normalize(obs.fields().get(routes.get(used).field));
             if (!other.isEmpty() && !other.equals(code)) confirmed.add(code);
           }
         }
-        iris[index] = outcome.entry().iri();
+        iris[index] = iri;
       }
       index++;
     }
-    var candidate = new Candidate(rule,counts,routes.getFirst().priority);
+    var candidate = new Candidate(rule,counts,routes.getFirst().priority,exact);
     if (diagnostic == null || ORDER.compare(candidate,diagnostic)<0) diagnostic = candidate;
     var d = counts.distinct;
+    if (third && !exact) return;
     // Short strings collide across lists. Repetition, extra tuple fields and a LABEL alias
     // are not independent support. Normalize for confidence only, never for lexical lookup.
     if (d.matched == 0 || !resolvedShort.isEmpty() && longKeys.size()<5
@@ -242,8 +350,8 @@ final class CodelistV2Verification {
 
   private ObjectNode result(JsonNode evidence, boolean proposed) {
     var result = JSON.createObjectNode();
-    result.putArray("extensions").add(PROFILE);
-    var summary = result.putObject("summary").put("contract","ouf.codelist.summary.v2");
+    result.putArray("extensions").add(third ? THIRD : PROFILE);
+    var summary = result.putObject("summary").put("contract",third ? "ouf.codelist.summary.v3" : "ouf.codelist.summary.v2");
     summary.put("meaning","Collegamento al concetto del vocabolario valido alla data di riferimento");
     var candidate = best == null ? diagnostic : best;
     var counts = candidate == null ? new Counts() : candidate.counts;
@@ -251,17 +359,19 @@ final class CodelistV2Verification {
       counts.distinct.add("NOT_FOUND",1);
       counts.rows.add("NOT_FOUND",obs.frequency());
     }
-    summary.set("distinct",counts.distinct.json());
-    summary.set("rows",counts.rows.json());
-    summary.putObject("notFound").put("distinct",counts.distinct.notFound).put("rows",counts.rows.notFound);
+    summary.set("distinct",counts.distinct.json(third));
+    summary.set("rows",counts.rows.json(third));
+    if (!third) summary.putObject("notFound").put("distinct",counts.distinct.notFound).put("rows",counts.rows.notFound);
     String reason = !proposed || counts.distinct.matched == 0 ? "INCOMPATIBLE"
+        : best == null && third && !candidate.exact ? "NO_EXACT_MATCH"
         : best == null ? "INSUFFICIENT_SUPPORT" : divergent ? "DIVERGENT_IRIS" : null;
-    summary.putObject("stableReference").put("distinct",reason==null ? counts.stableDistinct : 0)
+    if (!third) summary.putObject("stableReference").put("distinct",reason==null ? counts.stableDistinct : 0)
         .put("rows",reason==null ? counts.stableRows : 0);
     if (reason != null) {
       if (proposed && counts.distinct.matched == 0)
         result.set("receipt",counts.receipt(evidence,candidate.rule,UUID.randomUUID().toString()));
       summary.put("route","").put("status","ABSTAINED").put("reason",reason).put("explanation",switch (reason) {
+        case "NO_EXACT_MATCH" -> "La sola somiglianza non basta per scegliere il vocabolario. Manca una corrispondenza esatta.";
         case "DIVERGENT_IRIS" -> "Più interpretazioni plausibili indicano concetti diversi";
         case "INSUFFICIENT_SUPPORT" -> "Pochi codici brevi distinti o copertura insufficiente";
         default -> "Nessuna corrispondenza compatibile con la proposta";
@@ -278,16 +388,18 @@ final class CodelistV2Verification {
         });
     summary.put("status",counts.status()).put("route",String.join(" e ",descriptions.values().stream()
         .map(forms -> String.join(" o ",forms)).toList()));
+    if (third) summary.put("route","Vie di confronto ("+rule.get("routes").size()
+        + "), campi confrontati ("+descriptions.size()+")");
     summary.put("explanation",counts.status().equals("VERIFIED")
         ? "Ogni tupla presente ha una corrispondenza univoca."
         : "Solo una parte delle tuple presenti ha una corrispondenza univoca.");
     var assessment = UUID.randomUUID().toString();
     var receipt = counts.receipt(evidence,rule,assessment);
     result.set("receipt",receipt);
-    var published = result.putObject("published").put("contract","ouf.codelist.rule.v2").put("ruleHash",hash(rule));
+    var published = result.putObject("published").put("contract",third ? RULE3 : "ouf.codelist.rule.v2").put("ruleHash",hash(rule));
     published.set("rule",rule);
     published.putObject("verification").put("assessmentRef",assessment).put("receiptHash",hash(receipt));
-    shape(published,"published");
+    shape(published,"published",third);
     return result;
   }
 }

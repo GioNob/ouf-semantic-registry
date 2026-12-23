@@ -227,6 +227,21 @@ final class CodelistV2Resolver {
         default -> { }
       }
     }
+    void add(ouf.codelist.v3.G14.Result result, long n) {
+      total += n;
+      if (result.kind()==ouf.codelist.v3.G14.Kind.POSITIVE) matched += n;
+      else if (result.reason()==ouf.codelist.v3.G14.Reason.FIELD_MISSING) missing += n;
+      else if (result.kind()==ouf.codelist.v3.G14.Kind.DOUBT) {
+        if (result.reason()==ouf.codelist.v3.G14.Reason.CONFLICTING_EVIDENCE) conflicting += n;
+        else ambiguous += n;
+      }
+    }
+    ObjectNode json(boolean third) {
+      if (third) return JSON.createObjectNode().put("total",total).put("positive",matched)
+          .put("negative",total-missing-matched-ambiguous-conflicting)
+          .put("doubt",ambiguous+conflicting).put("missing",missing);
+      return json();
+    }
     ObjectNode json() {
       return JSON.createObjectNode().put("total",total).put("matched",matched).put("missing",missing)
           .put("unmatched",total-missing-matched).put("ambiguous",ambiguous).put("conflicting",conflicting)
@@ -246,14 +261,15 @@ final class CodelistV2Resolver {
           : distinct.matched + distinct.missing == distinct.total ? "VERIFIED" : "VERIFIED_PARTIAL";
     }
     ObjectNode receipt(JsonNode evidence, JsonNode rule, String assessment) {
-      var result = ((ObjectNode)evidence.get("context")).deepCopy().put("contract","ouf.codelist.receipt.v2")
+      boolean third = thirdRule(rule);
+      var result = ((ObjectNode)evidence.get("context")).deepCopy().put("contract",third ? RECEIPT3 : "ouf.codelist.receipt.v2")
           .put("assessmentRef",assessment).put("ruleHash",hash(rule)).put("evidenceHash",hash(evidence))
           .put("status",status());
       result.set("indexHash",rule.get("indexHash"));
       result.set("field",rule.get("field"));
-      result.set("distinct",distinct.json());
-      result.set("rows",rows.json());
-      shape(result,"receipt");
+      result.set("distinct",distinct.json(third));
+      result.set("rows",rows.json(third));
+      shape(result,"receipt",third);
       return result;
     }
   }

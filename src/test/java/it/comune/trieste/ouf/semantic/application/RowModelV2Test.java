@@ -167,6 +167,16 @@ class RowModelV2Test {
   @CsvSource({"false,false,false", "false,true,false", "true,false,false", "true,true,false",
       "true,false,true", "true,true,true"})
   void csvAssessmentAndRedelivery(boolean codes, boolean readers, boolean joint) throws Exception {
+    csvAssessmentAndRedelivery(codes,readers,joint,false);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void thirdAssessmentAndRedelivery(boolean readers) throws Exception {
+    csvAssessmentAndRedelivery(true,readers,true,true);
+  }
+
+  private void csvAssessmentAndRedelivery(boolean codes, boolean readers, boolean joint, boolean third) throws Exception {
     basis = read(Files.readAllBytes(Path.of("src/test/resources/discovery/csv-indexed.json")));
     validate(basis, false, true);
     RowModelAssessmentService.binding(basis);
@@ -212,8 +222,9 @@ class RowModelV2Test {
     CodelistV2Exchange exchange = null;
     if (joint) {
       var f = new CodelistV2ExchangeTest();
-      request.putArray("extensions").add(CodelistV2Contract.PROFILE);
-      pin.putArray("extensions").add(CodelistV2Contract.PROFILE);
+      if (third) f.useThird();
+      request.set("extensions",f.request.get("extensions"));
+      pin.set("extensions",f.owner.get("extensions"));
       pin.put("practiceState","DRAFT").put("generation",CodelistEvidenceReader.generation(view));
       var saved = jointModel(f,view,request.get("practiceRef").asText(),false);
       String attestation = CodelistV2Exchange.attestation(f.request);
@@ -222,7 +233,7 @@ class RowModelV2Test {
       doReturn(new RowModelPins.Membership(group,Map.of(ref,attestation))).when(pins).membership(any());
       when(store.load(eq(tenant),eq(RowModelPins.stableDigest(pin)),isNull(),eq(UUID.fromString(ref)))).thenReturn(saved);
       when(owner.verificationPinV2(eq(source.profileId()),eq(1),any(),eq(group))).thenAnswer(call -> bytes(pin));
-      exchange = new CodelistV2Exchange((t,v,p,r) -> List.of(f.fixture.base),db);
+      exchange = new CodelistV2Exchange((t,v,p,r) -> List.of(f.fixture.base),db,CodelistV2Identities.NONE,third);
     } else if (codes) {
       request.putArray("extensions").add(CODELIST);
       pin.putArray("extensions").add(CODELIST);

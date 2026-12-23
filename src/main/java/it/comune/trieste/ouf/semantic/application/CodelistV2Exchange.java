@@ -11,12 +11,18 @@ final class CodelistV2Exchange {
   private final CodelistV2Indexes indexes;
   private final JdbcTemplate db;
   final CodelistV2Identities identities;
+  final boolean third;
 
   CodelistV2Exchange(CodelistV2Indexes indexes, JdbcTemplate db) {
     this(indexes,db,CodelistV2Identities.NONE);
   }
 
   CodelistV2Exchange(CodelistV2Indexes indexes, JdbcTemplate db, CodelistV2Identities identities) {
+    this(indexes,db,identities,false);
+  }
+
+  CodelistV2Exchange(CodelistV2Indexes indexes, JdbcTemplate db, CodelistV2Identities identities, boolean third) {
+    this.third = third;
     this.indexes = Objects.requireNonNull(indexes);
     this.db = db;
     this.identities = identities;
@@ -28,7 +34,8 @@ final class CodelistV2Exchange {
   }
 
   static boolean selected(JsonNode request) {
-    return PROFILE.equals(request.path("contract").textValue()) || PROFILE.equals(request.at("/extensions/0").textValue());
+    return third(request) || THIRD.equals(request.path("contract").textValue())
+        || PROFILE.equals(request.path("contract").textValue()) || PROFILE.equals(request.at("/extensions/0").textValue());
   }
 
   static JsonNode context(JsonNode request) {
@@ -36,10 +43,14 @@ final class CodelistV2Exchange {
   }
 
   static boolean select(JsonNode request, String stage, boolean enabled) {
+    return select(request,stage,enabled,false);
+  }
+
+  static boolean select(JsonNode request, String stage, boolean enabled, boolean thirdEnabled) {
     boolean second = selected(request);
     var message = JSON.createObjectNode().put("stage",stage);
     message.set("extensions",request.get("extensions"));
-    negotiate(message,stage,second ? PROFILE : CODELIST,enabled);
+    negotiate(message,stage,third(request) ? THIRD : second ? PROFILE : CODELIST,enabled,thirdEnabled);
     return second;
   }
 
@@ -51,8 +62,10 @@ final class CodelistV2Exchange {
   }
 
   static void validate(ObjectNode request, String tenant) {
-    select(request,"VERIFY",true);
-    if (!PROFILE.equals(request.path("contract").textValue())) throw new RowModelRemote.UnsupportedProfile();
+    boolean third = third(request);
+    select(request,"VERIFY",true,third);
+    if (!(third ? THIRD : PROFILE).equals(request.path("contract").textValue())
+        || third != PROPOSAL3.equals(request.at("/proposal/contract").textValue())) throw new RowModelRemote.UnsupportedProfile();
     var context = context(request);
     shape(request.get("profileId"),"uuid");
     shape(request.get("profileVersion"),"positive");
@@ -81,12 +94,12 @@ final class CodelistV2Exchange {
         var part = JSON.createObjectNode();
         part.set("context",context);
         part.set("observations",request.get("observations"));
-        observations(part);
+        observations(part,third);
       }
     } else {
       keys.add("evidence");
       require(request.at("/evidence/observations").size() <= 100000,"CODELIST_LIMIT");
-      observations(request.get("evidence"));
+      observations(request.get("evidence"),third);
     }
     require(request.size() == keys.size() && keys.stream().allMatch(request::has),"CODELIST_REQUEST");
   }
@@ -103,11 +116,11 @@ final class CodelistV2Exchange {
   }
 
   CodelistV2Indexes.Selection choices(String tenant, RowModelCatalog.View view, JsonNode target) {
-    var choices = indexes.select(tenant,view,target.get("propertyIri").asText(),target.get("rangeIri").asText());
+    var choices = indexes.select(tenant,view,target.get("propertyIri").asText(),target.get("rangeIri").asText(),third);
     var seen = new HashSet<String>();
     for (var index : choices.ready()) {
       var m = index.manifest();
-      require(seen.add(m.get("indexRef").asText())
+      require(third==thirdManifest(m) && seen.add(m.get("indexRef").asText())
           && view.catalog().publicationSetId().toString().equals(m.get("publicationSetId").asText())
           && CodelistEvidenceReader.generation(view).equals(m.get("generation").asText()), "CODELIST_RELEASE");
     }
@@ -115,7 +128,7 @@ final class CodelistV2Exchange {
   }
 
   String binding(String pin, CodelistV2Indexes.Selection choices) {
-    var keys = JSON.createArrayNode().add(PROFILE).add(pin);
+    var keys = JSON.createArrayNode().add(third ? THIRD : PROFILE).add(pin);
     choices.ready().stream().map(index -> {
       var m = index.manifest();
       var policy = identities.policy(m.get("schemeIri").asText());
@@ -127,24 +140,45 @@ final class CodelistV2Exchange {
   }
 
   static void negative(JsonNode receipt) {
-    shape(receipt,"receipt");
+    boolean third = RECEIPT3.equals(receipt.path("contract").textValue());
+    shape(receipt,"receipt",third);
+    if (third) counts(receipt);
     require("INCOMPATIBLE".equals(receipt.get("status").asText())
-        && receipt.at("/distinct/matched").longValue()==0
-        && receipt.at("/rows/matched").longValue()==0,"CODELIST_RECEIPT");
+        && receipt.at(third ? "/distinct/positive" : "/distinct/matched").longValue()==0
+        && receipt.at(third ? "/rows/positive" : "/rows/matched").longValue()==0,"CODELIST_RECEIPT");
   }
 
   static void check(JsonNode published, JsonNode receipt, CodelistV2Identities identities) {
-    shape(published,"published");
-    shape(receipt,"receipt");
+    boolean third = RULE3.equals(published.path("contract").textValue());
+    shape(published,"published",third);
+    shape(receipt,"receipt",third);
+    if (third) counts(receipt);
     var rule = published.get("rule");
-    identities.check(rule);
+    // CSV v3 does not negotiate a stable-identity policy. V2 grants stay scoped to v2.
+    (third ? CodelistV2Identities.NONE : identities).check(rule);
     require(!"INCOMPATIBLE".equals(receipt.get("status").asText())
-        && receipt.at("/distinct/matched").longValue()>0 && receipt.at("/rows/matched").longValue()>0
+        && receipt.at(third ? "/distinct/positive" : "/distinct/matched").longValue()>0 && receipt.at(third ? "/rows/positive" : "/rows/matched").longValue()>0
         && hash(rule).equals(receipt.get("ruleHash").asText())
         && hash(receipt).equals(published.at("/verification/receiptHash").asText()),"CODELIST_BINDING");
     same(published,receipt,"ruleHash");
     same(published.get("verification"),receipt,"assessmentRef");
     same(rule,receipt,"indexHash","field","generation");
+  }
+
+  private static void counts(JsonNode receipt) {
+    var d = receipt.get("distinct");
+    var r = receipt.get("rows");
+    long a=0, b=0;
+    for (String key : List.of("positive","negative","doubt","missing")) {
+      long x=d.get(key).longValue(), y=r.get(key).longValue();
+      require(x<=y && (x==0)==(y==0),"CODELIST_RECEIPT");
+      a+=x;
+      b+=y;
+    }
+    String status = d.get("positive").longValue()==0 ? "INCOMPATIBLE"
+        : d.get("doubt").longValue()+d.get("negative").longValue()==0 ? "VERIFIED" : "VERIFIED_PARTIAL";
+    require(a==d.get("total").longValue() && b==r.get("total").longValue()
+        && status.equals(receipt.get("status").asText()),"CODELIST_RECEIPT");
   }
 
   ObjectNode index(String tenant, RowModelCatalog.View view, JsonNode request) {
@@ -155,7 +189,7 @@ final class CodelistV2Exchange {
         && number.intValue() >= -1 && number.intValue() <= 65535,"INDEX_REQUEST");
     var results = db.query("""
         select candidate::text,receipt::text,receipt_hash from ouf_sem.codelist_receipt
-        where tenant_id=? and candidate->>'contract'='ouf.codelist.rule.v2'
+        where tenant_id=? and candidate->>'contract'=?
           and candidate #>> '{rule,indexRef}'=? and candidate #>> '{rule,indexHash}'=?
         order by operation limit 1
         """, (rs,i) -> {
@@ -164,7 +198,7 @@ final class CodelistV2Exchange {
           check(published,receipt,identities);
           require(hash(receipt).equals(rs.getString(3)), "CODELIST_RECEIPT_HASH");
           return published.get("rule");
-        },tenant,request.get("indexRef").asText(),request.get("indexHash").asText());
+        },tenant,third ? RULE3 : "ouf.codelist.rule.v2",request.get("indexRef").asText(),request.get("indexHash").asText());
     if (results.isEmpty()) throw new RowModelRemote.Stale();
     var rule = results.getFirst();
     for (var index : choices(tenant,view,rule.get("target")).ready()) {

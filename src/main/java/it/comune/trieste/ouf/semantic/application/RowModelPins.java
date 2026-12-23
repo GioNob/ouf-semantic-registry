@@ -172,7 +172,7 @@ public final class RowModelPins {
       require((group != null) == (pin.proofs() != null), CsvReaderProofs.BINDING);
       if (pin.proofs() != null) pin.proofs().checkSource(basis.path("source"));
       authority.requireDraft(pin.source().sourceId());
-    }, false, links != null, group, codesV2(basis));
+    }, false, links != null, group, codeProfile(basis));
   }
 
   Pin codelist(String actual, String sourceId, String profileHash, RowModelCatalog.Release release,
@@ -200,11 +200,11 @@ public final class RowModelPins {
   Pin verification(String actual, UUID profile, int version, String id, String hash, RowModelCatalog.Release release,
       RowModelRemote.Authority authority, boolean collection, ObjectNode request) {
     return verification(actual,profile,version,id,hash,release,authority,collection,request,
-        request != null && CodelistV2Exchange.selected(request));
+        request == null ? CODELIST : request.at("/extensions/0").asText());
   }
 
   Pin verification(String actual, UUID profile, int version, String id, String hash, RowModelCatalog.Release release,
-      RowModelRemote.Authority authority, boolean collection, ObjectNode request, boolean second) {
+      RowModelRemote.Authority authority, boolean collection, ObjectNode request, String profileName) {
     var selectors = selectors(request);
     if (selectors != null && (collection || !readers)) throw new SecurityException();
     tenant(actual);
@@ -219,7 +219,7 @@ public final class RowModelPins {
       if (request != null && CodelistV2Exchange.selected(request)) CodelistV2Exchange.verify(request,pin,release.view());
       else if (request != null) CodelistEvidenceReader.verify(request, pin, release.view());
       check.run();
-    }, collection, true, selectors, second);
+    }, collection, true, selectors, profileName);
   }
 
   static RowModelGateway.Selectors modelSelectors(ObjectNode command) {
@@ -259,12 +259,14 @@ public final class RowModelPins {
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify, boolean collection, boolean technical,
       RowModelGateway.Selectors selectors) {
-    return fetch(profile,version,release,durable,admission,verify,collection,technical,selectors,false);
+    return fetch(profile,version,release,durable,admission,verify,collection,technical,selectors,CODELIST);
   }
 
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify, boolean collection, boolean technical,
-      RowModelGateway.Selectors selectors, boolean second) {
+      RowModelGateway.Selectors selectors, String profileName) {
+    boolean second = !CODELIST.equals(profileName);
+    boolean third = CodelistV2Contract.THIRD.equals(profileName);
     byte[] raw = second ? gateway.verificationPinV2(profile,version,admission,selectors)
         : technical || selectors != null ? gateway.verificationPin(profile, version, admission, selectors)
         : gateway.pin(profile, version, admission, durable);
@@ -285,7 +287,7 @@ public final class RowModelPins {
     // Onboarding adds the frozen column-access policy only to practices created with it.
     boolean governed = pin.has("accessPolicyRef");
     if (technical) {
-      if (CodelistV2Exchange.select(pin,"PIN",second) != second) throw new RowModelRemote.UnsupportedProfile();
+      if (CodelistV2Exchange.select(pin,"PIN",second && !third,third) != second) throw new RowModelRemote.UnsupportedProfile();
       if (second) {
         try { secondEnvelope(pin,collection ? "pinApi" : "pinCsv"); }
         catch (IllegalArgumentException malformed) {
@@ -300,7 +302,7 @@ public final class RowModelPins {
     require(!typed || readers && !collection, "CSV_TYPED_NOT_NEGOTIATED");
     boolean codes = pin.has("extensions");
     if (codes) {
-      require(JSON.createArrayNode().add(second ? CodelistV2Contract.PROFILE : CODELIST).equals(pin.get("extensions"))
+      require(JSON.createArrayNode().add(profileName).equals(pin.get("extensions"))
           && pin.path("evidenceHashes").isArray() && "DRAFT".equals(pin.path("practiceState").textValue()),
           "CODELIST_PIN");
       if (!pin.has("classifications")) pin.putArray("classifications");

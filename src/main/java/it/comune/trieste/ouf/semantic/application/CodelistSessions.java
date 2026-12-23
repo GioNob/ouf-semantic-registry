@@ -93,11 +93,15 @@ final class CodelistSessions {
   }
 
   Pending due(String tenant, boolean enabled) {
+    return due(tenant,enabled,enabled);
+  }
+
+  Pending due(String tenant, boolean enabled, boolean third) {
     var rows = db.query("""
         select p.operation,p.sealed,s.joint_evidence from ouf_sem.codelist_pending p join ouf_sem.codelist_session s
         using(tenant_id,operation) where tenant_id=? and s.state in ('OPEN','PAUSED','RUNNING')
-        and (not s.joint_evidence or ?) and next_at<=? order by next_at,p.operation limit 1
-        """, (rs,i) -> new Pending(rs.getString(1), rs.getBytes(2), rs.getBoolean(3)), tenant, enabled,
+        and (not s.joint_evidence or case when s.third_profile then ? else ? end) and next_at<=? order by next_at,p.operation limit 1
+        """, (rs,i) -> new Pending(rs.getString(1), rs.getBytes(2), rs.getBoolean(3)), tenant, third, enabled,
         Timestamp.from(clock.instant()));
     return rows.isEmpty() ? null : rows.getFirst();
   }
@@ -120,12 +124,16 @@ final class CodelistSessions {
   }
 
   Claim reserve(String tenant, String operation, String source, byte[] sealed, boolean second) {
+    return reserve(tenant,operation,source,sealed,second,false);
+  }
+
+  Claim reserve(String tenant, String operation, String source, byte[] sealed, boolean second, boolean third) {
     return tx.execute(status -> {
       var now = clock.instant();
       if (start(tenant, operation, 1, 0, now) == 1) {
         if (second) db.update("""
-            update ouf_sem.codelist_session set joint_evidence=true where tenant_id=? and operation=?
-            """,tenant,operation);
+            update ouf_sem.codelist_session set joint_evidence=true,third_profile=? where tenant_id=? and operation=?
+            """,third,tenant,operation);
         if (sealed != null) admit(tenant,operation,source,sealed);
         return current(tenant, operation);
       }
@@ -192,6 +200,10 @@ final class CodelistSessions {
     if (!current(c.tenant(), c.operation()).equals(c)) throw new RowModelRemote.Stale();
     if (!"OPEN".equals(c.state()) && !clock.instant().isBefore(c.deadline()))
       throw new RowModelGateway.Unavailable(Duration.ZERO);
+  }
+
+  CodelistV2Verification.Blocks blocks(Claim c, String binding, RowModelCsvStore vault) {
+    return new CodelistV3Blocks(db,tx,this,c,binding,vault);
   }
 
   ObjectNode evaluate(Claim c, String binding, java.util.function.Supplier<ObjectNode> compute) {

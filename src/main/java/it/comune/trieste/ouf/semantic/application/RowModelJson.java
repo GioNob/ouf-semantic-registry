@@ -54,7 +54,7 @@ final class RowModelJson {
   static void secondEnvelope(JsonNode value, String kind) {
     var root = Exchange.ROOT;
     var rule = (ObjectNode)root.path("$defs").required(kind).deepCopy();
-    ((ObjectNode)rule.path("properties")).putObject("extensions").putArray("const").add(CodelistV2Contract.PROFILE);
+    ((ObjectNode)rule.path("properties")).putObject("extensions").putArray("const").add(CodelistV2Contract.third(value) ? CodelistV2Contract.THIRD : CodelistV2Contract.PROFILE);
     require(violation(root, value, rule, "$") == null, "CODELIST_ENVELOPE");
   }
 
@@ -72,7 +72,15 @@ final class RowModelJson {
   static boolean indexed(JsonNode leaf) { return leaf.path("codelist").has("rule"); }
 
   static boolean indexedV2(JsonNode leaf) {
-    return "ouf.codelist.rule.v2".equals(leaf.at("/codelist/contract").textValue());
+    return CodelistV2Contract.RULE3.equals(leaf.at("/codelist/contract").textValue())
+        || "ouf.codelist.rule.v2".equals(leaf.at("/codelist/contract").textValue());
+  }
+
+  static String codeProfile(JsonNode model) {
+    for (var leaf : model.at("/plan/leaves")) if (indexedV2(leaf))
+      return CodelistV2Contract.RULE3.equals(leaf.at("/codelist/contract").textValue())
+          ? CodelistV2Contract.THIRD : CodelistV2Contract.PROFILE;
+    return CODELIST;
   }
 
   static boolean codesV2(JsonNode model) {
@@ -86,7 +94,7 @@ final class RowModelJson {
     static final ObjectNode ROOT = Codes.ROOT.deepCopy();
     static {
       var properties = (ObjectNode) ROOT.at("/$defs/codelist/oneOf/1/properties");
-      properties.putObject("contract").put("const","ouf.codelist.rule.v2");
+      properties.putObject("contract").putArray("enum").add("ouf.codelist.rule.v2").add(CodelistV2Contract.RULE3);
       properties.putObject("rule").put("type","object");
     }
   }
@@ -107,11 +115,12 @@ final class RowModelJson {
       RowModelLocalKey.check(model);
     }
     boolean second = codesV2(model);
+    boolean third = CodelistV2Contract.THIRD.equals(codeProfile(model));
     if (second) for (var leaf : model.at("/plan/leaves")) if (indexed(leaf)) {
       require(indexedV2(leaf),"CODELIST_NEGOTIATION");
       var published = (ObjectNode)leaf.get("codelist").deepCopy();
       published.remove("evidenceRef");
-      CodelistV2Contract.shape(published,"published");
+      CodelistV2Contract.shape(published,"published",third);
     }
     require(violation(second ? SecondCodes.ROOT : Codes.ROOT, model, model.has("result") ? Codes.MODEL : Codes.BASIS, "$") == null,
         "CODELIST_MODEL");

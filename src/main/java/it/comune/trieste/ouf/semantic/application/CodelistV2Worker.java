@@ -28,7 +28,7 @@ final class CodelistV2Worker {
   private record Release(UUID set, String generation, String catalog,
                          OntopiaPublication publisher, OntopiaMirrorProvider provider, RowModelIndex index) {}
   private record Ticket(UUID id, UUID token, int attempt, String checkpoint, int chunks) {}
-  private record Scheme(UUID id, String iri) {}
+  private record Scheme(UUID id, String iri, boolean third) {}
 
   // V37 is durable even if a subsequent local publication has already advanced the catalog.
   private Release admitted(RowModelCatalog.Release ready) {
@@ -68,25 +68,25 @@ final class CodelistV2Worker {
           update ouf_sem.codelist_v2_run set is_current=false,serving=(state='DONE'),token=null,
             state=case when state='DONE' then state else 'BLOCKED' end,
             reason=case when state='DONE' then null else 'PROFILE_CHANGED' end
-          where tenant_id=? and publication_set_id=? and is_current and (profile_hash<>? or generation<>?)
-          """,tenant,r.set,profile,r.generation);
+          where tenant_id=? and publication_set_id=? and is_current and (profile_hash<>? or generation<>? or includes_v3<>?)
+          """,tenant,r.set,profile,r.generation,config.codelistV3Enabled());
       db.update("""
-          insert into ouf_sem.codelist_v2_run(tenant_id,generation,publication_set_id,profile_hash,serving)
-          select ?,?,?,?,not exists(select from ouf_sem.codelist_v2_run
+          insert into ouf_sem.codelist_v2_run(tenant_id,generation,publication_set_id,profile_hash,includes_v3,serving)
+          select ?,?,?,?,?,not exists(select from ouf_sem.codelist_v2_run
             where tenant_id=? and publication_set_id=? and serving)
           where not exists(select from ouf_sem.codelist_v2_run
             where tenant_id=? and publication_set_id=? and is_current)
           on conflict do nothing
-          """,tenant,r.generation,r.set,profile,tenant,r.set,tenant,r.set);
+          """,tenant,r.generation,r.set,profile,config.codelistV3Enabled(),tenant,r.set,tenant,r.set);
       return db.query("""
           update ouf_sem.codelist_v2_run set token=?,state='BUILDING',attempts=attempts+1,
             next_at=clock_timestamp()+interval '5 minutes'
-          where tenant_id=? and generation=? and publication_set_id=? and is_current and profile_hash=?
+          where tenant_id=? and generation=? and publication_set_id=? and is_current and profile_hash=? and includes_v3=?
             and (state='BLOCKED' or state<>'DONE' and next_at<=clock_timestamp())
           returning id,attempts,checkpoint_hash,chunks
           """,rs -> rs.next() ? new Ticket(rs.getObject(1,UUID.class),token,
               (int)Math.min(rs.getLong(2),Integer.MAX_VALUE),rs.getString(3),rs.getInt(4)) : null,
-          token,tenant,r.generation,r.set,profile);
+          token,tenant,r.generation,r.set,profile,config.codelistV3Enabled());
     });
   }
 
@@ -185,23 +185,31 @@ final class CodelistV2Worker {
       if (ticket.checkpoint==null && !schemes.isEmpty()) tx.executeWithoutResult(status -> {
         renew(ticket);
         db.batchUpdate("""
-            insert into ouf_sem.codelist_v2_scheme(run_id,scheme,scheme_hash) values (?,?,?)
+            insert into ouf_sem.codelist_v2_scheme(run_id,scheme,scheme_hash,format_version)
+            select ?,?,?,n from generate_series(2,?) n
             on conflict do nothing
             """,schemes,128,(ps,scheme) -> {
           ps.setObject(1,ticket.id);
           ps.setString(2,scheme);
           ps.setString(3,SemanticReadService.definitionSha256(scheme));
+          ps.setInt(4,config.codelistV3Enabled() ? 3 : 2);
         });
       });
       var pending = db.query("""
-          select id,scheme from ouf_sem.codelist_v2_scheme where run_id=? and state='BUILDING' order by scheme
-          """,(rs,i) -> new Scheme(rs.getObject(1,UUID.class),rs.getString(2)),ticket.id);
+          select id,scheme,format_version from ouf_sem.codelist_v2_scheme
+          where run_id=? and state='BUILDING' order by scheme,format_version
+          """,(rs,i) -> new Scheme(rs.getObject(1,UUID.class),rs.getString(2),rs.getInt(3)==3),ticket.id);
       if (!pending.isEmpty()) {
         var links = links(r,ticket,values);
         if (links==null) return; // Invalid checkpoint discarded, retry already scheduled.
+        CodelistIndexStore.Direct active = null;
         for (var scheme : pending) {
           renew(ticket);
-          build(r,ticket,scheme,values,links,profile,levels.getOrDefault(scheme.iri,Collections.emptySortedSet()));
+          if (active==null || !scheme.iri.equals(active.manifest().schemeIri())) {
+            try { active = links.active(scheme.iri); }
+            catch (RuntimeException error) { degrade(r,ticket,scheme,degradation(error)); continue; }
+          }
+          build(r,ticket,scheme,values,links,profile,levels.getOrDefault(scheme.iri,Collections.emptySortedSet()),active);
         }
       }
       tx.executeWithoutResult(status -> {
@@ -216,7 +224,7 @@ final class CodelistV2Worker {
             update ouf_sem.codelist_v2_run set state='DONE',serving=true,reason=null,token=null,checkpoint_hash=null,chunks=null
             where id=? and token=? and (select count(*) from ouf_sem.codelist_v2_scheme
               where run_id=? and state<>'BUILDING')=?
-            """,ticket.id,ticket.token,ticket.id,schemes.size())==1,"INDEX_COUNT");
+            """,ticket.id,ticket.token,ticket.id,schemes.size()*(config.codelistV3Enabled() ? 2 : 1))==1,"INDEX_COUNT");
       });
     } catch (IOException failure) {
       pause(ticket,failure instanceof OntopiaClosureIntegrity ? "CLOSURE_INVALID" : "SOURCE_UNAVAILABLE");
@@ -249,16 +257,16 @@ final class CodelistV2Worker {
   }
 
   private void build(Release r, Ticket ticket, Scheme scheme, CodelistValues values,
-                     OntopiaValuesV2 links, String profile, SortedSet<String> levels) {
+                     OntopiaValuesV2 links, String profile, SortedSet<String> levels, CodelistIndexStore.Direct active) {
     CodelistV2Index index;
     try {
       require(levels.size()<=1,"LEVEL_AMBIGUOUS");
       var key = JSON.createArrayNode().add(scheme.iri).add(r.catalog).add(r.index.generation());
       String revision = UUID.nameUUIDFromBytes(canonical(key).getBytes(UTF_8)).toString();
-      String ref = "urn:ouf:codelist:index:v2:"+hash(key.add(profile).add(r.set.toString()));
+      String ref = (scheme.third ? "urn:ouf:codelist:index:v3:" : "urn:ouf:codelist:index:v2:")+hash(key.add(profile).add(r.set.toString()));
       var pins = new CodelistV2Index.Pins(ref,revision,r.generation,r.set.toString(),scheme.iri,
           values.edition(scheme.iri,revision),profile);
-      index = CodelistV2Index.build(pins,links.concepts(scheme.iri,levels.isEmpty() ? null : levels.first()));
+      index = CodelistV2Index.build(pins,links.concepts(active,levels.isEmpty() ? null : levels.first(),scheme.third),scheme.third);
     } catch (RuntimeException error) {
       degrade(r,ticket,scheme,degradation(error));
       return;

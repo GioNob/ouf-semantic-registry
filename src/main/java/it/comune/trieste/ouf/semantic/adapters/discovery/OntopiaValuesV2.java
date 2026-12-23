@@ -67,8 +67,37 @@ public final class OntopiaValuesV2 {
   }
 
   public Iterable<JsonNode> concepts(String scheme, String level) {
-    var direct = values.directV2(scheme);
-    return () -> direct.members().stream().<JsonNode>map(m -> concept(direct,m,level)).iterator();
+    return concepts(values.directV2(scheme),level,false);
+  }
+
+  public Direct active(String scheme) { return values.directV2(scheme); }
+
+  public Iterable<JsonNode> concepts(Direct active, String level, boolean third) {
+    var direct = third ? values.historical(active,this::ended) : active;
+    return () -> direct.members().stream().<JsonNode>map(m -> {
+      var item = concept(direct,m,level);
+      if (third) {
+        var parents = item.putArray("parents");
+        if (!m.issues().contains("CONCEPT_CYCLE")) for (String id : m.broader()) {
+          var parent = direct.member(id);
+          if (parent!=null && !parent.issues().contains("CONCEPT_CYCLE")) parents.add(id);
+        }
+      }
+      return item;
+    }).iterator();
+  }
+
+  // Deprecation alone is not a date. Never turn an undated retired entry into an active one.
+  private boolean ended(OntopiaIndex.Entry entry) {
+    String version = OntopiaSnapshotBuilder.sourceVersion(entry.definition().sourceFile());
+    var root = rows.get(new Id(version,entry.uri()));
+    if (root==null) return false;
+    for (var link : root.facts()) if (link.role()==Role.INTERVAL) {
+      var interval = rows.get(new Id(version,link.target()));
+      if (interval!=null && interval.facts().stream().anyMatch(f -> f.role()==Role.END && f.lexical()!=null))
+        return true;
+    }
+    return false;
   }
 
   private ObjectNode concept(Direct direct, CodelistValues.Member member, String level) {

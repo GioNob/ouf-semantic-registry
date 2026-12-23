@@ -19,33 +19,37 @@ public record CodelistV2Index(ObjectNode manifest, List<ObjectNode> pages) {
     }
   }
 
-  private static final JsonNode SCHEMA = schema("ouf.codelist.v2");
 
   static CodelistV2Index build(Pins pins, Iterable<JsonNode> rows) {
+    return build(pins,rows,false);
+  }
+
+  static CodelistV2Index build(Pins pins, Iterable<JsonNode> rows, boolean third) {
     var pages = new ArrayList<ObjectNode>();
     var iter = rows.iterator();
     while (iter.hasNext()) {
-      var page = header(pins,pages.size());
+      var page = header(pins,pages.size(),third);
       var items = page.putArray("concepts");
       while (items.size()<SIZE && iter.hasNext()) items.add(iter.next());
       if (pages.size() >= 65536) throw new RowModelRemote.TooLarge();
       CodelistV2Exchange.bounded(page);
       pages.add(page);
     }
-    return new CodelistV2Index(seal(pins,pages),List.copyOf(pages));
+    return new CodelistV2Index(seal(pins,pages,third),List.copyOf(pages));
   }
 
   void verify(Pins pins) {
-    require(manifest.equals(seal(pins,pages)), "INDEX_MANIFEST");
+    require(manifest.equals(seal(pins,pages,CodelistV2Contract.thirdManifest(manifest))), "INDEX_MANIFEST");
   }
 
-  private static ObjectNode header(Pins pins, int number) {
-    return JSON.createObjectNode().put("contract","ouf.codelist.page.v2").put("indexRef",pins.indexRef())
+  private static ObjectNode header(Pins pins, int number, boolean third) {
+    return JSON.createObjectNode().put("contract",third ? "ouf.codelist.page.v3" : "ouf.codelist.page.v2").put("indexRef",pins.indexRef())
         .put("revisionId",pins.revisionId()).put("generation",pins.generation()).put("number",number);
   }
 
-  private static ObjectNode seal(Pins pins, List<ObjectNode> pages) {
-    var m = JSON.<ObjectNode>valueToTree(pins).put("contract","ouf.codelist.manifest.v2").put("pageSize",SIZE);
+  private static ObjectNode seal(Pins pins, List<ObjectNode> pages, boolean third) {
+    var schema = CodelistV2Contract.schemaFor(third);
+    var m = JSON.<ObjectNode>valueToTree(pins).put("contract",third ? CodelistV2Contract.MANIFEST3 : "ouf.codelist.manifest.v2").put("pageSize",SIZE);
     var refs = m.putArray("pages");
     var snapshot = JSON.createObjectNode().put("schemeIri",pins.schemeIri()).put("edition",pins.edition())
         .put("revisionId",pins.revisionId());
@@ -62,8 +66,8 @@ public record CodelistV2Index(ObjectNode manifest, List<ObjectNode> pages) {
       var page = pages.get(i);
       var items = page.path("concepts");
       require((i+1==pages.size() || items.size()==SIZE)
-          && page.equals(header(pins,i).set("concepts",items))
-          && violation(SCHEMA,page,SCHEMA.at("/$defs/page"),"$")==null, "INDEX_PAGE");
+          && page.equals(header(pins,i,third).set("concepts",items))
+          && violation(schema,page,schema.at("/$defs/page"),"$")==null, "INDEX_PAGE");
       for (var item : items) {
         String iri = item.get("iri").textValue();
         require(previous.compareTo(iri)<0, "INDEX_ORDER");
@@ -81,7 +85,7 @@ public record CodelistV2Index(ObjectNode manifest, List<ObjectNode> pages) {
     m.putObject("anomalies").put("emptyIntervals",anomalies.empty).put("invalidIntervals",anomalies.invalid)
         .put("multiplePositive",anomalies.multiple);
     m.put("indexHash",hash(m));
-    require(violation(SCHEMA,m,SCHEMA.at("/$defs/manifest"),"$")==null,"INDEX_MANIFEST");
+    require(violation(schema,m,schema.at("/$defs/manifest"),"$")==null,"INDEX_MANIFEST");
     CodelistV2Exchange.bounded(m);
     return m;
   }

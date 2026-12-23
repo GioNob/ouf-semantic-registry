@@ -120,10 +120,13 @@ public class RowModelRemoteConfiguration {
     var identities = second ? CodelistV2Identities.load(file) : CodelistV2Identities.NONE;
     var remote = new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db,identities), csv,
         negotiation.v2Enabled() ? pins.orElseThrow() : null);
-    if (second) {
+    if (second || negotiation.codelistV3Enabled()) {
       if (!negotiation.v2Enabled() || !negotiation.codelistV1Enabled())
         throw new IllegalArgumentException("CODELIST_V2_CONFIGURATION");
-      remote.enable(new CodelistV2Exchange(indexes.getObject(),db,identities));
+      var store = indexes.getObject();
+      if (second) remote.enable(new CodelistV2Exchange(store,db,identities));
+      if (negotiation.codelistV3Enabled())
+        remote.enable(new CodelistV2Exchange(store,db,CodelistV2Identities.NONE,true));
     }
     return remote;
   }
@@ -166,16 +169,18 @@ public class RowModelRemoteConfiguration {
   }
 
   @Bean
-  @ConditionalOnProperty(name={"ouf.semantic.row-model.codelist-v2-enabled","ouf.semantic.ontopia-publication.enabled"},
-      havingValue="true")
+  @ConditionalOnProperty(name="ouf.semantic.ontopia-publication.enabled",havingValue="true")
+  @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression(
+      "${ouf.semantic.row-model.codelist-v2-enabled:false} or ${ouf.semantic.row-model.codelist-v3-enabled:false}")
   CodelistV2Store codelistV2Store(JdbcTemplate db, RowModelRemoteProperties settings, RowModelCatalog catalog,
       @Value("${ouf.semantic.row-model.codelist-v2-cache-bytes:67108864}") long capacity) {
     return new CodelistV2Store(db,settings.tenant(),catalog,capacity);
   }
 
   @Bean(destroyMethod = "close")
-  @ConditionalOnProperty(name={"ouf.semantic.row-model.codelist-v2-enabled","ouf.semantic.ontopia-publication.enabled"},
-      havingValue="true")
+  @ConditionalOnProperty(name="ouf.semantic.ontopia-publication.enabled",havingValue="true")
+  @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression(
+      "${ouf.semantic.row-model.codelist-v2-enabled:false} or ${ouf.semantic.row-model.codelist-v3-enabled:false}")
   AutoCloseable codelistV2Worker(RowModelCatalog catalog, RowModelRemoteProperties settings, JdbcTemplate db,
       PlatformTransactionManager manager, RowModelNegotiation config, MeterRegistry metrics) {
     var builder = new CodelistV2Worker(db,new TransactionTemplate(manager),settings.tenant(),config);

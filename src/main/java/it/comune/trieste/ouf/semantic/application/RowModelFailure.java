@@ -100,6 +100,7 @@ public final class RowModelFailure {
     return switch (failure) {
       case RowModelGateway.Unavailable e -> new Retry(switch (Objects.toString(e.getMessage(),"")) {
         case "STORE_FULL" -> "STORE_FULL";
+        case "VERIFY_PROGRESS" -> "VERIFY_PROGRESS";
         case "HTTP_429", "PROVIDER_HTTP_429" -> "SOURCE_RATE_LIMITED";
         case "OUTCOME_UNKNOWN", "INTERRUPTED" -> "SOURCE_OUTCOME_UNKNOWN";
         default -> "PIN";

@@ -12,6 +12,10 @@ public interface CodelistV2Indexes {
 
   record Selection(List<CodelistV2Projection> ready, Map<String,Long> degraded) {}
 
+  default Selection select(String tenant, RowModelCatalog.View release, String property, String range, boolean third) {
+    return select(tenant,release,property,range);
+  }
+
   default Selection select(String tenant, RowModelCatalog.View release, String property, String range) {
     return new Selection(compatible(tenant,release,property,range).stream()
         .map(CodelistV2Projection::checked).toList(),Map.of());

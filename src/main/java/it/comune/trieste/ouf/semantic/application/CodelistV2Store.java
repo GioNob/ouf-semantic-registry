@@ -42,6 +42,10 @@ public final class CodelistV2Store implements CodelistV2Indexes {
   }
 
   @Override public Selection select(String tenant, RowModelCatalog.View view, String property, String range) {
+    return select(tenant,view,property,range,false);
+  }
+
+  @Override public Selection select(String tenant, RowModelCatalog.View view, String property, String range, boolean third) {
     if (!this.tenant.equals(tenant)) throw new SecurityException();
     if (catalog==null) throw new RowModelRemote.Stale();
     var release = catalog.snapshot();
@@ -61,10 +65,11 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     var headers = new NamedParameterJdbcTemplate(db).query("""
         select r.state,r.profile_hash,s.scheme,s.state,s.reason,s.id,s.index_hash,s.manifest
         from ouf_sem.codelist_v2_run r left join ouf_sem.codelist_v2_scheme s
-          on s.run_id=r.id and s.scheme in (:schemes)
+          on s.run_id=r.id and s.format_version=:format and s.scheme in (:schemes)
         where r.tenant_id=:tenant and r.generation=:pin and r.publication_set_id=:set and r.serving
+          and (:format=2 or r.includes_v3)
         order by s.scheme
-        """,Map.of("tenant",tenant,"pin",pin,"set",set,"schemes",schemes),
+        """,Map.of("tenant",tenant,"pin",pin,"set",set,"schemes",schemes,"format",third ? 3 : 2),
         (rs,i) -> new State(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),
             new Header(rs.getObject(6,UUID.class),set,rs.getString(7),rs.getBytes(8))));
     if (headers.isEmpty()) throw new RowModelCatalog.Temporary();
@@ -122,16 +127,22 @@ public final class CodelistV2Store implements CodelistV2Indexes {
   }
 
   public CodelistV2Index index(String scheme, String generation) {
+    return index(scheme,generation,false);
+  }
+
+  CodelistV2Index index(String scheme, String generation, boolean third) {
     String pin = generation.matches("[a-f0-9]{64}") ? "sha256:"+generation : generation;
     var matches = db.query("""
         select s.id,r.publication_set_id,s.index_hash,s.manifest
         from ouf_sem.codelist_v2_run r join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
-        where r.tenant_id=? and r.generation=? and r.serving and s.scheme=? and s.state='READY'
+        where r.tenant_id=? and r.generation=? and r.serving and s.scheme=? and s.format_version=? and s.state='READY'
         """,(rs,i) -> new Header(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),
-            rs.getString(3),rs.getBytes(4)),tenant,pin,scheme);
+            rs.getString(3),rs.getBytes(4)),tenant,pin,scheme,third ? 3 : 2);
     require(matches.size()==1,"INDEX_UNAVAILABLE");
     // Explicit audit of a historical generation always re-reads the persisted bytes.
-    return checked(validate(matches.getFirst(),scheme,pin,null)).index();
+    var header = validate(matches.getFirst(),scheme,pin,null);
+    require(third==CodelistV2Contract.thirdManifest(header.manifest()),"INDEX_DRIFT");
+    return checked(header).index();
   }
 
   // A quarantined seal may have been restored. Reserve its next check before
@@ -211,6 +222,10 @@ public final class CodelistV2Store implements CodelistV2Indexes {
   }
 
   static Map<String,Object> status(JdbcTemplate db, String tenant, UUID set) {
+    return status(db,tenant,set,false);
+  }
+
+  static Map<String,Object> status(JdbcTemplate db, String tenant, UUID set, boolean third) {
     var counts = new TreeMap<String,Object>();
     var reasons = new TreeMap<String,Long>();
     counts.put("ready",0L);
@@ -222,8 +237,8 @@ public final class CodelistV2Store implements CodelistV2Indexes {
         select r.state,r.reason,r.attempts,r.state in ('BUILDING','PAUSED') and
                (r.reason is not distinct from 'CLOSURE_INVALID' or r.attempts>=128 or r.started_at<=now()-interval '24 hours'),
                s.state,s.reason,count(s.id)
-        from ouf_sem.codelist_v2_run r left join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
-        where r.tenant_id=? and r.publication_set_id=? and r.is_current
+        from ouf_sem.codelist_v2_run r left join ouf_sem.codelist_v2_scheme s on s.run_id=r.id and s.format_version=?
+        where r.tenant_id=? and r.publication_set_id=? and r.is_current and (not ? or r.includes_v3)
         group by r.id,s.state,s.reason
         """,rs -> {
           counts.put("state",rs.getString(1));
@@ -237,7 +252,7 @@ public final class CodelistV2Store implements CodelistV2Indexes {
           counts.merge(state,rs.getLong(7),(old,n) -> (Long)old+(Long)n);
           String reason = rs.getString(blocked ? 2 : 6);
           if (reason!=null) reasons.merge(reason,rs.getLong(7),Long::sum);
-        },tenant,set);
+        },third ? 3 : 2,tenant,set,third);
     return counts;
   }
 }
