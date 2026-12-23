@@ -210,9 +210,10 @@ public final class RowModelPins {
       if (!id.equals(pin.source().sourceId()) || !hash.equals(pin.source().profileHash())
           || collection != "collection:0".equals(pin.source().unitRef()) || pin.evidenceHashes() == null)
         throw new SecurityException();
-      if (request != null) CodelistEvidenceReader.verify(request, pin, release.view());
+      if (request != null && CodelistV2Exchange.selected(request)) CodelistV2Exchange.verify(request,pin,release.view());
+      else if (request != null) CodelistEvidenceReader.verify(request, pin, release.view());
       check.run();
-    }, collection, true, selectors);
+    }, collection, true, selectors, request != null && CodelistV2Exchange.selected(request));
   }
 
   static RowModelGateway.Selectors modelSelectors(ObjectNode command) {
@@ -252,6 +253,12 @@ public final class RowModelPins {
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify, boolean collection, boolean technical,
       RowModelGateway.Selectors selectors) {
+    return fetch(profile,version,release,durable,admission,verify,collection,technical,selectors,false);
+  }
+
+  private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
+      java.util.function.Consumer<Pin> verify, boolean collection, boolean technical,
+      RowModelGateway.Selectors selectors, boolean second) {
     byte[] raw = technical || selectors != null ? gateway.verificationPin(profile, version, admission, selectors)
         : gateway.pin(profile, version, admission, durable);
     if (raw == null || raw.length == 0) throw new RowModelGateway.Rejected();
@@ -263,7 +270,9 @@ public final class RowModelPins {
     // Onboarding adds the frozen column-access policy only to practices created with it.
     boolean governed = pin.has("accessPolicyRef");
     if (technical) {
-      exchange(pin, collection ? "pinApi" : "pinCsv");
+      if (CodelistV2Exchange.select(pin,"PIN",second) != second) throw new RowModelRemote.UnsupportedProfile();
+      if (second) secondEnvelope(pin, collection ? "pinApi" : "pinCsv");
+      else exchange(pin, collection ? "pinApi" : "pinCsv");
       require((selectors != null) == pin.has("typedColumns"), "CODELIST_TYPED_PIN");
     }
     boolean negotiated = technical || exchangeEnabled && pin.has("extensions");
@@ -272,7 +281,7 @@ public final class RowModelPins {
     require(!typed || readers && !collection, "CSV_TYPED_NOT_NEGOTIATED");
     boolean codes = pin.has("extensions");
     if (codes) {
-      require(JSON.createArrayNode().add(CODELIST).equals(pin.get("extensions"))
+      require(JSON.createArrayNode().add(second ? CodelistV2Contract.PROFILE : CODELIST).equals(pin.get("extensions"))
           && pin.path("evidenceHashes").isArray() && "DRAFT".equals(pin.path("practiceState").textValue()),
           "CODELIST_PIN");
       if (!pin.has("classifications")) pin.putArray("classifications");

@@ -1,0 +1,169 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.util.*;
+import static it.comune.trieste.ouf.semantic.application.CodelistV2Contract.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+final class CodelistV2Exchange {
+  private final CodelistV2Indexes indexes;
+  private final JdbcTemplate db;
+
+  CodelistV2Exchange(CodelistV2Indexes indexes, JdbcTemplate db) {
+    this.indexes = Objects.requireNonNull(indexes);
+    this.db = db;
+  }
+
+  static boolean selected(JsonNode request) {
+    return PROFILE.equals(request.path("contract").textValue()) || PROFILE.equals(request.at("/extensions/0").textValue());
+  }
+
+  static JsonNode context(JsonNode request) {
+    return request.has("context") ? request.get("context") : request.at("/evidence/context");
+  }
+
+  static boolean select(JsonNode request, String stage, boolean enabled) {
+    boolean second = selected(request);
+    var message = JSON.createObjectNode().put("stage",stage);
+    message.set("extensions",request.get("extensions"));
+    negotiate(message,stage,second ? PROFILE : CODELIST,enabled);
+    return second;
+  }
+
+  static String attestation(JsonNode request) {
+    var binding = JSON.createObjectNode();
+    binding.set("extensions",request.get("extensions"));
+    binding.set("proposal",request.get("proposal"));
+    binding.put("evidenceHash",request.has("context") ? request.get("evidenceHash").asText() : hash(request.get("evidence")));
+    return hash(binding);
+  }
+
+  static void validate(ObjectNode request, String tenant) {
+    select(request,"VERIFY",true);
+    if (!PROFILE.equals(request.path("contract").textValue())) throw new RowModelRemote.UnsupportedProfile();
+    var context = context(request);
+    shape(request.get("profileId"),"uuid");
+    shape(request.get("profileVersion"),"positive");
+    require(request.get("profileVersion").canConvertToInt(),"CODELIST_PROFILE_VERSION");
+    CodelistV2Verification.validate(request.path("proposal"),context);
+    if (!tenant.equals(context.path("tenant").textValue()) || !context.get("sourceId").equals(request.get("sourceId")))
+      throw new SecurityException();
+    var keys = new HashSet<>(List.of("contract","extensions","sourceId","profileId","profileVersion","proposal"));
+    if (request.has("practiceRef")) {
+      keys.addAll(List.of("practiceRef","batchId","analysisId","expectedRevision"));
+      same(request,context,"practiceRef","analysisId");
+      RowModelPins.selectors(request);
+    }
+    if (request.has("context")) {
+      keys.addAll(List.of("context","observationCount","evidenceHash"));
+      shape(request.get("evidenceHash"),"hash");
+      shape(request.get("observationCount"),"positive");
+      require(request.get("observationCount").longValue() <= 100000,"CODELIST_LIMIT");
+      if (request.has("offset")) {
+        keys.addAll(List.of("offset","observations","pageHash"));
+        shape(request.get("offset"),"count");
+        var unsigned = request.deepCopy();
+        var digest = unsigned.remove("pageHash");
+        require(digest != null && hash(unsigned).equals(digest.textValue()) && request.get("offset").longValue()
+            + request.path("observations").size() <= request.get("observationCount").longValue(),"CODELIST_PAGE");
+        var part = JSON.createObjectNode();
+        part.set("context",context);
+        part.set("observations",request.get("observations"));
+        observations(part);
+      }
+    } else {
+      keys.add("evidence");
+      require(request.at("/evidence/observations").size() <= 100000,"CODELIST_LIMIT");
+      observations(request.get("evidence"));
+    }
+    require(request.size() == keys.size() && keys.stream().allMatch(request::has),"CODELIST_REQUEST");
+  }
+
+  static void verify(JsonNode request, RowModelPins.Pin pin, RowModelCatalog.View view) {
+    var ctx = context(request);
+    if (!pin.practice().toString().equals(ctx.path("practiceRef").asText())
+        || request.has("practiceRef") != (pin.proofs() != null)
+        || !strings(pin.evidenceHashes()).contains(attestation(request))) throw new SecurityException();
+    if (pin.version() != ctx.get("pinVersion").longValue()
+        || !view.catalog().hash().equals(ctx.get("catalogHash").textValue())
+        || !CodelistEvidenceReader.generation(view).equals(ctx.get("generation").textValue()))
+      throw new RowModelRemote.Stale();
+  }
+
+  List<ObjectNode> choices(String tenant, RowModelCatalog.View view, JsonNode target) {
+    var choices = indexes.compatible(tenant,view,target.get("propertyIri").asText(),target.get("rangeIri").asText());
+    var seen = new HashSet<String>();
+    for (var index : choices) {
+      var m = index.path("manifest");
+      manifest(m);
+      require(seen.add(m.get("indexRef").asText())
+          && view.catalog().publicationSetId().toString().equals(m.get("publicationSetId").asText())
+          && CodelistEvidenceReader.generation(view).equals(m.get("generation").asText()), "CODELIST_RELEASE");
+    }
+    return choices;
+  }
+
+  static String binding(String pin, List<ObjectNode> choices) {
+    var keys = JSON.createArrayNode().add(PROFILE).add(pin);
+    choices.stream().map(index -> index.at("/manifest/indexHash").asText()).sorted().forEach(keys::add);
+    return hash(keys);
+  }
+
+  static void negative(JsonNode receipt) {
+    shape(receipt,"receipt");
+    require("INCOMPATIBLE".equals(receipt.get("status").asText())
+        && receipt.at("/distinct/matched").longValue()==0
+        && receipt.at("/rows/matched").longValue()==0,"CODELIST_RECEIPT");
+  }
+
+  static void check(JsonNode published, JsonNode receipt) {
+    shape(published,"published");
+    shape(receipt,"receipt");
+    var rule = published.get("rule");
+    require(!rule.has("identityPolicy") && !"INCOMPATIBLE".equals(receipt.get("status").asText())
+        && receipt.at("/distinct/matched").longValue()>0 && receipt.at("/rows/matched").longValue()>0
+        && hash(rule).equals(receipt.get("ruleHash").asText())
+        && hash(receipt).equals(published.at("/verification/receiptHash").asText()),"CODELIST_BINDING");
+    same(published,receipt,"ruleHash");
+    same(published.get("verification"),receipt,"assessmentRef");
+    same(rule,receipt,"indexHash","field","generation");
+  }
+
+  ObjectNode index(String tenant, RowModelCatalog.View view, JsonNode request) {
+    shape(request.get("indexRef"),"iri");
+    shape(request.get("indexHash"),"hash");
+    var number = request.path("ordinal");
+    require(request.size()==4 && number.isIntegralNumber() && number.canConvertToInt()
+        && number.intValue() >= -1,"INDEX_REQUEST");
+    var results = db.query("""
+        select candidate::text,receipt::text,receipt_hash from ouf_sem.codelist_receipt
+        where tenant_id=? and candidate->>'contract'='ouf.codelist.rule.v2'
+          and candidate #>> '{rule,indexRef}'=? and candidate #>> '{rule,indexHash}'=?
+        order by operation limit 1
+        """, (rs,i) -> {
+          var published = read(rs.getBytes(1));
+          var receipt = read(rs.getBytes(2));
+          check(published,receipt);
+          require(hash(receipt).equals(rs.getString(3)), "CODELIST_RECEIPT_HASH");
+          return published.get("rule");
+        },tenant,request.get("indexRef").asText(),request.get("indexHash").asText());
+    if (results.isEmpty()) throw new RowModelRemote.Stale();
+    var rule = results.getFirst();
+    for (var index : choices(tenant,view,rule.get("target"))) {
+      var m = index.get("manifest");
+      if (!m.get("indexRef").equals(request.get("indexRef"))) continue;
+      same(m,rule,"indexHash","snapshotHash","revisionId","edition","generation","publicationSetId");
+      same(m,rule.get("target"),"schemeIri");
+      entries(index);
+      int ordinal = number.intValue();
+      require(ordinal < index.get("pages").size(),"INDEX_REQUEST");
+      var response = JSON.createObjectNode();
+      response.set("extensions",request.get("extensions"));
+      response.set(ordinal < 0 ? "manifest" : "page",ordinal < 0 ? m : index.get("pages").get(ordinal));
+      return response;
+    }
+    throw new RowModelRemote.Stale();
+  }
+}

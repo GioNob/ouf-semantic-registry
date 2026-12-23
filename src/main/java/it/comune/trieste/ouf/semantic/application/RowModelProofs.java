@@ -16,14 +16,14 @@ final class RowModelProofs {
 
   void save(CodelistSessions.Claim claim, String pin, ObjectNode result) {
     var receipt = result.path("receipt");
-    var candidate = result.path("candidate");
+    var candidate = result.path(result.has("published") ? "published" : "candidate");
     db.update("""
         insert into ouf_sem.codelist_receipt
         (tenant_id,operation,assessment_ref,pin_hash,index_ref,receipt,receipt_hash,candidate,descriptor)
         values (?,?,?,?,?,cast(? as jsonb),?,cast(? as jsonb),cast(? as jsonb))
         """, claim.tenant(), claim.operation(), UUID.fromString(receipt.get("assessmentRef").asText()), pin,
         candidate.at("/rule/vocabulary/indexRef").textValue(), canonical(receipt), hash(receipt),
-        result.has("candidate") ? canonical(candidate) : null,
+        candidate.isObject() ? canonical(candidate) : null,
         result.has("descriptor") ? canonical(result.get("descriptor")) : null);
   }
 
@@ -42,6 +42,16 @@ final class RowModelProofs {
         """, (rs,i) -> {
           var receipt = read(rs.getBytes(1));
           require(hash(receipt).equals(rs.getString(2)), "CODELIST_RECEIPT_HASH");
+          if ("ouf.codelist.receipt.v2".equals(receipt.path("contract").asText())) {
+            var saved = JSON.createObjectNode();
+            if (rs.getString(3) != null) {
+              var published = read(rs.getBytes(3));
+              CodelistV2Exchange.check(published,receipt);
+              saved.set("published",published);
+            } else CodelistV2Exchange.negative(receipt);
+            saved.set("receipt",receipt);
+            return saved;
+          }
           var result = CodelistVerification.response(receipt);
           if (rs.getString(3) != null) {
             var candidate = read(rs.getBytes(3));

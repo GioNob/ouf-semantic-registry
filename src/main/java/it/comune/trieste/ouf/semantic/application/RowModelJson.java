@@ -50,6 +50,14 @@ final class RowModelJson {
     require(violation(root, value, rule, "$") == null, "CODELIST_EXCHANGE_" + kind);
   }
 
+  // Reuse only the common, closed transport envelope. Never rewrite a message or its digest.
+  static void secondEnvelope(JsonNode value, String kind) {
+    var root = Exchange.ROOT;
+    var rule = (ObjectNode)root.path("$defs").required(kind).deepCopy();
+    ((ObjectNode)rule.path("properties")).putObject("extensions").putArray("const").add(CodelistV2Contract.PROFILE);
+    require(violation(root, value, rule, "$") == null, "CODELIST_ENVELOPE");
+  }
+
   static void validateCode(JsonNode value, String kind) {
     var shape = Codes.SHAPES.get(kind);
     require(violation(shape, value, shape, "$") == null, "CODELIST_SCHEMA");

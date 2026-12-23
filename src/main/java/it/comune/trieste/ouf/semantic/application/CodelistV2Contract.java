@@ -1,0 +1,159 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.*;
+import java.util.*;
+import java.time.LocalDate;
+import java.time.DateTimeException;
+
+final class CodelistV2Contract {
+  static final String PROFILE = "ouf.codelist.v2";
+  static final String VERSION = "CODELIST_VERSION_UNSUPPORTED";
+  private static final JsonNode ROOT = schema(PROFILE);
+
+  static void shape(JsonNode value, String kind) {
+    require(value != null && violation(ROOT, value, ROOT.path("$defs").required(kind), "$") == null, "SCHEMA");
+  }
+
+  static void negotiate(JsonNode message, String stage, String pinned, boolean enabled) {
+    if (!(violation(ROOT, message, ROOT.at("/$defs/negotiation"), "$") == null
+        && stage.equals(message.path("stage").textValue())
+        && message.at("/extensions/0").asText().equals(pinned)
+        && (CODELIST.equals(pinned) || enabled && PROFILE.equals(pinned)))) throw new RowModelRemote.UnsupportedProfile();
+  }
+
+  static boolean date(String value) {
+    if (value == null || value.length() != 10) return false;
+    try { return LocalDate.parse(value).toString().equals(value); }
+    catch (DateTimeException invalid) { return false; }
+  }
+
+  static boolean inside(String date, String from, String until) {
+    return (from == null || date.compareTo(from) >= 0) && (until == null || date.compareTo(until) < 0);
+  }
+
+  record Period(String from, String until, boolean usable, boolean absent) {}
+  static final class Anomalies {
+    int empty, invalid, multiple;
+
+    Period period(JsonNode intervals) {
+      int positive = 0, errors = 0;
+      String start = null, end = null;
+      for (var item : intervals) {
+        String from = item.get("from").textValue(), until = item.get("until").textValue();
+        if (from != null && !date(from) || until != null && !date(until)
+            || from != null && until != null && from.compareTo(until) > 0) errors++;
+        else if (from != null && from.equals(until)) empty++;
+        else { positive++; start = from; end = until; }
+      }
+      invalid += errors;
+      if (positive > 1) multiple++;
+      return new Period(start, end, positive == 1 && errors == 0, intervals.isEmpty());
+    }
+  }
+
+  record Entry(JsonNode concept, Period period) {
+    String iri() { return concept.get("iri").textValue(); }
+  }
+
+  static void same(JsonNode a, JsonNode b, String... keys) {
+    for (var k : keys) require(a.has(k) && a.get(k).equals(b.get(k)), "CODELIST_BINDING");
+  }
+
+  static void manifest(JsonNode manifest) {
+    shape(manifest, "manifest");
+    var unsigned = ((ObjectNode)manifest).deepCopy();
+    require(unsigned.remove("indexHash").asText().equals(hash(unsigned)), "CODELIST_INDEX_HASH");
+  }
+
+  static List<Entry> entries(JsonNode index) {
+    var m = index.path("manifest");
+    manifest(m);
+    var pages = index.path("pages");
+    var refs = m.get("pages");
+    require(pages.isArray() && refs.size() == pages.size(), "CODELIST_INCOMPLETE");
+    var snapshot = ((ObjectNode)m).deepCopy().retain("schemeIri","edition","revisionId");
+    var concepts = snapshot.putArray("concepts");
+    var stats = new Anomalies();
+    var entries = new ArrayList<Entry>();
+    String previous = "";
+    for (int i=0;i<pages.size();i++) {
+      var page = pages.get(i);
+      var ref = refs.get(i);
+      shape(page,"page");
+      require(hash(page).equals(ref.get("pageHash").textValue()), "CODELIST_PAGE_HASH");
+      same(page,m,"indexRef","revisionId","generation");
+      int size = page.get("concepts").size();
+      require(page.get("number").longValue() == i && ref.get("number").longValue() == i
+          && ref.get("conceptCount").longValue() == size && (i+1 == pages.size() || size == 256),
+          "CODELIST_INCOMPLETE");
+      for (var c : page.get("concepts")) {
+        String iri = c.get("iri").textValue();
+        require(iri.compareTo(previous) > 0, "CODELIST_ORDER");
+        previous = iri;
+        concepts.add(c);
+        entries.add(new Entry(c, stats.period(c.get("intervals"))));
+      }
+    }
+    require(m.get("conceptCount").longValue() == concepts.size()
+        && stats.empty == m.at("/anomalies/emptyIntervals").longValue()
+        && stats.invalid == m.at("/anomalies/invalidIntervals").longValue()
+        && stats.multiple == m.at("/anomalies/multiplePositive").longValue(), "CODELIST_INCOMPLETE");
+    require(hash(snapshot).equals(m.get("snapshotHash").asText()), "CODELIST_SNAPSHOT_HASH");
+    return entries;
+  }
+
+  static void validity(JsonNode validity, JsonNode context) {
+    shape(validity,"validity");
+    String from = validity.get("from").textValue(), until = validity.get("until").textValue();
+    require((from == null || date(from)) && (until == null || date(until))
+        && (from == null || until == null || from.compareTo(until) < 0)
+        && (!validity.has("date") || date(validity.get("date").asText()))
+        && date(context.path("observedDate").textValue()), "CODELIST_PERIOD");
+    if (validity.has("observedDate")) same(validity,context,"sourceCurrent","observedDate");
+  }
+
+  static void rule(JsonNode rule, JsonNode context, JsonNode manifest) {
+    shape(rule,"rule");
+    same(rule,manifest,"indexHash","snapshotHash","indexRef","revisionId","generation","publicationSetId","edition");
+    same(rule.get("target"),manifest,"schemeIri");
+    same(rule,context,"generation");
+    require(rule.path("valueMapRef").asText().endsWith("@"+rule.path("publicationSetId").asText()), "CODELIST_MAP");
+    var validity = rule.get("validity");
+    validity(validity,context);
+    var fields = new HashSet<String>();
+    for (var route : rule.get("routes")) fields.add(route.get("field").asText());
+    require(fields.remove(rule.get("field").asText())
+        && fields.containsAll(strings(rule.at("/combination/ignoreEmpty")))
+        && (!validity.has("field") || !validity.get("field").equals(rule.get("field"))
+            && fields.add(validity.get("field").asText()))
+        && fields.equals(new HashSet<>(strings(rule.get("dependsOn")))), "CODELIST_DEPENDENCY");
+  }
+
+  static Map<String,String> input(JsonNode input) {
+    var fields = new HashMap<String,String>();
+    for (var item : input) {
+      String name = item.get("field").asText();
+      require(!fields.containsKey(name), "CODELIST_DUPLICATE_FIELD");
+      fields.put(name,item.get("original").textValue());
+    }
+    return fields;
+  }
+
+  record Observation(Map<String,String> fields, long frequency) {}
+  static List<Observation> observations(JsonNode evidence) {
+    shape(evidence,"evidence");
+    var seen = new HashSet<Map<String,String>>();
+    var values = new ArrayList<Observation>();
+    long total = 0;
+    for (var item : evidence.get("observations")) {
+      long count = item.get("frequency").longValue();
+      var fields = input(item.get("input"));
+      require(count <= (1L<<53)-1-total && seen.add(fields), "CODELIST_EVIDENCE");
+      total += count;
+      values.add(new Observation(fields,count));
+    }
+    return values;
+  }
+}
