@@ -109,18 +109,36 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
       if (row == null) return empty(DiscoveryLexicalRanking.NO_CANDIDATE, "Classe della riga assente o ambigua nella release locale.");
       profile = index.profile(row, config::admits, unions);
     }
+    var result = rank(query, corpus, evidence, profile, null);
+    if (result.fetched().candidates().isEmpty() && "PROPERTY".equals(query.artifactType())) {
+      var subject = index.split(evidence.intent(), profile, config::admits, unions);
+      if (subject != null)
+        return rank(query, corpus, evidence.withIntent(subject.property()), profile, subject);
+    }
+    return result;
+  }
+
+  private FilteredResult rank(Query query, OntopiaIndex.Corpus corpus, DiscoveryLexicalRanking.Evidence evidence,
+      OntopiaIndex.Profile profile, OntopiaIndex.Subject subject) {
     record Ranked(OntopiaIndex.Entry entry, DiscoveryLexicalRanking.Match match) {}
     var matches = new ArrayList<Ranked>();
-    int excluded = 0, missingDomains = 0;
+    int excluded = 0, missingDomains = 0, below = 0;
     for (var entry : corpus.matching(evidence.intent())) {
       checkDeadline(query);
       int hop = profile == null ? 0 : profile.hop(entry);
       boolean inScope = config.admits(entry.uri());
       boolean domainGap = entry.domainGap(unions) != null;
       if (profile != null && hop == 0 && !domainGap) continue;
-      var match = DiscoveryLexicalRanking.score(evidence, entry.term(), corpus.weights(), config.ranking(), hop,
+      int subjectHop = subject == null ? 0 : subject.profile().hop(entry);
+      if (subject != null && subjectHop == 0 && !domainGap) continue;
+      var match = DiscoveryLexicalRanking.score(evidence, entry.term(), corpus.weights(), config.ranking(), profile == null ? subjectHop : hop,
           index.sampleCoverage(entry, evidence.samples()));
-      if (match.score() < config.ranking().threshold()) continue;
+      if (match.score() < config.ranking().threshold()) {
+        if (inScope) below++;
+        continue;
+      }
+      if (subject != null) match = new DiscoveryLexicalRanking.Match(match.score(),
+          match.reason() + "; SUBJECT:" + subject.uri(), match.label());
       if (!inScope) excluded++;
       else if (profile != null && hop == 0) missingDomains++;
       else matches.add(new Ranked(entry, match));
@@ -129,8 +147,10 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
         .thenComparing(hit -> hit.entry().uri())).limit(config.maxCandidates())
         .map(hit -> candidate(hit.entry(), hit.match())).toList();
     String domainGap = missingDomains == 0 ? "" : " Proprietà con dominio assente o non risolto: " + missingDomains + ".";
-    var diagnostics = candidates.isEmpty() ? diagnostic(DiscoveryLexicalRanking.NO_CANDIDATE,
-        "Nessun termine locale supera la soglia di pertinenza e i vincoli di classe." + domainGap)
+    String explanation = below > 0 ? "Candidate locali scartate sotto soglia: " + below + "."
+        : "Nessuna corrispondenza nella copia locale entro i vincoli di ricerca.";
+    if (subject != null) explanation += " SUBJECT:" + subject.uri();
+    var diagnostics = candidates.isEmpty() ? diagnostic(DiscoveryLexicalRanking.NO_CANDIDATE, explanation + domainGap)
         : missingDomains == 0 ? null : diagnostic("DOMAIN_EVIDENCE_INCOMPLETE", domainGap.strip());
     checkDeadline(query);
     return new FilteredResult(new SearchResult(candidates, 0, 0, 0, diagnostics), excluded);

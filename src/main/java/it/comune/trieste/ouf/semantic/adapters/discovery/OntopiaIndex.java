@@ -11,6 +11,10 @@ import org.apache.jena.vocabulary.*;
 
 /** Search projection of the hash-verified N-Triples already stored in snapshot format 1. */
 final class OntopiaIndex {
+  private static final java.util.regex.Pattern EXPLICIT_ALIAS = java.util.regex.Pattern.compile(
+      "(?iu)(?:anche (?:dett[oaie]|chiamat[oaie]|not[oaie] come)|sinonimo di)\\s+" +
+      "[\"\\u00ab\\u201c]([^\"\\u00bb\\u201d]{1,160})[\"\\u00bb\\u201d]");
+
   record Entry(OntopiaSnapshot.Definition definition, DiscoveryLexicalRanking.Term term, String localName,
                Set<String> parents, ClassExpressions domain, ClassExpressions range, Set<String> schemes,
                Set<String> types, Set<String> values, List<String> versions) {
@@ -29,8 +33,8 @@ final class OntopiaIndex {
     static Corpus of(List<Entry> entries) {
       var index = new HashMap<String, List<Entry>>();
       for (var entry : entries) {
-        var tokens = new HashSet<>(entry.term().localName());
-        entry.term().labels().forEach(label -> tokens.addAll(label.tokens()));
+        var tokens = entry.term().vocabulary();
+        entry.term().commentForms().forEach(tokens::addAll);
         for (String token : tokens) index.computeIfAbsent(token, ignored -> new ArrayList<>()).add(entry);
       }
       index.replaceAll((token, hits) -> List.copyOf(hits));
@@ -75,7 +79,7 @@ final class OntopiaIndex {
     subclasses = Map.copyOf(children);
     valuesByRange = Map.copyOf(rangeValues);
     // The pinned artifact fixes every input byte. The recipe identifies the deterministic projection.
-    sha256 = OntopiaSnapshot.sha256(("ontopia-index-v2\n" + snapshot.manifest().artifactSha256())
+    sha256 = OntopiaSnapshot.sha256(("ontopia-index-v3\n" + snapshot.manifest().artifactSha256())
         .getBytes(StandardCharsets.UTF_8));
   }
 
@@ -85,12 +89,34 @@ final class OntopiaIndex {
 
   String resolve(String rowClass, java.util.function.Predicate<String> admitted) {
     if (classes.containsKey(rowClass) && admitted.test(rowClass)) return rowClass;
-    var wanted = ItalianDiscoveryText.concepts(rowClass);
+    return resolve(ItalianDiscoveryText.concepts(rowClass), admitted);
+  }
+
+  private String resolve(Set<String> wanted, java.util.function.Predicate<String> admitted) {
     if (wanted.isEmpty()) return null;
-    var found = classes.values().stream().filter(entry -> admitted.test(entry.uri()))
+    var corpus = corpus(CLASS.name());
+    if (corpus == null) return null;
+    var found = corpus.matching(wanted).stream().filter(entry -> admitted.test(entry.uri()))
         .filter(entry -> entry.term().localName().equals(wanted)
             || entry.term().labels().stream().anyMatch(label -> label.tokens().equals(wanted))).limit(2).toList();
     return found.size() == 1 ? found.getFirst().uri() : null;
+  }
+
+  record Subject(String uri, Set<String> property, Profile profile) {}
+
+  // Only a unique admitted class may explain a suffix. Never infer a new link from the text.
+  Subject split(Set<String> intent, Profile row, java.util.function.Predicate<String> admitted, boolean unions) {
+    var ordered = List.copyOf(intent);
+    for (int i = 1; i < ordered.size(); i++) {
+      String uri = resolve(Set.copyOf(ordered.subList(i, ordered.size())), admitted);
+      if (uri == null || OWL.Thing.getURI().equals(uri)) continue;
+      if (row != null && !row.inherited().contains(uri)
+          && row.relatedByLink().stream().noneMatch(link -> link.contains(uri))) continue;
+      var direct = Set.of(uri, OWL.Thing.getURI());
+      return new Subject(uri, Set.copyOf(ordered.subList(0, i)),
+          new Profile(direct, ancestors(direct), List.of(), unions));
+    }
+    return null;
   }
 
   record Profile(Set<String> direct, Set<String> inherited, List<Set<String>> relatedByLink, boolean unions) {
@@ -157,10 +183,22 @@ final class OntopiaIndex {
           texts.forEach(text -> labels.add(new DiscoveryLexicalRanking.Label(text, lang))));
       String localName = ItalianDiscoveryText.localName(definition.uri());
       var comments = new TreeSet<String>();
-      definition.comments().values().forEach(values ->
-          values.forEach(text -> comments.addAll(ItalianDiscoveryText.concepts(text))));
+      var forms = new HashSet<Set<String>>();
+      definition.comments().forEach((lang, values) -> values.forEach(text -> {
+        var words = ItalianDiscoveryText.concepts(text);
+        comments.addAll(words);
+        // Keep definitions separate: a union of unrelated sentences is not an alias.
+        if (lang.equals("it")) {
+          if (words.size() >= 2 && words.size() <= 16) forms.add(words);
+          var quoted = EXPLICIT_ALIAS.matcher(text);
+          while (quoted.find()) {
+            var phrase = ItalianDiscoveryText.concepts(quoted.group(1));
+            if (!phrase.isEmpty() && phrase.size() <= 16) forms.add(phrase);
+          }
+        }
+      }));
       var term = new DiscoveryLexicalRanking.Term(List.copyOf(labels), ItalianDiscoveryText.concepts(localName),
-          Collections.unmodifiableSet(comments), iris(subject, RDFS.range));
+          Collections.unmodifiableSet(comments), iris(subject, RDFS.range), Set.copyOf(forms));
       var schemes = new TreeSet<>(iris(subject, SKOS.inScheme));
       schemes.addAll(iris(subject, SKOS.topConceptOf));
       var versions = new TreeSet<String>();
