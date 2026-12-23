@@ -143,6 +143,11 @@ public class RowModelRemoteConfiguration {
         metrics.gauge("ouf.semantic.row.model.catalog.phase", io.micrometer.core.instrument.Tags.of("state", phase.name()),
             catalog, value -> value.phase() == phase ? 1 : 0);
     }
+    if (catalog.publicationPhase() != null) {
+      for (var phase : OntopiaPublicationWorker.Phase.values())
+        metrics.gauge("ouf.semantic.ontopia.publication.phase", io.micrometer.core.instrument.Tags.of("state", phase.name()),
+            catalog, value -> value.publicationPhase() == phase ? 1 : 0);
+    }
     var pending = metrics.gauge("ouf.semantic.row.model.notifications.pending", new AtomicInteger());
     var stopped = metrics.gauge("ouf.semantic.row.model.notifications.stopped", new AtomicInteger());
     var csvPaused = metrics.gauge("ouf.semantic.row.model.csv.paused", new AtomicInteger());

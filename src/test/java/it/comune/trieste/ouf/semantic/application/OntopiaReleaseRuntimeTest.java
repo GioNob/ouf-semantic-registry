@@ -10,6 +10,9 @@ import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.nio.file.*;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.*;
+import org.springframework.boot.availability.*;
+import org.springframework.boot.health.actuate.endpoint.HttpCodeStatusMapper;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -28,7 +31,15 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
   private final Clock clock = Clock.systemUTC();
 
   private RowModelOutbox queue() { return new RowModelOutbox(db, tx, TENANT, "e".repeat(64), clock); }
+  private OntopiaPublication publisher(Path dir) throws Exception {
+    return new OntopiaPublication(db, discovery, RowModelMirror.settings(dir), "D-180");
+  }
+
   private RowModelCatalog worker(Path dir, int epoch, RowModelOutbox queue) throws Exception {
+    return worker(dir, epoch, queue, publisher(dir));
+  }
+
+  private RowModelCatalog worker(Path dir, int epoch, RowModelOutbox queue, OntopiaPublication publisher) throws Exception {
     var config = RowModelMirror.settings(dir);
     var mirror = new OntopiaMirrorProvider(config, true);
     var base = JSON.createObjectNode().put("version","v1").put("publicationSetId",new UUID(0,0).toString());
@@ -37,7 +48,7 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
     var pins = Files.writeString(temp.resolve("release"), JSON.createObjectNode().put("epoch",epoch)
         .put("catalogHash",hash(base)).put("mirrorManifestSha256",config.manifestSha256()).toString());
     return new RowModelCatalog(pins,catalog,config,queue,mirror,new RowModelCatalogAttempts(db,tx,TENANT,clock),
-        new LiveCatalog(db,TENANT,new OntopiaPublication(db,discovery,config,"D-180")));
+        new LiveCatalog(db,TENANT,publisher));
   }
 
   private UUID member(UUID set, String iri) {
@@ -49,11 +60,32 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
     return new OntopiaPublicationStatus(db, RowModelMirror.settings(dir), true, TENANT).read();
   }
 
-  private void emptyExclusionsAndDurableRejection() throws Exception {
+  private void serving(RowModelCatalog catalog, RowModelCatalog.Release release) {
+    var app = mock(ApplicationAvailability.class);
+    when(app.getReadinessState()).thenReturn(ReadinessState.ACCEPTING_TRAFFIC);
+    var health = new RowModelRemoteConfiguration().readinessStateHealthIndicator(catalog, app);
+    assertThat(HttpCodeStatusMapper.DEFAULT.getStatusCode(health.health().getStatus())).isEqualTo(200);
+    assertThat(catalog.snapshot().revision()).isEqualTo(release.revision());
+  }
+
+  private RowModelCatalog.Release acknowledgeBase(RowModelCatalog worker, RowModelGateway gateway) {
+    var base = worker.poll();
+    assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.WAITING_FOR_ACK);
+    assertThat(worker.poll()).isSameAs(base);
+    serving(worker, base);
+    queue().deliver(gateway, base.revision());
+    assertThat(queue().pending()).isZero();
+    return base;
+  }
+
+  private void emptyExclusionsAndDurableRejection(RowModelGateway gateway) throws Exception {
     var dir = temp.resolve("clean");
     RowModelMirror.load(dir, LiveCatalogTest.TURTLE);
     assertThat(publication(dir)).isEqualTo(Map.of("status","PENDING"));
-    worker(dir,3,queue()).poll();
+    var corrected = worker(dir,4,queue());
+    acknowledgeBase(corrected, gateway);
+    var published = corrected.poll();
+    serving(corrected, published);
     assertThat(publication(dir)).isEqualTo(Map.of("status","PUBLISHED","commit","a".repeat(40),
         "manifestSha256",RowModelMirror.settings(dir).manifestSha256(),
         "classes",2L,"properties",2L,"relations",0L,"excluded",List.of()));
@@ -74,25 +106,68 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
     var first = temp.resolve("first");
     RowModelMirror.load(first, TTL);
     assertThat(publication(first)).isEqualTo(Map.of("status","PENDING"));
-    var attempts = new RowModelCatalogAttempts(db,tx,TENANT,clock);
+    assertThat(db.queryForObject("select ouf_sem.begin_discovery_drain(0,60,'fixture')", Boolean.class)).isTrue();
+    assertThat(discovery.executeOne()).isZero();
+    assertThat(db.queryForObject("select state from ouf_sem.discovery_drain_status", String.class)).isEqualTo("DRAINED");
+    discovery = new DiscoveryService(org.springframework.jdbc.core.simple.JdbcClient.create(db),
+        List.of(new OntopiaMirrorProvider(RowModelMirror.settings(first), true)),
+        new it.comune.trieste.ouf.semantic.domain.SafeRdfParser(), JSON, tx);
+    discovery.initializeFrame();
+    var replica = worker(first,1,queue());
+    var base = replica.poll();
+    serving(replica, base);
+    assertThat(replica.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.WAITING_FOR_FRAME);
+    assertThat(queue().pending()).isZero();
+    assertThat(db.queryForObject("select ouf_sem.activate_discovery_frame(0,?,'fixture')",
+        Boolean.class,discovery.configurationDigest())).isTrue();
+
+    var attempts = new RowModelCatalogAttempts(db,tx,TENANT,clock).publication(publisher(first).identity());
     var lost = attempts.begin("test");
-    assertThatThrownBy(() -> worker(first,1,queue()).poll()).isInstanceOf(RowModelCatalog.Temporary.class);
-    db.update("update ouf_sem.row_model_catalog_load set next_at=now() where token=?",lost.token());
+    assertThat(replica.poll()).isSameAs(base);
+    assertThat(replica.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.FOLLOWING);
+    serving(replica,base);
+    db.update("update ouf_sem.ontopia_publication_attempt set next_at=now() where token=?",lost.token());
     var broken = spy(queue());
     doAnswer(call -> {
       call.callRealMethod();
       throw new RowModelCatalog.Temporary();
     }).when(broken).observePublication(any());
-    assertThatThrownBy(() -> worker(first,1,broken).poll()).isInstanceOf(RowModelCatalog.Temporary.class);
-    var retry = db.queryForObject("select next_at from ouf_sem.row_model_catalog_load where tenant_id=?",
-        java.sql.Timestamp.class,TENANT);
-    assertThat(publication(first)).isEqualTo(Map.of("status","WAITING","reason","CATALOG_PAUSED",
+    var interrupted = worker(first,1,broken);
+    assertThat(interrupted.poll().revision()).isEqualTo(base.revision());
+    serving(interrupted,base);
+    var retry = db.queryForObject("select next_at from ouf_sem.ontopia_publication_attempt",
+        java.sql.Timestamp.class);
+    assertThat(publication(first)).isEqualTo(Map.of("status","WAITING","reason","PUBLICATION_PAUSED",
         "retryAt",retry.toInstant().toString()));
     assertThat(db.queryForObject("select count(*) from ouf_sem.semantic_publication_set",Integer.class)).isZero();
     assertThat(queue().pending()).isZero();
-    assertThat(db.queryForObject("select attempts from ouf_sem.row_model_catalog_load where tenant_id=?",Integer.class,TENANT)).isEqualTo(2);
-    db.update("update ouf_sem.row_model_catalog_load set next_at=now() where tenant_id=?",TENANT);
-    var release = worker(first,1,queue()).poll();
+    assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_publication_attempt",Integer.class)).isEqualTo(2);
+    assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_catalog_load",Integer.class)).isZero();
+    db.update("update ouf_sem.ontopia_publication_attempt set next_at=now()");
+    var leader = spy(publisher(first));
+    var preparing = new CountDownLatch(1);
+    var resume = new CountDownLatch(1);
+    doAnswer(call -> {
+      preparing.countDown();
+      assertThat(resume.await(15,TimeUnit.SECONDS)).isTrue();
+      return call.callRealMethod();
+    }).when(leader).prepare(any(),any(),any());
+    var primary = worker(first,1,queue(),leader);
+    RowModelCatalog.Release release;
+    try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+      var pending = pool.submit(primary::poll);
+      try {
+        assertThat(preparing.await(10,TimeUnit.SECONDS)).isTrue();
+        serving(primary,base);
+        assertThat(replica.poll()).isSameAs(base);
+        serving(replica,base);
+      } finally { resume.countDown(); }
+      release = pending.get(30,TimeUnit.SECONDS);
+    }
+    serving(primary,release);
+    serving(replica,release);
+    assertThat(replica.poll().evaluator().table().property(B+"inversa").domains()).containsExactly(A+"Strumento");
+    assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_release",Integer.class)).isEqualTo(3);
     assertThatThrownBy(() -> attempts.publish(lost, () -> fail("expired worker"))).isInstanceOf(RowModelCatalog.Temporary.class);
     var set = release.view().catalog().publicationSetId();
     var before = member(set, A+"focale");
@@ -111,7 +186,9 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
           owner_ref,authority_ref,origin_kind) values(gen_random_uuid(),?,'CLASS',?,'locale','owner','owner','LOCAL')
         """,B+"locale", B);
     assertThat(publication(second)).isEqualTo(Map.of("status","PENDING"));
-    var next = worker(second,2,queue()).poll();
+    var change = worker(second,2,queue());
+    acknowledgeBase(change,gateway);
+    var next = change.poll();
     assertThat(publication(second)).isEqualTo(Map.of("status","PUBLISHED","commit","a".repeat(40),
         "manifestSha256",RowModelMirror.settings(second).manifestSha256(),
         "classes",3L,"properties",6L,"relations",0L,"excluded",List.of(
@@ -133,11 +210,20 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
         String.class,updated,B+"locale")).isEqualTo("CONFLICT");
     assertThat(db.queryForObject("select count(*) from ouf_sem.approval_decision",Integer.class)).isZero();
     assertThat(db.queryForObject("select count(*) from ouf_sem.semantic_publication_set",Integer.class)).isEqualTo(2);
-    assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_live_catalog",Integer.class)).isEqualTo(2);
+    assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_live_catalog",Integer.class)).isEqualTo(3);
     assertThat(queue().pending()).isOne();
     queue().deliver(gateway, next.revision());
     assertThat(queue().pending()).isZero();
-    emptyExclusionsAndDurableRejection();
+    var rollback = worker(first,3,queue());
+    var previous = acknowledgeBase(rollback,gateway);
+    assertThat(rollback.poll()).isSameAs(previous);
+    assertThat(publication(first)).isEqualTo(Map.of("status","REJECTED","reason","ONTOPIA_SUPERSEDED"));
+    serving(rollback,previous);
+    var restarted = worker(first,3,queue());
+    serving(restarted,restarted.poll());
+    assertThat(restarted.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.REJECTED);
+    assertThat(db.queryForObject("select count(*) from ouf_sem.ontopia_release",Integer.class)).isEqualTo(2);
+    emptyExclusionsAndDurableRejection(gateway);
   }
 
   // Measured on request, alone: it needs a database without publications.
@@ -148,6 +234,7 @@ class OntopiaReleaseRuntimeTest extends IsolatedDiscoveryContext {
     var w = worker(Path.of(System.getProperty("mirror.db.dir")),100,queue());
     long loaded = System.nanoTime();
     w.poll();
+    assertThat(w.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
     System.out.printf("D180 Postgres load %.3fs publish %.3fs database delta %d bytes%n",
         (loaded-start)/1e9,(System.nanoTime()-loaded)/1e9,size()-before);
   }

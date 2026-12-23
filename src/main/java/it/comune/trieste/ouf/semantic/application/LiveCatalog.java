@@ -29,7 +29,7 @@ final class LiveCatalog {
     // Onboarding compares the event to /catalog before acknowledging even a replay.
     // Keep serving its exact release until delivery is reconciled, including across restart.
     UUID target() {
-      if (!pending) return set;
+      if (!pending || set == null) return set;
       if (previous == null || previous.set() == null) throw new Unavailable();
       return previous.set();
     }
@@ -71,8 +71,13 @@ final class LiveCatalog {
       if (head.pending() && !sameBase) throw new Unavailable();
       if (sameBase && (!installed.catalogHash().equals(prior.baseHash())
           || prior.set() != null && !installed.mirrorManifestSha256().equals(prior.mirror()))) throw new Unavailable();
-      epoch = sameBase && head.target().equals(prior.set()) ? prior.epoch()
+      epoch = sameBase && java.util.Objects.equals(head.target(), prior.set()) ? prior.epoch()
           : Math.max(epoch, Math.incrementExact(prior.epoch()));
+    }
+    // No set exists yet. The installed bytes are the baseline, never a synthetic V37 release.
+    if (head.target() == null) {
+      if (epoch != installed.epoch()) throw new Unavailable();
+      return new Manifest(installed, bytes);
     }
     var data = read(bytes);
     var original = data.path("publicationSetId").asText();

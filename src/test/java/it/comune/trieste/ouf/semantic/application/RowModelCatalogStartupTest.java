@@ -17,6 +17,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.availability.*;
 import org.springframework.boot.health.actuate.endpoint.HealthEndpoint;
+import org.springframework.boot.health.actuate.endpoint.HttpCodeStatusMapper;
 import org.springframework.boot.health.autoconfigure.actuate.endpoint.*;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.dao.QueryTimeoutException;
@@ -84,6 +85,38 @@ class RowModelCatalogStartupTest {
 
   private WebApplicationContextRunner boot(boolean v2) {
     return runner.withPropertyValues("ouf.semantic.row-model.v2-enabled=" + v2);
+  }
+
+  @Test void drainedFrameAndEmptyRegistryServeInstalledCatalog() {
+    var db = mock(JdbcTemplate.class);
+    var service = mock(DiscoveryService.class);
+    when(service.requireActiveFrame()).thenThrow(new ArtifactService.Conflict(DiscoveryFrame.DENIED));
+    var publisher = new OntopiaPublication(db, service, settings, "D-180");
+    var live = spy(new LiveCatalog(db, "tenant-a", publisher));
+    var empty = new LiveCatalog.Head(null, 0, null);
+    var baseline = new LiveCatalog.Head(null, 0, new LiveCatalog.Previous(1, 1, null, null, null, 0));
+    doReturn(empty, baseline).when(live).latest();
+    doNothing().when(live).fence(any());
+    var attempts = mock(RowModelCatalogAttempts.class);
+    doAnswer(call -> {
+      call.getArgument(1, Runnable.class).run();
+      return null;
+    }).when(attempts).publish(any(), any());
+    var budget = mock(RowModelCatalogAttempts.class);
+    when(attempts.publication(anyString())).thenReturn(budget);
+    var catalog = new RowModelCatalog(temp.resolve("release"), temp.resolve("catalog"), settings,
+        outbox, new OntopiaMirrorProvider(settings), attempts, live);
+    var app = mock(ApplicationAvailability.class);
+    when(app.getReadinessState()).thenReturn(ReadinessState.ACCEPTING_TRAFFIC);
+    var health = new RowModelRemoteConfiguration().readinessStateHealthIndicator(catalog, app);
+    var base = catalog.poll();
+    when(outbox.currentRevision()).thenReturn(base.revision());
+    assertThat(HttpCodeStatusMapper.DEFAULT.getStatusCode(health.health().getStatus())).isEqualTo(200);
+    assertThat(catalog.poll()).isSameAs(base);
+    assertThat(catalog.snapshot()).isSameAs(base);
+    assertThat(catalog.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.WAITING_FOR_FRAME);
+    verify(outbox).observe(base);
+    verify(live, never()).recordRelease(any());
   }
 
   @Test void onlyV2GatesReadinessAndNeverLiveness() {
@@ -386,7 +419,9 @@ class RowModelCatalogStartupTest {
     });
   }
 
-  @Test void restartHonoursThePriorDelayDeadlineAndAttemptLimit() {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void restartHonoursThePriorDelayDeadlineAndAttemptLimit(boolean publication) {
     var db = mock(JdbcTemplate.class);
     var tx = new org.springframework.transaction.support.TransactionTemplate(
         mock(org.springframework.transaction.PlatformTransactionManager.class));
@@ -395,15 +430,19 @@ class RowModelCatalogStartupTest {
     var deadline = now.plus(Duration.ofHours(24));
     var hold = now.plus(Duration.ofHours(4));
     var id = java.util.UUID.randomUUID();
-    when(db.queryForObject(contains("row_model_catalog_load"), any(RowMapper.class), eq("tenant-a")))
+    String table = publication ? "ontopia_publication_attempt" : "row_model_catalog_load";
+    String key = publication ? RowModelCatalogAttempts.operation("tenant-a","pins") : "tenant-a";
+    when(db.queryForObject(contains(table), any(RowMapper.class), eq(key)))
         .thenReturn(new RowModelCatalogAttempts.Attempt(id, 12, deadline, hold, "PAUSED", null),
             new RowModelCatalogAttempts.Attempt(id, 12, deadline, hold, "PAUSED", null),
             new RowModelCatalogAttempts.Attempt(id, 128, deadline, now, "PAUSED", null),
             new RowModelCatalogAttempts.Attempt(id, 1, now, now, "BUILDING", null));
-    var attempts = new RowModelCatalogAttempts(db, tx, "tenant-a", clock);
+    var loads = new RowModelCatalogAttempts(db, tx, "tenant-a", clock);
+    var attempts = publication ? loads.publication("pins") : loads;
     assertThatThrownBy(() -> attempts.begin("pins")).isInstanceOf(RowModelCatalog.Temporary.class);
-    var later = new RowModelCatalogAttempts(db, tx, "tenant-a",
+    var restarted = new RowModelCatalogAttempts(db, tx, "tenant-a",
         java.time.Clock.offset(clock, Duration.ofHours(5)));
+    var later = publication ? restarted.publication("pins") : restarted;
     var resumed = later.begin("pins");
     assertThat(resumed.number()).isEqualTo(13);
     assertThat(resumed.deadline()).isEqualTo(deadline);

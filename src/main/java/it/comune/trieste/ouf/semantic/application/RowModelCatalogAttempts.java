@@ -7,19 +7,39 @@ import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** One open load incident per tenant. A crashed loader consumes its reservation. */
+/** One open incident per load or publication key. A crashed loader consumes its reservation. */
 final class RowModelCatalogAttempts {
   private static final int[] DELAYS = {5, 15, 60, 300, 900};
   private final JdbcTemplate db;
   private final TransactionTemplate tx;
-  private final String tenant;
+  private final String key;
+  private final boolean publication;
   private final Clock clock;
 
   RowModelCatalogAttempts(JdbcTemplate db, TransactionTemplate tx, String tenant, Clock clock) {
+    this(db, tx, tenant, clock, false);
+  }
+
+  private RowModelCatalogAttempts(JdbcTemplate db, TransactionTemplate tx, String key, Clock clock, boolean publication) {
+    this.publication = publication;
     this.db = db;
     this.tx = tx;
-    this.tenant = tenant;
+    this.key = key;
     this.clock = clock;
+  }
+
+  RowModelCatalogAttempts publication(String identity) {
+    return new RowModelCatalogAttempts(db, tx, operation(key, identity), clock, true);
+  }
+
+  static String operation(String tenant, String identity) {
+    return SemanticReadService.definitionSha256(tenant + "\n" + identity);
+  }
+
+  // Only these two fixed identifier pairs are interpolated. All values remain bound.
+  private String sql(String template) {
+    return publication ? template.formatted("ouf_sem.ontopia_publication_attempt", "operation_id")
+        : template.formatted("ouf_sem.row_model_catalog_load", "tenant_id");
   }
 
   record Attempt(UUID token, int number, Instant deadline, Instant next, String state, String rejected) {
@@ -33,32 +53,39 @@ final class RowModelCatalogAttempts {
 
   Attempt begin(String pins) {
     Attempt reserved = tx.execute(status -> {
+      if (publication) db.execute("set local lock_timeout='3s'");
       var now = clock.instant();
-      db.update("""
-          insert into ouf_sem.row_model_catalog_load(tenant_id,deadline,next_at)
+      db.update(sql("""
+          insert into %s(%s,deadline,next_at)
           values (?,?,?) on conflict do nothing
-          """, tenant, Timestamp.from(now.plus(Duration.ofHours(24))), Timestamp.from(now));
-      var prior = db.queryForObject("""
-          select * from ouf_sem.row_model_catalog_load where tenant_id=? for update
-          """, (rs, i) -> new Attempt(rs.getObject("token", UUID.class), rs.getInt("attempts"),
+          """), key, Timestamp.from(now.plus(Duration.ofHours(24))), Timestamp.from(now));
+      Attempt prior;
+      try {
+        prior = db.queryForObject(sql("""
+          select * from %s where %s=? for update
+          """), (rs, i) -> new Attempt(rs.getObject("token", UUID.class), rs.getInt("attempts"),
           rs.getTimestamp("deadline").toInstant(), rs.getTimestamp("next_at").toInstant(),
-          rs.getString("state"), rs.getString("rejected_pin")), tenant);
+          rs.getString("state"), rs.getString("rejected_pin")), key);
+      } catch (org.springframework.dao.EmptyResultDataAccessException committed) {
+        // A concurrent commit can remove the reservation between INSERT and SELECT.
+        throw new RowModelCatalog.Temporary();
+      }
       now = clock.instant();
-      if ("BLOCKED".equals(prior.state) && pins.equals(prior.rejected)) throw new RowModelCatalog.Unavailable();
+      if ("BLOCKED".equals(prior.state) && (publication || pins.equals(prior.rejected))) throw new RowModelCatalog.Unavailable();
       if (now.isBefore(prior.next) && now.isBefore(prior.deadline) && "BUILDING".equals(prior.state))
         throw new RowModelCatalog.Temporary(); // Poll for completion, not just lease expiry.
       if (prior.expired(now) || "EXHAUSTED".equals(prior.state)) {
-        db.update("update ouf_sem.row_model_catalog_load set state='EXHAUSTED' where tenant_id=?", tenant);
+        db.update(sql("update %s set state='EXHAUSTED' where %s=?"), key);
         return null;
       }
       if (now.isBefore(prior.next)) throw new RowModelCatalog.Temporary(prior.next);
       var token = UUID.randomUUID();
       var until = now.plusSeconds(300);
       if (until.isAfter(prior.deadline)) until = prior.deadline;
-      db.update("""
-          update ouf_sem.row_model_catalog_load set token=?, attempts=attempts+1, state='BUILDING',
-            next_at=?, rejected_pin=null where tenant_id=?
-          """, token, Timestamp.from(until), tenant);
+      db.update(sql("""
+          update %s set token=?, attempts=attempts+1, state='BUILDING',
+            next_at=?, rejected_pin=null where %s=?
+          """), token, Timestamp.from(until), key);
       return new Attempt(token, prior.number + 1, prior.deadline, until, "BUILDING", null);
     });
     if (reserved == null) throw new RowModelCatalog.Exhausted();
@@ -68,10 +95,11 @@ final class RowModelCatalogAttempts {
   // Removal and outbox admission commit together or both roll back. No index work in the transaction.
   void publish(Attempt attempt, Runnable admission) {
     tx.executeWithoutResult(status -> {
-      if (db.update("""
-          delete from ouf_sem.row_model_catalog_load where tenant_id=? and token=? and state='BUILDING'
+      if (publication) db.execute("set local lock_timeout='3s'");
+      if (db.update(sql("""
+          delete from %s where %s=? and token=? and state='BUILDING'
             and next_at>?
-          """, tenant, attempt.token, Timestamp.from(clock.instant())) != 1) throw new RowModelCatalog.Temporary();
+          """), key, attempt.token, Timestamp.from(clock.instant())) != 1) throw new RowModelCatalog.Temporary();
       admission.run();
       if (!clock.instant().isBefore(attempt.next) || Thread.currentThread().isInterrupted())
         throw new RowModelCatalog.Temporary();
@@ -81,11 +109,11 @@ final class RowModelCatalogAttempts {
   // A superseded replica gives its attempt back. An incident opened by others keeps its history.
   void withdraw(Attempt attempt) {
     if (attempt.number == 1)
-      db.update("delete from ouf_sem.row_model_catalog_load where tenant_id=? and token=?", tenant, attempt.token);
-    else db.update("""
-        update ouf_sem.row_model_catalog_load set state='PAUSED', attempts=attempts-1, next_at=?
-          where tenant_id=? and token=?
-        """, Timestamp.from(clock.instant()), tenant, attempt.token);
+      db.update(sql("delete from %s where %s=? and token=? and state='BUILDING'"), key, attempt.token);
+    else db.update(sql("""
+        update %s set state='PAUSED', attempts=attempts-1, next_at=?
+          where %s=? and token=? and state='BUILDING'
+        """), Timestamp.from(clock.instant()), key, attempt.token);
   }
 
   Instant failed(Attempt attempt, String rejected) {
@@ -93,10 +121,10 @@ final class RowModelCatalogAttempts {
     var next = rejected == null ? retryAt(now, attempt.number) : now;
     String state = attempt.expired(now) || !next.isBefore(attempt.deadline) ? "EXHAUSTED"
         : rejected == null ? "PAUSED" : "BLOCKED";
-    if (db.update("""
-        update ouf_sem.row_model_catalog_load set state=?, next_at=?, rejected_pin=?
-          where tenant_id=? and token=? and state='BUILDING' and next_at>?
-        """, state, Timestamp.from(next), rejected, tenant, attempt.token, Timestamp.from(now)) != 1)
+    if (db.update(sql("""
+        update %s set state=?, next_at=?, rejected_pin=?
+          where %s=? and token=? and state='BUILDING' and next_at>?
+        """), state, Timestamp.from(next), rejected, key, attempt.token, Timestamp.from(now)) != 1)
       throw new RowModelCatalog.Temporary();
     if ("EXHAUSTED".equals(state)) throw new RowModelCatalog.Exhausted();
     return next;

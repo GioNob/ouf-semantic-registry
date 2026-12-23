@@ -77,13 +77,31 @@ La prova su tutte le unioni di uno snapshot si esegue con `mvn -o -Dtest=ClassUn
 
 L'opzione `OUF_ONTOPIA_PUBLICATION_ENABLED` è spenta per difetto. Per attivarla impostare anche
 `OUF_ONTOPIA_PUBLICATION_POLICY_REF=D-180`. Servono il mirror verificato, il [catalogo vivo](LIVE_CATALOG.md)
-remoto v2 con IAM e la migrazione V45. Il pin del mirror e quello del file di rilascio devono coincidere.
+remoto v2 con IAM e le migrazioni fino a V46. Il pin del mirror e quello del file di rilascio devono coincidere.
 L'attivazione, la revoca e il cambio di mirror seguono la transizione D-141. Prima del cambio attendere
 l'ACK delle notifiche precedenti, poi aumentare l'epoca della base installata. La restrizione dei namespace
 dopo una pubblicazione richiede riesame esplicito, per evitare di interpretarla come ritiro di termini.
 
-Il worker del catalogo prepara i termini fuori transazione. Una sola transazione verifica la prenotazione
-V36, la testa V26 e il frame attivo, registra insieme le revisioni e il nuovo insieme, ammette l'impronta
+Il worker carica prima il catalogo e lo rende disponibile anche con il frame `DRAINED`. A registro
+vuoto usa il manifesto installato come `BASELINE` nell'outbox. La prima riga del catalogo vivo
+richiede un insieme pubblicato. A ogni nuova installazione, se cambia la vista servita, il worker
+attende la conferma del relativo evento prima di pubblicare OntoPiA.
+
+La metrica `ouf.semantic.ontopia.publication.phase` distingue le attese del frame e della conferma,
+la replica che segue, la preparazione e la pubblicazione. Il catalogo resta `READY` in tutte queste
+fasi. Il worker riprende da solo dopo l'attivazione. Una volta riconosciuta la copia pubblicata
+non rilegge il mirror a ogni ciclo.
+
+La prenotazione V46 è separata dal caricamento V36 e identifica tenant, manifesto e namespace.
+Un errore temporaneo sospende solo la pubblicazione, con attese di 5, 15, 60, 300 e 900 secondi
+e una variazione fino al 20%. Il limite è di 128 tentativi o 24 ore, compreso il tempo di esecuzione.
+`GET /api/semantic/v1/ontopia/publication` restituisce `WAITING` con `retryAt` durante la pausa
+e `REJECTED` con il motivo per un rifiuto definitivo o per esaurimento del budget. Il riavvio
+con la stessa copia conserva il limite. Una nuova copia ammessa con la procedura di cambio del
+mirror ha una propria prenotazione.
+
+Il worker prepara i termini fuori transazione. Una sola transazione verifica la prenotazione
+V46, la testa V26 e il frame attivo, registra insieme le revisioni e il nuovo insieme, ammette l'impronta
 V37 e accoda un evento anche alla prima installazione. La chiave della pubblicazione è lo SHA-256 del
 manifesto. Il checksum dell'insieme include anche questo pin, perché due release possono avere membri
 identici. Un arresto prima del commit lascia la vista precedente. Dopo il commit la rilettura riconosce

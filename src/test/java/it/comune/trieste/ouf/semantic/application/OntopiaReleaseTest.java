@@ -6,6 +6,8 @@ import static org.mockito.Mockito.*;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import java.nio.file.*;
 import java.util.*;
+import org.springframework.boot.availability.*;
+import org.springframework.boot.health.actuate.endpoint.HttpCodeStatusMapper;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -108,7 +110,8 @@ class OntopiaReleaseTest {
   }
 
   @org.junit.jupiter.params.ParameterizedTest
-  @org.junit.jupiter.params.provider.ValueSource(strings={"prepare","fence","publish","outbox","catalog","verify"})
+  @org.junit.jupiter.params.provider.ValueSource(strings={"prepare","fence","publish","outbox","catalog","verify",
+      "ONTOPIA_SCOPE_CHANGED","ONTOPIA_SUPERSEDED","ONTOPIA_EMPTY_SCOPE","exhausted","revoked","slow"})
   void interruptedStagesNeverInstallAPartialView(String interruption) throws Exception {
     var dir = temp.resolve("mirror");
     RowModelMirror.load(dir, TTL);
@@ -122,6 +125,10 @@ class OntopiaReleaseTest {
     doReturn(head).when(live).latest();
     doNothing().when(live).recordRelease(any());
     var attempts = mock(RowModelCatalogAttempts.class);
+    var loads = mock(RowModelCatalogAttempts.class);
+    when(loads.publication(anyString())).thenReturn(attempts);
+    doAnswer(call -> { call.getArgument(1,Runnable.class).run(); return null; })
+        .when(loads).publish(any(),any());
     var attempt = new RowModelCatalogAttempts.Attempt(UUID.randomUUID(),1,java.time.Instant.MAX,
         java.time.Instant.MAX,"BUILDING",null);
     when(attempts.begin(any())).thenReturn(attempt);
@@ -134,8 +141,64 @@ class OntopiaReleaseTest {
     var catalog = Files.writeString(temp.resolve("catalog"),RowModelJson.canonical(data));
     var pins = Files.writeString(temp.resolve("pins"),RowModelJson.JSON.createObjectNode().put("epoch",1)
         .put("catalogHash",RowModelJson.hash(data)).put("mirrorManifestSha256",config.manifestSha256()).toString());
+    var worker = new RowModelCatalog(pins,catalog,config,outbox,provider,loads,live);
+    when(discovery.requireActiveFrame()).thenThrow(new ArtifactService.Conflict(DiscoveryFrame.DENIED)).thenReturn(1L);
+    var baseline = new LiveCatalog.Head(null, 0, new LiveCatalog.Previous(1, 1, RowModelJson.hash(data), null, null, 0));
+    doReturn(head, head, baseline).when(live).latest();
+    var base = worker.poll();
+    when(outbox.currentRevision()).thenReturn(base.revision());
+    assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.WAITING_FOR_FRAME);
+    var app = mock(ApplicationAvailability.class);
+    when(app.getReadinessState()).thenReturn(ReadinessState.ACCEPTING_TRAFFIC);
+    var health = new RowModelRemoteConfiguration().readinessStateHealthIndicator(worker, app);
+    Runnable serving = () -> {
+      assertThat(HttpCodeStatusMapper.DEFAULT.getStatusCode(health.health().getStatus())).isEqualTo(200);
+      assertThat(worker.snapshot()).isSameAs(base);
+    };
+    serving.run();
+    if (interruption.startsWith("ONTOPIA_")) {
+      doThrow(new IllegalStateException(interruption)).when(publisher).prepare(any(),any(),any());
+      assertThat(worker.poll()).isSameAs(base);
+      assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.REJECTED);
+      verify(attempts).failed(attempt,interruption);
+      for (int i = 0; i < 3; i++) assertThat(worker.poll()).isSameAs(base);
+      verify(publisher).prepare(any(),any(),any());
+      serving.run();
+      return;
+    }
     var failure = new org.springframework.dao.QueryTimeoutException("temporary");
     switch (interruption) {
+      case "slow" -> {
+        doAnswer(call -> {
+          assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PREPARING);
+          serving.run();
+          return call.callRealMethod();
+        }).doCallRealMethod().when(publisher).prepare(any(),any(),any());
+        doAnswer(call -> {
+          assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHING);
+          serving.run();
+          throw failure;
+        }).doCallRealMethod().when(publisher).publish(any(),anyInt());
+      }
+      case "revoked" -> {
+        doThrow(new ArtifactService.Conflict(DiscoveryFrame.DENIED)).doCallRealMethod()
+            .when(publisher).publish(any(),anyInt());
+        assertThat(worker.poll()).isSameAs(base);
+        assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.WAITING_FOR_FRAME);
+        serving.run();
+        verify(outbox,never()).observePublication(any());
+        assertThat(worker.poll()).isNotSameAs(base);
+        assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
+        return;
+      }
+      case "exhausted" -> {
+        when(attempts.begin(anyString())).thenThrow(new RowModelCatalog.Exhausted());
+        for (int i = 0; i < 3; i++) assertThat(worker.poll()).isSameAs(base);
+        assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.EXHAUSTED);
+        verify(publisher,never()).prepare(any(),any(),any());
+        serving.run();
+        return;
+      }
       case "prepare" -> doThrow(failure).doCallRealMethod().when(publisher).prepare(any(),any(),any());
       case "fence" -> doThrow(failure).doCallRealMethod().when(live).fence(any());
       case "publish" -> doThrow(failure).doNothing().when(db).execute(contains("insert into ouf_sem.semantic_publication_member"));
@@ -143,16 +206,25 @@ class OntopiaReleaseTest {
       case "catalog" -> doThrow(failure).doNothing().when(live).recordRelease(any());
       case "verify" -> doThrow(failure).doNothing().when(outbox).requireCurrent(any());
     }
-    var worker = new RowModelCatalog(pins,catalog,config,outbox,provider,attempts,live);
-    assertThatThrownBy(worker::poll).isInstanceOf(RowModelCatalog.Temporary.class);
-    assertThatThrownBy(worker::snapshot).isInstanceOf(RowModelCatalog.Temporary.class);
+    assertThat(worker.poll()).isSameAs(base);
+    serving.run();
+    assertThat(worker.phase()).isEqualTo(RowModelCatalog.Phase.READY);
+    assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PAUSED);
     verify(attempts).failed(attempt,null);
-    var restart = new RowModelCatalog(pins,catalog,config,outbox,provider,attempts,live);
+    verify(loads,never()).failed(any(),any());
+    var restart = new RowModelCatalog(pins,catalog,config,outbox,provider,loads,live);
     var release = restart.poll();
+    assertThat(restart.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
     assertThat(release.evaluator().table().automatic()).isTrue();
     assertThat(release.pins().catalogHash()).isEqualTo(RowModelJson.hash(RowModelJson.read(release.manifest())));
     verify(discovery,atLeastOnce()).requireActiveFrame();
-    verify(outbox,never()).observe(any());
+    verify(outbox,times(2)).observe(any());
+    when(outbox.currentRevision()).thenReturn(release.revision());
+    var published = new LiveCatalog.Head(release.view().catalog().publicationSetId(), 1, null);
+    doReturn(published).when(live).latest();
+    clearInvocations(publisher, attempts);
+    for (int i = 0; i < 10; i++) assertThat(restart.poll()).isSameAs(release);
+    verifyNoInteractions(publisher, attempts);
   }
 
   @Test @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="mirror.dir", matches=".+")

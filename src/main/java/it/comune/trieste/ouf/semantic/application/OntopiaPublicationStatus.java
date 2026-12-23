@@ -62,6 +62,21 @@ public class OntopiaPublicationStatus {
   }
 
   private Map<String,Object> progress() {
+    var operation = RowModelCatalogAttempts.operation(tenant, OntopiaPublication.identity(manifest, scope));
+    var progress = db.query("""
+        select state,next_at,rejected_pin from ouf_sem.ontopia_publication_attempt where operation_id=?
+        """, rs -> {
+          if (!rs.next()) return null;
+          return switch (rs.getString(1)) {
+            case "PAUSED" -> Map.<String,Object>of("status","WAITING","reason","PUBLICATION_PAUSED",
+                "retryAt",rs.getTimestamp(2).toInstant().toString());
+            case "BLOCKED" -> Map.<String,Object>of("status","REJECTED","reason",rs.getString(3));
+            case "EXHAUSTED" -> Map.<String,Object>of("status","REJECTED","reason","RETRY_EXHAUSTED");
+            default -> Map.<String,Object>of("status","PENDING");
+          };
+        }, operation);
+    if (progress != null) return progress;
+
     return db.query("""
         select state,next_at,rejected_pin from ouf_sem.row_model_catalog_load where tenant_id=?
         """, rs -> {

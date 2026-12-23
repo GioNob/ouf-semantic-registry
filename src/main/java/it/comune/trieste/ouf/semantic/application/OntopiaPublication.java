@@ -23,7 +23,12 @@ final class OntopiaPublication {
 
   record Plan(UUID set, String manifest, String commit, String data) {}
 
-  // A control-only successor waits outside the shared budget until its frame is active.
+  String identity() {
+    return identity(config.manifestSha256().strip().toLowerCase(Locale.ROOT), scope);
+  }
+
+  static String identity(String manifest, String scope) { return manifest + "\n" + scope; }
+
   void checkFrame() { discovery.requireActiveFrame(); }
 
   void boundTransaction() {
@@ -34,7 +39,7 @@ final class OntopiaPublication {
   Plan prepare(RowModelCatalog.Pins pins, LiveCatalog.Head head, OntopiaMirrorProvider mirror) throws java.io.IOException {
     String hash = pins.mirrorManifestSha256();
     if (!hash.equals(OntopiaRelease.pin(mirror)) || !hash.equalsIgnoreCase(config.manifestSha256().strip()))
-      throw new RowModelCatalog.Unavailable();
+      throw new IllegalStateException("ONTOPIA_PIN_CHANGED");
     var prior = db.queryForList("""
         select manifest_sha256, namespaces::text as namespaces from ouf_sem.ontopia_release
         join ouf_sem.semantic_publication_set using(publication_set_id) order by publication_no desc limit 1
@@ -49,7 +54,7 @@ final class OntopiaPublication {
     }
     if (head.pending()) throw new RowModelCatalog.Temporary();
     var verified = OntopiaMirrorProvider.forCatalog(config, mirror);
-    if (verified != mirror) throw new RowModelCatalog.Unavailable();
+    if (verified != mirror) throw new IllegalStateException("ONTOPIA_NOT_VERIFIED");
     var items = OntopiaRelease.prepare(mirror);
     if (items.isEmpty() && prior.isEmpty()) throw new IllegalStateException("ONTOPIA_EMPTY_SCOPE");
     return new Plan(UUID.randomUUID(), hash, OntopiaRelease.commit(config, hash), payload(items));
