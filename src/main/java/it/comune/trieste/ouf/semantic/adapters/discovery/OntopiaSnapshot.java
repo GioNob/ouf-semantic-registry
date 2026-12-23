@@ -54,9 +54,9 @@ final class OntopiaSnapshot {
   record Definition(String uri, Kind type, Map<String, List<String>> labels, Map<String, List<String>> comments,
                     String ontology, String sourceFile, String fileSha256, String rdf, String ontologyRdf) {}
   record Key(String uri, Kind type) {}
-  record Verified(Manifest manifest, String manifestSha256, List<Definition> definitions, OntopiaClosure closure) {
+  record Verified(Manifest manifest, String manifestSha256, List<Definition> definitions, OntopiaClosure.Summary closure) {
     Verified(Manifest manifest, String pin, List<Definition> definitions) {
-      this(manifest, pin, definitions, OntopiaClosure.legacy());
+      this(manifest, pin, definitions, OntopiaClosure.LEGACY);
     }
   }
 
@@ -117,13 +117,13 @@ final class OntopiaSnapshot {
         && (manifest.counts().get(Kind.CONCEPT) > 0 || manifest.counts().get(Kind.VOCABULARY) > 0)) {
       throw new TopConceptRebuildRequired();
     }
-    return new Verified(manifest, manifestHash, entries, OntopiaClosure.read(directory, manifest, false));
+    return new Verified(manifest, manifestHash, entries, OntopiaClosure.verify(directory, manifest));
   }
 
   static void verifyFiles(Path directory, Verified verified) throws IOException {
     if (!verified.manifestSha256().equals(sha256(bounded(directory.resolve(MANIFEST), MAX_MANIFEST_BYTES))))
       throw new IOException("Manifest digest mismatch", new DigestException());
-    OntopiaClosure.read(directory, verified.manifest(), true);
+    OntopiaClosure.verifyDigest(directory, verified.manifest());
     var digest = sha256Digest();
     try (var file = Files.newInputStream(directory.resolve(ARTIFACT));
          var input = new DigestInputStream(new BoundedInput(file, MAX_ARTIFACT_BYTES), digest)) {

@@ -28,6 +28,10 @@ Il comando verifica `resources.json`, `closure.json` e `manifest.json` prima del
 
 ### Chiusura locale dei concetti
 
+Il builder scrive in ordine `profileVersion`, `profileSha256` e `nodes`. I nodi sono ordinati strettamente per versione e soggetto. Le copie sperimentali v2 prive di questo ordine vanno ricostruite. In apertura il lettore verifica impronta, struttura e provenienza un nodo alla volta. Conserva solo versione, impronte e conteggi di nodi, fatti e anomalie.
+
+Per consultare i nodi, `OntopiaClosure.forEach` accetta anche un insieme di coppie versione e soggetto. Prima della prima consegna verifica l'impronta di una copia temporanea e la rilegge dallo stesso descrittore. Prevedere in `java.io.tmpdir` spazio pari alla dimensione della chiusura per consultazione simultanea, fino a 256 MiB ciascuna. Il file viene eliminato alla chiusura. La sola apertura dello snapshot non richiede questa copia.
+
 Il profilo `ontopia-closure-v1.json` associa i predicati ai ruoli. I collegamenti a identificativi e intervalli si seguono solo tra Turtle della stessa versione della voce selezionata. Le equivalenze restano riferimenti diretti. Non si applicano inferenze, conversioni numeriche o filtri di validità. Per ogni nodo il file conserva versione, soggetto, fatti con provenienza nel manifesto, anomalie e SHA-256 del contenuto JSON compatto. I nodi anonimi sono locali al file. La proiezione non alimenta il catalogo di classi e proprietà.
 
 La profondità massima è quattro archi. Il profilo limita a 128 i fatti per nodo e i nodi visitati per voce, a 64 KiB i fatti serializzati per nodo, a 250.000 i nodi candidati e a 256 MiB il volume dei fatti candidati e del file finale, controllati separatamente. Il superamento locale viene censito. Il superamento globale impedisce la pubblicazione di una copia incompleta. Un valore RDF malformato resta ispezionabile. Un Turtle sintatticamente illeggibile resta soggetto alle regole di ammissione del builder.

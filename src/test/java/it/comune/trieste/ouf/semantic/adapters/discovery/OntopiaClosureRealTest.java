@@ -50,7 +50,7 @@ class OntopiaClosureRealTest {
     var values = new HashSet<String>();
     var types = new HashSet<String>();
     var dates = new HashSet<String>();
-    for (var n : snapshot.closure().nodes()) {
+    OntopiaClosure.forEach(dir, snapshot, n -> {
       var subject = n.content().id().subject();
       for (var f : n.content().facts()) {
         switch (f.role()) {
@@ -62,7 +62,7 @@ class OntopiaClosureRealTest {
           default -> {}
         }
       }
-    }
+    });
     var runtime = Runtime.getRuntime();
     System.out.printf("buildMs=%d readMs=%d resourcesBytes=%d closureBytes=%d heapUsedBytes=%d ids=%d values=%d types=%d intervals=%d dates=%d artifact=%s%n",
         (built-start)/1000000, (loaded-built)/1000000, Files.size(dir.resolve("resources.json")),

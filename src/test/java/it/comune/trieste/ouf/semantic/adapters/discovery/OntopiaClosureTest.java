@@ -36,23 +36,36 @@ class OntopiaClosureTest {
     var snapshot = read(dir, OntopiaMirrorProviderTest.manifestPin(dir));
     var closure = snapshot.closure();
     assertTrue(closure.linkedDefinitionsPreserved());
-    assertEquals(3, closure.nodes().size());
-    var facts = closure.nodes().stream().flatMap(n -> n.content().facts().stream()).toList();
+    assertEquals(3, closure.nodeCount());
+    assertEquals(snapshot.manifest().closureSha256(), closure.closureSha256());
+    var nodes = new ArrayList<Node>();
+    OntopiaClosure.forEach(dir, snapshot, nodes::add);
+    assertEquals(closure.nodeCount(), nodes.size());
+    var facts = nodes.stream().flatMap(n -> n.content().facts().stream()).toList();
     assertTrue(facts.stream().anyMatch(f -> f.role() == Role.VALUE && "0017".equals(f.lexical())));
     assertTrue(facts.stream().anyMatch(f -> f.role() == Role.DECLARATION && f.language().equals("it")));
     assertTrue(facts.stream().anyMatch(f -> f.role() == Role.START && f.datatype().endsWith("#date")));
     assertTrue(facts.stream().anyMatch(f -> f.role() == Role.LABEL && f.language().equals("fr")));
     assertTrue(facts.stream().anyMatch(f -> f.role() == Role.REFERENCE && f.target().endsWith("/ref")));
-    for (var node : closure.nodes()) {
+    for (var node : nodes) {
       var c = node.content();
       assertEquals(sha256(JSON.writeValueAsBytes(c)), node.sha256());
       assertFalse(c.sources().isEmpty());
       c.sources().forEach((path, hash) -> assertEquals(snapshot.manifest().files().get(path), hash));
     }
+    var wanted = nodes.getFirst().content().id();
+    var filtered = new ArrayList<Node>();
+    OntopiaClosure.forEach(dir, snapshot, Set.of(wanted), filtered::add);
+    assertEquals(List.of(nodes.getFirst()), filtered);
+    filtered.clear();
+    OntopiaClosure.forEach(dir, snapshot, Set.of(new Id("other", wanted.subject())), filtered::add);
+    assertTrue(filtered.isEmpty());
     var second = temp.resolve("second");
     RowModelMirror.load(second, TTL);
     assertEquals(-1, Files.mismatch(dir.resolve(FILE), second.resolve(FILE)));
     Files.writeString(dir.resolve(FILE), " ", StandardOpenOption.APPEND);
+    assertThrows(java.io.IOException.class, () -> OntopiaClosure.forEach(dir, snapshot, Set.of(wanted), filtered::add));
+    assertTrue(filtered.isEmpty());
     assertThrows(java.io.IOException.class, () -> verifyFiles(dir, snapshot));
     assertThrows(java.io.IOException.class, () -> read(dir, snapshot.manifestSha256()));
   }
@@ -86,7 +99,8 @@ class OntopiaClosureTest {
         "<" + CV + "test/split> <" + ONTO + "l0/identifier> \"ok\" .",
         "VocabolariControllati/v1/old.ttl",
         "<" + CV + "test/gone> <" + ONTO + "l0/identifier> \"old\" ."));
-    var nodes = read(dir, OntopiaMirrorProviderTest.manifestPin(dir)).closure().nodes();
+    var nodes = new ArrayList<Node>();
+    OntopiaClosure.forEach(dir, read(dir, OntopiaMirrorProviderTest.manifestPin(dir)), nodes::add);
     var causes = nodes.stream().flatMap(n -> n.content().issues().stream()).map(Issue::cause).toList();
     assertTrue(causes.containsAll(List.of(Cause.UNDEFINED, Cause.CYCLE, Cause.MALFORMED, Cause.MISSING_TYPE,
         Cause.FACT_LIMIT, Cause.DEPTH_LIMIT, Cause.BYTE_LIMIT)), causes.toString());

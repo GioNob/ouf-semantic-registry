@@ -3,7 +3,12 @@ package it.comune.trieste.ouf.semantic.adapters.discovery;
 import static it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshot.*;
 import static it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshotBuilder.sourceVersion;
 
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import java.io.*;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
+import java.util.function.Consumer;
 import java.nio.file.*;
 import java.security.*;
 import java.time.LocalDate;
@@ -34,8 +39,13 @@ record OntopiaClosure(int profileVersion, String profileSha256, List<Node> nodes
     }
   }
 
-  static OntopiaClosure legacy() { return new OntopiaClosure(0, null, List.of()); }
-  boolean linkedDefinitionsPreserved() { return profileVersion > 0; }
+  record Summary(int profileVersion, String profileSha256, String closureSha256,
+                 int nodeCount, long factCount, long issueCount) {
+    boolean linkedDefinitionsPreserved() { return profileVersion > 0; }
+  }
+
+  static final Summary LEGACY = new Summary(0, null, null, 0, 0, 0);
+  private static final Comparator<Id> ORDER = Comparator.comparing(Id::version).thenComparing(Id::subject);
 
   String write(Path directory) throws IOException {
     var hash = sha256Digest();
@@ -45,52 +55,113 @@ record OntopiaClosure(int profileVersion, String profileSha256, List<Node> nodes
     return HexFormat.of().formatHex(hash.digest());
   }
 
-  static OntopiaClosure read(Path directory, Manifest manifest, boolean verifyOnly) throws IOException {
-    if (manifest.formatVersion() == 1 && manifest.closureSha256() == null) return legacy();
+  static Summary verify(Path directory, Manifest manifest) throws IOException {
+    if (manifest.formatVersion() == 1 && manifest.closureSha256() == null) return LEGACY;
+    var hash = sha256Digest();
+    Summary summary;
+    try (var in = open(directory, manifest, hash)) {
+      summary = scan(in, manifest, node -> {});
+    }
+    checkDigest(hash, manifest);
+    return summary;
+  }
+
+  static void verifyDigest(Path directory, Manifest manifest) throws IOException {
+    if (manifest.formatVersion() == 1 && manifest.closureSha256() == null) return;
+    copyVerified(directory, manifest, OutputStream.nullOutputStream());
+  }
+
+  private static void copyVerified(Path directory, Manifest manifest, OutputStream out) throws IOException {
+    var hash = sha256Digest();
+    try (var in = open(directory, manifest, hash)) {
+      in.transferTo(out);
+    }
+    checkDigest(hash, manifest);
+  }
+
+  private static DigestInputStream open(Path directory, Manifest manifest, MessageDigest hash) throws IOException {
     if (manifest.formatVersion() != 2 || !validPin(manifest.closureSha256()))
       throw new IOException("Invalid closure manifest");
-    var hash = sha256Digest();
     var path = directory.resolve(FILE);
     if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.size(path) > PROFILE.maxBytes())
       throw new IOException("Invalid closure file");
-    OntopiaClosure closure = null;
-    try (var file = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS);
-         var in = new DigestInputStream(new BoundedInput(file, PROFILE.maxBytes()), hash)) {
-      if (verifyOnly) in.transferTo(OutputStream.nullOutputStream());
-      else closure = JSON.readValue(in, OntopiaClosure.class);
-    }
+    var file = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS);
+    return new DigestInputStream(new BoundedInput(file, PROFILE.maxBytes()), hash);
+  }
+
+  private static void checkDigest(MessageDigest hash, Manifest manifest) throws IOException {
     if (!HexFormat.of().formatHex(hash.digest()).equals(manifest.closureSha256()))
       throw new IOException("Closure digest mismatch");
-    if (verifyOnly) return null;
-    if (closure == null || closure.profileVersion != PROFILE.version()
-        || !sha256(JSON.writeValueAsBytes(PROFILE)).equals(closure.profileSha256)
-        || closure.nodes == null || closure.nodes.size() > PROFILE.maxNodes())
-      throw new IOException("Invalid closure profile or size");
-    var seen = new HashSet<Id>();
-    for (var node : closure.nodes) {
-      if (node == null || node.content() == null) throw new IOException("Missing closure node");
-      var c = node.content();
-      if (c.id() == null || c.id().subject() == null || c.id().subject().isBlank()
-          || c.sources() == null || c.sources().isEmpty() || c.facts() == null || c.issues() == null
-          || !seen.add(c.id()) || c.facts().size() > PROFILE.maxFacts()
-          || !sha256(JSON.writeValueAsBytes(c)).equals(node.sha256()))
-        throw new IOException("Invalid closure node");
-      for (var source : c.sources().entrySet()) {
-        if (source.getValue() == null || !source.getValue().equals(manifest.files().get(source.getKey()))
-            || manifest.excludedFiles().containsKey(source.getKey())
-            || !sourceVersion(source.getKey()).equals(c.id().version()))
-          throw new IOException("Invalid closure provenance");
-      }
-      long size = 0;
-      for (var fact : c.facts()) {
-        size += JSON.writeValueAsBytes(fact).length;
-        if (fact == null || size > PROFILE.maxNodeBytes() || !c.sources().containsKey(fact.sourceFile())
-            || (fact.target() == null) == (fact.lexical() == null)
-            || fact.role() == null || PROFILE.predicates().get(fact.predicate()) != fact.role())
-          throw new IOException("Invalid closure source or predicate");
-      }
+  }
+
+  static void forEach(Path directory, Verified snapshot, Set<Id> requested, Consumer<Node> sink) throws IOException {
+    forEach(directory, snapshot, node -> {
+      if (requested.contains(node.content().id())) sink.accept(node);
+    });
+  }
+
+  static void forEach(Path directory, Verified snapshot, Consumer<Node> sink) throws IOException {
+    if (!snapshot.closure().linkedDefinitionsPreserved()) return;
+    // Authenticate the exact bytes replayed to the consumer. Never reopen the source after hashing.
+    var path = Path.of(System.getProperty("java.io.tmpdir"), "closure-" + UUID.randomUUID());
+    try (var copy = FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.READ,
+        StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE)) {
+      copyVerified(directory, snapshot.manifest(), Channels.newOutputStream(copy));
+      copy.position(0);
+      scan(Channels.newInputStream(copy), snapshot.manifest(), sink);
     }
-    return new OntopiaClosure(closure.profileVersion, closure.profileSha256, List.copyOf(closure.nodes));
+  }
+
+  private static Summary scan(InputStream input, Manifest manifest, Consumer<Node> sink) throws IOException {
+    var reader = JSON.readerFor(Node.class).without(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    int nodes = 0;
+    long facts = 0, issues = 0;
+    Id previous = null;
+    String profileHash = sha256(JSON.writeValueAsBytes(PROFILE));
+    try (var parser = JSON.createParser(input)) {
+      if (parser.nextToken() != JsonToken.START_OBJECT
+          || !"profileVersion".equals(parser.nextFieldName()) || parser.nextIntValue(-1) != PROFILE.version()
+          || !"profileSha256".equals(parser.nextFieldName()) || !profileHash.equals(parser.nextTextValue())
+          || !"nodes".equals(parser.nextFieldName()) || parser.nextToken() != JsonToken.START_ARRAY)
+        throw new IOException("Invalid closure profile or size");
+      while (parser.nextToken() != JsonToken.END_ARRAY) {
+        if (++nodes > PROFILE.maxNodes()) throw new IOException("Invalid closure profile or size");
+        Node node = reader.readValue(parser);
+        validate(node, manifest, previous);
+        previous = node.content().id();
+        facts += node.content().facts().size();
+        issues += node.content().issues().size();
+        sink.accept(node);
+      }
+      if (parser.nextToken() != JsonToken.END_OBJECT || parser.nextToken() != null)
+        throw new IOException("Invalid closure profile or size");
+    }
+    return new Summary(PROFILE.version(), profileHash, manifest.closureSha256(), nodes, facts, issues);
+  }
+
+  private static void validate(Node node, Manifest manifest, Id previous) throws IOException {
+    if (node == null || node.content() == null) throw new IOException("Missing closure node");
+    var c = node.content();
+    if (c.id() == null || c.id().subject() == null || c.id().subject().isBlank()
+        || c.sources() == null || c.sources().isEmpty() || c.facts() == null || c.issues() == null
+        || c.id().version() == null || (previous != null && ORDER.compare(previous, c.id()) >= 0)
+        || c.facts().size() > PROFILE.maxFacts()
+        || !sha256(JSON.writeValueAsBytes(c)).equals(node.sha256()))
+      throw new IOException("Invalid closure node");
+    for (var source : c.sources().entrySet()) {
+      if (source.getValue() == null || !source.getValue().equals(manifest.files().get(source.getKey()))
+          || manifest.excludedFiles().containsKey(source.getKey())
+          || !sourceVersion(source.getKey()).equals(c.id().version()))
+        throw new IOException("Invalid closure provenance");
+    }
+    long size = 0;
+    for (var fact : c.facts()) {
+      size += JSON.writeValueAsBytes(fact).length;
+      if (fact == null || size > PROFILE.maxNodeBytes() || !c.sources().containsKey(fact.sourceFile())
+          || (fact.target() == null) == (fact.lexical() == null)
+          || fact.role() == null || PROFILE.predicates().get(fact.predicate()) != fact.role())
+        throw new IOException("Invalid closure source or predicate");
+    }
   }
 
   private static final class Bucket {
@@ -103,7 +174,7 @@ record OntopiaClosure(int profileVersion, String profileSha256, List<Node> nodes
 
   static final class Extractor {
     private final Map<Id,Bucket> candidates = new HashMap<>();
-    private final Map<Id,Bucket> selected = new LinkedHashMap<>();
+    private final Map<Id,Bucket> selected = new TreeMap<>(ORDER);
     private long bytes;
 
     void collect(Model model, String path, String digest) throws IOException {
@@ -173,19 +244,21 @@ record OntopiaClosure(int profileVersion, String profileSha256, List<Node> nodes
         var id = new Id(sourceVersion(definition.sourceFile()), definition.uri());
         visit(id, new HashSet<>(), new HashSet<>());
       }
-      var nodes = new ArrayList<Node>();
+      candidates.clear();
+      var nodes = new ArrayList<Node>(selected.size());
       long total = 256;
       for (var entry : selected.entrySet()) {
         var b = entry.getValue();
         var issues = b.issues.stream().sorted(Comparator.comparing(Issue::cause)
             .thenComparing(i -> Objects.toString(i.predicate(), ""))
             .thenComparing(i -> Objects.toString(i.target(), ""))).toList();
-        var content = new Content(entry.getKey(), Collections.unmodifiableMap(b.sources), List.copyOf(b.facts), issues);
+        var content = new Content(entry.getKey(), Collections.unmodifiableMap(b.sources), Collections.unmodifiableList(b.facts), issues);
         byte[] encoded = JSON.writeValueAsBytes(content);
         total += encoded.length + 128;
         if (total > PROFILE.maxBytes()) throw new IOException("Closure byte limit");
         nodes.add(new Node(content, sha256(encoded)));
       }
+      selected.clear();
       return new OntopiaClosure(PROFILE.version(), sha256(JSON.writeValueAsBytes(PROFILE)), List.copyOf(nodes));
     }
 
