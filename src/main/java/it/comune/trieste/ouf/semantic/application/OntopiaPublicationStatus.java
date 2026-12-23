@@ -1,0 +1,94 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProperties;
+import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaRelease;
+import java.util.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class OntopiaPublicationStatus {
+  private static final int MAX_EXCLUDED = 10_000;
+  private final JdbcTemplate db;
+  private final String manifest, scope, tenant;
+
+  public OntopiaPublicationStatus(JdbcTemplate db, OntopiaMirrorProperties mirror,
+      @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean enabled,
+      @Value("${ouf.semantic.row-model.remote.tenant:}") String tenant) {
+    this.db = db;
+    this.tenant = tenant;
+    manifest = enabled && mirror.enabled() ? mirror.manifestSha256().strip().toLowerCase(Locale.ROOT) : null;
+    scope = manifest == null ? null : RowModelJson.JSON.valueToTree(OntopiaRelease.namespaces(mirror)).toString();
+  }
+
+  private record Release(UUID set, String commit) {}
+
+  @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+  public Map<String,Object> read() {
+    if (manifest == null) return Map.of("status","DISABLED");
+    // Match after selecting the latest OntoPiA release, so a rollback cannot confirm an old pin.
+    var releases = db.query("""
+        select publication_set_id,source_commit from (
+          select r.* from ouf_sem.ontopia_release r join ouf_sem.semantic_publication_set using(publication_set_id)
+          where status='PUBLISHED' order by publication_no desc limit 1
+        ) latest where manifest_sha256=? and namespaces=?::jsonb
+        """, (rs,i) -> new Release(rs.getObject(1,UUID.class),rs.getString(2)), manifest, scope);
+    if (releases.isEmpty()) return progress();
+    var release = releases.getFirst();
+    var counts = db.queryForMap("""
+        select count(*) filter(where a.artifact_type='CLASS') as classes,
+               count(*) filter(where a.artifact_type='PROPERTY') as properties,
+               count(*) filter(where a.artifact_type='RELATIONSHIP') as relations
+        from ouf_sem.ontopia_result r join ouf_sem.artifact_revision v using(revision_id)
+        join ouf_sem.semantic_artifact a using(artifact_id)
+        where r.publication_set_id=? and r.outcome in ('ADDED','CHANGED','UNCHANGED')
+        """, release.set());
+    // A term still present but no longer admissible is retired with its exclusion reason.
+    var excluded = db.query("""
+        select semantic_id,outcome,reason from ouf_sem.ontopia_result
+        where publication_set_id=? and (outcome in ('EXCLUDED','CONFLICT')
+          or (outcome='RETIRED' and reason<>'REMOVED'))
+        order by semantic_id collate "C" limit ?
+        """, (rs,i) -> Map.of("iri",rs.getString(1),"reason",
+            "CONFLICT".equals(rs.getString(2)) ? "IRI già presente nel catalogo" : reason(rs.getString(3))),
+        release.set(), MAX_EXCLUDED + 1);
+    if (excluded.size() > MAX_EXCLUDED) throw new RowModelCatalog.Unavailable();
+    return Map.of("status","PUBLISHED","commit",release.commit(),"manifestSha256",manifest,
+        "classes",counts.get("classes"),"properties",counts.get("properties"),
+        "relations",counts.get("relations"),"excluded",excluded);
+  }
+
+  private Map<String,Object> progress() {
+    return db.query("""
+        select state,next_at,rejected_pin from ouf_sem.row_model_catalog_load where tenant_id=?
+        """, rs -> {
+          if (rs.next()) {
+            String state = rs.getString(1);
+            if ("PAUSED".equals(state))
+              return Map.of("status","WAITING","reason","CATALOG_PAUSED","retryAt",rs.getTimestamp(2).toInstant().toString());
+            if ("EXHAUSTED".equals(state))
+              return Map.of("status","REJECTED","reason","RETRY_EXHAUSTED");
+            // BLOCKED is specific to the serialized RowModelCatalog.Pins. Backoff is tenant-wide.
+            String rejected = rs.getString(3);
+            if ("BLOCKED".equals(state) && rejected != null &&
+                (rejected.equals("invalid") || rejected.endsWith(", mirrorManifestSha256=" + manifest + "]")))
+              return Map.of("status","REJECTED","reason","CATALOG_REJECTED");
+          }
+          return Map.of("status","PENDING");
+        }, tenant);
+  }
+
+  private static String reason(String code) {
+    return switch (code) {
+      case "DOMAIN_MISSING" -> "Dominio mancante";
+      case "RANGE_MISSING" -> "Codominio mancante";
+      case "DOMAIN_EXPRESSION_UNRESOLVED" -> "Dominio non risolto";
+      case "RANGE_EXPRESSION_UNRESOLVED" -> "Codominio non risolto";
+      case "DEPRECATED" -> "Termine deprecato";
+      default -> "Termine non ammesso";
+    };
+  }
+}

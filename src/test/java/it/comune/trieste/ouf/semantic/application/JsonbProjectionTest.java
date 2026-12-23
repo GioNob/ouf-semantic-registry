@@ -79,7 +79,7 @@ class JsonbProjectionTest {
           "nested", List.of(jsonb("true"), jsonb("null"), jsonb("\"text\""), jsonb("[3]"), jsonb(null)));
       when(db.sql(anyString()).param("id", id).query().singleRow()).thenReturn(row);
       var service = new ArtifactService(db, json, null, null);
-      var mvc = MockMvcBuilders.standaloneSetup(new ArtifactApi(service, null))
+      var mvc = MockMvcBuilders.standaloneSetup(new ArtifactApi(service, null, null))
           .setMessageConverters(new MappingJackson2HttpMessageConverter(json)).build();
       var response = mvc.perform(get("/api/semantic/v1/artifacts/{id}", id))
           .andExpect(status().isOk()).andReturn().getResponse();

@@ -3,6 +3,54 @@ info:
   title: OUF Semantic Registry API
   version: 1.0.0
 paths:
+  /api/semantic/v1/ontopia/publication:
+    get:
+      operationId: getOntopiaPublication
+      description: Requires ouf.semantic.read. Reports the configured mirror and ontology namespaces.
+      security: [{bearerAuth: []}]
+      responses:
+        '200':
+          description: Current publication or loader state
+          headers:
+            Cache-Control: {required: true, schema: {const: no-store}}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                oneOf:
+                  - properties:
+                      status: {enum: [DISABLED, PENDING]}
+                  - required: [reason, retryAt]
+                    properties:
+                      status: {const: WAITING}
+                      reason: {const: CATALOG_PAUSED}
+                      retryAt: {type: string, format: date-time}
+                  - required: [reason]
+                    properties:
+                      status: {const: REJECTED}
+                      reason: {enum: [CATALOG_REJECTED, RETRY_EXHAUSTED]}
+                  - required: [commit, manifestSha256, classes, properties, relations, excluded]
+                    properties:
+                      status: {const: PUBLISHED}
+                      commit: {type: string, pattern: '^[0-9a-f]{40}$'}
+                      manifestSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+                      classes: {type: integer, minimum: 0}
+                      properties: {type: integer, minimum: 0}
+                      relations: {type: integer, minimum: 0}
+                      excluded:
+                        description: All exclusions and conflicts in IRI order, omitting terms removed from the mirror.
+                        type: array
+                        maxItems: 10000
+                        items:
+                          type: object
+                          required: [iri, reason]
+                          properties:
+                            iri: {type: string}
+                            reason: {type: string}
+        '401': {description: Bearer token required}
+        '403': {description: Catalog read denied}
+        '503': {description: Complete exclusion list exceeds the response limit}
   /api/semantic/v1/artifacts:
     post:
       operationId: createSemanticArtifact
@@ -697,6 +745,8 @@ paths:
                   humanAuthorityRequired: {type: boolean, const: true}
         '403': {$ref: '#/components/responses/Problem'}
 components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
   responses:
     Problem:
       description: RFC 9457 problem detail

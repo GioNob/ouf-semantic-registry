@@ -10,6 +10,7 @@ import java.util.UUID;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import it.comune.trieste.ouf.semantic.application.ArtifactService;
+import it.comune.trieste.ouf.semantic.application.OntopiaPublicationStatus;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpHeaders;
 
@@ -17,7 +18,18 @@ import org.springframework.http.HttpHeaders;
 @RequestMapping("/api/semantic/v1")
 public class ArtifactApi {
   private final ArtifactService service;private final TrustedActorResolver actors;
-  public ArtifactApi(ArtifactService service,TrustedActorResolver actors) { this.service = service;this.actors=actors; }
+  private final OntopiaPublicationStatus publication;
+  public ArtifactApi(ArtifactService service, TrustedActorResolver actors, OntopiaPublicationStatus publication) {
+    this.service = service;
+    this.actors = actors;
+    this.publication = publication;
+  }
+
+  @SemanticCapability(value="ouf.semantic.read", challenge=true)
+  @GetMapping("/ontopia/publication")
+  ResponseEntity<Map<String,Object>> publication() {
+    return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore()).body(publication.read());
+  }
 
   public record CreateArtifact(@NotBlank String semanticId,
       @Pattern(regexp="CLASS|PROPERTY|RELATIONSHIP|VOCABULARY|CONCEPT|ONTOLOGY|DATATYPE|VALUE_MAP") String artifactType,
