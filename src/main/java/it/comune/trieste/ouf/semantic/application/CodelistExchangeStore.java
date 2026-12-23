@@ -15,10 +15,16 @@ final class CodelistExchangeStore {
   private static final int ARTIFACT_BYTES = 64 * 1024 * 1024;
   private final JdbcTemplate db;
   private final RowModelCsvStore vault;
+  private final RowModelProofs proofs;
 
   CodelistExchangeStore(JdbcTemplate db, RowModelCsvStore vault) {
+    this(db,vault,new RowModelProofs(db));
+  }
+
+  CodelistExchangeStore(JdbcTemplate db, RowModelCsvStore vault, RowModelProofs proofs) {
     this.db = db;
     this.vault = vault;
+    this.proofs = proofs;
   }
 
   static String scope(String tenant, String sourceHash) {
@@ -130,7 +136,7 @@ final class CodelistExchangeStore {
       RowModelCatalog.Release release, RowModelNegotiation config) {
     if (result.has("published")) {
       var receipt = result.get("receipt");
-      CodelistV2Exchange.check(result.get("published"),receipt);
+      CodelistV2Exchange.check(result.get("published"),receipt,proofs.identities);
       save(claim,receipt,"receipt",result.at("/published/verification/receiptHash"),receipt);
       save(claim,receipt,"evidence",receipt.get("evidenceHash"),request.get("evidence"));
       return;
@@ -195,7 +201,7 @@ final class CodelistExchangeStore {
         order by a.operation limit 1
         """, (rs,i) -> {
           String op = rs.getString(1);
-          var proof = new RowModelProofs(db).load(tenant, rs.getString(3), op, null);
+          var proof = proofs.load(tenant, rs.getString(3), op, null);
           var expected = switch (kind) {
             case "receipt" -> proof.at(proof.has("published") ? "/published/verification/receiptHash" : "/candidate/verification/receiptHash");
             case "evidence" -> proof.at("/receipt/evidenceHash");

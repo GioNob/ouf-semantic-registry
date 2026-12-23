@@ -1,6 +1,22 @@
 # Verifica dei vocabolari D-181
 
-Il profilo `ouf.semantic.row-model.codelist-v2-enabled` parte spento. Richiede il trasporto remoto con IAM, row model v2, scambio v1, V50 e un bean `CodelistV2Indexes`. La porta di sola lettura fornisce tutte le proiezioni compatibili con proprietà e range per tenant e release. Ogni elemento contiene `manifest` e `pages` del [contratto](../contracts/ouf.codelist.v2/). La porta deve segnalare l'indisponibilità di una proiezione anche se le altre sono disponibili. Non costruisce indici su richiesta di VERIFY.
+Il profilo `ouf.semantic.row-model.codelist-v2-enabled` parte spento. Richiede il trasporto remoto con IAM, row model v2, scambio v1, catalogo live, pubblicazione Ontopia D-180 e V50. Il worker costruisce gli indici dopo l'ammissione. VERIFY usa `CodelistV2Store` per leggere le proiezioni della stessa generazione, pubblicazione e tenant. Ogni elemento contiene `manifest` e `pages` del [contratto](../contracts/ouf.codelist.v2/).
+
+La selezione usa gli stessi schemi compatibili con proprietà e codominio del profilo v1, applica il vincolo RDF della pubblicazione e considera anche quelli oltre i primi 20. Controlla prima tutte le intestazioni. Se manca ancora una proiezione la sessione attende la costruzione con la ripresa D-155. Le proiezioni degradate restano nel conteggio per motivo di `summary.degraded` e nello stato della pubblicazione. La cache LRU è condivisa da VERIFY e dai lettori nello stesso processo. Il limite `ouf.semantic.row-model.codelist-v2-cache-bytes` vale 64 MiB per default e misura i byte delle pagine e dei manifest persistiti. Un indice più grande viene verificato senza conservarlo. I contenitori Java richiedono memoria aggiuntiva.
+
+## Riferimento stabile D-182
+
+Per abilitare un vocabolario impostare `ouf.semantic.row-model.codelist-v2-identities-file` sul file JSON esterno dell'installazione. Il file deve avere percorso assoluto, essere regolare e avere dimensione massima di 1 MiB. L'impostazione vuota equivale a `{"policies":[]}`. Ogni elemento di `policies` ha esattamente cinque campi IRI obbligatori.
+
+| Campo | Significato |
+|---|---|
+| `schemeIri` | Vocabolario autorizzato, una sola volta |
+| `predicate` | Predicato del collegamento diretto |
+| `source` | Fonte esatta registrata nell'indice |
+| `authority` | Origine HTTP o HTTPS, con eventuale porta, senza percorso, credenziali, query o frammento |
+| `decisionRef` | Riferimento alla decisione che autorizza l'associazione |
+
+Con il profilo attivo una configurazione invalida blocca l'avvio. La regola del vocabolario selezionato incorpora `identityPolicy` con `DIRECT_UNIQUE` versione 1 prima del calcolo delle impronte. Il controllo si applica anche alla ripresa e alla rilettura delle prove. Il valore conserva sempre la voce risolta alla data. Solo un unico IRI diretto distinto per predicato e fonte, dell'origine ammessa, aggiunge il riferimento stabile. `summary.stableReference` riporta le tuple distinte e le righe coperte, ponderate per frequenza.
 
 ## Trasporto Semantic
 
@@ -9,7 +25,7 @@ Lo schema condiviso definisce i contenuti. Le seguenti convenzioni dell'involucr
 * Il POST vuoto a `/catalog` mantiene la risposta v1. Per richiedere v2 inviare la proiezione di negoziazione PIN. Il pin proprietario ripete il profilo fissato dalla pratica. Il digest stabile mantiene il profilo ed esclude il solo elenco delle attestazioni.
 * Su `/codelist` usare i selettori e le tre forme di [VERIFY](CODELIST_V1.md). Impostare `contract` a `ouf.codelist.v2` ed `extensions` alla lista singola con lo stesso profilo. La richiesta diretta trasporta `evidence` completa. Le pagine e il comando finale trasportano il solo `context` di quella evidenza, il conteggio e l'impronta dell'evidenza completa. Ogni pagina aggiunge offset, osservazioni e impronta del comando senza `pageHash`. La risposta di pagina ripete profilo, impronta di pagina e prossimo offset.
 * La proposta chiusa contiene `field`, `target`, `validity`, `labelPolicy`, `fields` e `ignoreEmpty`. I primi quattro elementi seguono il contratto. `fields` elenca in ordine probante soltanto le colonne attestate per lo stesso nodo terminale e la stessa proprietà. Ogni elemento contiene `field` e `placeholders`. La principale viene per prima ed è obbligatoria. L'eventuale campo data è separato. `ignoreEmpty` ammette solo colonne ausiliarie. Onboarding attesta in `evidenceHashes` il digest canonico di `{extensions, proposal, evidenceHash}`. La rilettura verifica anche contesto, versione e appartenenza dell'attestazione.
-* Solo il servizio autorizzato riceve `published` e `receipt` accanto a `extensions` e `summary`. In assenza di risolti su un indice ammesso la ricevuta è negativa. In caso di supporto insufficiente o interpretazioni discordanti manca la regola e il riepilogo spiega l'astensione. A MCP si inoltra soltanto `summary`. Nessuna politica di identità viene proposta. L'approvazione THS rimane separata.
+* Solo il servizio autorizzato riceve `published` e `receipt` accanto a `extensions` e `summary`. In assenza di risolti su un indice ammesso la ricevuta è negativa. In caso di supporto insufficiente o interpretazioni discordanti manca la regola e il riepilogo spiega l'astensione. A MCP si inoltra soltanto `summary`. L'approvazione THS rimane separata.
 * I due lettori usano `/codelist/index` con i selettori v1 e la sola estensione v2. La risposta contiene `extensions` e il membro `manifest` per l'ordinale −1 oppure `page` per gli ordinali da zero. Le impronte coprono il contenuto interno. `/codelist/artifact` ammette evidenza e ricevuta con la stessa estensione. Il client deve verificare la versione anche nei passaggi successivi. Non è previsto il ripiego su v1.
 
 ## Criterio di scelta
@@ -19,6 +35,8 @@ Per ogni schema si confrontano sottoinsiemi di vie con almeno una via sul campo 
 Le stringhe fino a quattro scalari hanno poco spazio per distinguere elenchi indipendenti. Quando concorrono alla scelta e mancano cinque forme lunghe risolte, si richiede almeno l'80% sia delle tuple presenti sia delle forme brevi distinte. Servono almeno cinque forme risolte oppure due forme confermate anche da un'altra colonna con contenuto diverso. In questo controllo si accorpano varianti di maiuscole e spazi. La ricerca lessicale continua a conservare zeri e spazi. È una soglia prudenziale, senza garanzia statistica. Le frequenze non possono sostituire la varietà.
 
 ## Dimensionamento e ripresa
+
+Con `OUF_TEST_MIRROR` impostata sulla copia locale del mirror verificabile, eseguire `mvn -o -Dtest=CodelistV2IndexTest#realGeneration test`. La prova misura costruzione e controllo dei sigilli, dimensione e heap campionato. Sul vocabolario più numeroso misura VERIFY con codice, etichetta e identificativo collegato. `directUnique` conta le voci con una sola destinazione diretta distinta tra tutti i riferimenti. `authorized` applica la configurazione indicata da `OUF_SEM_ROW_MODEL_CODELIST_V2_IDENTITIES_FILE`, se presente.
 
 Limiti di 2 MiB per richiesta, 64 MiB per caricamento cifrato, 100.000 osservazioni distinte, 13 vie candidate per schema e 32 milioni di valutazioni via-tupla per ricerca. Il controllo cooperativo del tempo interviene a 120 secondi durante il confronto. Il superamento blocca l'operazione senza scegliere da una ricerca parziale. Per qualificare il calcolo locale con Java 21 usare `mvn -o -Dtest=CodelistV2ScaleTest -Dcodelist.scale=true -DargLine=-Xmx1024m test`. La prova usa 35.700 concetti, 100.000 tuple e tre vie. Misura il tempo di VERIFY e la somma dei picchi dei pool heap, che possono verificarsi in momenti diversi. Il limite di heap è quello della JVM della prova. Dimensionare a parte trasporto, concorrenza, persistenza e proiezioni più dense.
 

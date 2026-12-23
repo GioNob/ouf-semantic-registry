@@ -10,10 +10,16 @@ import org.springframework.jdbc.core.JdbcTemplate;
 final class CodelistV2Exchange {
   private final CodelistV2Indexes indexes;
   private final JdbcTemplate db;
+  final CodelistV2Identities identities;
 
   CodelistV2Exchange(CodelistV2Indexes indexes, JdbcTemplate db) {
+    this(indexes,db,CodelistV2Identities.NONE);
+  }
+
+  CodelistV2Exchange(CodelistV2Indexes indexes, JdbcTemplate db, CodelistV2Identities identities) {
     this.indexes = Objects.requireNonNull(indexes);
     this.db = db;
+    this.identities = identities;
   }
 
   static boolean selected(JsonNode request) {
@@ -92,12 +98,11 @@ final class CodelistV2Exchange {
       throw new RowModelRemote.Stale();
   }
 
-  List<ObjectNode> choices(String tenant, RowModelCatalog.View view, JsonNode target) {
-    var choices = indexes.compatible(tenant,view,target.get("propertyIri").asText(),target.get("rangeIri").asText());
+  CodelistV2Indexes.Selection choices(String tenant, RowModelCatalog.View view, JsonNode target) {
+    var choices = indexes.select(tenant,view,target.get("propertyIri").asText(),target.get("rangeIri").asText());
     var seen = new HashSet<String>();
-    for (var index : choices) {
-      var m = index.path("manifest");
-      manifest(m);
+    for (var index : choices.ready()) {
+      var m = index.manifest();
       require(seen.add(m.get("indexRef").asText())
           && view.catalog().publicationSetId().toString().equals(m.get("publicationSetId").asText())
           && CodelistEvidenceReader.generation(view).equals(m.get("generation").asText()), "CODELIST_RELEASE");
@@ -105,9 +110,15 @@ final class CodelistV2Exchange {
     return choices;
   }
 
-  static String binding(String pin, List<ObjectNode> choices) {
+  String binding(String pin, CodelistV2Indexes.Selection choices) {
     var keys = JSON.createArrayNode().add(PROFILE).add(pin);
-    choices.stream().map(index -> index.at("/manifest/indexHash").asText()).sorted().forEach(keys::add);
+    choices.ready().stream().map(index -> {
+      var m = index.manifest();
+      var policy = identities.policy(m.get("schemeIri").asText());
+      var digest = m.get("indexHash").asText();
+      return policy==null ? digest : hash(JSON.createArrayNode().add(digest).add(policy));
+    }).sorted().forEach(keys::add);
+    if (!choices.degraded().isEmpty()) keys.add(JSON.<ObjectNode>valueToTree(choices.degraded()));
     return hash(keys);
   }
 
@@ -118,11 +129,12 @@ final class CodelistV2Exchange {
         && receipt.at("/rows/matched").longValue()==0,"CODELIST_RECEIPT");
   }
 
-  static void check(JsonNode published, JsonNode receipt) {
+  static void check(JsonNode published, JsonNode receipt, CodelistV2Identities identities) {
     shape(published,"published");
     shape(receipt,"receipt");
     var rule = published.get("rule");
-    require(!rule.has("identityPolicy") && !"INCOMPATIBLE".equals(receipt.get("status").asText())
+    identities.check(rule);
+    require(!"INCOMPATIBLE".equals(receipt.get("status").asText())
         && receipt.at("/distinct/matched").longValue()>0 && receipt.at("/rows/matched").longValue()>0
         && hash(rule).equals(receipt.get("ruleHash").asText())
         && hash(receipt).equals(published.at("/verification/receiptHash").asText()),"CODELIST_BINDING");
@@ -145,23 +157,21 @@ final class CodelistV2Exchange {
         """, (rs,i) -> {
           var published = read(rs.getBytes(1));
           var receipt = read(rs.getBytes(2));
-          check(published,receipt);
+          check(published,receipt,identities);
           require(hash(receipt).equals(rs.getString(3)), "CODELIST_RECEIPT_HASH");
           return published.get("rule");
         },tenant,request.get("indexRef").asText(),request.get("indexHash").asText());
     if (results.isEmpty()) throw new RowModelRemote.Stale();
     var rule = results.getFirst();
-    for (var index : choices(tenant,view,rule.get("target"))) {
-      var m = index.get("manifest");
+    for (var index : choices(tenant,view,rule.get("target")).ready()) {
+      var m = index.manifest();
       if (!m.get("indexRef").equals(request.get("indexRef"))) continue;
       same(m,rule,"indexHash","snapshotHash","revisionId","edition","generation","publicationSetId");
       same(m,rule.get("target"),"schemeIri");
-      entries(index);
       int ordinal = number.intValue();
-      require(ordinal < index.get("pages").size(),"INDEX_REQUEST");
       var response = JSON.createObjectNode();
       response.set("extensions",request.get("extensions"));
-      response.set(ordinal < 0 ? "manifest" : "page",ordinal < 0 ? m : index.get("pages").get(ordinal));
+      response.set(ordinal < 0 ? "manifest" : "page",ordinal < 0 ? m : index.page(ordinal));
       return response;
     }
     throw new RowModelRemote.Stale();

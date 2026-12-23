@@ -9,6 +9,36 @@ import org.junit.jupiter.api.Test;
 
 /** Disposable CI database only: exercise upgrades through the latest migration using populated schemas. */
 class DiscoveryFileMigrationContinuityTest {
+  @Test void cleanCatalogAndUpgradeFromV48PreserveValuesAndHistory() throws Exception {
+    String user = Objects.requireNonNull(System.getenv("OUF_SEM_DB_USER"));
+    String password = Objects.requireNonNull(System.getenv("OUF_SEM_DB_PASSWORD"));
+    var inventory = MigrationInventory.scripts();
+    for (int from : List.of(0,48)) try (var database = new IsolatedSemanticDatabase()) {
+      var url = database.create();
+      var config = Flyway.configure().dataSource(url,user,password).schemas("ouf_sem")
+          .defaultSchema("ouf_sem").locations("classpath:db/migration");
+      try (var db = DriverManager.getConnection(url,user,password); var sql = db.createStatement()) {
+        List<String> previous = List.of();
+        if (from==48) {
+          assertThat(config.target("48").load().migrate().migrationsExecuted).isEqualTo(48);
+          previous = history(db);
+          sql.executeUpdate("insert into ouf_sem.codelist_value_index values ('t','g','s','h','{}',true)");
+          sql.executeUpdate("insert into ouf_sem.codelist_value_page values ('t','g','h',0,'[1]')");
+        }
+        var latest = config.target(inventory.lastKey().toString()).load();
+        assertThat(latest.migrate().migrationsExecuted).isEqualTo(inventory.size()-from);
+        latest.validate();
+        assertThat(latest.migrate().migrationsExecuted).isZero();
+        var installed = history(db);
+        assertThat(installed).hasSize(inventory.size());
+        assertThat(installed.subList(0,from)).isEqualTo(previous);
+        assertThat(value(db,"select count(*) from ouf_sem.codelist_v2_run")).isEqualTo("0");
+        assertThat(value(db,"select count(*) from ouf_sem.codelist_session where joint_evidence")).isEqualTo("0");
+        if (from==48) assertThat(value(db,"select content::text from ouf_sem.codelist_value_page")).isEqualTo("[1]");
+      }
+    }
+  }
+
   // SHA-256 of the ordered SQL bodies captured before consolidation (LF, no blank/comment lines).
   // Keep the reference outside Flyway's inventory. Only these verified bodies may be run separately.
   private static List<String> referenceSql() throws Exception {

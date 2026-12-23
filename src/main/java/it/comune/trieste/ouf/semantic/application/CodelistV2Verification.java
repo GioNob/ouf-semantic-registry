@@ -30,6 +30,8 @@ final class CodelistV2Verification {
   private final long start = System.nanoTime();
   private long work;
   private Candidate best, diagnostic;
+  private Set<String> stable = Set.of();
+  private ObjectNode policy;
   private boolean divergent;
 
   private CodelistV2Verification(JsonNode proposal, JsonNode evidence) {
@@ -68,17 +70,27 @@ final class CodelistV2Verification {
   }
 
   static ObjectNode evaluate(JsonNode proposal, JsonNode evidence, List<ObjectNode> indexes, Runnable fence) {
+    return evaluate(proposal,evidence,new CodelistV2Indexes.Selection(
+        indexes.stream().map(CodelistV2Projection::checked).toList(),Map.of()),CodelistV2Identities.NONE,fence);
+  }
+
+  static ObjectNode evaluate(JsonNode proposal, JsonNode evidence, CodelistV2Indexes.Selection selection,
+                             CodelistV2Identities identities, Runnable fence) {
     var search = new CodelistV2Verification(proposal,evidence);
     boolean proposed = false;
-    for (var index : indexes) {
+    for (var index : selection.ready()) {
       fence.run();
-      var m = index.path("manifest");
+      var m = index.manifest();
       proposed |= proposal.at("/target/schemeIri").equals(m.get("schemeIri"));
       same(m,evidence.get("context"),"generation");
-      search.compare(m,entries(index));
+      search.policy = identities.policy(m.get("schemeIri").asText());
+      index.compare(search);
     }
     fence.run();
-    return search.result(evidence,proposed);
+    var result = search.result(evidence,proposed);
+    if (!selection.degraded().isEmpty())
+      ((ObjectNode)result.get("summary")).set("degraded",JSON.valueToTree(selection.degraded()));
+    return result;
   }
 
   private static ObjectNode route(JsonNode field, String criterion, JsonNode detail) {
@@ -87,13 +99,16 @@ final class CodelistV2Verification {
     spec.set("placeholders",field.get("placeholders"));
     spec.putObject("normalization").put("algorithm",criterion.equals("LABEL") ? "NFC_SPACE_LOWER" : "LEXICAL")
         .put("version",1).put("unicodeVersion","15.0.0");
-    if (detail != null) spec.set(criterion.equals("LABEL") ? "labelPolicy" : "identifierType",detail);
+    if (detail != null) spec.set(criterion.equals("LABEL") ? "labelPolicy" : "identifierType",detail.deepCopy());
     return spec;
   }
 
-  private void compare(JsonNode m, List<Entry> all) {
+  void compare(JsonNode m, List<Entry> all) {
     var target = proposal.get("target");
     var entries = all.stream().filter(e -> eligible(e.concept(),target)).toList();
+    stable = new HashSet<>();
+    if (policy!=null) for (var entry : entries)
+      if (identity(entry.concept(),policy)!=null) stable.add(entry.iri());
     var identifiers = new TreeMap<String,JsonNode>();
     for (var e : entries) for (var id : e.concept().get("identifiers")) {
       var type = id.get("identifierType");
@@ -131,6 +146,7 @@ final class CodelistV2Verification {
     var target = (ObjectNode)proposal.get("target").deepCopy();
     target.set("schemeIri",m.get("schemeIri"));
     rule.set("target",target);
+    if (policy!=null) rule.set("identityPolicy",policy);
     rule.set("field",proposal.get("field"));
     rule.set("validity",proposal.get("validity"));
     var deps = new LinkedHashSet<String>();
@@ -162,6 +178,10 @@ final class CodelistV2Verification {
       var outcome = resolver.apply(obs.fields());
       counts.add(outcome,obs.frequency());
       if (outcome.entry() != null) {
+        if (stable.contains(outcome.entry().iri())) {
+          counts.stableDistinct++;
+          counts.stableRows += obs.frequency();
+        }
         String code = confidenceKeys[index];
         if (code.codePointCount(0,code.length())<=4) resolvedShort.add(code);
         else if (longKeys.size()<5) longKeys.add(code);
@@ -208,6 +228,8 @@ final class CodelistV2Verification {
     summary.putObject("notFound").put("distinct",counts.distinct.notFound).put("rows",counts.rows.notFound);
     String reason = !proposed || counts.distinct.matched == 0 ? "INCOMPATIBLE"
         : best == null ? "INSUFFICIENT_SUPPORT" : divergent ? "DIVERGENT_IRIS" : null;
+    summary.putObject("stableReference").put("distinct",reason==null ? counts.stableDistinct : 0)
+        .put("rows",reason==null ? counts.stableRows : 0);
     if (reason != null) {
       if (proposed && counts.distinct.matched == 0)
         result.set("receipt",counts.receipt(evidence,candidate.rule,UUID.randomUUID().toString()));

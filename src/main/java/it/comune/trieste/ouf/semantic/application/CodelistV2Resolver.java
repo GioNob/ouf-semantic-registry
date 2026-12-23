@@ -9,7 +9,7 @@ import java.net.URI;
 import java.text.Normalizer;
 import java.util.regex.Pattern;
 
-/** Interpreter for a frozen rule. Experimental identity is confined to the offline contract replay. */
+/** Interpreter for a frozen rule. Only a dated, unambiguous match can carry an identity. */
 final class CodelistV2Resolver {
   private static final Pattern SPACE = Pattern.compile("\\p{IsWhite_Space}+");
   private static final List<String> PRECEDENCE = List.of("NOTATION","IDENTIFIER","LABEL");
@@ -185,26 +185,32 @@ final class CodelistV2Resolver {
         var r = routes.get(i);
         used.addObject().put("field",r.field).put("route",i).put("criterion",r.criterion);
       }
-      if (rule.has("identityPolicy")) identity(value,match.entry().concept(),rule.get("identityPolicy"));
+      var policy = rule.get("identityPolicy");
+      if (policy!=null) {
+        String stable = identity(match.entry().concept(),policy);
+        if (stable!=null) {
+          value.put("stableIri",stable).set("stablePredicate",policy.get("predicate"));
+          value.set("stableSource",policy.get("source"));
+        }
+      }
     }
     shape(value,"value");
     return value;
   }
 
-  private static void identity(ObjectNode value, JsonNode concept, JsonNode policy) {
+  static String identity(JsonNode concept, JsonNode policy) {
     var direct = new HashSet<String>();
     for (var link : concept.get("identities")) if (link.get("source").equals(policy.get("source"))
         && link.get("predicate").equals(policy.get("predicate"))) direct.add(link.get("iri").asText());
-    if (direct.size() != 1) return;
+    if (direct.size() != 1) return null;
     try {
       URI origin = URI.create(policy.get("authority").asText()), iri = URI.create(direct.iterator().next());
       if (origin.getUserInfo() != null || iri.getUserInfo() != null || origin.getHost() == null
           || !origin.getHost().equalsIgnoreCase(iri.getHost()) || origin.getPort() != iri.getPort()
           || !origin.getScheme().equalsIgnoreCase(iri.getScheme()) || !origin.getRawPath().isEmpty()
-          || origin.getQuery() != null || origin.getFragment() != null) return;
-      value.put("stableIri",iri.toString()).set("stablePredicate",policy.get("predicate"));
-      value.set("stableSource",policy.get("source"));
-    } catch (IllegalArgumentException invalid) { /* No proven origin. */ }
+          || origin.getQuery() != null || origin.getFragment() != null) return null;
+      return iri.toString();
+    } catch (IllegalArgumentException invalid) { return null; }
   }
 
   static final class Coverage {
@@ -230,6 +236,7 @@ final class CodelistV2Resolver {
 
   static final class Counts {
     final Coverage distinct = new Coverage(), rows = new Coverage();
+    long stableDistinct, stableRows;
     void add(Outcome outcome, long frequency) {
       distinct.add(outcome.reason(),1);
       rows.add(outcome.reason(),frequency);

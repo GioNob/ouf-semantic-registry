@@ -314,12 +314,12 @@ public final class RowModelRemote {
       ObjectNode result;
       if (second) {
         var choices = secondCodes.choices(tenant,release.view(),request.at("/proposal/target"));
-        var binding = CodelistV2Exchange.binding(pin.digest(),choices);
+        var binding = secondCodes.binding(pin.digest(),choices);
         result = sessions.evaluate(active,binding,() -> CodelistV2Verification.evaluate(
-            request.get("proposal"),request.get("evidence"),choices,fence));
+            request.get("proposal"),request.get("evidence"),choices,secondCodes.identities,fence));
         if (result.has("receipt")) {
           var receipt = result.get("receipt");
-          if (result.has("published")) CodelistV2Exchange.check(result.get("published"),receipt);
+          if (result.has("published")) CodelistV2Exchange.check(result.get("published"),receipt,secondCodes.identities);
           else CodelistV2Exchange.negative(receipt);
           for (var key : evidence.properties())
             require(key.getValue().equals(receipt.get(key.getKey())),"CODELIST_CONTEXT");

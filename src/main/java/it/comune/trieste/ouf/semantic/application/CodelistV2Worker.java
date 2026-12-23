@@ -215,6 +215,16 @@ final class CodelistV2Worker {
         RowModelFailure.backoff(ticket.attempt).toMillis(),ticket.id,ticket.token);
   }
 
+  static String degradation(RuntimeException error) {
+    if (RowModelFailure.database(error) || error instanceof CancellationException) throw error;
+    if (error instanceof RowModelRemote.TooLarge) return "LIMIT";
+    return switch (Objects.toString(error.getMessage(),"")) {
+      case "LINK_UNRESOLVED","IDENTIFIER_UNRESOLVED","CLOSURE_INCOMPLETE" -> "INCOMPLETE_LINK";
+      case "INTERVAL_UNRESOLVED","INTERVAL_AMBIGUOUS" -> "INVALID_INTERVAL";
+      default -> "INVALID_PROJECTION";
+    };
+  }
+
   private void build(Release r, Ticket ticket, Scheme scheme, CodelistValues values,
                      OntopiaValuesV2 links, String profile, SortedSet<String> levels) {
     CodelistV2Index index;
@@ -227,13 +237,7 @@ final class CodelistV2Worker {
           values.edition(scheme.iri,revision),profile);
       index = CodelistV2Index.build(pins,links.concepts(scheme.iri,levels.isEmpty() ? null : levels.first()));
     } catch (RuntimeException error) {
-      if (RowModelFailure.database(error) || error instanceof CancellationException) throw error;
-      var reason = error instanceof RowModelRemote.TooLarge ? "LIMIT" : switch (Objects.toString(error.getMessage(),"")) {
-        case "LINK_UNRESOLVED","IDENTIFIER_UNRESOLVED","CLOSURE_INCOMPLETE" -> "INCOMPLETE_LINK";
-        case "INTERVAL_UNRESOLVED","INTERVAL_AMBIGUOUS" -> "INVALID_INTERVAL";
-        default -> "INVALID_PROJECTION";
-      };
-      degrade(r,ticket,scheme,reason);
+      degrade(r,ticket,scheme,degradation(error));
       return;
     }
     if (index.pages().isEmpty()) { degrade(r,ticket,scheme,"EMPTY"); return; }

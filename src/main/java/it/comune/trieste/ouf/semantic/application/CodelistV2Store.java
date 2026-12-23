@@ -1,20 +1,125 @@
 package it.comune.trieste.ouf.semantic.application;
 
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
 import java.util.*;
+import java.util.concurrent.*;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 
 /** Tenant-bound local access for the v2 reader. Never fall back to another generation. */
-public final class CodelistV2Store {
+public final class CodelistV2Store implements CodelistV2Indexes {
   private final JdbcTemplate db;
   private final String tenant;
+  private final RowModelCatalog catalog;
+  private final long capacity;
+  private long bytes;
+  private record Key(UUID id, String digest) {}
+  private record Cached(CodelistV2Projection projection, long weight) {}
+  private final LinkedHashMap<Key,Cached> cache = new LinkedHashMap<>(16,0.75f,true);
+  private final ConcurrentMap<Key,CompletableFuture<Cached>> loading = new ConcurrentHashMap<>();
 
   CodelistV2Store(JdbcTemplate db, String tenant) {
+    this(db,tenant,null,0);
+  }
+
+  CodelistV2Store(JdbcTemplate db, String tenant, RowModelCatalog catalog, long capacity) {
+    require(capacity>=0,"INDEX_CACHE_BYTES");
     this.db = db;
     this.tenant = tenant;
+    this.catalog = catalog;
+    this.capacity = capacity;
   }
 
   private record Header(UUID id, UUID set, String digest, byte[] metadata) {}
+  private record Validated(Header row, ObjectNode manifest) {}
+  private record Loaded(CodelistV2Index index, long weight) {}
+  private record State(String run, String profile, String scheme, String state, String reason, Header row) {}
+
+  @Override public List<ObjectNode> compatible(String tenant, RowModelCatalog.View view, String property, String range) {
+    return select(tenant,view,property,range).ready().stream().map(CodelistV2Projection::copy).toList();
+  }
+
+  @Override public Selection select(String tenant, RowModelCatalog.View view, String property, String range) {
+    if (!this.tenant.equals(tenant)) throw new SecurityException();
+    if (catalog==null) throw new RowModelRemote.Stale();
+    var release = catalog.snapshot();
+    if (!view.equals(release.view())) throw new RowModelRemote.Stale();
+    var set = view.catalog().publicationSetId();
+    var pin = CodelistEvidenceReader.generation(view);
+    var allowed = release.live().vocabularies(set,property);
+    var schemes = release.evaluator().second().schemes(property).stream()
+        .filter(s -> range.equals(s.rangeIri()) && allowed.allows(s.schemeIri()))
+        .map(RowModelIndex.Scheme::schemeIri).distinct().toList();
+    if (schemes.isEmpty()) {
+      if (release!=catalog.snapshot()) throw new RowModelRemote.Stale();
+      return new Selection(List.of(),Map.of());
+    }
+
+    // A worker can have claimed the generation without inserting its scheme rows yet.
+    var headers = new NamedParameterJdbcTemplate(db).query("""
+        select r.state,r.profile_hash,s.scheme,s.state,s.reason,s.id,s.index_hash,s.manifest
+        from ouf_sem.codelist_v2_run r left join ouf_sem.codelist_v2_scheme s
+          on s.run_id=r.id and s.scheme in (:schemes)
+        where r.tenant_id=:tenant and r.generation=:pin and r.publication_set_id=:set
+        order by s.scheme
+        """,Map.of("tenant",tenant,"pin",pin,"set",set,"schemes",schemes),
+        (rs,i) -> new State(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),
+            new Header(rs.getObject(6,UUID.class),set,rs.getString(7),rs.getBytes(8))));
+    if (headers.isEmpty()) throw new RowModelCatalog.Temporary();
+    var run = headers.getFirst().run();
+    if ("BLOCKED".equals(run)) throw new RowModelRemote.Stale();
+    if (headers.size()!=schemes.size() || headers.stream().anyMatch(h -> h.state()==null || "BUILDING".equals(h.state()))) {
+      require(!"DONE".equals(run),"INDEX_INCOMPLETE");
+      throw new RowModelCatalog.Temporary();
+    }
+    var degraded = new TreeMap<String,Long>();
+    var ready = new ArrayList<Validated>();
+    for (var h : headers) {
+      if ("DEGRADED".equals(h.state())) degraded.merge(h.reason(),1L,Long::sum);
+      else {
+        require("READY".equals(h.state()),"INDEX_STATE");
+        ready.add(validate(h.row(),h.scheme(),pin,h.profile()));
+      }
+    }
+    var projections = ready.stream().map(this::cached).toList();
+    if (release!=catalog.snapshot()) throw new RowModelRemote.Stale();
+    return new Selection(projections,Map.copyOf(degraded));
+  }
+
+  // Single flight per immutable seal. No shared cache lock covers SQL, parsing or waiting.
+  private CodelistV2Projection cached(Validated header) {
+    var row = header.row();
+    var key = new Key(row.id(),row.digest());
+    var flight = new CompletableFuture<Cached>();
+    var pending = loading.putIfAbsent(key,flight);
+    if (pending!=null) {
+      try { return pending.join().projection(); }
+      catch (CompletionException failure) {
+        if (failure.getCause() instanceof RuntimeException cause) throw cause;
+        throw failure;
+      }
+    }
+    try {
+      Cached hit;
+      synchronized (cache) { hit = cache.get(key); }
+      if (hit==null) {
+        var loaded = checked(header);
+        hit = new Cached(CodelistV2Projection.verified(loaded.index()),loaded.weight());
+        if (hit.weight()<=capacity) synchronized (cache) {
+          while (bytes>capacity-hit.weight()) bytes -= cache.pollFirstEntry().getValue().weight();
+          cache.put(key,hit);
+          bytes += hit.weight();
+        }
+      }
+      flight.complete(hit);
+      return hit.projection();
+    } catch (RuntimeException | Error failure) {
+      flight.completeExceptionally(failure);
+      throw failure;
+    } finally { loading.remove(key,flight); }
+  }
 
   public CodelistV2Index index(String scheme, String generation) {
     String pin = generation.matches("[a-f0-9]{64}") ? "sha256:"+generation : generation;
@@ -25,34 +130,53 @@ public final class CodelistV2Store {
         """,(rs,i) -> new Header(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),
             rs.getString(3),rs.getBytes(4)),tenant,pin,scheme);
     require(matches.size()==1,"INDEX_UNAVAILABLE");
-    var row = matches.getFirst();
+    // Explicit audit of a historical generation always re-reads the persisted bytes.
+    return checked(validate(matches.getFirst(),scheme,pin,null)).index();
+  }
+
+  private void corrupt(Header row) {
+    db.update("""
+        update ouf_sem.codelist_v2_scheme set state='DEGRADED',reason='INTEGRITY'
+        where id=? and state='READY' and index_hash=?
+        """,row.id(),row.digest());
+  }
+
+  private Validated validate(Header row, String scheme, String pin, String profile) {
     try {
-      return checked(row,scheme,pin);
-    } catch (IllegalArgumentException corrupt) {
-      // Preserve the evidence and stop serving only this projection.
-      db.update("""
-          update ouf_sem.codelist_v2_scheme set state='DEGRADED',reason='INTEGRITY'
-          where id=? and state='READY' and index_hash=?
-          """,row.id(),row.digest());
-      throw corrupt;
+      var manifest = read(row.metadata());
+      CodelistV2Contract.manifest(manifest);
+      var pins = CodelistV2Index.Pins.from(manifest);
+      require(scheme.equals(pins.schemeIri()) && pin.equals(pins.generation())
+          && (profile==null || profile.equals(pins.extractionProfileHash()))
+          && row.set().toString().equals(pins.publicationSetId())
+          && row.digest().equals(manifest.path("indexHash").textValue()), "INDEX_DRIFT");
+      return new Validated(row,manifest);
+    } catch (IllegalArgumentException bad) {
+      corrupt(row);
+      throw bad;
     }
   }
 
-  private CodelistV2Index checked(Header row, String scheme, String pin) {
-    var manifest = read(row.metadata());
-    var pins = CodelistV2Index.Pins.from(manifest);
-    require(scheme.equals(pins.schemeIri()) && pin.equals(pins.generation())
-        && row.set().toString().equals(pins.publicationSetId())
-        && row.digest().equals(manifest.path("indexHash").textValue()), "INDEX_DRIFT");
-    var pages = db.query("""
-        select ordinal,content from ouf_sem.codelist_v2_page where scheme_id=? order by ordinal
-        """,(rs,i) -> {
-          require(rs.getInt(1)==i,"INDEX_PAGE");
-          return read(rs.getBytes(2));
-        },row.id());
-    var result = new CodelistV2Index(manifest,List.copyOf(pages));
-    result.verify(pins);
-    return result;
+  private Loaded checked(Validated header) {
+    var row = header.row();
+    var manifest = header.manifest();
+    long[] size = {row.metadata().length};
+    try {
+      var pages = db.query("""
+          select ordinal,content from ouf_sem.codelist_v2_page where scheme_id=? order by ordinal
+          """,(rs,i) -> {
+            require(rs.getInt(1)==i,"INDEX_PAGE");
+            var data = rs.getBytes(2);
+            size[0] += data.length;
+            return read(data);
+          },row.id());
+      var result = new CodelistV2Index(manifest,List.copyOf(pages));
+      result.verify(CodelistV2Index.Pins.from(manifest));
+      return new Loaded(result,size[0]);
+    } catch (IllegalArgumentException bad) {
+      corrupt(row);
+      throw bad;
+    }
   }
 
   static Map<String,Object> status(JdbcTemplate db, String tenant, UUID set) {

@@ -29,26 +29,41 @@ class CodelistV2IndexTest {
     assertThrows(IllegalArgumentException.class, () -> CodelistV2Index.build(pins,rows));
   }
 
-  @Test @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="ouf.test.mirror",matches=".+")
+  static boolean hasMirror() {
+    return !System.getProperty("ouf.test.mirror",System.getenv().getOrDefault("OUF_TEST_MIRROR","")).isBlank();
+  }
+
+  @Test @org.junit.jupiter.api.condition.EnabledIf("hasMirror")
   void realGeneration() throws Exception {
+    var grants = CodelistV2Identities.load(System.getenv().getOrDefault("OUF_SEM_ROW_MODEL_CODELIST_V2_IDENTITIES_FILE",""));
     var runtime = Runtime.getRuntime();
     long start = System.nanoTime();
-    var settings = RowModelMirror.settings(Path.of(System.getProperty("ouf.test.mirror")));
+    var settings = RowModelMirror.settings(Path.of(System.getProperty("ouf.test.mirror",System.getenv("OUF_TEST_MIRROR"))));
     var mirror = new OntopiaMirrorProvider(settings);
     var index = new RowModelIndex(mirror);
     var values = index.values();
     var projection = OntopiaValuesV2.read(mirror,values);
     long loaded = System.nanoTime(), bytes = 0, heap = 0, verify = 0;
-    int count = 0, empty = 0, ready = 0, largest = 0;
+    int count = 0, ready = 0, largest = 0;
+    var reasons = new TreeMap<String,Integer>();
+    CodelistV2Index biggest = null;
     var sample = CodelistV2Index.Pins.from(fixture().path("manifest"));
     for (String scheme : values.schemes()) {
       var pins = new CodelistV2Index.Pins(sample.indexRef(),sample.revisionId(),"sha256:"+index.generation(),
           sample.publicationSetId(),scheme,values.edition(scheme,sample.edition()),sample.extractionProfileHash());
-      var doc = CodelistV2Index.build(pins,projection.concepts(scheme,null));
-      if (doc.pages().isEmpty()) { empty++; continue; }
+      CodelistV2Index doc;
+      try { doc = CodelistV2Index.build(pins,projection.concepts(scheme,null)); }
+      catch (RuntimeException error) {
+        reasons.merge(CodelistV2Worker.degradation(error),1,Integer::sum);
+        continue;
+      }
+      if (doc.pages().isEmpty()) { reasons.merge("EMPTY",1,Integer::sum); continue; }
       ready++;
       count += doc.manifest().path("conceptCount").intValue();
-      largest = Math.max(largest,doc.pages().size());
+      if (doc.manifest().get("conceptCount").asInt()>largest) {
+        biggest = doc;
+        largest = doc.manifest().get("conceptCount").asInt();
+      }
       bytes += JSON.writeValueAsBytes(doc.manifest()).length;
       for (var page : doc.pages()) bytes += JSON.writeValueAsBytes(page).length;
       long before = System.nanoTime();
@@ -56,11 +71,73 @@ class CodelistV2IndexTest {
       verify += System.nanoTime()-before;
       heap = Math.max(heap,runtime.totalMemory()-runtime.freeMemory());
     }
-    System.out.printf(Locale.ROOT,"ready=%d empty=%d concepts=%d maxPages=%d loadMs=%d buildMs=%d "
-        +"verifyMs=%d bytes=%d sampledHeapBytes=%d%n",ready,empty,count,largest,(loaded-start)/1000000,
+    int degraded = reasons.values().stream().mapToInt(Integer::intValue).sum();
+    System.out.printf(Locale.ROOT,"ready=%d degraded=%d reasons=%s concepts=%d largest=%d loadMs=%d buildMs=%d "
+        +"sealCheckMs=%d bytes=%d sampledHeapBytes=%d%n",ready,degraded,reasons,count,largest,(loaded-start)/1000000,
         (System.nanoTime()-loaded-verify)/1000000,verify/1000000,bytes,heap);
     assertTrue(ready>0);
-    assertEquals(values.schemes().size(),ready+empty);
+    assertEquals(values.schemes().size(),ready+degraded);
+    measure(biggest,grants);
+  }
+
+  // Sample all three lexical routes on the same field. Never print an observation or an IRI.
+  private static ObjectNode measure(CodelistV2Index index, CodelistV2Identities grants) throws Exception {
+    var sample = new CodelistV2SelectionTest();
+    var manifest = index.manifest();
+    var target = (ObjectNode)sample.proposal.get("target");
+    target.set("schemeIri",manifest.get("schemeIri"));
+    target.putNull("branchIri").putNull("level");
+    ((ObjectNode)sample.evidence.get("context")).set("generation",manifest.get("generation"));
+    ((ObjectNode)sample.proposal.get("validity")).put("requireInterval",false);
+    ((com.fasterxml.jackson.databind.node.ArrayNode)sample.proposal.at("/labelPolicy/languages")).addNull();
+    String date = sample.proposal.at("/validity/date").asText();
+    var periods = new CodelistV2Contract.Anomalies();
+    var policy = grants.policy(manifest.get("schemeIri").asText());
+    int unique = 0, authorized = 0;
+    var values = new LinkedHashSet<String>();
+    for (var page : index.pages()) for (var c : page.get("concepts")) {
+      var refs = new HashSet<String>();
+      for (var link : c.get("identities")) refs.add(link.get("iri").asText());
+      if (refs.size()==1) unique++;
+      if (policy!=null && CodelistV2Resolver.identity(c,policy)!=null) authorized++;
+      if (values.size()>=300 || c.get("types").isEmpty() || c.get("notations").isEmpty()
+          || c.get("identifiers").isEmpty()) continue;
+      var period = periods.period(c.get("intervals"));
+      if (!period.absent() && (!period.usable() || !CodelistV2Contract.inside(date,period.from(),period.until()))) continue;
+      for (var label : c.get("labels")) {
+        if (!(label.get("language").isNull() || "it".equals(label.get("language").asText()))
+            || !Set.of("PREF","ALT").contains(label.path("kind").asText()))
+          continue;
+        if (values.isEmpty()) target.set("rangeIri",c.at("/types/0"));
+        if (!CodelistV2Resolver.eligible(c,target)) break;
+        values.add(c.at("/notations/0").asText());
+        values.add(label.get("value").asText());
+        values.add(c.at("/identifiers/0/value").asText());
+        break;
+      }
+    }
+    assertTrue(values.size()>=3,"THREE_ROUTES_UNAVAILABLE");
+    for (var value : values) sample.observe(value,1);
+    var selection = new CodelistV2Indexes.Selection(List.of(CodelistV2Projection.verified(index)),Map.of());
+    long start = System.nanoTime();
+    var result = CodelistV2Verification.evaluate(sample.proposal,sample.evidence,selection,grants,() -> {});
+    System.out.printf(Locale.ROOT,"verifyMs=%d observations=%d matched=%d directUnique=%d authorized=%d%n",
+        (System.nanoTime()-start)/1000000,values.size(),result.at("/summary/rows/matched").asLong(),unique,authorized);
+    return result;
+  }
+
+  @Test void sampleUsesTheThreeRoutesAndDoesNotNeedAnIdentityGrant() throws Exception {
+    var f = new CodelistV2SelectionTest();
+    for (int i=0;i<8;i++) {
+      var concept = f.concept(i);
+      concept.withArray("labels").addObject().put("language","it").put("kind","PREF").put("value","Title "+i);
+      concept.withArray("identifiers").addObject().put("value","linked-"+i)
+          .putObject("identifierType").put("predicate","urn:test:kind").put("value","id");
+    }
+    var doc = CodelistV2Index.build(CodelistV2Index.Pins.from(f.manifest),f.pages.at("/0/concepts"));
+    var result = measure(doc,CodelistV2Identities.NONE);
+    assertEquals(3,result.at("/published/rule/routes").size());
+    assertEquals(24,result.at("/summary/rows/matched").asInt());
   }
 
   @Test void ownerProjectionAndAllThreeSeals() throws Exception {

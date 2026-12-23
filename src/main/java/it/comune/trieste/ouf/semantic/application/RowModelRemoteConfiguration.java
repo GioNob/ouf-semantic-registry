@@ -115,13 +115,15 @@ public class RowModelRemoteConfiguration {
   @Bean RowModelRemote rowModelRemote(RowModelCatalog catalog, RowModelGateway gateway,
       RowModelNegotiation negotiation, JdbcTemplate db, RowModelCsvStore csv, java.util.Optional<RowModelPins> pins,
       @Value("${ouf.semantic.row-model.codelist-v2-enabled:false}") boolean second,
+      @Value("${ouf.semantic.row-model.codelist-v2-identities-file:}") String file,
       org.springframework.beans.factory.ObjectProvider<CodelistV2Indexes> indexes) {
-    var remote = new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db), csv,
+    var identities = second ? CodelistV2Identities.load(file) : CodelistV2Identities.NONE;
+    var remote = new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db,identities), csv,
         negotiation.v2Enabled() ? pins.orElseThrow() : null);
     if (second) {
       if (!negotiation.v2Enabled() || !negotiation.codelistV1Enabled())
         throw new IllegalArgumentException("CODELIST_V2_CONFIGURATION");
-      remote.enable(new CodelistV2Exchange(indexes.getObject(),db));
+      remote.enable(new CodelistV2Exchange(indexes.getObject(),db,identities));
     }
     return remote;
   }
@@ -166,8 +168,9 @@ public class RowModelRemoteConfiguration {
   @Bean
   @ConditionalOnProperty(name={"ouf.semantic.row-model.codelist-v2-enabled","ouf.semantic.ontopia-publication.enabled"},
       havingValue="true")
-  CodelistV2Store codelistV2Store(JdbcTemplate db, RowModelRemoteProperties settings) {
-    return new CodelistV2Store(db,settings.tenant());
+  CodelistV2Store codelistV2Store(JdbcTemplate db, RowModelRemoteProperties settings, RowModelCatalog catalog,
+      @Value("${ouf.semantic.row-model.codelist-v2-cache-bytes:67108864}") long capacity) {
+    return new CodelistV2Store(db,settings.tenant(),catalog,capacity);
   }
 
   @Bean(destroyMethod = "close")

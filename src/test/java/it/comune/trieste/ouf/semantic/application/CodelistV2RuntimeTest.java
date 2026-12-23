@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.semantic.application;
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.IsolatedDiscoveryContext;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
@@ -34,7 +35,7 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
   private RowModelCatalog.Release publish(int epoch) throws Exception {
     var dir = temp.resolve("mirror"+epoch);
     RowModelMirror.load(dir,OntopiaReleaseTest.TTL + """
-        m:elemento skos:inScheme m:elenco ; skos:notation "%d" ; skos:exactMatch m:ref .
+        m:elemento a x:Strumento ; skos:inScheme m:elenco ; skos:notation "entry-%d" ; skos:exactMatch m:ref .
         m:empty a skos:ConceptScheme .
         m:invalid a skos:ConceptScheme .
         m:malformed a skos:Concept ; skos:inScheme m:invalid ; skos:notation m:ref .
@@ -60,6 +61,47 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     return worker.admittedForIndex();
   }
 
+  private void verifyAndServe(RowModelCatalog.Release release, String scheme) throws Exception {
+    var f = new CodelistV2ExchangeTest();
+    when(f.catalog.snapshot()).thenReturn(release);
+    String property = OntopiaReleaseTest.B+"strumento", range = OntopiaReleaseTest.A+"Strumento";
+    var store = new CodelistV2Store(db,TENANT,f.catalog,1<<20);
+    var view = release.view();
+    var published = store.compatible(TENANT,view,property,range);
+    assertEquals(1,published.size());
+    var identity = published.getFirst().at("/pages/0/concepts/0/identities/0");
+    var grant = CodelistV2BridgeTest.grant(scheme).put("authority",
+        java.net.URI.create(OntopiaReleaseTest.B).resolve("/").toString().replaceFirst("/$",""));
+    for (String key : List.of("predicate","source")) grant.set(key,identity.required(key));
+    var grants = CodelistV2BridgeTest.configure(temp,grant);
+    var proposal = f.fixture.proposal;
+    ((ObjectNode)proposal.get("target")).put("schemeIri",scheme).put("propertyIri",property)
+        .put("rangeIri",range).putNull("branchIri").putNull("level");
+    ((ObjectNode)proposal.get("validity")).put("requireInterval",false);
+    f.fixture.observations.removeAll();
+    f.fixture.observe("entry-1",3);
+    var generation = CodelistEvidenceReader.generation(view);
+    ((ObjectNode)f.fixture.evidence.get("context")).put("tenant",TENANT)
+        .put("generation",generation).put("catalogHash",view.catalog().hash());
+    f.owner.put("tenant",TENANT).put("generation",generation).set("catalog",JSON.valueToTree(view.catalog()));
+    f.owner.putArray("evidenceHashes").add(CodelistV2Exchange.attestation(f.request));
+    var remote = new RowModelRemote(f.catalog,f.gateway,f.config,new RowModelProofs(db,grants),
+        new RowModelCsvStore(db,null,f.key,Clock.systemUTC()),new RowModelPins(TENANT,f.catalog,f.gateway,db,Clock.systemUTC()));
+    remote.enable(new CodelistV2Exchange(store,db,grants));
+    byte[] body = JSON.writeValueAsBytes(f.request);
+    var result = remote.codelist(body,TENANT,ref -> {});
+    assertEquals(3,result.at("/summary/stableReference/rows").asInt());
+    assertEquals(canonical(result),canonical(remote.codelist(body,TENANT,ref -> {})));
+    var query = JSON.createObjectNode();
+    query.putArray("extensions").add(CodelistV2Contract.PROFILE);
+    for (var key : List.of("indexRef","indexHash")) query.set(key,result.at("/published/rule/"+key));
+    for (int ordinal : List.of(-1,0)) {
+      var response = remote.indexPage(JSON.writeValueAsBytes(query.put("ordinal",ordinal)),TENANT,ref -> {});
+      assertTrue(ordinal<0 ? response.get("manifest").equals(published.getFirst().get("manifest"))
+          : response.get("page").equals(published.getFirst().at("/pages/0")));
+    }
+  }
+
   @Test void restartAfterFencedFailureAndPreserveOlderGenerations() throws Exception {
     var release = publish(1);
     var store = new CodelistV2Store(db,TENANT);
@@ -67,6 +109,11 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     var generation = release.view().generation();
     var set = release.view().catalog().publicationSetId();
     var publisher = release.live().publisher;
+    var catalog = mock(RowModelCatalog.class);
+    when(catalog.snapshot()).thenReturn(release);
+    var port = new CodelistV2Store(db,TENANT,catalog,1<<20);
+    assertThrows(RowModelCatalog.Temporary.class,() -> port.compatible(TENANT,release.view(),
+        OntopiaReleaseTest.B+"strumento",OntopiaReleaseTest.A+"Strumento"));
     // Lose the DB after the first page insert. Neither the page nor READY may commit.
     doCallRealMethod().doThrow(new TransientDataAccessResourceException("unavailable"))
         .doThrow(new TransientDataAccessResourceException("unavailable")).doCallRealMethod()
@@ -101,6 +148,7 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     assertEquals(0L,status.get("building"));
     assertEquals(Map.of("EMPTY",1L,"INVALID_PROJECTION",1L),status.get("reasons"));
     var previous = store.index(scheme,generation);
+    verifyAndServe(release,scheme);
     assertEquals(1,previous.pages().size());
     assertThrows(IllegalArgumentException.class, () -> new CodelistV2Store(db,"other").index(scheme,generation));
     var next = publish(2);

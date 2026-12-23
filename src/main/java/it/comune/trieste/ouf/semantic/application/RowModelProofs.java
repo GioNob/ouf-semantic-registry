@@ -8,9 +8,14 @@ import org.springframework.jdbc.core.JdbcTemplate;
 /** No original code, description or row is stored. The proof includes rejected alternatives. */
 final class RowModelProofs {
   private final JdbcTemplate db;
-  RowModelProofs(JdbcTemplate db) { this.db = db; }
+  final CodelistV2Identities identities;
+  RowModelProofs(JdbcTemplate db) { this(db,CodelistV2Identities.NONE); }
+  RowModelProofs(JdbcTemplate db, CodelistV2Identities identities) {
+    this.db = db;
+    this.identities = identities;
+  }
 
-  CodelistExchangeStore exchangeStore(RowModelCsvStore vault) { return new CodelistExchangeStore(db, vault); }
+  CodelistExchangeStore exchangeStore(RowModelCsvStore vault) { return new CodelistExchangeStore(db, vault, this); }
   CodelistIndexStore indexes() { return new CodelistIndexStore(db); }
   CodelistSessions sessions() { return new CodelistSessions(db, java.time.Clock.systemUTC()); }
 
@@ -46,7 +51,7 @@ final class RowModelProofs {
             var saved = JSON.createObjectNode();
             if (rs.getString(3) != null) {
               var published = read(rs.getBytes(3));
-              CodelistV2Exchange.check(published,receipt);
+              CodelistV2Exchange.check(published,receipt,identities);
               saved.set("published",published);
             } else CodelistV2Exchange.negative(receipt);
             saved.set("receipt",receipt);
