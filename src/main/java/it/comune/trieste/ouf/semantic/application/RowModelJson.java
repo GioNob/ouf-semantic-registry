@@ -243,7 +243,14 @@ final class RowModelJson {
         if (s.has("propertyNames") && !matches(root, JSON.getNodeFactory().textNode(key), s.get("propertyNames")))
           return path + ":propertyNames";
         var rule = s.path("properties").get(key);
-        if (rule == null) rule = s.get("additionalProperties");
+        boolean matched = false;
+        for (var pattern : s.path("patternProperties").properties()) {
+          if (!Pattern.compile(pattern.getKey(), Pattern.UNICODE_CHARACTER_CLASS).matcher(key).find()) continue;
+          matched = true;
+          String error = violation(root, entry.getValue(), pattern.getValue(), path + "." + key);
+          if (error != null) return error;
+        }
+        if (rule == null && !matched) rule = s.get("additionalProperties");
         if (rule != null) {
           String error = violation(root, entry.getValue(), rule, path + "." + key);
           if (error != null) return error;

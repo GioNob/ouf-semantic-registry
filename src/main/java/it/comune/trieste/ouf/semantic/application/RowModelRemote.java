@@ -341,15 +341,9 @@ public final class RowModelRemote {
     if (input.length > LIMIT) throw new TooLarge();
     var command = read(input);
     var version = command.path("expectedVersion");
+    var group = validateCommand(command);
     boolean indexed = extended(command.path("basis"));
-    require((!indexed || negotiation.codelistV1Enabled() && pins != null
-        && JSON.createArrayNode().add(CODELIST).equals(command.get("extensions")))
-        && command.size() == (indexed ? 5 : 4) && command.get("basis") instanceof ObjectNode
-        && version.isIntegralNumber() && version.longValue() >= 0, "ASSESS_COMMAND");
-    uuid(command.path("practiceRef"));
     var basis = (ObjectNode) command.get("basis");
-    require(!basis.has("result") && uuid(command.path("analysisId")).equals(basis.path("analysisId").textValue()),
-        "ASSESS_BASIS");
     if (!tenant.equals(basis.path("tenant").textValue())) throw new SecurityException();
     boolean second = V2.equals(basis.path("contract").textValue());
     if (second && !negotiation.v2Enabled()) throw new SecurityException();
@@ -365,7 +359,7 @@ public final class RowModelRemote {
     access(basis, dynamic);
     var release = catalog.snapshot();
     if (!JSON.valueToTree(release.view().catalog()).equals(basis.get("catalog"))) throw new Stale();
-    if (dynamic) return review(command, basis, release, authority);
+    if (dynamic) return review(command, basis, release, authority, group);
     if (second && "CSV".equals(basis.at("/source/mode").asText()))
       for (var item : basis.path("evidence")) require(!CsvReaderBinding.MARKER.equals(item.path("id").asText()), CsvReaderProofs.BINDING);
     var head = indexed ? pins.verification(tenant, source.profileId(), source.profileVersion(), sourceRef,
@@ -404,6 +398,26 @@ public final class RowModelRemote {
     if (release != catalog.snapshot()) throw new Stale();
     authority.require(sourceRef);
     return acknowledge(response, version.longValue(), receipt.result().status().name(), false);
+  }
+
+  private RowModelGateway.Selectors validateCommand(ObjectNode command) {
+    var version = command.path("expectedVersion");
+    boolean indexed = extended(command.path("basis"));
+    boolean readers = command.has("batchId") || command.has("expectedRevision");
+    require((!indexed || negotiation.codelistV1Enabled() && pins != null
+        && JSON.createArrayNode().add(CODELIST).equals(command.get("extensions")))
+        && (!readers || negotiation.csvReaderProofsV1() && command.has("batchId") && command.has("expectedRevision"))
+        && command.size() == 4 + (indexed ? 1 : 0) + (readers ? 2 : 0) && command.get("basis") instanceof ObjectNode
+        && version.isIntegralNumber() && version.canConvertToLong() && version.longValue() >= 0, "ASSESS_COMMAND");
+    uuid(command.path("practiceRef"));
+    var basis = (ObjectNode) command.get("basis");
+    require(!basis.has("result") && uuid(command.path("analysisId")).equals(basis.path("analysisId").textValue()),
+        "ASSESS_BASIS");
+    if (readers) {
+      require(pins != null && V2.equals(basis.path("contract").textValue())
+          && "CSV".equals(basis.at("/source/mode").textValue()), CsvReaderProofs.BINDING);
+    }
+    return RowModelPins.modelSelectors(command);
   }
 
   private void access(ObjectNode basis, boolean dynamic) {
@@ -455,21 +469,24 @@ public final class RowModelRemote {
     var binding = RowModelAssessmentService.binding(basis);
     var practice = practice(command, basis);
     long version = command.get("expectedVersion").longValue();
+    var identity = JSON.createArrayNode().add(binding.profileHash()).add(command.get("analysisId"))
+        .add(pin.asset().toString()).add(pin.fileHash());
+    if (pin.proofs() != null) identity.add(command.get("batchId")).add(command.get("expectedRevision"));
     return new RowModelCsvStore.Review(practice, version, basis.get("revision").longValue(),
-        binding.basisHash(), scope(practice, command), pin.digest(), hash(JSON.createArrayNode().add(binding.profileHash())
-            .add(command.get("analysisId")).add(pin.asset().toString()).add(pin.fileHash())));
+        binding.basisHash(), scope(practice, command), pin.digest(), hash(identity));
   }
 
   // What is being verified. Permissions are not part of it: every step checks the live ones.
-  private String intent(String basisHash, RowModelCatalog.Release release, int pageSize, RowModelPins.Pin pin) {
+  private String intent(RowModelCsvStore.Review review, RowModelCatalog.Release release, int pageSize, RowModelPins.Pin pin) {
+    String basisHash = review.basis();
     if (pin.proofs() != null) return CsvReaderRecovery.PREFIX + hash(JSON.createArrayNode().add(basisHash)
-        .add(release.view().generation()).add(pageSize).add(pin.digest()).add(pin.proofs().digest()));
+        .add(release.view().generation()).add(pageSize).add(pin.digest()).add(pin.proofs().digest()).add(review.identity()));
     return RowModelCsvStore.intent(JSON.createArrayNode().add(basisHash)
         .add(release.view().generation()).add(pageSize));
   }
 
   private ObjectNode review(ObjectNode command, ObjectNode basis, RowModelCatalog.Release release,
-      Authority authority) {
+      Authority authority, RowModelGateway.Selectors group) {
     var binding = RowModelAssessmentService.binding(basis);
     var draft = new RowModelProfile(basis, Map.of());
     int pageSize = pins.pageSize(draft.rowCount, draft.columns.size());
@@ -477,7 +494,7 @@ public final class RowModelRemote {
     if (extended(basis) && pin.evidenceHashes() == null) throw new SecurityException();
     var generation = pin.proofs() == null ? null : authority.generation();
     var selections = CsvReaderBinding.bind(draft, pin, pins::receipt, generation,
-        pin.proofs() == null ? null : release.evaluator().table().generation());
+        pin.proofs() == null ? null : release.evaluator().table().generation(), group);
     var review = identity(command, basis, pin);
     Runnable fence = () -> {
       if (release != catalog.snapshot()) throw new Stale();
@@ -486,7 +503,7 @@ public final class RowModelRemote {
       if (generation != null && !generation.equals(authority.generation())) throw new Stale();
     };
     fence.run();
-    var intent = intent(binding.basisHash(), release, pageSize, pin);
+    var intent = intent(review, release, pageSize, pin);
     var tenant = basis.get("tenant").textValue();
     var progress = selections.isEmpty() ? csv.admit(tenant, review, intent, basis.at("/plan/change"))
         : csv.admit(tenant, review, intent, basis.at("/plan/change"), UUID.fromString(command.get("analysisId").textValue()));
@@ -536,6 +553,7 @@ public final class RowModelRemote {
     command.set("basis", basis);
     command.remove("manifest");
     var generation = command.remove("generation").asText();
+    var group = validateCommand(command);
     var source = basis.at("/source/sourceId").asText();
     authority.requireDraft(source);
     access(basis, true);
@@ -543,10 +561,10 @@ public final class RowModelRemote {
     var pageSize = pins.pageSize(draft.rowCount, draft.columns.size());
     var current = pins.model(command, release, authority);
     var policy = current.proofs() == null ? null : authority.generation();
-    if (current.proofs() != null) CsvReaderBinding.bind(draft, current, pins::receipt, policy,
-        release.evaluator().table().generation());
+    CsvReaderBinding.bind(draft, current, pins::receipt, policy,
+        current.proofs() == null ? null : release.evaluator().table().generation(), group);
     if (!generation.equals(wireGeneration(release.view())) || !JSON.valueToTree(release.view().catalog()).equals(basis.get("catalog"))
-        || !claim.inherited() && !claim.pin().equals(intent(review.basis(), release, pageSize, current))
+        || !claim.inherited() && !claim.pin().equals(intent(review, release, pageSize, current))
         || !review.equals(identity(command, basis, current))) throw new Stale();
     Runnable fence = () -> {
       if (release != catalog.snapshot()) throw new Stale();

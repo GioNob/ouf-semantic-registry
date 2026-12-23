@@ -159,6 +159,9 @@ public final class RowModelPins {
     var ref = basis.at("/source/unitProfileRef");
     require(ref.path("profileVersion").canConvertToInt(), "PROFILE_VERSION");
     var links = exchangeEnabled && extended(basis) ? membership(command) : null;
+    var group = modelSelectors(command);
+    if (group != null && (!readers || !command.get("analysisId").equals(basis.get("analysisId")))
+        || links != null && !Objects.equals(group, links.group())) throw new SecurityException();
     // Onboarding persists the assess command before dispatch, including HTTP re-entry after PAUSED.
     return fetch(UUID.fromString(uuid(ref.path("profileId"))), ref.get("profileVersion").intValue(), release, true,
         () -> authority.requireDraft(basis.at("/source/sourceId").textValue()), pin -> {
@@ -166,9 +169,10 @@ public final class RowModelPins {
           || !pin.fileHash().equals(basis.at("/source/observed/fileHash").textValue())) throw new SecurityException();
       if (links != null) links.check(pin);
       new RowModelNegotiation(true, List.of(pin.source())).check(basis);
+      require((group != null) == (pin.proofs() != null), CsvReaderProofs.BINDING);
       if (pin.proofs() != null) pin.proofs().checkSource(basis.path("source"));
       authority.requireDraft(pin.source().sourceId());
-    }, false, links != null, links == null ? null : links.group());
+    }, false, links != null, group);
   }
 
   Pin codelist(String actual, String sourceId, String profileHash, RowModelCatalog.Release release,
@@ -211,11 +215,20 @@ public final class RowModelPins {
     }, collection, true, selectors);
   }
 
+  static RowModelGateway.Selectors modelSelectors(ObjectNode command) {
+    if (!command.has("batchId") && !command.has("expectedRevision")) return null;
+    require(command.has("practiceRef"), CsvReaderProofs.BINDING);
+    return selectors(command);
+  }
+
   static RowModelGateway.Selectors selectors(ObjectNode request) {
     if (request == null || !request.has("practiceRef")) return null;
+    var revision = request.path("expectedRevision");
+    require(revision.isIntegralNumber() && revision.canConvertToInt() && revision.intValue() >= 0
+        && request.path("batchId").isTextual() && request.path("batchId").asText().matches("[0-9a-f]{64}"), CsvReaderProofs.BINDING);
     return new RowModelGateway.Selectors(UUID.fromString(uuid(request.path("practiceRef"))),
         request.path("batchId").textValue(), UUID.fromString(uuid(request.path("analysisId"))),
-        request.path("expectedRevision").intValue());
+        revision.intValue());
   }
 
   static String stableDigest(ObjectNode pin) {
@@ -239,7 +252,7 @@ public final class RowModelPins {
   private Pin fetch(UUID profile, int version, RowModelCatalog.Release release, boolean durable, Runnable admission,
       java.util.function.Consumer<Pin> verify, boolean collection, boolean technical,
       RowModelGateway.Selectors selectors) {
-    byte[] raw = technical ? gateway.verificationPin(profile, version, admission, selectors)
+    byte[] raw = technical || selectors != null ? gateway.verificationPin(profile, version, admission, selectors)
         : gateway.pin(profile, version, admission, durable);
     if (raw == null || raw.length == 0) throw new RowModelGateway.Rejected();
     if (raw.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
