@@ -163,7 +163,7 @@ class CodelistV2ExchangeTest {
     var remote = remote(db,proofs);
     var result = remote.codelist(JSON.writeValueAsBytes(request),tenant,ref -> {});
     assertEquals("ouf.codelist.summary.v2",result.at("/summary/contract").asText());
-    assertEquals(7,result.get("summary").size());
+    assertEquals(8,result.get("summary").size());
     assertEquals(16,result.at("/receipt/rows/matched").asInt());
     verify(gateway,times(2)).verificationPinV2(any(),eq(1),any(),isNull());
     verify(sessions).complete(any(),any());

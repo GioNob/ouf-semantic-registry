@@ -442,10 +442,7 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
           OntopiaSnapshotBuilder.write(build, dir);
           return OntopiaMirrorProviderTest.provider(dir, OntopiaMirrorProviderTest.manifestPin(dir), OntopiaSnapshot.ONTO);
         } finally {
-          Files.deleteIfExists(dir.resolve(OntopiaSnapshot.ARTIFACT));
-          Files.deleteIfExists(dir.resolve(OntopiaSnapshot.MANIFEST));
-          Files.deleteIfExists(dir);
-          Files.deleteIfExists(temp);
+          org.springframework.util.FileSystemUtils.deleteRecursively(temp);
         }
       }
     }
