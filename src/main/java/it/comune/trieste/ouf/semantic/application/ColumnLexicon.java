@@ -21,6 +21,7 @@ final class ColumnLexicon {
       "di del della dello dell dei degli delle da dal dalla dalle in nel nella nell a ad al alla allo all ai " +
       "alle per con su sul sulla il lo la i gli le l un uno una e ed o od d of the to for and on at by an " +
       "ha has have is are che se si s").split(" ")));
+  private static final String LITERAL = org.apache.jena.vocabulary.RDFS.Literal.getURI();
   private static final Pattern CAMEL = Pattern.compile("(?<=[\\p{Ll}0-9])(?=\\p{Lu})|(?<=\\p{Lu})(?=\\p{Lu}\\p{Ll})");
   private static final Pattern MARKS = Pattern.compile("\\p{M}+");
   private static final Pattern WORD = Pattern.compile("[\\p{L}0-9]+");
@@ -86,8 +87,7 @@ final class ColumnLexicon {
     var counts = new TreeMap<String,Integer>();
     var families = new HashMap<String,String>();
     var assigned = new HashMap<String,Role>();
-    var votes = new HashMap<String,Map<String,Integer>>();
-    var sources = new HashMap<String,Map<String,Set<String>>>();
+    var votes = new Votes();
     for (var term : terms.values()) {
       term.forms().words().forEach(w -> counts.merge(w, 1, Integer::sum));
       if (term.kind() == ColumnIndex.Kind.CLASS) continue;
@@ -100,21 +100,10 @@ final class ColumnLexicon {
       if (role != null) assigned.put(term.iri(), role);
       if (role == null && parents.size() == 1) continue;
       families.put(term.iri(), top);
-      for (String head : term.forms().heads()) {
-        votes.computeIfAbsent(head, k -> new TreeMap<>()).merge(top, 1, Integer::sum);
-        sources.computeIfAbsent(head, k -> new HashMap<>()).computeIfAbsent(top, k -> new HashSet<>())
-            .add(term.namespace());
-      }
+      votes.add(term.forms().heads(), top, term.namespace());
     }
-    var learned = new TreeMap<String,Signal>();
-    votes.forEach((head, histogram) -> {
-      var best = Collections.max(histogram.entrySet(), Map.Entry.<String,Integer>comparingByValue()
-          .thenComparing(Map.Entry.comparingByKey()));
-      Role role = generics.role(best.getKey());
-      double ratio = best.getValue() / (.5 + histogram.values().stream().mapToInt(Integer::intValue).sum());
-      if (role != null && ratio >= .6 && best.getValue() >= 3 && sources.get(head).get(best.getKey()).size() >= 2)
-        learned.put(head, new Signal(role, ratio));
-    });
+    votes.namesBesideCodes(terms, families.keySet(), assigned, generics);
+    var learned = votes.signals(generics);
     for (var term : terms.values()) {
       var head = learned.get(term.forms().localHead());
       if (!families.containsKey(term.iri()) && term.kind() == ColumnIndex.Kind.LITERAL
@@ -131,6 +120,63 @@ final class ColumnLexicon {
     stems = Collections.unmodifiableMap(roots);
     signals = Map.copyOf(learned);
     roles = Map.copyOf(assigned);
+  }
+
+  /** Families seen for each head word, and the independent sources that prove them. */
+  private static final class Votes {
+    private final Map<String,Map<String,Integer>> counts = new TreeMap<>();
+    private final Map<String,Map<String,Set<String>>> sources = new HashMap<>();
+
+    void add(Set<String> heads, String family, String source) {
+      for (String head : heads) {
+        counts.computeIfAbsent(head, k -> new TreeMap<>()).merge(family, 1, Integer::sum);
+        sources.computeIfAbsent(head, k -> new HashMap<>()).computeIfAbsent(family, k -> new HashSet<>()).add(source);
+      }
+    }
+
+    Map<String,Signal> signals(Generics generics) {
+      var learned = new TreeMap<String,Signal>();
+      counts.forEach((head, histogram) -> {
+        var best = Collections.max(histogram.entrySet(), Map.Entry.<String,Integer>comparingByValue()
+            .thenComparing(Map.Entry.comparingByKey()));
+        Role role = generics.role(best.getKey());
+        double ratio = best.getValue() / (.5 + histogram.values().stream().mapToInt(Integer::intValue).sum());
+        if (role != null && ratio >= .6 && best.getValue() >= 3 && sources.get(head).get(best.getKey()).size() >= 2)
+          learned.put(head, new Signal(role, ratio));
+      });
+      return learned;
+    }
+
+    /** Many ontologies leave "code of X" and "designation of X" without a family. On the class X the code is known
+     * by its head: the only other text that just adds a word to the class name is its name. Every class is a source. */
+    void namesBesideCodes(Map<String,ColumnIndex.Term> terms, Set<String> declared, Map<String,Role> assigned,
+        Generics generics) {
+      var learned = signals(generics);
+      var owned = new TreeMap<String,List<ColumnIndex.Term>>();
+      for (var term : terms.values())
+        if (term.kind() == ColumnIndex.Kind.LITERAL && term.domains().size() == 1 && term.domains().getFirst().size() == 1)
+          owned.computeIfAbsent(term.domains().getFirst().iterator().next(), k -> new ArrayList<>()).add(term);
+      owned.forEach((iri, properties) -> {
+        if (!terms.containsKey(iri)) return;
+        var subject = terms.get(iri).forms().words();
+        boolean code = false;
+        var texts = new TreeMap<String,Set<String>>();
+        for (var p : properties) {
+          var heads = new TreeSet<String>();
+          for (String head : p.forms().heads()) for (var label : p.forms().labels())
+            if (label.size() > 1 && label.contains(head)
+                && label.stream().allMatch(w -> w.equals(head) || subject.contains(w))) heads.add(head);
+          if (heads.isEmpty()) continue;
+          boolean family = declared.contains(p.iri());
+          if (family ? assigned.get(p.iri()) == Role.IDENTIFIER : heads.stream().map(learned::get)
+              .anyMatch(s -> s != null && s.role() == Role.IDENTIFIER)) code = true;
+          else if (p.ranges().stream().flatMap(Set::stream).allMatch(t -> t.equals(LITERAL)
+              || AssessmentRules.literalType(t) == TableDiscovery.DataType.STRING)) texts.put(p.iri(), heads);
+        }
+        if (code && texts.size() == 1 && !declared.contains(texts.firstKey()))
+          add(texts.firstEntry().getValue(), generics.name(), iri);
+      });
+    }
   }
 
   Role role(String iri) { return roles.get(iri); }

@@ -152,6 +152,53 @@ class ColumnMeaningTest {
     assertThat(own.hits()).anyMatch(h -> h.semanticId().equals(id) && h.score()==8000);
   }
 
+  // Invented words. "kilu" is the code by family, "zorba" stands beside it without any family.
+  private static List<String> searchInvented(java.util.function.Consumer<Map<String,ColumnIndex.Term>> change) {
+    var g=ColumnMeasureTest.GENERICS;
+    var words=new TreeMap<String,ColumnIndex.Term>();
+    String string="http://www.w3.org/2001/XMLSchema#string", x="https://example.test/x/", y="https://example.test/y/";
+    invent(words,g.name(),"nome",List.of(),null,string);
+    invent(words,g.identifier(),"identificativo",List.of(),null,string);
+    for (String subject : List.of(x+"Brina",x+"Falena",y+"Quarzo"))
+      invent(words,subject+"Kilu","kilu "+subject.substring(subject.lastIndexOf('/')+1),List.of(g.identifier()),subject,string);
+    for (String subject : List.of("Ortica","Bufera","Meteora")) {
+      invent(words,x+subject,subject,List.of(),null,null);
+      invent(words,x+subject+"Kilu","kilu "+subject,List.of(),x+subject,string);
+      invent(words,x+subject+"Zorba","zorba "+subject,List.of(),x+subject,string);
+    }
+    invent(words,x+"Vela","vela",List.of(),null,null);
+    change.accept(words);
+    var request=new Request(ColumnMeasureTest.SET,x+"Vela",1,5,List.of(ColumnMeasureTest.intent("zorba")));
+    return new ColumnIndex(words,g).search(request).results().getFirst().hits().stream().map(Hit::semanticId).toList();
+  }
+
+  private static void invent(Map<String,ColumnIndex.Term> terms,String iri,String label,List<String> parents,
+                             String domain,String range) {
+    int cut=iri.lastIndexOf('/')+1;
+    terms.put(iri,new ColumnIndex.Term(iri,UUID.randomUUID(),"1",range==null ? ColumnIndex.Kind.CLASS : ColumnIndex.Kind.LITERAL,
+        iri.substring(0,cut),Map.of("",label),ColumnLexicon.Forms.of(Map.of("it",List.of(label)),iri.substring(cut)),
+        Set.copyOf(parents),range==null ? List.of() : List.of(Set.of(domain==null ? "http://www.w3.org/2002/07/owl#Thing" : domain)),
+        range==null ? List.of() : List.of(Set.of(range)),false));
+  }
+
+  @Test void theOnlyTextBesideTheCodeTeachesTheWordForName() {
+    String x="https://example.test/x/", string="http://www.w3.org/2001/XMLSchema#string";
+    assertThat(searchInvented(words -> {})).containsExactly(ColumnMeasureTest.GENERICS.name());
+    // Two classes are not enough, nor is a class without its code.
+    assertThat(searchInvented(words -> words.remove(x+"BuferaZorba"))).isEmpty();
+    assertThat(searchInvented(words -> words.remove(x+"BuferaKilu"))).isEmpty();
+    // With another text on the same class nothing tells which one is the name.
+    assertThat(searchInvented(words -> invent(words,x+"BuferaTundra","tundra Bufera",List.of(),x+"Bufera",string))).isEmpty();
+    // A number is not a name. A declared family counts more than the position.
+    assertThat(searchInvented(words -> invent(words,x+"BuferaZorba","zorba Bufera",List.of(),x+"Bufera",
+        "http://www.w3.org/2001/XMLSchema#integer"))).isEmpty();
+    assertThat(searchInvented(words -> {
+      invent(words,x+"note","note",List.of(),null,string);
+      for (String subject : List.of("Ortica","Bufera","Meteora"))
+        invent(words,x+subject+"Zorba","zorba "+subject,List.of(x+"note"),x+subject,string);
+    })).isEmpty();
+  }
+
   @Test void coldIndexCoalescesAndRechecksAuthorizationAndPublication() throws Exception {
     var catalog=org.mockito.Mockito.mock(RowModelCatalog.class);
     var set=ColumnMeasureTest.SET;
