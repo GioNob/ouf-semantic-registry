@@ -24,6 +24,8 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   static final String READ = "ouf.semantic.row-model.read";
   static final String ASSESS = "ouf.semantic.row-model.assess";
   // Onboarding CsvDraftRule.compile publishes one member per capability.
+  private static final AuthorizationPolicy.GrantConstraints STABLE = new AuthorizationPolicy.GrantConstraints(
+      "ALLOW", null, "semantic.row-model", null, Map.of("module", "SEMANTIC"), null, null, null, null, null);
   private static final AuthorizationPolicy.GrantConstraints DRAFT = new AuthorizationPolicy.GrantConstraints(
       "ALLOW", null, "semantic.row-model", null, Map.of("sourceMode", "CSV", "sourceState", "DRAFT"),
       null, null, null, null, null);
@@ -236,19 +238,26 @@ public final class RowModelApi implements RowModelDatabaseErrors {
       requirePeer(request);
       var bundle = live(request);
       String key = artifact ? "digest" : "indexRef";
-      if (codes) {
-        var scoped = bundle.grants().stream().filter(g -> {
-          var rule = g.constraints();
-          return rule != null && ("DENY".equals(rule.effect()) || ref.equals(rule.resourceId())
-              || ref.equals(rule.resourceAttributes().get(key)));
-        }).toList();
-        bundle = new AuthorizationPolicy.PolicyBundle(bundle.bundleId(),bundle.version(),bundle.publishedAt(),
-            bundle.capabilities(),scoped);
-      }
+      if (codes) bundle = readerGrants(bundle, actor, key, ref);
       requireGrant(bundle, actor, new ResourceContext("semantic.row-model", ref, actor.tenantId(), null,
           Map.of("module", "SEMANTIC", key, ref)), capability);
     };
     return artifact ? remote.artifact(body, settings.tenant(), reader) : remote.indexPage(body, settings.tenant(), reader);
+  }
+
+  // A reader holds a permission for one document, or the stable one of its service that THS confirms once.
+  // Naming each new document would need an administrator at every load.
+  static AuthorizationPolicy.PolicyBundle readerGrants(AuthorizationPolicy.PolicyBundle bundle,
+      PrincipalContext actor, String key, String ref) {
+    var scoped = bundle.grants().stream().filter(g -> {
+      var rule = g.constraints();
+      return rule != null && ("DENY".equals(rule.effect()) || ref.equals(rule.resourceId())
+          || ref.equals(rule.resourceAttributes().get(key))
+          || STABLE.equals(rule) && g.subjectId() == null && g.organizationId() == null
+              && actor.servicePrincipalId().equals(g.servicePrincipalId()));
+    }).toList();
+    return new AuthorizationPolicy.PolicyBundle(bundle.bundleId(),bundle.version(),bundle.publishedAt(),
+        bundle.capabilities(),scoped);
   }
 
   long ready(HttpServletRequest request, String scope, String cause) {

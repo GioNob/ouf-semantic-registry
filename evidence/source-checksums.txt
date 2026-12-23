@@ -196,7 +196,7 @@ ffbc4956993aa0e7a3b8515e7cb2cf628a6ef96291cbb1a48e34844f7531b14a  src/main/java/
 6ff4de46f11e1991ab0e0fcb81ce3a8ccb115b80cc521e12762fcd1b26dd64d7  src/main/java/it/comune/trieste/ouf/semantic/api/PublishedBatchApi.java
 f127bb5ab8e05ff68f40723ac83b35704009103c363320371500ee38039ae558  src/main/java/it/comune/trieste/ouf/semantic/api/ReferenceBatchBody.java
 8112bc648c0f4e648eb9d4a4e830a681f3a7d9e35cea671445e7fc579affb39c  src/main/java/it/comune/trieste/ouf/semantic/api/RequestObservabilityFilter.java
-820ee83d28694b5b713d5080c42bd43a72dd6434baba1455785404eb36344083  src/main/java/it/comune/trieste/ouf/semantic/api/RowModelApi.java
+7252decc5cf440c6065984bcf8d8041543f3c0e609f8efd9014c17f3cd8ade54  src/main/java/it/comune/trieste/ouf/semantic/api/RowModelApi.java
 f99b4cc7c5d27e6ea984cb9ae8dccfa9ba51a1838767ac1395a155bfc3592150  src/main/java/it/comune/trieste/ouf/semantic/api/RowModelDatabaseErrors.java
 bebf5ef2329e33e1abeb099333a72fb07d0122ac3928fb796fa295382513415f  src/main/java/it/comune/trieste/ouf/semantic/api/RowModelRecoveryApi.java
 b0a3d9be661cbc7c34ec8287523dd565a47588d748692ba782b0ef8f0272c1af  src/main/java/it/comune/trieste/ouf/semantic/api/SemanticAuthorizationBoundary.java
@@ -407,6 +407,7 @@ dde041b981d5994a1c8e0dd622a6c84974623cd83d0fcf349b8032b961050356  src/test/java/
 cf677cf3c3fbd17b86cda344e603420a3ddf789dc147bd04fa6667f2d9bfcc35  src/test/java/it/comune/trieste/ouf/semantic/api/ProblemHandlerConflictLogTest.java
 b7e392aa4dfc26b601c885b72f32966f383a6380f5e2274aea5bbb785100749f  src/test/java/it/comune/trieste/ouf/semantic/api/ReferenceBatchBodyTest.java
 461ae0965e1463f8784aa5f55af8b8ea27551c6103e95655edb3aa793853b79a  src/test/java/it/comune/trieste/ouf/semantic/api/RowModelApiTest.java
+0377473c222fbac4a985bc77d4688f50c5afdfad28d47987427af266d8a9701c  src/test/java/it/comune/trieste/ouf/semantic/api/RowReaderGrantTest.java
 0fc80a1a18df7b28d385a70fbc1bb9a70c4e162f865ff93e519ea5ecb6cc7ed5  src/test/java/it/comune/trieste/ouf/semantic/api/SemanticProposalReceiptHttpTest.java
 95e0487f75297893b9c06875e4fc673974c1fa09d6d29ea231457f27218eb344  src/test/java/it/comune/trieste/ouf/semantic/api/SemanticProposalReceiptVerifierTest.java
 422bc87d49a1c56a687472cdc57c5e4544b0355f7c3b88d1f7e7a31a0e469257  src/test/java/it/comune/trieste/ouf/semantic/api/TableDiscoveryApiBodyLimitTest.java
