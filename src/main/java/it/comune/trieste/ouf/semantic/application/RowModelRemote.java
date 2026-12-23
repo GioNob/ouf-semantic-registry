@@ -344,7 +344,7 @@ public final class RowModelRemote {
       if (second) {
         require(CodelistV2Exchange.select(result,"VERIFY",true),CodelistV2Contract.VERSION);
         // Keep internal diagnostics out of the public summary.
-        ((ObjectNode)result.get("summary")).retain("contract","status","reason","distinct","rows","route","meaning","explanation");
+        CodelistV2Verification.prepareResponse(result,request.get("evidence"));
       } else exchange(result, "verified");
       if (canonical(result).getBytes(UTF_8).length > LIMIT) throw new TooLarge();
       if (replay && result.has("receipt"))

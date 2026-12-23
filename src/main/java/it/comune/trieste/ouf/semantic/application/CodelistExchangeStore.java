@@ -182,12 +182,20 @@ final class CodelistExchangeStore {
 
   private static ObjectNode result(String kind, String digest, JsonNode content, boolean second) {
     require(hash(content).equals(digest), "CODELIST_CONTENT");
-    var result = JSON.createObjectNode().put("kind",kind).put("digest",digest);
-    result.set("content",content);
+    var result = envelope(kind,digest,content);
     if (second) {
       CodelistV2Contract.shape(content,kind);
-    } else exchange(result, "artifactResult");
-    if (canonical(result).getBytes(UTF_8).length > ARTIFACT_BYTES) throw new RowModelRemote.TooLarge();
+      CodelistV2Exchange.bounded(result);
+    } else {
+      exchange(result, "artifactResult");
+      if (canonical(result).getBytes(UTF_8).length > ARTIFACT_BYTES) throw new RowModelRemote.TooLarge();
+    }
+    return result;
+  }
+
+  static ObjectNode envelope(String kind, String digest, JsonNode content) {
+    var result = JSON.createObjectNode().put("kind",kind).put("digest",digest);
+    result.set("content",content);
     return result;
   }
 
@@ -213,8 +221,6 @@ final class CodelistExchangeStore {
         }, tenant, hash(request.get("sourceId")), request.get("generation").asText(), kind, digest,
         CodelistV2Exchange.selected(request));
     if (rows.isEmpty()) throw new RowModelRemote.Stale();
-    var response = rows.getFirst();
-    if (CodelistV2Exchange.selected(request)) CodelistV2Exchange.bounded(response);
-    return response;
+    return rows.getFirst();
   }
 }

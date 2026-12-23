@@ -66,6 +66,38 @@ class CodelistV2SelectionTest {
     return CodelistV2Verification.evaluate(proposal, evidence, Arrays.asList(indexes), () -> {});
   }
 
+  @Test void oversizedEvidenceAbstainsBeforeReceipt() {
+    for (int n=0;n<2100;n++) {
+      var value = "K"+n+"x".repeat(1000);
+      concept(n).putArray("notations").add(value);
+      observe(value,1);
+    }
+    seal(base);
+    var result = verify(base);
+    CodelistV2Verification.prepareResponse(result,evidence);
+    assertEquals("ABSTAINED",result.at("/summary/status").asText());
+    assertEquals("EVIDENCE_LIMIT",result.at("/summary/reason").asText());
+    assertFalse(result.has("published") || result.has("receipt"));
+  }
+
+  @Test void limitIncludesArtifactEnvelopeAndCountsUtf8Bytes() {
+    var content = JSON.createObjectNode().put("text","è");
+    var result = JSON.createObjectNode();
+    result.putObject("published");
+    result.putObject("summary");
+    var receipt = result.putObject("receipt");
+    var envelope = CodelistExchangeStore.envelope("evidence",hash(content),content);
+    int padding = RowModelRemote.LIMIT - canonical(envelope).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    for (int extra=0;extra<=1;extra++) {
+      content.put("text","è"+"a".repeat(padding+extra));
+      receipt.put("evidenceHash",hash(content));
+      var copy = result.deepCopy();
+      CodelistV2Verification.prepareResponse(copy,content);
+      assertEquals(extra==0,copy.has("published"));
+      assertEquals(extra==0,copy.has("receipt"));
+    }
+  }
+
   @Test void sparseAndRepeatedShortHitsDoNotProveTheScheme() {
     for (int n=0;n<10;n++) {
       if (n<2) concept(n);
@@ -90,6 +122,9 @@ class CodelistV2SelectionTest {
     assertEquals("INCOMPATIBLE",result.at("/receipt/status").asText());
     assertEquals(7,result.at("/receipt/rows/missing").asInt());
     assertEquals(3,result.at("/summary/notFound/rows").asInt());
+    CodelistV2Verification.prepareResponse(result,evidence);
+    assertFalse(result.path("summary").has("notFound"));
+    assertTrue(result.at("/summary/explanation").asText().contains("Valori non trovati (distinti 1, righe 3)"));
     assertFalse(result.has("published"));
   }
 

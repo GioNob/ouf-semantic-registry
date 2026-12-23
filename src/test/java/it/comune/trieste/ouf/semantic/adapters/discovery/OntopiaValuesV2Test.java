@@ -53,7 +53,9 @@ class OntopiaValuesV2Test {
       Files.writeString(dir.resolve(OntopiaClosure.FILE)," ",StandardOpenOption.APPEND);
       assertThrows(IOException.class, () -> OntopiaValuesV2.read(mirror,values));
     } finally { System.setProperty("java.io.tmpdir",tmp); }
-    assertThrows(IllegalArgumentException.class, () -> v2.concepts(prefix+"bad",null).iterator().next());
+    var invalid = v2.concepts(prefix+"bad",null).iterator().next();
+    assertEquals("INVALID",invalid.at("/intervals/0/from").asText());
+    assertTrue(invalid.path("identities").isEmpty());
     assertFalse(v2.concepts(prefix+"empty",null).iterator().hasNext());
     var chunks = new java.util.ArrayList<byte[]>();
     v2.checkpoint(chunks::add);

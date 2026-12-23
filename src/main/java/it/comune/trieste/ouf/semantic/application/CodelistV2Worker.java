@@ -132,9 +132,19 @@ final class CodelistV2Worker {
         digest.update(bytes);
         return bytes;
       }).iterator();
-      var restored = OntopiaValuesV2.restore(r.provider,values,chunks);
-      require(ticket.checkpoint.equals(HexFormat.of().formatHex(digest.digest())),"CHECKPOINT_DRIFT");
-      return restored;
+      try {
+        var restored = OntopiaValuesV2.restore(r.provider,values,chunks);
+        if (ticket.checkpoint.equals(HexFormat.of().formatHex(digest.digest()))) return restored;
+      } catch (IOException | org.springframework.dao.EmptyResultDataAccessException invalid) {
+        // A missing or unreadable chunk invalidates the whole staging copy.
+      }
+      tx.executeWithoutResult(status -> {
+        renew(ticket);
+        db.update("delete from ouf_sem.codelist_v2_checkpoint where run_id=?",ticket.id);
+        db.update("update ouf_sem.codelist_v2_run set checkpoint_hash=null,chunks=null where id=?",ticket.id);
+        pause(ticket,"CLOSURE_INVALID");
+      });
+      return null;
     }
     var projection = OntopiaValuesV2.read(r.provider,values);
     renew(ticket);
@@ -188,6 +198,7 @@ final class CodelistV2Worker {
           """,(rs,i) -> new Scheme(rs.getObject(1,UUID.class),rs.getString(2)),ticket.id);
       if (!pending.isEmpty()) {
         var links = links(r,ticket,values);
+        if (links==null) return; // Invalid checkpoint discarded, retry already scheduled.
         for (var scheme : pending) {
           renew(ticket);
           build(r,ticket,scheme,values,links,profile,levels.getOrDefault(scheme.iri,Collections.emptySortedSet()));
@@ -212,8 +223,7 @@ final class CodelistV2Worker {
     } catch (ArtifactService.Conflict draining) { pause(ticket,"ADMISSION_CHANGED"); }
     catch (CancellationException stopped) { pause(ticket,"INTERRUPTED"); }
     catch (RuntimeException | Error error) {
-      pause(ticket,RowModelFailure.database(error) ? "STORAGE_UNAVAILABLE"
-          : "CHECKPOINT_DRIFT".equals(error.getMessage()) ? "CLOSURE_INVALID" : "BUILD_FAILED");
+      pause(ticket,RowModelFailure.database(error) ? "STORAGE_UNAVAILABLE" : "BUILD_FAILED");
     }
   }
 

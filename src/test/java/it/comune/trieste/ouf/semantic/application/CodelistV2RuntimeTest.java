@@ -158,6 +158,28 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     assertEquals(1,db.queryForObject("select count(*) from ouf_sem.codelist_v2_run where state='BLOCKED' and token is null and not is_current and publication_set_id=?",Integer.class,set));
   }
 
+  @org.junit.jupiter.api.Order(4)
+  @Test void discardsAlteredCheckpointAndRebuildsAfterRestart() throws Exception {
+    var release = publish(6);
+    var set = release.view().catalog().publicationSetId();
+    doCallRealMethod().doThrow(new ArtifactService.Conflict(DiscoveryFrame.DENIED))
+        .doCallRealMethod().when(release.live().publisher).checkFrame();
+    restart().advance(release);
+    assertEquals(1,db.update("""
+        update ouf_sem.codelist_v2_run set checkpoint_hash=repeat('0',64),next_at=now()
+        where publication_set_id=? and checkpoint_hash is not null
+        """,set));
+    restart().advance(release);
+    assertTrue(db.queryForObject("""
+        select state='PAUSED' and reason='CLOSURE_INVALID' and checkpoint_hash is null and chunks is null
+          and not exists(select from ouf_sem.codelist_v2_checkpoint where run_id=r.id)
+        from ouf_sem.codelist_v2_run r where publication_set_id=?
+        """,Boolean.class,set));
+    db.update("update ouf_sem.codelist_v2_run set next_at=now() where publication_set_id=?",set);
+    restart().advance(release);
+    assertEquals("DONE",CodelistV2Store.status(db,TENANT,set).get("state"));
+  }
+
   @org.junit.jupiter.api.Order(3)
   @Test void restoresReadFailureAndLegacyStopWithoutOperator() throws Exception {
     var release = publish(5);

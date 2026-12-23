@@ -101,6 +101,10 @@ class CodelistV2BridgeTest {
     assertEquals("DIRECT_UNIQUE",result.at("/published/rule/identityPolicy/algorithm").asText());
     assertEquals(1,result.at("/summary/stableReference/distinct").asInt());
     assertEquals(2,result.at("/summary/stableReference/rows").asInt());
+    var response = result.deepCopy();
+    CodelistV2Verification.prepareResponse(response,f.evidence);
+    assertTrue(response.at("/summary/explanation").asText().contains("Valori con riferimento stabile (distinti 1, righe 2)"));
+    assertFalse(response.path("summary").has("stableReference"));
     assertFalse(canonical(result.get("summary")).contains("identity.invalid"));
     CodelistV2Exchange.check(result.get("published"),result.get("receipt"),grants);
     assertThrows(RowModelRemote.Stale.class,() -> CodelistV2Exchange.check(
@@ -182,6 +186,9 @@ class CodelistV2BridgeTest {
     var selection = store.select(f.tenant,f.view,"p","r");
     var result = CodelistV2Verification.evaluate(f.fixture.proposal,f.fixture.evidence,selection,CodelistV2Identities.NONE,() -> {});
     assertEquals(1,result.at("/summary/degraded/INVALID_INTERVAL").asInt());
+    CodelistV2Verification.prepareResponse(result,f.fixture.evidence);
+    assertFalse(result.path("summary").has("degraded"));
+    assertTrue(result.at("/summary/explanation").asText().contains("Vocabolari non verificabili (1)"));
     assertEquals(16,result.at("/receipt/rows/matched").asInt());
     assertSame(selection.ready().getFirst(),store.select(f.tenant,f.view,"p","r").ready().getFirst());
     for (var page : pages) verify(page,times(1)).getBytes(2);

@@ -94,6 +94,33 @@ final class CodelistV2Verification {
     return result;
   }
 
+  // Apply to both fresh evaluations and durable checkpoints before saving any proof.
+  static void prepareResponse(ObjectNode result, JsonNode evidence) {
+    var summary = (ObjectNode)result.get("summary");
+    if (result.has("published")) {
+      try {
+        CodelistV2Exchange.bounded(CodelistExchangeStore.envelope("evidence",
+            result.at("/receipt/evidenceHash").asText(),evidence));
+      } catch (RowModelRemote.TooLarge limit) {
+        result.remove(List.of("published","receipt"));
+        summary.put("status","ABSTAINED").put("reason","EVIDENCE_LIMIT").put("route","")
+            .put("explanation","L’evidenza supera il limite di 2 MiB per lo scambio di artefatti.");
+      }
+    }
+    long degraded = 0;
+    for (var count : summary.path("degraded")) degraded += count.asLong();
+    var missing = summary.path("notFound");
+    var stable = summary.path("stableReference");
+    String explanation = summary.path("explanation").asText();
+    summary.put("explanation",explanation + (explanation.endsWith(".") ? " " : ". ")
+        + "Vocabolari non verificabili (" + degraded + "). "
+        + "Valori non trovati (distinti " + missing.path("distinct").asLong()
+        + ", righe " + missing.path("rows").asLong() + ")."
+        + (result.has("published") ? " Valori con riferimento stabile (distinti "
+            + stable.path("distinct").asLong() + ", righe " + stable.path("rows").asLong() + ")." : ""));
+    summary.retain("contract","status","reason","distinct","rows","route","meaning","explanation");
+  }
+
   private static ObjectNode route(JsonNode field, String criterion, JsonNode detail) {
     var spec = JSON.createObjectNode().put("criterion",criterion);
     spec.set("field",field.get("field"));
