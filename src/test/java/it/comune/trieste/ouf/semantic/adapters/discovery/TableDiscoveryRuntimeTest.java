@@ -154,6 +154,24 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
             .param("pin",selected.pinHash()).query(Long.class).single()).isEqualTo(1L);
         var foreign = new AssessRequest(batch,2L,candidate,request.target());
         assertThatThrownBy(() -> dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,foreign,context)).hasMessage(STALE);
+        // The revision is fixed for the whole practice: an expired receipt must give way, more than once.
+        for (int round=0; round<2; round++) {
+          var previous = receipt;
+          db.sql("alter table ouf_sem.discovery_assessment disable trigger user").update();
+          db.sql("update ouf_sem.discovery_assessment set expires_at=clock_timestamp()-interval '1 second' where analysis_id=:a")
+              .param("a",batch).update();
+          db.sql("alter table ouf_sem.discovery_assessment enable trigger user").update();
+          Callable<Assessment> again = () -> dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context);
+          try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(again);
+            var second = pool.submit(again);
+            receipt = first.get(20,TimeUnit.SECONDS);
+            assertThat(second.get(20,TimeUnit.SECONDS)).isEqualTo(receipt);
+          }
+          assertThat(receipt.assessRef()).isNotEqualTo(previous.assessRef());
+          assertThat(receipt.expiresAt()).isAfter(java.time.Instant.now());
+          assertThat(again.call()).isEqualTo(receipt);
+        }
       }
       receipts.add(receipt);
     }

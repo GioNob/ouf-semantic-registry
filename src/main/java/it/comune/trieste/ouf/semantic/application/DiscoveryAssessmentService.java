@@ -312,8 +312,9 @@ public class DiscoveryAssessmentService {
     var result = binding.result();
     var identity = new ArrayList<Object>(List.of(binding.scope(), request.analysisId(),
         request.expectedRevision(), request.target().ordinal(), request.candidate()));
-    if (CsvReaderProofs.RULES.equals(binding.rules()) ||
-        AssessmentRules.COLUMN_VERSION.equals(binding.rules()) && request.target().transform().typed()) {
+    boolean reader = CsvReaderProofs.RULES.equals(binding.rules()) ||
+        AssessmentRules.COLUMN_VERSION.equals(binding.rules()) && request.target().transform().typed();
+    if (reader) {
       if (db.sql("""
           insert into ouf_sem.csv_reader_practice as p(pin_hash,scope_ref,batch_id,expected_revision)
           values (:pin,:scope,:batch,:revision) on conflict (pin_hash) do update set batch_id=p.batch_id
@@ -339,6 +340,12 @@ public class DiscoveryAssessmentService {
       if (!AssessmentRules.VERSION.equals(binding.rules())) identity.add(binding.rules());
     }
     String key = RowModelJson.hash(RowModelJson.JSON.valueToTree(identity));
+    if (reader) {
+      // The practice fixes the revision, so the caller cannot ask again under a new one. Each expired
+      // receipt stays as evidence and names its successor, the same for every concurrent caller.
+      for (var previous = expired(key); previous.isPresent(); previous = expired(key))
+        key = RowModelJson.hash(RowModelJson.JSON.valueToTree(List.of(key, previous.get())));
+    }
     String payload = encode(binding);
     db.sql("""
         insert into ouf_sem.discovery_assessment
@@ -360,6 +367,11 @@ public class DiscoveryAssessmentService {
         .optional().orElseThrow(() -> new GovernanceService.Conflict("IDEMPOTENCY_KEY_REUSE"));
     fenceAtCommit(generation, active, receipt.expiresAt());
     return receipt;
+  }
+
+  private Optional<UUID> expired(String key) {
+    return db.sql("select assess_ref from ouf_sem.discovery_assessment where logical_key=:key and expires_at<=clock_timestamp()")
+        .param("key", key).query(UUID.class).optional();
   }
 
   private void fenceRelease(String tenant, RowModelPins.Selection selected) {
