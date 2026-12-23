@@ -121,6 +121,16 @@ class ColumnMeaningTest {
     assertThat(index.search(query(B+"Opera",code)).results().getFirst().hits()).isEmpty();
     assertThat(find(B+"Opera","temperat").hits().getFirst().reasons()).contains("ABBREVIATION");
   }
+  @Test void labelsFitOneLine(@org.junit.jupiter.api.io.TempDir Path temp) throws Exception {
+    // Published labels may span lines. The caller refuses the whole batch on a control character.
+    var provider = RowModelMirror.load(temp.resolve("labels"),GRAPH
+        +"m:tinta rdfs:label \"Tinta\\n\\t della\\r\\nsuperficie \"@it .\n");
+    var search = new ColumnIndex(ColumnMeasureTest.project(OntopiaRelease.prepare(provider,true)),ColumnMeasureTest.GENERICS)
+        .search(query(B+"Opera",ColumnMeasureTest.intent("tinta superficie")));
+    assertThat(search.results().getFirst().hits()).filteredOn(h -> h.semanticId().equals(B+"tinta"))
+        .extracting(Hit::label).containsExactly("Tinta della superficie");
+  }
+
   @Test void homonymsFivePlusOnePathsAndDeterministicTies() {
     var many = new HashMap<>(terms);
     String root=A+"Occultazione";
