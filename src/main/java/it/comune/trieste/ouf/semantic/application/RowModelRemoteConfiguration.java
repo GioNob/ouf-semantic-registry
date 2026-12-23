@@ -37,10 +37,11 @@ public class RowModelRemoteConfiguration {
   }
 
   @Bean RowModelOutbox rowModelOutbox(JdbcTemplate db, PlatformTransactionManager manager,
-      RowModelRemoteProperties properties) {
+      RowModelRemoteProperties properties, RowModelNegotiation negotiation) {
     var destination = SemanticReadService.definitionSha256(String.join("\n", properties.clientId(),
         properties.onboardingClient(), properties.invalidateUri().toASCIIString(), properties.tokenEndpoint().toASCIIString()));
-    return new RowModelOutbox(db, new TransactionTemplate(manager), properties.tenant(), destination, Clock.systemUTC());
+    return new RowModelOutbox(db, new TransactionTemplate(manager), properties.tenant(), destination, Clock.systemUTC(),
+        negotiation.codelistV1Enabled());
   }
 
   @Bean RowModelCatalog rowModelCatalog(RowModelRemoteProperties properties, OntopiaMirrorProperties mirror,

@@ -109,6 +109,21 @@ class RowModelOutboxRuntimeTest {
     assertThat(state()).isEqualTo("ACKED/1");
   }
 
+  @Test void theNoticeNamesTheGenerationAsTheCatalogExchangeDoes() {
+    var current = release(2);
+    for (boolean codelists : new boolean[] {false, true}) {
+      var owner = mock(RowModelGateway.class);
+      db.update("update ouf_sem.row_model_catalog_outbox set state='READY',attempts=0,next_at=? where tenant_id=? and epoch=2",
+          java.sql.Timestamp.from(start), tenant);
+      new RowModelOutbox(db, tx, tenant, "a".repeat(64), Clock.fixed(start, ZoneOffset.UTC), codelists)
+          .deliver(owner, current.revision());
+      var body = org.mockito.ArgumentCaptor.forClass(byte[].class);
+      verify(owner).catalogChanged(body.capture());
+      assertThat(read(body.getValue()).path("generation").asText()).isEqualTo(
+          codelists ? RowModelCatalog.exchangeView(current.view()).generation() : current.view().generation());
+    }
+  }
+
   @Test void wrappedDatabaseTimeoutRetainsTheSameOutboxEvent() {
     doThrow(new org.springframework.jdbc.CannotGetJdbcConnectionException("acquire",
         new java.sql.SQLTransientConnectionException())).doNothing().when(gateway).catalogChanged(any());
