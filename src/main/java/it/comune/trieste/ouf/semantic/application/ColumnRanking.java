@@ -1,0 +1,260 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.ColumnIndex.*;
+import static it.comune.trieste.ouf.semantic.application.ColumnMeaning.*;
+import it.comune.trieste.ouf.semantic.application.ColumnLexicon.*;
+import it.comune.trieste.ouf.semantic.application.TableDiscovery.DataType;
+import java.util.*;
+
+/** D187-v1. Only the traversal is shared between intents. No decision or receipt is issued. */
+final class ColumnRanking {
+  private static final double THRESHOLD = .55;
+  private static final int WINDOW = 1500; // .15 on the published score scale
+  private static final int MAX_EVALUATIONS = 24000;
+  private static final Comparator<Hit> ORDER = Comparator.comparingInt(Hit::score).reversed()
+      .thenComparingInt(h -> h.path().size()).thenComparing(h -> String.join("\0",h.path()));
+  private record Path(Node node, List<Edge> steps, int extra) {}
+  private record Fit(boolean compatible, String reader) {}
+  private record Candidate(Leaf leaf, Match match, Fit fit, Role role, double penalty) {}
+  private final Intent intent;
+  private final ColumnIndex index;
+  private final Title title;
+  private final Node root;
+  private final Map<Node,List<Candidate>> candidates = new IdentityHashMap<>();
+  private final Map<Term,Match> matches = new IdentityHashMap<>();
+  private final List<Hit> hits = new ArrayList<>();
+  private int evaluations;
+  private boolean truncated;
+
+  private ColumnRanking(ColumnIndex index, Node root, Intent intent) {
+    this.index = index;
+    this.root = root;
+    this.intent = intent;
+    title = index.lexicon.new Title(intent.title());
+  }
+
+  static Response search(ColumnIndex index, Request request, int maxPaths) {
+    Node root = index.nodes.get(Set.of(request.rowClassRef()));
+    if (root == null) throw invalid();
+    var rankings = request.intents().stream().map(i -> new ColumnRanking(index,root,i)).toList();
+    var paths = new ArrayList<Path>();
+    var possible = new IdentityHashMap<Node,List<Edge>>();
+    paths.add(new Path(root,List.of(),0));
+    boolean complete = true;
+    // Breadth first, lexical edge order. Returning to a class is legal, repeating an IRI is not.
+    for (int i=0; i<paths.size(); i++) {
+      var path = paths.get(i);
+      for (var ranking : rankings) if (!ranking.truncated) ranking.consider(path);
+      if (!complete || path.steps.size() == request.maxDepth()) continue;
+      // At depth >= 2 an unnamed destination costs at least .60. Even a perfect
+      // lexical match cannot reach .55. Keep every prefix for longer paths.
+      var edges = path.steps.size()>=1 && path.steps.size()+1==request.maxDepth()
+          ? possible.computeIfAbsent(path.node,n -> n.edges().stream()
+              .filter(e -> rankings.stream().anyMatch(r -> r.named(e))).toList())
+          : path.node.edges();
+      for (var edge : edges) {
+        if (path.steps.contains(edge)) continue;
+        int extra = Math.min(3,path.extra+edge.extra());
+        if (path.steps.size()+1==request.maxDepth() && !path.steps.isEmpty()) {
+          boolean possibleHit = false;
+          for (var ranking : rankings) {
+            if (!ranking.truncated && ranking.competitive(1-.04*request.maxDepth()-.08*extra)
+                && ranking.named(edge)) { possibleHit = true; break; }
+          }
+          if (!possibleHit) continue;
+        }
+        if (paths.size() == maxPaths) { complete = false; break; }
+        var steps = new ArrayList<>(path.steps);
+        steps.add(edge);
+        paths.add(new Path(index.nodes.get(edge.targets()),List.copyOf(steps),extra));
+      }
+    }
+    var results = new ArrayList<Result>();
+    for (var ranking : rankings) results.add(ranking.result(complete && !ranking.truncated,request.limitPerIntent()));
+    return new Response(CONTRACT,VERSION,request.publicationSetId(),List.copyOf(results));
+  }
+
+  private Result result(boolean complete,int limit) {
+    var best = hits.stream().filter(h -> h.score() >= hits.getFirst().score()-WINDOW).limit(limit+1).toList();
+    String state = !complete ? "INCOMPLETE" : best.isEmpty() ? "NONE" : "PROPOSALS";
+    return new Result(intent.id(),state,best.size()>limit,complete,best.stream().limit(limit).toList());
+  }
+
+  private static DataType expected(String range) {
+    return switch (range) {
+      case CsvReaderProofs.XSD+"int", CsvReaderProofs.XSD+"nonNegativeInteger",
+           CsvReaderProofs.XSD+"long", CsvReaderProofs.XSD+"short" -> DataType.INTEGER;
+      case CsvReaderProofs.XSD+"float", CsvReaderProofs.XSD+"double" -> DataType.DECIMAL;
+      default -> AssessmentRules.literalType(range);
+    };
+  }
+
+  private Fit fit(Term p) {
+    var actual = switch (intent.shape()) {
+      case INTEGER -> DataType.INTEGER;
+      case CODE -> DataType.STRING;
+      case DATE -> DataType.DATE;
+      case UNCERTAIN -> intent.type()==DataType.STRING ? DataType.UNKNOWN : intent.type();
+    };
+    var match = fit(p,actual);
+    // Choose one representation for the entire conjunction, never one per clause.
+    if (match==null && intent.type()==DataType.STRING && (actual==DataType.INTEGER || actual==DataType.DATE))
+      return fit(p,DataType.STRING);
+    return match;
+  }
+
+  private Fit fit(Term p, DataType actual) {
+    boolean proven = actual!=DataType.UNKNOWN && p.kind()==Kind.LITERAL;
+    if (proven) for (var alternatives : p.ranges()) {
+      boolean compatible = false, unknown = false;
+      for (String range : alternatives) {
+        var type = expected(range);
+        if (type==DataType.UNKNOWN) unknown = true;
+        else if (AssessmentRules.acceptsLiteral(actual,type)
+            && !(range.equals(CsvReaderProofs.XSD+"int") && intent.outsideInt())) compatible = true;
+      }
+      if (!compatible && !unknown) return null;
+      proven &= compatible;
+    }
+    String reader = "IDENTITY";
+    if (proven && actual!=DataType.STRING && intent.type()==DataType.STRING
+        && p.ranges().size()==1 && p.ranges().getFirst().size()==1) {
+      String range = p.ranges().getFirst().iterator().next();
+      if (intent.shape()==Shape.INTEGER && Set.of(CsvReaderProofs.XSD+"int",CsvReaderProofs.XSD+"integer").contains(range))
+        reader = CsvReaderProofs.INTEGER;
+      if (intent.shape()==Shape.DATE && range.equals(CsvReaderProofs.XSD+"date")) reader = CsvReaderProofs.DATE;
+    }
+    return new Fit(proven,reader);
+  }
+
+  private List<Candidate> candidates(Node node) {
+    var help = new HashSet<>(root.words());
+    help.addAll(node.words());
+    var result = new ArrayList<Candidate>();
+    var specifics = EnumSet.noneOf(Role.class);
+    for (Leaf leaf : node.leaves()) {
+      var p = leaf.property();
+      if (index.lexicon.generics.role(p.iri()) != null) continue;
+      var fit = fit(p);
+      if (fit==null) continue;
+      var role = index.lexicon.role(p.iri());
+      if (leaf.identification()!=null) {
+        if (role==null) specifics.addAll(EnumSet.allOf(Role.class));
+        else specifics.add(role);
+      }
+      var match = title.best(p.forms(),help);
+      if (match.touched() || leaf.identification()!=null)
+        result.add(new Candidate(leaf,match,fit,role,0));
+    }
+    for (Leaf leaf : node.leaves()) {
+      var p = leaf.property();
+      Role role = index.lexicon.generics.role(p.iri());
+      if (role==null) continue;
+      var fit = fit(p);
+      if (fit!=null) result.add(new Candidate(leaf,title.best(p.forms(),help),fit,role,specifics.contains(role) ? .20 : .02));
+    }
+    // Generic leaves are scored in a second pass but ties use the entire IRI sequence.
+    result.sort(Comparator.comparing(c -> c.leaf.property().iri()));
+    return result;
+  }
+
+  private Match match(Term term) {
+    return matches.computeIfAbsent(term,t -> title.best(t.forms(),Set.of()));
+  }
+
+  private static void merge(Map<Integer,Double> into, Match match) {
+    match.used().forEach((i,m) -> into.merge(i,m,Math::max));
+  }
+
+  private boolean named(Edge edge) {
+    if (match(edge.link()).fraction()>=.4) return true;
+    for (var c : index.nodes.get(edge.targets()).classes()) if (match(c).fraction()>=.4) return true;
+    return false;
+  }
+
+  // We need at most five hits and the witness for hasMore. Breadth-first
+  // traversal visits equal-score ties in their final (length, IRI) order.
+  private boolean competitive(double score) {
+    if (score < THRESHOLD) return false;
+    long points = Math.round(score*10000);
+    if (!hits.isEmpty() && points < hits.getFirst().score()-WINDOW) return false;
+    return hits.size()<6 || points > hits.get(5).score();
+  }
+
+  private void consider(Path path) {
+    if (path.steps.size()>=2 && !named(path.steps.getLast())) return;
+    if (!competitive(1-.04*path.steps.size()-.08*path.extra)) return;
+    boolean row = path.steps.isEmpty();
+    var used = new HashMap<Integer,Double>();
+    boolean link = false, category = false, abbreviated = false;
+    double fraction = 0;
+    for (var step : path.steps) {
+      var m = match(step.link());
+      if (m.touched()) {
+        link = true;
+        merge(used,m);
+        abbreviated |= m.abbreviated();
+        if (step==path.steps.getLast()) fraction = Math.max(fraction,m.fraction());
+      }
+    }
+    for (int i=0; i<=path.steps.size(); i++) {
+      var node = i==0 ? root : index.nodes.get(path.steps.get(i-1).targets());
+      for (var term : node.classes()) {
+        var m = match(term);
+        if (!m.touched()) continue;
+        category = true;
+        merge(used,m);
+        abbreviated |= m.abbreviated();
+        if (node==path.node) fraction = Math.max(fraction,m.fraction());
+      }
+    }
+    boolean named = row || fraction >= .4;
+    int depth = path.steps.size();
+    double cost = (named ? .04*depth : .12*(4*depth-3)) + .08*path.extra;
+    if (cost > 1-THRESHOLD) return;
+    for (var candidate : candidates.computeIfAbsent(path.node,this::candidates)) {
+      var leaf = candidate.leaf;
+      var p = leaf.property();
+      if (!named && leaf.distance()>=Integer.MAX_VALUE-1) continue;
+      if (!candidate.match.touched() && (!named || leaf.identification()==null)) continue;
+      if (p.kind()==Kind.LINK && path.steps.stream().anyMatch(edge -> edge.link()==p)) continue;
+      double direct = candidate.match.touched() ? .3+.7*candidate.match.fraction() : 0;
+      double identity = named && leaf.identification()!=null ? .3+.7*(row ? 1 : fraction) : 0;
+      double silent = candidate.penalty>0 ? 0 : .20*candidate.match.silent()+.03*leaf.distance();
+      boolean code = intent.shape()==Shape.CODE || intent.shape()==Shape.INTEGER;
+      double penalty = cost + candidate.penalty;
+      if (candidate.role!=null && intent.shape()!=Shape.UNCERTAIN && !(candidate.role==Role.IDENTIFIER && code))
+        penalty += .12;
+      if (!competitive(Math.max(direct,identity-silent)-penalty)) continue;
+      if (++evaluations > MAX_EVALUATIONS) { truncated=true; return; }
+      var explained = new HashMap<>(used);
+      merge(explained,candidate.match);
+      double coverage = title.coverage(explained,candidate.role);
+      double score = Math.max(coverage*direct,coverage*identity-silent)-penalty;
+      if (!competitive(score)) continue;
+      var reasons = new ArrayList<String>();
+      if (candidate.match.touched()) reasons.add("PROPERTY_LABEL");
+      if (link) reasons.add("LINK_LABEL");
+      if (category) reasons.add("CLASS_LABEL");
+      if (leaf.identification()!=null && named) reasons.add(leaf.identification());
+      if (abbreviated || candidate.match.abbreviated()) reasons.add("ABBREVIATION");
+      if (intent.shape()==Shape.CODE) reasons.add("CODE_SHAPE");
+      if (candidate.fit.compatible && reasons.size()<6) reasons.add("TYPE_COMPATIBLE");
+      var ids = new ArrayList<String>();
+      var labels = new ArrayList<String>();
+      for (var step : path.steps) {
+        ids.add(step.link().iri());
+        labels.add(step.link().label(intent.languages()));
+      }
+      ids.add(p.iri());
+      labels.add(p.label(intent.languages()));
+      String label = String.join(" → ",labels);
+      if (label.codePointCount(0,label.length())>90) label = label.substring(0,label.offsetByCodePoints(0,89))+"…";
+      var hit = new Hit(p.iri(),p.version(),p.revision(),List.copyOf(ids),label,(int)Math.round(score*10000),
+          List.copyOf(reasons),candidate.fit.reader);
+      hits.add(hit);
+      hits.sort(ORDER);
+      if (hits.size()>6) hits.removeLast();
+    }
+  }
+}

@@ -205,8 +205,8 @@ public class DiscoveryAssessmentService {
       }
     }
     String evidenceHash = hash(encode(ref.termRef() == null ? discovered : published));
-    String rules = result.conditional() ? AssessmentRules.CODELIST_VERSION
-        : AssessmentRules.version(ontology, request.target(), term);
+    String rules = AssessmentRules.version(ontology, request.target(), term);
+    if (result.conditional() && !AssessmentRules.COLUMN_VERSION.equals(rules)) rules = AssessmentRules.CODELIST_VERSION;
     var binding = new Binding(rules, scope, mirrorGeneration, generation, request, context,
         discovered, published, evidenceHash, result, expiresAt.toString(), selected == null ? null : selected.pinHash(), null);
     if (selected != null) {
@@ -312,7 +312,8 @@ public class DiscoveryAssessmentService {
     var result = binding.result();
     var identity = new ArrayList<Object>(List.of(binding.scope(), request.analysisId(),
         request.expectedRevision(), request.target().ordinal(), request.candidate()));
-    if (CsvReaderProofs.RULES.equals(binding.rules())) {
+    if (CsvReaderProofs.RULES.equals(binding.rules()) ||
+        AssessmentRules.COLUMN_VERSION.equals(binding.rules()) && request.target().transform().typed()) {
       if (db.sql("""
           insert into ouf_sem.csv_reader_practice as p(pin_hash,scope_ref,batch_id,expected_revision)
           values (:pin,:scope,:batch,:revision) on conflict (pin_hash) do update set batch_id=p.batch_id
@@ -422,6 +423,7 @@ public class DiscoveryAssessmentService {
         && (selected == null || selected.codelists() == null || !binding.result().conditional())) throw stale();
     boolean column = AssessmentRules.COLUMN_VERSION.equals(binding.rules());
     if (column && (selected == null || !selected.ontology().columnRules())) throw stale();
+    if (column && binding.result().conditional() && selected.codelists()==null) throw stale();
     if (CsvReaderProofs.RULES.equals(binding.rules()) || column && binding.request().target().transform().typed()) {
       if (selected == null || selected.proofs() == null) throw stale();
       selected.proofs().check(binding.request().target(), context.targetProfile());

@@ -71,8 +71,8 @@ public final class AssessmentRules {
   }
 
   static String version(TableOntology ontology, Target target, Term candidate) {
-    if (columnProof(ontology, candidate) || target.path().stream().limit(target.path().size()-1)
-        .map(ontology::property).filter(Objects::nonNull).anyMatch(t -> columnProof(ontology, t))) return COLUMN_VERSION;
+    if (ontology.columnRules() && (columnProof(ontology, candidate) || target.path().stream().limit(target.path().size()-1)
+        .map(ontology::property).filter(Objects::nonNull).anyMatch(t -> columnProof(ontology, t)))) return COLUMN_VERSION;
     if (target.transform().typed()) return CsvReaderProofs.RULES;
     if (!ontology.live()) return VERSION;
     var terms = new ArrayList<Term>(List.of(candidate));

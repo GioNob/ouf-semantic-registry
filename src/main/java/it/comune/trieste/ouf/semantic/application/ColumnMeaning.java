@@ -93,7 +93,8 @@ public final class ColumnMeaning {
         outside = count(integers, "outsideIntCount", whole) > 0;
         long zeros = count(integers, "leadingZeroCount", whole);
         long over = count(integers, "overLimitCount", whole);
-        if (n > 0 && whole == n && over == 0) shape = zeros > 0 ? Shape.CODE : Shape.INTEGER;
+        if (n > 0 && whole == n && zeros > 0) shape = Shape.CODE;
+        else if (n > 0 && whole == n && over == 0) shape = Shape.INTEGER;
         if (n > 0 && dates == n) shape = Shape.DATE;
       }
       intents.add(new Intent(id, text(item, "intent", 256), List.copyOf(selected), type, shape, outside));

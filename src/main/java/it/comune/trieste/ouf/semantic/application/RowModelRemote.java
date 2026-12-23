@@ -588,7 +588,8 @@ public final class RowModelRemote {
     if (extended(basis) && pin.evidenceHashes() == null) throw new SecurityException();
     var generation = pin.proofs() == null ? null : authority.generation();
     var selections = CsvReaderBinding.bind(draft, pin, pins::receipt, generation,
-        pin.proofs() == null ? null : release.evaluator().table().generation(), group);
+        pin.proofs() == null ? null : release.evaluator().table().generation(), group,
+        pin.proofs() != null && release.evaluator().table().columnRules());
     var review = identity(command, basis, pin);
     Runnable fence = () -> {
       if (release != catalog.snapshot()) throw new Stale();
@@ -661,7 +662,8 @@ public final class RowModelRemote {
     }
     var policy = current.proofs() == null ? null : authority.generation();
     CsvReaderBinding.bind(draft, current, pins::receipt, policy,
-        current.proofs() == null ? null : release.evaluator().table().generation(), group);
+        current.proofs() == null ? null : release.evaluator().table().generation(), group,
+        current.proofs() != null && release.evaluator().table().columnRules());
     if (!generation.equals(wireGeneration(release.view())) || !JSON.valueToTree(release.view().catalog()).equals(basis.get("catalog"))
         || !claim.inherited() && !claim.pin().equals(intent(review, release, pageSize, current))
         || !review.equals(identity(command, basis, current))) throw new Stale();

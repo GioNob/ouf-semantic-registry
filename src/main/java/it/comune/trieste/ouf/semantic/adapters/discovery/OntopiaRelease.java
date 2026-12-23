@@ -170,7 +170,7 @@ public final class OntopiaRelease {
         }
       }
     }
-    if (columns && incomplete && groups.isEmpty())
+    if (columns && incomplete)
       return new ClassExpressions(Set.of(), true, null, "DERIVATION_UNRESOLVED");
     if (groups.isEmpty()) return ClassExpressions.NONE;
     proof.put(root.range ? "range" : "domain", List.copyOf(evidence));

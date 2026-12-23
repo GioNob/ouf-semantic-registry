@@ -27,6 +27,7 @@ public class TableOntology {
     }
   }
   private final Map<String,Proof> proofs;
+  private final boolean columnRules;
   private final Map<String, OntopiaIndex.Entry> properties;
   private final Map<String, OntopiaIndex.Entry> relationships;
   private final RowClassMatcher names;
@@ -44,6 +45,7 @@ public class TableOntology {
 
   public TableOntology(OntopiaMirrorProvider mirror, boolean live, Map<String,Proof> proofs) {
     this.proofs = proofs;
+    this.columnRules = proofs != null && proofs.values().stream().anyMatch(Proof::columnRule);
     this.mirror = mirror;
     this.live = live;
     this.properties = entries("PROPERTY");
@@ -128,7 +130,7 @@ public class TableOntology {
   }
 
   public boolean automatic() { return proofs != null; }
-  public boolean columnRules() { return proofs != null && proofs.values().stream().anyMatch(Proof::columnRule); }
+  public boolean columnRules() { return columnRules; }
 
   // Never apply mirror deductions to an unrelated local revision with the same IRI.
   public Proof proof(Term term) {
@@ -140,7 +142,7 @@ public class TableOntology {
   public Term effective(Term term) {
     var proof = proof(term);
     return proof == null ? term : new Term(term.iri(), term.type(), term.rdfTypes(),
-        proof.domain(), proof.range(), term.release());
+        proof.domain(), proof.range(), term.release(), proof.columnRule() ? term.vocabularies() : Vocabularies.ANY);
   }
 
   // OWL object properties have two index entries. CSV always uses the PROPERTY projection.

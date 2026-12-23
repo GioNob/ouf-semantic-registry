@@ -91,8 +91,8 @@ public final class RowModelPins {
           and p.batch_id=a.analysis_id and p.scope_ref=a.scope_ref
           and p.batch_id=a.binding #>> '{request,analysisId}'
           and to_jsonb(p.expected_revision)=a.binding #> '{request,expectedRevision}'
-        where assess_ref=? and binding_hash=? and verdict='FIT' and binding->>'rules'=?
-        """, String.class, id, hash, CsvReaderProofs.RULES);
+        where assess_ref=? and binding_hash=? and verdict='FIT' and binding->>'rules' in (?,?)
+        """, String.class, id, hash, CsvReaderProofs.RULES, AssessmentRules.COLUMN_VERSION);
     require(rows.size() == 1, CsvReaderProofs.BINDING);
     return read(rows.getFirst().getBytes(java.nio.charset.StandardCharsets.UTF_8));
   }

@@ -49,6 +49,15 @@ class OntopiaReleaseTest {
     var source = new Profile(UUID.randomUUID().toString(), 1, "table:0", "b".repeat(64), "d".repeat(64));
     var context = new AssessContext(source, "a".repeat(64), B+"Opera", "b".repeat(64), profile, null, null);
     var term = ontology.property(iri);
+    var historical = new TableOntology(provider,true,Map.of());
+    assertThat(AssessmentRules.evaluate(historical, request, context, historical.property(iri),true).gaps())
+        .contains("DOMAIN_EVIDENCE_MISSING");
+    assertThat(AssessmentRules.version(historical,target,historical.property(iri)))
+        .isNotEqualTo(AssessmentRules.COLUMN_VERSION);
+    var unrelated = new TableOntology.Term(iri,term.type(),term.rdfTypes(),ClassExpressions.NONE,proof.range(),
+        new TableOntology.Release("other",UUID.randomUUID().toString(),"x",null));
+    assertThat(AssessmentRules.evaluate(ontology,request,context,unrelated,true).gaps())
+        .contains("DOMAIN_EVIDENCE_MISSING");
     var result = AssessmentRules.evaluate(ontology, request, context, term, true);
     assertThat(result.verdict()).isEqualTo(Verdict.FIT);
     assertThat(result.evidence()).extracting(Evidence::code).contains("DOMAIN_UNRESTRICTED");

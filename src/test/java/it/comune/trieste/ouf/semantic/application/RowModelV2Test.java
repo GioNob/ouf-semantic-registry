@@ -91,6 +91,11 @@ class RowModelV2Test {
     };
     var group = new RowModelGateway.Selectors(pin.practice(),"a".repeat(64),UUID.randomUUID(),3);
     var selected = CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group);
+    b.put("rules",AssessmentRules.COLUMN_VERSION);
+    assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group))
+        .hasMessage(CsvReaderProofs.BINDING);
+    assertThat(CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group,true)).isEqualTo(selected);
+    b.put("rules",CsvReaderProofs.RULES);
     for (var other : List.of(new RowModelGateway.Selectors(pin.practice(),"b".repeat(64),group.analysisId(),3),
         new RowModelGateway.Selectors(pin.practice(),group.batchId(),group.analysisId(),4)))
       assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,policy,generation,other))

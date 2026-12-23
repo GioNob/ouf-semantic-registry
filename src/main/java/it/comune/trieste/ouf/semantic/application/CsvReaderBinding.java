@@ -25,6 +25,12 @@ final class CsvReaderBinding {
   static Map<String,Selection> bind(RowModelProfile profile, RowModelPins.Pin pin, Receipts receipts,
       DiscoveryAssessmentService.AuthorityGeneration authority, String generation,
       RowModelGateway.Selectors group) {
+    return bind(profile,pin,receipts,authority,generation,group,false);
+  }
+
+  static Map<String,Selection> bind(RowModelProfile profile, RowModelPins.Pin pin, Receipts receipts,
+      DiscoveryAssessmentService.AuthorityGeneration authority, String generation,
+      RowModelGateway.Selectors group, boolean columns) {
     var proofs = pin.proofs();
     require((proofs != null) == (group != null), BINDING);
     if (proofs == null) {
@@ -77,7 +83,9 @@ final class CsvReaderBinding {
       var path = path(profile, target);
       var assessedBatch = Batch.from(request);
       require(batch.equals(assessedBatch)
-          && RULES.equals(binding.path("rules").textValue()) && pin.digest().equals(binding.path("pinHash").textValue())
+          && (RULES.equals(binding.path("rules").textValue())
+              || columns && AssessmentRules.COLUMN_VERSION.equals(binding.path("rules").textValue()))
+          && pin.digest().equals(binding.path("pinHash").textValue())
           && authority != null && canonical(JSON.valueToTree(authority)).equals(canonical(binding.path("authority")))
           && generation.equals(binding.path("mirrorGeneration").textValue())
           && "FIT".equals(binding.at("/result/verdict").textValue())
