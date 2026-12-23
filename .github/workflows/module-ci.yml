@@ -95,6 +95,7 @@ jobs:
       - name: Verify frozen source checksums
         run: |
           sha256sum -c evidence/source-checksums.txt
+          node contracts/ouf.codelist-exchange.v1/verify.mjs
           python3 scripts/check-file-first-source-continuity.py
       - name: Validate cross-module evidence register
         run: python3 scripts/validate-pet-register.py

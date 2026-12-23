@@ -42,6 +42,7 @@ public final class RowModelAssessmentService {
   private final String catalogHash;
   private final RowModelIndex second;
 
+  boolean live() { return table.live; }
   RowModelIndex second() { return second; }
 
   public RowModelAssessmentService(OntopiaMirrorProvider mirror, String catalogHash) {

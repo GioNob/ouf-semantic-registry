@@ -143,6 +143,33 @@ class RowModelApiTest {
 
   private static final Map<String,String> DRAFT = Map.of("sourceMode", "CSV", "sourceState", "DRAFT");
 
+  @Test void busyFirstCsvVerificationRegistersOnlyAuthorizedScopeForHead() throws Exception {
+    var config = new RowModelNegotiation(true,List.of(),false,true,List.of(),true);
+    var scopes = new HashSet<String>();
+    var service = CodelistExchangeTest.pressureFixture(config,scopes);
+    var controller = new RowModelApi(service,settings,config,reads);
+    var slots = (java.util.concurrent.Semaphore)org.springframework.test.util.ReflectionTestUtils
+        .getField(controller,"assessments");
+    slots.acquire(2);
+    var body = CodelistExchangeTest.V.at("/VERIFY_MIXED/request/body").deepCopy();
+    ((com.fasterxml.jackson.databind.node.ObjectNode)body.get("evidence")).put("tenant","tenant-a");
+    var scope = CodelistExchangeTest.probeScope(body);
+    var denied = draft(body.get("sourceId").asText(),DRAFT);
+    denied.setContent(new ObjectMapper().writeValueAsBytes(body));
+    assertThatThrownBy(() -> controller.codelist(denied)).isInstanceOf(SecurityException.class);
+    assertThat(scopes).isEmpty();
+    var allowed = draft(null,DRAFT);
+    allowed.setContent(new ObjectMapper().writeValueAsBytes(body));
+    assertThatThrownBy(() -> controller.codelist(allowed)).hasMessage("HTTP_429");
+    assertThat(slots.availablePermits()).isZero();
+    var head = request(client,"SERVICE",Set.of(PROBE));
+    assertThat(controller.ready(head,scope,"SOURCE_RATE_LIMITED")).isZero();
+    slots.release(2);
+    assertThat(controller.ready(head,scope,"SOURCE_RATE_LIMITED")).isEqualTo(7L);
+    assertThatThrownBy(() -> controller.ready(request("other","SERVICE",Set.of(PROBE)),scope,
+        "SOURCE_RATE_LIMITED")).isInstanceOf(SecurityException.class);
+  }
+
   @Test void singleDraftRuleAllowsTwoSourcesButHonoursDenialAndRevocation() throws Exception {
     var other = UUID.randomUUID().toString();
     var captured = new java.util.concurrent.atomic.AtomicReference<RowModelRemote.Authority>();

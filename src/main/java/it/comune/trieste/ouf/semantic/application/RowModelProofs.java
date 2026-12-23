@@ -10,6 +10,7 @@ final class RowModelProofs {
   private final JdbcTemplate db;
   RowModelProofs(JdbcTemplate db) { this.db = db; }
 
+  CodelistExchangeStore exchangeStore(RowModelCsvStore vault) { return new CodelistExchangeStore(db, vault); }
   CodelistIndexStore indexes() { return new CodelistIndexStore(db); }
   CodelistSessions sessions() { return new CodelistSessions(db, java.time.Clock.systemUTC()); }
 

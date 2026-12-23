@@ -325,7 +325,8 @@ class RowModelSwitchRuntimeTest {
       context.getBean("rowModelNotifications", AutoCloseable.class).close();
       var a = context.getBean(RowModelOutbox.class);
       var b = new RowModelRemoteConfiguration().rowModelOutbox(db,
-          context.getBean(PlatformTransactionManager.class), context.getBean(RowModelRemoteProperties.class));
+          context.getBean(PlatformTransactionManager.class), context.getBean(RowModelRemoteProperties.class),
+          context.getBean(RowModelNegotiation.class));
       var otherCatalog = temp.resolve("catalog-b.json");
       var otherPins = temp.resolve("release-b.json");
       publish(4, otherCatalog, otherPins);

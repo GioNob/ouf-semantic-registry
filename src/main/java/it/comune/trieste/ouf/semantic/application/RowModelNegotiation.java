@@ -13,6 +13,12 @@ public record RowModelNegotiation(boolean v2Enabled, List<Source> sources, boole
     this(v2, sources, local, codes, vocabularies, false);
   }
 
+  List<Vocabulary> applicable(RowModelCatalog.View view, String property) {
+    if (vocabularies == null) return List.of();
+    return vocabularies.stream().filter(v -> view.catalog().hash().equals(v.catalogHash())
+        && view.generation().equals(v.generation()) && property.equals(v.propertyIri())).toList();
+  }
+
   public boolean supportsReaderProofs() { return v2Enabled; }
 
   public record Vocabulary(String catalogHash, String generation, String propertyIri, String rangeIri,

@@ -25,6 +25,49 @@ final class CodelistSessions {
     tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(db.getDataSource())));
   }
 
+  void remember(String tenant, String source) {
+    db.update("insert into ouf_sem.codelist_scope values (?,?,?) on conflict do nothing",
+        tenant, CodelistExchangeStore.scope(tenant, source), source);
+  }
+
+  long epoch(String tenant, String scope, String cause, RowModelNegotiation config) {
+    var sources = db.queryForList("""
+        select source_hash from ouf_sem.codelist_scope where tenant_id=? and scope_hash=?
+        """, String.class, tenant, scope);
+    // A request can encounter pressure even before reservation.
+    if (sources.isEmpty() && config.sources() != null) for (var entry : config.sources()) {
+      String digest = hash(JSON.valueToTree(entry.sourceId()));
+      if (scope.equals(CodelistExchangeStore.scope(tenant,digest))) sources = List.of(digest);
+    }
+    if (sources.isEmpty()) {
+      sources = db.queryForList("""
+          select distinct h from (select 'sha256:' || encode(sha256(convert_to(to_json(source_id)::text,'UTF8')),'hex') h
+          from ouf_sem.row_model_pin_locator where tenant_id=?) s
+          where 'sha256:' || encode(sha256(convert_to('[' || to_json(?::text)::text ||
+          ',"ouf.semantic.row-model.assess/codelist:' || h || '"]','UTF8')),'hex')=?
+          """, String.class, tenant, tenant, scope);
+    }
+    // HEAD is already authorized for this exact scope. A failed first CSV registration
+    // leaves no reverse mapping. Probe capacity only, never create a binding or admit work.
+    String source = sources.isEmpty() ? null : sources.getFirst();
+    if (source != null && (sources.size() != 1 || !scope.equals(CodelistExchangeStore.scope(tenant,source))))
+      throw new SecurityException();
+    boolean unknown = "SOURCE_OUTCOME_UNKNOWN".equals(cause);
+    Boolean ready = db.queryForObject("""
+        select not pg_is_in_recovery() and current_setting('transaction_read_only')='off'
+          and (select count(*) from ouf_sem.codelist_pending where tenant_id=?) < 64
+          and (select count(*) from ouf_sem.codelist_pending where tenant_id=? and source_hash=?) < 8
+          and not exists (select 1 from ouf_sem.codelist_pending p join ouf_sem.codelist_session s
+            using(tenant_id,operation) where tenant_id=? and source_hash=? and state in ('OPEN','PAUSED','RUNNING')
+            and (next_at > ? or ? and state='RUNNING'))
+          and coalesce((select sum(stored_bytes) from ouf_sem.codelist_upload where tenant_id=?),0)
+            + coalesce((select sum(octet_length(sealed)) from ouf_sem.codelist_artifact where tenant_id=?),0)
+            < 1073741824
+        """, Boolean.class, tenant, tenant, source, tenant, source, Timestamp.from(clock.instant()), unknown, tenant, tenant);
+    if (!Boolean.TRUE.equals(ready)) return 0;
+    return db.queryForObject("select nextval('ouf_sem.codelist_ready_epoch')", Long.class);
+  }
+
   private Claim current(String tenant, String operation) {
     return db.queryForObject("""
         select session_no,fence,attempts,cumulative,deadline,state,next_at from ouf_sem.codelist_session
@@ -66,7 +109,7 @@ final class CodelistSessions {
               select ?,?,?,? where (select count(*) from ouf_sem.codelist_pending where tenant_id=?) < 64
               and (select count(*) from ouf_sem.codelist_pending where tenant_id=? and source_hash=?) < 8
               """, tenant, operation, source, sealed, tenant, tenant, source) != 1)
-            throw new RowModelGateway.Unavailable(Duration.ofSeconds(60));
+            throw new RowModelGateway.Unavailable(Duration.ofSeconds(60),"HTTP_429");
         }
         return current(tenant, operation);
       }
@@ -78,9 +121,12 @@ final class CodelistSessions {
       boolean probe = c.attempts() >= 128 || !now.isBefore(c.deadline()) || "OPEN".equals(c.state());
       db.update("""
           update ouf_sem.codelist_session set state=?, attempts=attempts+?, cumulative=cumulative+?,
-          fence=fence+1, next_at=? where tenant_id=? and operation=? and session_no=?
+          reason=case when state='RUNNING' then 'SOURCE_OUTCOME_UNKNOWN' else reason end,
+          fence=fence+1, next_at=case when reason='CREDENTIAL' then ?::timestamptz else ?::timestamptz end
+          where tenant_id=? and operation=? and session_no=?
           """, probe ? "OPEN" : "RUNNING", probe ? 0 : 1, probe ? 0 : 1,
-          Timestamp.from(now.plusSeconds(probe ? 3600 : 300)), tenant, operation, c.session());
+          // Reserve the daily issuer probe before I/O, even if the worker dies before failed().
+          Timestamp.from(now.plus(Duration.ofDays(1))), Timestamp.from(now.plusSeconds(probe ? 3600 : 300)), tenant, operation, c.session());
       return current(tenant, operation);
     });
   }
@@ -93,6 +139,11 @@ final class CodelistSessions {
       String reason = db.queryForObject("""
           select reason from ouf_sem.codelist_session where tenant_id=? and operation=? and session_no=?
           """, String.class, c.tenant(), c.operation(), c.session());
+      if ("STORE_FULL".equals(reason) && !Boolean.TRUE.equals(db.queryForObject("""
+          select coalesce((select sum(stored_bytes) from ouf_sem.codelist_upload where tenant_id=?),0)
+              + coalesce((select sum(octet_length(sealed)) from ouf_sem.codelist_artifact where tenant_id=?),0)
+              < 1073741824
+          """, Boolean.class,c.tenant(),c.tenant()))) throw new RowModelGateway.Unavailable(Duration.ofHours(1),"STORE_FULL");
       // Older sessions recorded exception names. Require the store probe for unclassified causes too.
       if (!"PIN".equals(reason) && !"CATALOG".equals(reason) && !"AUTHORITY".equals(reason)) {
         Boolean ready = db.queryForObject("""
@@ -114,8 +165,8 @@ final class CodelistSessions {
   }
 
   void check(Claim c) {
-    if (!clock.instant().isBefore(c.deadline())) throw new RowModelGateway.Unavailable(Duration.ZERO);
     if (!current(c.tenant(), c.operation()).equals(c)) throw new RowModelRemote.Stale();
+    if (!clock.instant().isBefore(c.deadline())) throw new RowModelGateway.Unavailable(Duration.ZERO);
   }
 
   ObjectNode evaluate(Claim c, String binding, java.util.function.Supplier<ObjectNode> compute) {
@@ -157,49 +208,21 @@ final class CodelistSessions {
     });
   }
 
-  private static boolean transientDatabase(RuntimeException failure) {
-    if (!RowModelFailure.temporaryDatabase(failure)) return false;
-    boolean transientCause = false;
-    var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
-    for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause()) {
-      if (cause instanceof org.springframework.dao.TransientDataAccessException
-          || cause instanceof java.sql.SQLTransientException
-          || cause instanceof org.springframework.transaction.TransactionTimedOutException)
-        transientCause = true;
-      if (cause instanceof java.sql.SQLException sql && sql.getSQLState() != null) {
-        switch (sql.getSQLState()) {
-          case "08000", "08001", "08003", "08006", "40001", "40P01", "55P03",
-               "57P01", "57P02", "57P03", "53300" -> transientCause = true;
-          default -> { return false; }
-        }
-      }
-    }
-    return transientCause;
-  }
-
   RuntimeException failed(Claim c, RuntimeException failure) {
     if ("DONE".equals(c.state())) return failure;
-    Duration hint = switch (failure) {
-      case RowModelGateway.Unavailable e -> e.retryAfter;
-      case RowModelCatalog.Temporary e -> Duration.ofSeconds(e.retrySeconds());
-      case RowModelRemote.NotPermitted e -> Objects.requireNonNullElse(e.retryAfter, Duration.ZERO);
-      default -> transientDatabase(failure) ? Duration.ZERO : null;
-    };
+    var retry = RowModelFailure.exchangeRetry(failure);
+    Duration hint = retry == null ? null : retry.after();
     var now = clock.instant();
     var wait = RowModelFailure.backoff(c.attempts());
     if (hint != null && hint.compareTo(wait) > 0) wait = hint;
     boolean exhausted = c.attempts() >= 128 || !now.plus(wait).isBefore(c.deadline()) || "OPEN".equals(c.state());
     if ("OPEN".equals(c.state()) && wait.toSeconds() < 3600) wait = Duration.ofHours(1);
     String state = hint == null ? "BLOCKED" : exhausted ? "OPEN" : "PAUSED";
-    String reason = switch (failure) {
-      case RowModelGateway.Unavailable e -> "PIN";
-      case RowModelCatalog.Temporary e -> "CATALOG";
-      case RowModelRemote.NotPermitted e -> "AUTHORITY";
-      default -> hint == null ? failure.getClass().getSimpleName() : "DATABASE";
-    };
+    String reason = retry == null ? failure.getClass().getSimpleName() : retry.dependency();
     db.update("""
         update ouf_sem.codelist_session set state=?,next_at=?,
-        reason=case when state='OPEN' and ?='OPEN' then coalesce(reason,?) else ? end
+        reason=case when state='OPEN' and ?='OPEN' and reason <> 'CREDENTIAL' and ? <> 'CREDENTIAL'
+                    then reason else ? end
         where tenant_id=? and operation=? and session_no=? and fence=? and state in ('RUNNING','OPEN')
         """, state, Timestamp.from(now.plus(wait)), state, reason, reason,
         c.tenant(), c.operation(), c.session(), c.fence());
@@ -208,6 +231,8 @@ final class CodelistSessions {
         where s.tenant_id=p.tenant_id and s.operation=p.operation and s.state='BLOCKED'
         and p.tenant_id=? and p.operation=?
         """, c.tenant(), c.operation());
-    return hint == null ? failure : new RowModelGateway.Unavailable(wait);
+    // Keep the issuer refusal observable through the existing credential error handler.
+    return hint == null || "CREDENTIAL".equals(reason) ? failure : new RowModelGateway.Unavailable(wait,
+        "SOURCE_RATE_LIMITED".equals(reason) ? "HTTP_429" : null);
   }
 }

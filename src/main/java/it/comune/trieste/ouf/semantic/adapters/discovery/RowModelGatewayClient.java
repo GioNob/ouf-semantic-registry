@@ -49,8 +49,38 @@ public final class RowModelGatewayClient implements RowModelGateway {
 
   @Override public byte[] pin(java.util.UUID profileId, int profileVersion, Runnable check, boolean durable) {
     if (!v2 || profileId == null || profileVersion < 1) throw new Rejected();
-    return exchange(config.attestUri().resolve("pin?profileId=" + profileId + "&profileVersion=" + profileVersion),
+    return exchange(pinRequest(profileId, profileVersion, null),
         pin, null, durable, check);
+  }
+
+  private URI pinRequest(java.util.UUID profile, int version, Selectors group) {
+    return URI.create(config.pinEndpoint().toASCIIString() + "?" + pinQuery(profile, version, group));
+  }
+
+  static String pinQuery(java.util.UUID profile, int version, Selectors group) {
+    if (profile == null || version < 1) throw new Rejected();
+    String query = "profileId=" + profile + "&profileVersion=" + version;
+    if (group != null) query += "&practiceRef=" + group.practiceRef() + "&batchId=" + group.batchId()
+        + "&analysisId=" + group.analysisId() + "&expectedRevision=" + group.expectedRevision();
+    if (query.length() > (group == null ? 256 : 270)) throw new Rejected();
+    return query;
+  }
+
+  @Override public byte[] verificationPin(java.util.UUID profile, int version, Runnable check, Selectors group) {
+    if (!v2) throw new Rejected();
+    return dispatch(pinRequest(profile, version, group), pin, null, true, check, true);
+  }
+
+  static byte[] acceptPin(HttpResponse<byte[]> response) {
+    int status = response.statusCode();
+    var headers = response.headers();
+    var decision = ProviderFailurePolicy.verification(status,headers);
+    if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT)
+      throw new Unavailable(decision.retryAfter(), "HTTP_" + status, "PIN");
+    if (status != 200 || !headers.allValues("Cache-Control").equals(java.util.List.of("no-store"))
+        || headers.allValues("Content-Type").size() != 1 || headers.firstValue("Content-Encoding").isPresent())
+      throw new Rejected();
+    return accept(response, true, false);
   }
 
   @Override public byte[] csvEvidence(byte[] body) {
@@ -89,7 +119,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
     var route = switch (cause) {
       case "EVIDENCE" -> new Route(config.attestUri().resolve("csv-evidence"), evidence);
       case "ATTEST" -> new Route(config.attestUri(), attest);
-      case "PIN" -> new Route(config.attestUri().resolve("pin"), pin);
+      case "PIN" -> new Route(config.pinEndpoint(), pin);
       default -> throw new Rejected();
     };
     var request = HttpRequest.newBuilder(route.uri()).timeout(Duration.ofSeconds(5))
@@ -117,14 +147,14 @@ public final class RowModelGatewayClient implements RowModelGateway {
 
   private byte[] exchange(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable, Runnable check) {
     try {
-      return dispatch(destination, tokens, body, durable, check);
+      return dispatch(destination, tokens, body, durable, check, false);
     } catch (Unavailable failure) {
       if (tokens == evidence || tokens == invalidate) throw failure;
       throw new Unavailable(failure.retryAfter, failure.getMessage(), route(tokens));
     }
   }
 
-  private byte[] dispatch(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable, Runnable check) {
+  private byte[] dispatch(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable, Runnable check, boolean verification) {
     boolean receipt = tokens != invalidate;
     if (v2 && body != null && body.length > (tokens == attest ? 2 * 1024 * 1024 : 65536)) throw new Rejected();
     try {
@@ -134,8 +164,9 @@ public final class RowModelGatewayClient implements RowModelGateway {
         selector = tokens == pin ? destination.getRawQuery() : json.readTree(body).required("practiceRef").textValue();
         if (selector == null || selector.isBlank()) throw new Rejected();
       }
-      String token = tokens.get(System.nanoTime() + Duration.ofSeconds(5).toNanos(),
-          v2 || !receipt || tokens == evidence, selector, durable);
+      long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+      String token = verification ? tokens.get(deadline,true,selector,durable,true)
+          : tokens.get(deadline,v2 || !receipt || tokens == evidence, selector, durable);
       var builder = HttpRequest.newBuilder(destination).timeout(Duration.ofSeconds(5))
           .header("Accept", "application/json").header("Authorization", "Bearer " + token);
       if (body == null) builder.GET();
@@ -144,6 +175,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
       var response = BoundedResponseBody.send(http, builder.build(), tokens == evidence || tokens == pin
           ? RowModelRemote.LIMIT : 65536);
       if (v2) requireCertificate(response);
+      if (verification) return acceptPin(response);
       // Only an explicit owner decision on this notice can hold it. A bare 403 is service admission.
       if (tokens == invalidate && response.statusCode() >= 400 && response.statusCode() < 500) {
         try {
@@ -163,7 +195,11 @@ public final class RowModelGatewayClient implements RowModelGateway {
     } catch (DataAccessException | TransactionException local) {
       // The final fence ran before dispatch. The checkpoint owner classifies its database failure.
       throw local;
-    } catch (CredentialFailure | Unavailable | Rejected | SecurityException | RowModelRemote.Stale
+    } catch (Unavailable failure) {
+      if (verification && failure.getMessage() != null && failure.getMessage().startsWith("CLIENT_CERTIFICATE"))
+        throw new Rejected();
+      throw failure;
+    } catch (CredentialFailure | Rejected | SecurityException | RowModelRemote.Stale
         | RowModelCatalog.Unavailable e) {
       throw e;
     } catch (InterruptedException e) {
@@ -184,6 +220,10 @@ public final class RowModelGatewayClient implements RowModelGateway {
       if (v2 && tokens == evidence && "PROVIDER_RESPONSE_TOO_LARGE".equals(decision.code()))
         throw new RowModelRemote.TooLarge();
       if ("PROVIDER_RESPONSE_TOO_LARGE".equals(decision.code())) throw new Rejected();
+      if (verification && decision.kind() != ProviderFailurePolicy.Kind.TRANSIENT) {
+        if (ProviderFailurePolicy.transportLost(e)) throw new Unavailable(Duration.ZERO, "OUTCOME_UNKNOWN", "PIN");
+        throw new Rejected();
+      }
       // TLS and unrecognized transport failures included: nothing was refused.
       throw new Unavailable(decision.retryAfter(), decision.code());
     }

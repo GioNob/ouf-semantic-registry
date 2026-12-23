@@ -128,6 +128,45 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
   }
 
   @Test @org.springframework.transaction.annotation.Transactional
+  void conditionalReceiptReopensOnlyWithNegotiatedPin() throws Exception {
+    var set = publishClass("Corpo");
+    var mirror = RowModelMirror.load(temp.resolve("codes"), CodelistDiscoveryTest.LIVE_RDF);
+    var ontology = new TableOntology(mirror,true);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("v1",set,"sha256:"+ANALYSIS),ontology.generation());
+    var pins = mock(RowModelPins.class);
+    var profile = new Profile(key(),1,"table:0","b".repeat(64),"d".repeat(64));
+    var plain = new RowModelPins.Selection(view,ontology,"sha256:"+"9".repeat(64));
+    var selected = new RowModelPins.Selection(view,ontology,plain.pinHash(),null,new RowModelIndex(mirror).forV2());
+    when(pins.live()).thenReturn(true);
+    when(pins.current(TENANT)).thenReturn(view);
+    when(pins.discovery(TENANT,profile,ANALYSIS)).thenReturn(plain,selected);
+    discovery.configure(tx.getTransactionManager(),Optional.of(pins));
+    var target = new TargetProfile(1,"row",DataType.STRING,3L,0L,null);
+    var fields = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(target);
+    fields.remove("valueClassRef");
+    var context = new AssessContext(profile,ANALYSIS,NS+"Occultazione",hash(fields).substring(7),target,null,null);
+    var scope = SemanticDiscoveryDelegation.jobSubject(HUMAN,json);
+    var property = NS+"osservataCon";
+    var candidate = adoption.capture(ontology.csvCandidate(property,"PROPERTY"),scope,Instant.now().plusSeconds(600));
+    var request = new AssessRequest(ANALYSIS,1L,candidate,new Target(1,"row",List.of(property),
+        new Transform("IDENTITY",1,JSON.createObjectNode())));
+    assertThat(discovery.assess(HUMAN,AUTH,()->AUTH,request,context).gaps()).containsExactly("OBJECT_RESOLUTION_REQUIRED");
+    var fit = discovery.assess(HUMAN,AUTH,()->AUTH,request,context);
+    assertThat(fit.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(fit.terms()).extracting(AssessedTerm::role).containsExactly("ROW_CLASS","COLUMN");
+    assertThat(discovery.assess(HUMAN,AUTH,()->AUTH,request,context)).isEqualTo(fit);
+    var renewed = discovery.assess(HUMAN,AUTH,()->AUTH,new AssessRequest(ANALYSIS,2L,candidate,request.target()),context);
+    assertThat(renewed.evidence()).isEqualTo(fit.evidence());
+    var current = new CurrentContext(profile.profileDigest(),ANALYSIS,context.rowClassRef());
+    for (var term : fit.terms()) {
+      assertThat(discovery.requireFit(term.assessRef(),ANALYSIS,scope,current,TENANT,selected,AUTH,()->AUTH).ref())
+          .isEqualTo(term.assessRef());
+      assertThatThrownBy(() -> discovery.requireFit(term.assessRef(),ANALYSIS,scope,current,TENANT,plain,AUTH,()->AUTH))
+          .hasMessage("SEM_ASSESS_BINDING_STALE");
+    }
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
   void twoPathsToTheSameTermAreTwoAssessments() throws Exception {
     var ns = NS.replace("/Orbite/", "/Percorsi/");
     var set = publish(new CreateArtifact(ns+"Corpo", "CLASS", ns, "Corpo", "owner", "authority", "1.0.0",

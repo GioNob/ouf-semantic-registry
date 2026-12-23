@@ -34,6 +34,7 @@ public final class RowModelMirror {
       var mirror = mock(OntopiaMirrorProvider.class);
       when(mirror.tableIndex()).thenReturn(new OntopiaIndex(new OntopiaSnapshot.Verified(manifest, generation, definitions)));
       when(mirror.catalogIdentity()).thenReturn(generation);
+      when(mirror.tableRelease()).thenReturn(generation);
       when(mirror.admits(anyString())).thenReturn(true);
       return mirror;
     } finally {

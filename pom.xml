@@ -40,6 +40,10 @@
         <include>ouf.row-model.v2.csv-key-128.schema.json</include>
       </includes>
     </resource>
+    <resource>
+      <directory>contracts/ouf.codelist-exchange.v1</directory>
+      <includes><include>exchange.schema.json</include></includes>
+    </resource>
   </resources>
   <plugins><plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId>
     <executions><execution><goals><goal>build-info</goal></goals></execution></executions>

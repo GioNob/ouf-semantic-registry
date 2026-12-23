@@ -32,17 +32,24 @@ public final class RowModelOutbox {
   private final TransactionTemplate tx;
   private final String tenant, destination;
   private final Clock clock;
+  private final boolean codelists;
 
   record Event(UUID eventId, Catalog catalog, String generation) {}
   private record Entry(long epoch, Event event, String destination, String state,
                        int attempts, Instant deadline, Instant next, long session) {}
 
   public RowModelOutbox(JdbcTemplate db, TransactionTemplate tx, String tenant, String destination, Clock clock) {
+    this(db, tx, tenant, destination, clock, false);
+  }
+
+  public RowModelOutbox(JdbcTemplate db, TransactionTemplate tx, String tenant, String destination, Clock clock,
+      boolean codelists) {
     this.db = db;
     this.tx = tx;
     this.tenant = tenant;
     this.destination = destination;
     this.clock = clock;
+    this.codelists = codelists;
   }
 
   private Entry first(String query) {
@@ -226,11 +233,17 @@ public final class RowModelOutbox {
         Timestamp.from(clock.instant())) == 1;
   }
 
+  // The recipient compares the notice with the catalog it reads: both must name the generation the same way.
+  private Event notice(Event event) {
+    return codelists ? new Event(event.eventId, event.catalog,
+        CodelistEvidenceReader.generation(new View(event.catalog, event.generation))) : event;
+  }
+
   void deliver(RowModelGateway gateway, Revision validated) {
     var claim = claim(validated);
     if (claim == null) return;
     try {
-      gateway.catalogChanged(canonical(JSON.valueToTree(claim.event)).getBytes(UTF_8));
+      gateway.catalogChanged(canonical(JSON.valueToTree(notice(claim.event))).getBytes(UTF_8));
     } catch (RuntimeException failure) {
       var requested = RowModelFailure.retryAfter(failure);
       var delay = RowModelFailure.backoff(claim.attempts);

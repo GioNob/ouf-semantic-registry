@@ -11,7 +11,7 @@ import org.apache.jena.vocabulary.*;
 /** Immutable projections of admitted definitions. Separate lists are conjunctive, members are alternatives. */
 final class RowModelOntology {
   record Facts(List<Set<String>> domains, List<Set<String>> ranges, Set<String> disjoint,
-               Set<String> notations, Set<String> labels, Set<String> broader, Set<String> vocabularies) {}
+               Set<String> notations, Set<String> labels, Set<String> broader, TableOntology.Vocabularies vocabularies) {}
   private final Map<OntopiaIndex.Entry, Facts> cache = new ConcurrentHashMap<>();
 
   Facts facts(OntopiaIndex.Entry entry) { return cache.computeIfAbsent(entry, RowModelOntology::parse); }
@@ -24,17 +24,11 @@ final class RowModelOntology {
       var labels = new HashSet<String>();
       for (var predicate : List.of(SKOS.prefLabel, SKOS.altLabel, RDFS.label))
         labels.addAll(values(term, predicate, true));
-      var vocabularies = new HashSet<String>();
-      term.listProperties().forEachRemaining(statement -> {
-        if (Set.of("controlledVocabulary", "hasControlledVocabulary", "inScheme")
-            .contains(Objects.toString(statement.getPredicate().getLocalName(), ""))) {
-          if (!statement.getObject().isURIResource()) throw new Violation("VOCABULARY_UNRESOLVED", entry.uri());
-          vocabularies.add(statement.getResource().getURI());
-        }
-      });
+      var vocabularies = TableOntology.Vocabularies.read(term);
+      if (!vocabularies.valid()) throw new Violation("VOCABULARY_UNRESOLVED", entry.uri());
       return new Facts(declarations(entry.domain(), entry.uri()), declarations(entry.range(), entry.uri()),
           values(term, OWL.disjointWith, false), values(term, SKOS.notation, true), Set.copyOf(labels),
-          values(term, SKOS.broader, false), Set.copyOf(vocabularies));
+          values(term, SKOS.broader, false), vocabularies);
     } finally {
       model.close();
     }

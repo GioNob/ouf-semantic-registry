@@ -5,6 +5,18 @@ import java.time.Duration;
 /** Only owner callbacks. No route allows a caller-selected destination or scope. */
 public interface RowModelGateway {
   default byte[] pin(java.util.UUID profileId, int profileVersion) { throw new Rejected(); }
+  record Selectors(java.util.UUID practiceRef, String batchId, java.util.UUID analysisId, int expectedRevision) {
+    public Selectors {
+      if (practiceRef == null || analysisId == null || batchId == null || !batchId.matches("[0-9a-f]{64}")
+          || expectedRevision < 0) throw new Rejected();
+    }
+  }
+
+  default byte[] verificationPin(java.util.UUID profile, int version, Runnable check, Selectors selectors) {
+    if (selectors != null) throw new Rejected();
+    return pin(profile, version, check, true);
+  }
+
   default boolean readerProbe(String scope, String cause) { return false; }
   byte[] csvEvidence(byte[] body);
   byte[] attest(byte[] body);

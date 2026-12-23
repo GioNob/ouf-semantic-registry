@@ -4,6 +4,7 @@ import static it.comune.trieste.ouf.semantic.application.CsvReaderProofs.*;
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.util.*;
 
 /** A receipt reference only selects a record. All facts come from the authenticated pin and Semantic storage. */
@@ -22,8 +23,10 @@ final class CsvReaderBinding {
   interface Receipts { JsonNode load(UUID id, String hash); }
 
   static Map<String,Selection> bind(RowModelProfile profile, RowModelPins.Pin pin, Receipts receipts,
-      DiscoveryAssessmentService.AuthorityGeneration authority, String generation) {
+      DiscoveryAssessmentService.AuthorityGeneration authority, String generation,
+      RowModelGateway.Selectors group) {
     var proofs = pin.proofs();
+    require((proofs != null) == (group != null), BINDING);
     if (proofs == null) {
       require(!profile.evidence.containsKey(MARKER), BINDING);
       return Map.of();
@@ -39,7 +42,7 @@ final class CsvReaderBinding {
     var keys = new HashSet<>(profile.keys);
     for (var node : profile.nodes.values()) for (var step : node.path("path")) keys.addAll(strings(step.path("key")));
     var result = new LinkedHashMap<String,Selection>();
-    Batch batch = null;
+    var batch = new Batch(group.batchId(), group.expectedRevision());
     var used = new HashSet<String>();
     for (int i = 0; i < profile.header.size(); i++) {
       String field = profile.header.get(i);
@@ -73,7 +76,6 @@ final class CsvReaderBinding {
       var assessed = request.path("target");
       var path = path(profile, target);
       var assessedBatch = Batch.from(request);
-      if (batch == null) batch = assessedBatch;
       require(batch.equals(assessedBatch)
           && RULES.equals(binding.path("rules").textValue()) && pin.digest().equals(binding.path("pinHash").textValue())
           && authority != null && canonical(JSON.valueToTree(authority)).equals(canonical(binding.path("authority")))

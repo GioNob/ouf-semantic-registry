@@ -71,6 +71,53 @@ public final class RowModelFailure {
 
   record Retry(String dependency, Duration after) {}
 
+  private static boolean transientDatabase(RuntimeException failure) {
+    if (!RowModelFailure.temporaryDatabase(failure)) return false;
+    boolean transientCause = false;
+    var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+    for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause()) {
+      if (cause instanceof org.springframework.dao.TransientDataAccessException
+          || cause instanceof java.sql.SQLTransientException
+          || cause instanceof org.springframework.transaction.TransactionTimedOutException)
+        transientCause = true;
+      if (cause instanceof java.sql.SQLException sql && sql.getSQLState() != null) {
+        switch (sql.getSQLState()) {
+          case "08000", "08001", "08003", "08006", "40001", "40P01", "55P03",
+               "57P01", "57P02", "57P03", "53300" -> transientCause = true;
+          default -> { return false; }
+        }
+      }
+    }
+    return transientCause;
+  }
+
+  public static boolean policyMissing(SecurityException failure) {
+    return "NO_POLICY_BUNDLE".equals(failure.getMessage()) || "STALE_POLICY_BUNDLE".equals(failure.getMessage());
+  }
+
+  /** Only a positive classification permits another attempt with the same sealed input. */
+  static Retry exchangeRetry(RuntimeException failure) {
+    return switch (failure) {
+      case RowModelGateway.Unavailable e -> new Retry(switch (Objects.toString(e.getMessage(),"")) {
+        case "STORE_FULL" -> "STORE_FULL";
+        case "HTTP_429", "PROVIDER_HTTP_429" -> "SOURCE_RATE_LIMITED";
+        case "OUTCOME_UNKNOWN", "INTERRUPTED" -> "SOURCE_OUTCOME_UNKNOWN";
+        default -> "PIN";
+      }, e.retryAfter);
+      case RowModelCatalog.Temporary e -> new Retry("CATALOG",Duration.ofSeconds(e.retrySeconds()));
+      case RowModelRemote.PolicyUnavailable e -> new Retry("AUTHORITY",Duration.ZERO);
+      case RowModelRemote.NotPermitted e -> e.retryAfter == null ? null : new Retry("AUTHORITY",e.retryAfter);
+      case RowModelGatewayClient.CredentialFailure e ->
+          "GATEWAY_TOKEN_REJECTED".equals(e.getMessage()) ? new Retry("CREDENTIAL",Duration.ofDays(1)) : null;
+      case SecurityException denied -> null;
+      case RowModelGateway.Rejected rejected -> null;
+      case RowModelRemote.Stale stale -> null;
+      case RowModelRemote.TooLarge limit -> null;
+      case IllegalArgumentException invalid -> null;
+      default -> transientDatabase(failure) ? new Retry("DATABASE",Duration.ZERO) : null;
+    };
+  }
+
   static Retry readerRetry(RuntimeException failure) {
     return classify(failure, true);
   }

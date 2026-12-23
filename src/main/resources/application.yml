@@ -39,6 +39,7 @@ ouf:
         onboarding-client: ${OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT:}
         release-file: ${OUF_SEM_ROW_MODEL_RELEASE_FILE:}
         catalog-file: ${OUF_SEM_ROW_MODEL_CATALOG_FILE:}
+        pin-uri: ${OUF_SEM_ROW_MODEL_PIN_URI:}
         attest-uri: ${OUF_SEM_ROW_MODEL_ATTEST_URI:}
         invalidate-uri: ${OUF_SEM_ROW_MODEL_INVALIDATE_URI:}
         token-endpoint: ${OUF_SEM_ROW_MODEL_TOKEN_ENDPOINT:}

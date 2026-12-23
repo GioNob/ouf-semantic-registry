@@ -61,6 +61,10 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
   }
 
   String get(long deadline, boolean classifyIssuerFailures, String selector, boolean durable) {
+    return get(deadline,classifyIssuerFailures,selector,durable,false);
+  }
+
+  String get(long deadline, boolean classifyIssuerFailures, String selector, boolean durable, boolean verification) {
     try {
       if(!refreshLock.tryLock(BoundedGatewayClient.remaining(deadline).toNanos(),java.util.concurrent.TimeUnit.NANOSECONDS))
         throw new ProviderFailure("PROVIDER_TIMEOUT");
@@ -69,7 +73,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     }
     try {
       if (!selector.equals(cachedSelector)) clear();
-      var token = refresh(deadline, classifyIssuerFailures, durable);
+      var token = refresh(deadline, classifyIssuerFailures, durable, verification);
       cachedSelector = selector;
       return token;
     } finally { refreshLock.unlock(); }
@@ -79,7 +83,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     refreshLock.lock();
     try { clear(); } finally { refreshLock.unlock(); }
   }
-  private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable){
+  private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable,boolean verification){
     validate();
     try {
       // Custody changes and local rotation must also invalidate a cached token.
@@ -103,14 +107,16 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
         if ("PROVIDER_RESPONSE_TOO_LARGE".equals(failure.decision().code()))
           throw new ProviderFailure("GATEWAY_TOKEN_INVALID");
         throw failure;
-      } catch (java.util.concurrent.ExecutionException failure) {
-        if (durable && ProviderFailurePolicy.transportLost(failure))
+      } catch (java.io.IOException | java.util.concurrent.ExecutionException failure) {
+        if (verification && ProviderFailurePolicy.issuerNetworkFailure(failure)
+            || failure instanceof java.util.concurrent.ExecutionException && durable && ProviderFailurePolicy.transportLost(failure))
           throw new ProviderFailure("PROVIDER_UNAVAILABLE");
         throw failure;
       }
       if(response.statusCode()!=200){
         if(classifyIssuerFailures){
-          var decision=ProviderFailurePolicy.http(response.statusCode(),response.headers().firstValue("Retry-After").orElse(null),clock);
+          var decision=verification ? ProviderFailurePolicy.verification(response.statusCode(),response.headers())
+              : ProviderFailurePolicy.http(response.statusCode(),response.headers().firstValue("Retry-After").orElse(null),clock);
           if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)throw new ProviderFailure(decision);
         }
         throw new ProviderFailure("GATEWAY_TOKEN_REJECTED");

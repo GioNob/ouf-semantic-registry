@@ -12,15 +12,13 @@ final class CodelistVerification {
     var proposal = request.get("proposal");
     var evidence = request.get("evidence");
     var choices = release.vocabularies(config, proposal);
-    if (choices.size() > 1) {
-      var result = abstain(evidence, "AMBIGUOUS_SCHEME");
-      var alternatives = result.putArray("alternatives");
-      choices.stream().map(RowModelNegotiation.Vocabulary::schemeIri).distinct().sorted().forEach(alternatives::add);
-      return result;
-    }
+    if (choices.size() > 1) return abstain(evidence, "AMBIGUOUS_SCHEME");
     if (choices.isEmpty() || !proposal.get("schemeIri").asText().equals(choices.getFirst().schemeIri()))
       return abstain(evidence, "INCOMPATIBLE");
     var v = choices.getFirst();
+    // A derived scheme never provides a local map. Reject before storing any pages.
+    var match = proposal.get("match");
+    if (match.has("localMapRef") && v.localMap() == null) return abstain(evidence, "INCOMPATIBLE");
     String branch = Objects.requireNonNullElse(v.branchIri(), v.schemeIri());
     ObjectNode artifact;
     try {
@@ -29,7 +27,6 @@ final class CodelistVerification {
     } catch (RowModelIndex.Violation incompatible) {
       return abstain(evidence, "INCOMPATIBLE");
     }
-    var match = proposal.get("match");
     if (match.has("level")) {
       boolean found = false;
       for (var c : artifact.get("concepts"))
@@ -37,7 +34,7 @@ final class CodelistVerification {
       if (!found) return abstain(evidence, "INCOMPATIBLE");
     }
     if (match.has("localMapRef") && (!match.get("localMapRef").asText().equals(v.localMapRef())
-        || v.localMap() == null || !hash(JSON.valueToTree(v.localMap())).equals(match.get("localMapHash").asText())))
+        || !hash(JSON.valueToTree(v.localMap())).equals(match.get("localMapHash").asText())))
       return abstain(evidence, "INCOMPATIBLE");
     var publication = CodelistIndexPublication.create(proposal, evidence, artifact, branch);
     var resolver = new CodelistResolver(publication.rule(), artifact, JSON.valueToTree(v.localMap()));
@@ -51,7 +48,7 @@ final class CodelistVerification {
     return result;
   }
 
-  private static ObjectNode abstain(JsonNode evidence, String status) {
+  static ObjectNode abstain(JsonNode evidence, String status) {
     // The frozen receipt requires H(rule). No executable rule exists for this abstention.
     var result = JSON.createObjectNode();
     result.set("summary", CodelistReceipt.compute(evidence, null, UUID.randomUUID(), null, status));

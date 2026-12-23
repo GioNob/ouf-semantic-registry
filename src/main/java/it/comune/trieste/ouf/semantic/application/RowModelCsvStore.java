@@ -463,6 +463,10 @@ final class RowModelCsvStore {
     return crypt(claim, page, sealed.getFirst(), false);
   }
 
+  byte[] material(String context, byte[] input, boolean encrypt) {
+    return crypt("codelist-exchange-v1/" + context, true, input, encrypt);
+  }
+
   record PendingVerification(byte[] request, PrincipalContext actor) {}
 
   byte[] sealVerification(String operation, byte[] request, PrincipalContext actor) {

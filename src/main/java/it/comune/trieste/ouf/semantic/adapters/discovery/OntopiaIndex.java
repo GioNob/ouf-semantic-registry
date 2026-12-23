@@ -177,7 +177,11 @@ final class OntopiaIndex {
       var schemes = new TreeSet<>(iris(subject, SKOS.inScheme));
       schemes.addAll(iris(subject, SKOS.topConceptOf));
       var versions = new TreeSet<String>();
-      if (definition.ontology() != null) {
+      if (definition.type() == VOCABULARY) {
+        versions.addAll(strings(subject, OWL.versionInfo));
+        versions.addAll(iris(subject, OWL2.versionIRI));
+      }
+      if (versions.isEmpty() && definition.ontology() != null) {
         var owner = model.getResource(definition.ontology());
         versions.addAll(strings(owner, OWL.versionInfo));
         versions.addAll(iris(owner, model.createProperty(OWL.NS + "versionIRI")));

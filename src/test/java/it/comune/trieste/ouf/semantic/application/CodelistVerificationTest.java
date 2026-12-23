@@ -77,7 +77,7 @@ class CodelistVerificationTest {
       var v = vector(n);
       var e = v.get("evidence");
       var source = new RowModelNegotiation.Source(e.get("sourceId").asText(), UUID.randomUUID(), 1,
-          n == 11 ? "collection:0" : "table:0", e.get("schemaHash").asText(), e.get("profileHash").asText(),
+          n == 11 ? "collection:0" : "table:0", hash(JSON.createObjectNode().put("unit", n)), e.get("profileHash").asText(),
           List.of(V2,"ouf.mapping-bundle.v1","ouf.lot-outcome.v1"), List.of(), List.of(), List.of());
       var pin = new RowModelPins.Pin(source, "pin", UUID.fromString(e.get("practiceRef").asText()), null,
           null, 1, JSON.createArrayNode().add(CodelistEvidenceReader.attestation(v.get("proposal"), e)));
@@ -90,6 +90,10 @@ class CodelistVerificationTest {
       request.set("evidence", e);
       CodelistEvidenceReader.validateRequest(request, e.get("tenant").asText());
       CodelistEvidenceReader.verify(request, pin, view);
+      assertNotEquals(source.schemaHash(), e.get("schemaHash").asText());
+      var otherSource = request.deepCopy();
+      ((ObjectNode) otherSource.get("evidence")).put("profileHash", source.schemaHash());
+      assertThrows(SecurityException.class, () -> CodelistEvidenceReader.verify(otherSource, pin, view));
       var changedClock = request.deepCopy();
       ((ObjectNode) changedClock.at("/proposal/validity")).put("clock", "FIELD_DATE").put("field", "f4");
       ((ObjectNode) changedClock.get("proposal")).withArray("dependsOn").add("f4");

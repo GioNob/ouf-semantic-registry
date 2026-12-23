@@ -40,6 +40,16 @@ final class RowModelJson {
     }
   }
 
+  private static class Exchange {
+    static final JsonNode ROOT = schema("exchange");
+  }
+
+  static void exchange(JsonNode value, String kind) {
+    var root = Exchange.ROOT;
+    var rule = root.path("$defs").required(kind);
+    require(violation(root, value, rule, "$") == null, "CODELIST_EXCHANGE_" + kind);
+  }
+
   static void validateCode(JsonNode value, String kind) {
     var shape = Codes.SHAPES.get(kind);
     require(violation(shape, value, shape, "$") == null, "CODELIST_SCHEMA");
@@ -233,7 +243,14 @@ final class RowModelJson {
         if (s.has("propertyNames") && !matches(root, JSON.getNodeFactory().textNode(key), s.get("propertyNames")))
           return path + ":propertyNames";
         var rule = s.path("properties").get(key);
-        if (rule == null) rule = s.get("additionalProperties");
+        boolean matched = false;
+        for (var pattern : s.path("patternProperties").properties()) {
+          if (!Pattern.compile(pattern.getKey(), Pattern.UNICODE_CHARACTER_CLASS).matcher(key).find()) continue;
+          matched = true;
+          String error = violation(root, entry.getValue(), pattern.getValue(), path + "." + key);
+          if (error != null) return error;
+        }
+        if (rule == null && !matched) rule = s.get("additionalProperties");
         if (rule != null) {
           String error = violation(root, entry.getValue(), rule, path + "." + key);
           if (error != null) return error;
