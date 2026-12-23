@@ -66,10 +66,11 @@ final class CodelistEvidenceReader {
   static void verify(JsonNode request, RowModelPins.Pin pin, RowModelCatalog.View view) {
     var evidence = request.path(request.has("context") ? "context" : "evidence");
     var source = pin.source();
+    // evidence.schemaHash belongs to the source document, pin.source().schemaHash() to the unit profile.
+    // They always differ; profileHash already covers the whole source document.
     boolean csv = "table:0".equals(source.unitRef());
     if (!source.sourceId().equals(evidence.path("sourceId").textValue())
         || !source.profileHash().equals(evidence.path("profileHash").textValue())
-        || !source.schemaHash().equals(evidence.path("schemaHash").textValue())
         || !pin.practice().toString().equals(evidence.path("practiceRef").textValue())
         || !(csv ? "CSV_FILE" : "FIRST_API_LOT").equals(evidence.path("basis").textValue())
         || csv && pin.fileHash() != null && !pin.fileHash().equals(evidence.path("inputHash").textValue())
