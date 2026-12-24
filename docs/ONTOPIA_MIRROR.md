@@ -76,7 +76,7 @@ Con `ouf.semantic.row-model.live-catalog=true` ricerca nel mirror, ricerca fra i
 * Più dichiarazioni `rdfs:domain` restano tutte obbligatorie, anche quando una è un'unione.
 * Unioni annidate, vuote o cicliche, intersezioni, complementi, restrizioni e nodi anonimi incompleti non sono supportati. Una sola espressione non letta rende non risolto l'intero ruolo.
 * Nella ricerca della classe della riga un'unione non è un indizio per nessuno dei suoi membri.
-* Il codominio a unione di una relazione è ammesso solo sul termine finale, quando il valore ha una propria classe provata che appartiene a un membro. Non prova la classe del passo successivo di un percorso. Il codominio a unione di una proprietà dati resta non supportato.
+* Il codominio a unione di una relazione è ammesso solo sul termine finale, quando il valore ha una propria classe provata che appartiene a un membro. Non prova la classe del passo successivo di un percorso. Il codominio a unione di una proprietà dati è letto solo con le [regole automatiche](#pubblicazione-automatica-delle-ontologie-d-180).
 * Un dominio assente resta `DOMAIN_EVIDENCE_MISSING`.
 
 L'unione non viene mai copiata in `domainRefs`, che vale come elenco di domini tutti obbligatori. Resta nell'RDF immutabile della revisione adottata (`revision_rdf_snapshot`), da cui la ricerca e la valutazione la rileggono. I termini già adottati dal mirror non richiedono migrazioni né una nuova adozione. Un termine proposto a mano non può esprimere un'unione. La ricevuta riporta l'unione intera in `ASSERTED_DOMAIN_UNION` e il membro che la soddisfa in `DOMAIN_UNION_MEMBER`.
@@ -128,7 +128,7 @@ Le altre adozioni, i vocabolari e la conferma del caricamento seguono il percors
 Quando manca un ruolo si seguono soltanto proprietà nominate della copia ammessa. `inverseOf` scambia
 dominio e codominio, `subPropertyOf` conserva il ruolo. La prova separata riporta le asserzioni di origine.
 Una disgiunzione resta un gruppo di alternative, anche per tipi letterali nel percorso automatico.
-Le ricevute dipendenti dalle nuove regole usano `d129-assess-v5`. Restano esclusi i ruoli non risolti,
+Le ricevute dipendenti dalle nuove regole usano `d129-assess-v5`. Per le colonne CSV tipizzate valgono le [versioni proprie](CSV_READER_PROOFS_V1.md#codominio-a-unione-di-tipi). Restano esclusi i ruoli non risolti,
 incluse le enumerazioni anonime `oneOf`. La discovery continua a consultare la copia completa.
 
 Le revisioni con RDF e prova invariati mantengono la provenienza della prima pubblicazione. La rimozione

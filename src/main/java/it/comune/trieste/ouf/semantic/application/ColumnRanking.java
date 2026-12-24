@@ -129,12 +129,12 @@ final class ColumnRanking {
       proven &= compatible;
     }
     String reader = "IDENTITY";
-    if (proven && actual!=DataType.STRING && intent.type()==DataType.STRING
-        && p.ranges().size()==1 && p.ranges().getFirst().size()==1) {
-      String range = p.ranges().getFirst().iterator().next();
-      if (intent.shape()==Shape.INTEGER && Set.of(CsvReaderProofs.XSD+"int",CsvReaderProofs.XSD+"integer").contains(range))
-        reader = CsvReaderProofs.INTEGER;
-      if (intent.shape()==Shape.DATE && range.equals(CsvReaderProofs.XSD+"date")) reader = CsvReaderProofs.DATE;
+    if (proven && actual!=DataType.STRING && intent.type()==DataType.STRING) {
+      String id = actual==DataType.INTEGER ? CsvReaderProofs.INTEGER : CsvReaderProofs.DATE;
+      String member = CsvReaderProofs.member(id,p.ranges());
+      if (member!=null && !(member.equals(CsvReaderProofs.XSD+"int") && intent.outsideInt())) reader = id;
+      // The assessment would read text here, so a union promises nothing without its reader.
+      else if (p.ranges().stream().anyMatch(alternatives -> alternatives.size()>1)) proven = false;
     }
     return new Fit(proven,reader);
   }

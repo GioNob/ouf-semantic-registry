@@ -194,6 +194,53 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
     assertThat(receipts.getFirst().assessRef()).isNotEqualTo(receipts.getLast().assessRef());
   }
 
+  @Test void aDayInAUnionOfDatatypesGetsAReceiptThatAnEarlierRefusalNeverBlocks() throws Exception {
+    var member = importRange("[ <http://www.w3.org/2002/07/owl#unionOf> (<%1$sdate> <%1$sdateTime> <%1$stime>) ]"
+        .formatted("http://www.w3.org/2001/XMLSchema#"));
+    UUID set = publish(member.revision(),key());
+    var pins = org.mockito.Mockito.mock(RowModelPins.class);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("release",set,"sha256:"+CATALOG),ontology.generation());
+    var transport = json.createObjectNode();
+    transport.putArray("columns").addObject().put("nonNullCount",120).put("columnHash","sha256:"+"e".repeat(64))
+        .putObject("DATE_ISO_V1").put("validCount",120).put("invalidCount",0);
+    String pin = "sha256:"+OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    // Without the automatic rules the outcome is still the one of the earlier version, under the same pin.
+    var before = DiscoveryFixtures.typed(view,ontology,pin,transport);
+    var after = DiscoveryFixtures.typed(view,new TableOntology(mirror,true,Map.of()),pin,transport);
+    var profile = new Profile(key(),1,"table:0",PROFILE.schemaHash(),PROFILE.profileDigest());
+    org.mockito.Mockito.when(pins.current(ACTOR.tenantId())).thenReturn(view);
+    var dynamic = new DiscoveryAssessmentService(db,json,new ReviewBatchProperties(true,10,
+        java.time.Duration.ofHours(1),1024),ontology,rdf);
+    dynamic.configure(transactions,Optional.of(pins));
+    var batch = OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    var args = json.createObjectNode().put("proofHash",DiscoveryFixtures.digest(before));
+    var request = new AssessRequest(batch,1L,new CandidateRef(null,null,member.revision()),
+        new Target(0,ROW_CLASS,List.of(member.iri()),new Transform("DATE_ISO_V1",1,args)));
+    var target = new TargetProfile(0,ROW_CLASS,DataType.DATE,120L,0L,null);
+    var fields = new TreeMap<String,Object>(Map.of("ordinal",0,"subjectRef",ROW_CLASS,"dataType",DataType.DATE,
+        "nonNullCount",120,"invalidCount",0));
+    var context = new AssessContext(profile,CATALOG,ROW_CLASS,OntopiaSnapshot.sha256(json.writeValueAsBytes(fields)),target,null,null);
+    var receipts = new ArrayList<Assessment>();
+    for (var selected : List.of(before,after,before,after)) {
+      org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(selected);
+      receipts.add(dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context));
+    }
+    assertThat(receipts.subList(2,4)).isEqualTo(receipts.subList(0,2));
+    assertThat(receipts).extracting(Assessment::verdict).startsWith(Verdict.INSUFFICIENT_EVIDENCE,Verdict.FIT);
+    assertThat(receipts.subList(0,2)).extracting(r -> db.sql("select binding->>'rules' from ouf_sem.discovery_assessment where assess_ref=:ref")
+        .param("ref",r.assessRef()).query(String.class).single())
+        .containsExactly("d129-assess-csv-typed-v1","d129-assess-csv-typed-v2");
+    var adopter = new ProposalCommandService(db,json,null,null,governance,interchange,null,null,null,null,null,dynamic);
+    adopter.assessmentTransactions(transactions);
+    var current = new CurrentContext(profile.profileDigest(),CATALOG,ROW_CLASS);
+    assertThat(adopter.adoptAssessed(ACTOR,key(),batch,receipts.get(1).assessRef(),current,AUTHORITY,() -> AUTHORITY))
+        .containsEntry("revisionId",member.revision().toString()).containsEntry("status","ACTIVE");
+    // The verified union is read only with the rules that admitted it.
+    org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(before);
+    assertThatThrownBy(() -> adopter.adoptAssessed(ACTOR,key(),batch,receipts.get(1).assessRef(),current,AUTHORITY,() -> AUTHORITY))
+        .hasMessage(STALE);
+  }
+
   @Test void manifestMembershipAndStableAssessmentUnderContention() throws Exception {
     var member = importProperty();
     var other = importProperty();
@@ -403,14 +450,18 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
   private ImportedProperty importProperty() { return importProperty("string"); }
 
   private ImportedProperty importProperty(String datatype) {
+    return importRange("<http://www.w3.org/2001/XMLSchema#"+datatype+">");
+  }
+
+  private ImportedProperty importRange(String range) {
     String namespace = "https://example.test/imported/";
     String local = "property-" + key();
     String iri = namespace + local;
     byte[] turtle = """
         <%s> a <http://www.w3.org/2002/07/owl#DatatypeProperty> ;
           <http://www.w3.org/2000/01/rdf-schema#domain> <%s> ;
-          <http://www.w3.org/2000/01/rdf-schema#range> <http://www.w3.org/2001/XMLSchema#%s> .
-        """.formatted(iri, ROW_CLASS, datatype).getBytes(StandardCharsets.UTF_8);
+          <http://www.w3.org/2000/01/rdf-schema#range> %s .
+        """.formatted(iri, ROW_CLASS, range).getBytes(StandardCharsets.UTF_8);
     var draft = interchange.importDraft(iri, "PROPERTY", namespace, local, "owner", "authority", "1.0.0",
         "text/turtle", turtle, ACTOR.subjectId());
     return new ImportedProperty(labelImportedFixture(draft), iri);

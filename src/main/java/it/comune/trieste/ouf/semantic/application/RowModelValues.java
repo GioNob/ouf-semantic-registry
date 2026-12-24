@@ -230,7 +230,7 @@ final class RowModelValues {
     }
     var selection = profile.typed.get(field);
     if (selection != null) {
-      if (!ranges.equals(Set.of(Set.of(selection.range())))) throw new Violation("CSV_READER_BINDING_MISMATCH", field);
+      if (!selection.range().equals(CsvReaderProofs.member(selection.reader(), ranges))) throw new Violation("CSV_READER_BINDING_MISMATCH", field);
     } else for (var group : ranges) {
       if (group.stream().noneMatch(r -> AssessmentRules.acceptsLiteral(actual,
           AssessmentRules.expectedLiteral(actual, r, profile.v2))))

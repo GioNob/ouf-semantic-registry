@@ -10,7 +10,16 @@ Gateway convalida la richiesta assess JSON v2. MCP invia `INTEGER_V1` o `DATE_IS
 
 Il primo assess tipizzato associa al digest del pin l'ambito delegato, il batch MCP (`analysisId` discovery) e la sua `expectedRevision` intera. Le ricevute tipizzate del piano devono corrispondere tutte a questa associazione. L'ammissione R1 registra separatamente l'UUID del modello inviato da Onboarding. La successione delle basi usa `basis.revision`, indipendente dalla revisione MCP.
 
-R1 controlla il lettore, la proprietà e il singolo intervallo letterale su tutta la colonna, prima della selezione dei gruppi. La lettura della ricevuta conserva la scadenza originale. Ogni nuova adozione richiede il controllo di validità in `requireFit`.
+R1 controlla il lettore, la proprietà e il tipo provato dalla ricevuta su tutta la colonna, prima della selezione dei gruppi. La lettura della ricevuta conserva la scadenza originale. Ogni nuova adozione richiede il controllo di validità in `requireFit`.
+
+## Codominio a unione di tipi
+
+Con le regole automatiche (D-180) ogni dichiarazione di codominio è un insieme di alternative e più dichiarazioni valgono insieme. Ricerca per colonna, ricevuta e verifica R1 scelgono lo stesso membro con `CsvReaderProofs.member`: il tipo prodotto dal lettore, se tutte le dichiarazioni lo ammettono. Per `INTEGER_V1` `xsd:integer` precede `xsd:int`. Il valore non viene mai convertito: una data non soddisfa `xsd:dateTime`.
+
+* `CSV_READER_PROVEN.rangeIri` e l'evidenza `reader-N` del piano riportano il membro, `ASSERTED_RANGE_UNION` l'unione intera. Se il codominio è dedotto da altre asserzioni, le alternative sono in `DERIVED_RANGE`.
+* Un membro di tipo sconosciuto lascia il dubbio `DATATYPE_RANGE_UNSUPPORTED`, anche se un altro membro sarebbe adatto. In quel caso la ricerca propone `IDENTITY` senza `TYPE_COMPATIBLE`.
+* I controlli sui valori (celle non valide, zeri iniziali, limite delle cifre, int32) restano gli stessi.
+* Le ricevute tipizzate su un'unione dichiarano `d129-assess-csv-typed-v2`, oppure `d129-assess-v7` se dipendono anche dalle regole per colonna. Le altre conservano versione, chiave e contenuto. Una ricevuta negativa precedente non blocca la nuova verifica.
 
 ## Ripresa
 

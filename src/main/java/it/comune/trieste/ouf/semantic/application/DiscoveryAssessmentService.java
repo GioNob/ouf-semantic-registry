@@ -312,8 +312,8 @@ public class DiscoveryAssessmentService {
     var result = binding.result();
     var identity = new ArrayList<Object>(List.of(binding.scope(), request.analysisId(),
         request.expectedRevision(), request.target().ordinal(), request.candidate()));
-    boolean reader = CsvReaderProofs.RULES.equals(binding.rules()) ||
-        AssessmentRules.COLUMN_VERSION.equals(binding.rules()) && request.target().transform().typed();
+    // Every typed column has reader rules, with or without a union or the column rules.
+    boolean reader = request.target().transform().typed();
     if (reader) {
       if (db.sql("""
           insert into ouf_sem.csv_reader_practice as p(pin_hash,scope_ref,batch_id,expected_revision)
@@ -432,16 +432,17 @@ public class DiscoveryAssessmentService {
         !binding.authority().equals(generation) || !context.profile().profileDigest().equals(current.profileDigest()) ||
         !context.catalogHash().equals(current.catalogHash()) || !context.rowClassRef().equals(current.rowClassRef()) ||
         !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION, AssessmentRules.AUTOMATIC_VERSION,
-            AssessmentRules.CODELIST_VERSION, CsvReaderProofs.RULES, AssessmentRules.COLUMN_VERSION)
+            AssessmentRules.CODELIST_VERSION, CsvReaderProofs.RULES, AssessmentRules.COLUMN_VERSION,
+            CsvReaderProofs.UNION_RULES, AssessmentRules.COLUMN_UNION_VERSION)
             .contains(binding.rules())) throw stale();
-    if (AssessmentRules.AUTOMATIC_VERSION.equals(binding.rules())
+    if (AssessmentRules.automaticRules(binding.rules())
         && (selected == null || !selected.ontology().automatic())) throw stale();
     if (AssessmentRules.CODELIST_VERSION.equals(binding.rules())
         && (selected == null || selected.codelists() == null || !binding.result().conditional())) throw stale();
-    boolean column = AssessmentRules.COLUMN_VERSION.equals(binding.rules());
+    boolean column = AssessmentRules.columnRules(binding.rules());
     if (column && (selected == null || !selected.ontology().columnRules())) throw stale();
     if (column && binding.result().conditional() && selected.codelists()==null) throw stale();
-    if (CsvReaderProofs.RULES.equals(binding.rules()) || column && binding.request().target().transform().typed()) {
+    if (binding.request().target().transform().typed()) {
       if (selected == null || selected.proofs() == null) throw stale();
       selected.proofs().check(binding.request().target(), context.targetProfile());
     }

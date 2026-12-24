@@ -13,6 +13,8 @@ import java.util.regex.Pattern;
 /** Only S crosses the owner boundary. Recompute the private column, including extrema, from ordered pages. */
 record CsvReaderProofs(JsonNode transport, String digest) {
   static final String CONTRACT = "ouf.csv-reader-proofs.v1", RULES = "d129-assess-csv-typed-v1";
+  // Only for receipts of a typed column whose declared range is a union. The others keep their version and key.
+  static final String UNION_RULES = "d129-assess-csv-typed-v2";
   static final String INTEGER = "INTEGER_V1", DATE = "DATE_ISO_V1";
   static final String XSD = "http://www.w3.org/2001/XMLSchema#";
   static final String MISMATCH = "CSV_READER_PROOF_MISMATCH", BINDING = "CSV_READER_BINDING_MISMATCH";
@@ -117,6 +119,21 @@ record CsvReaderProofs(JsonNode transport, String digest) {
     String columnHash = hash(JSON.createArrayNode().add(CONTRACT).add(transport.get("profileHash")).add(c));
     for (String id : List.of(INTEGER, DATE)) ((ObjectNode)c.get(id)).remove(List.of("min","max"));
     require(c.put("columnHash", columnHash).equals(transport.path("columns").path(ordinal)), MISMATCH);
+  }
+
+  /**
+   * The one datatype that the reader produces and every declaration admits, or null. Declarations are conjunctive,
+   * the members of one declaration are alternatives. An alternative of unknown type leaves the whole range in doubt.
+   */
+  static String member(String reader, Collection<Set<String>> declarations) {
+    for (String range : INTEGER.equals(reader) ? List.of(XSD+"integer",XSD+"int") : List.of(XSD+"date"))
+      if (!declarations.isEmpty() && declarations.stream().allMatch(d -> d.contains(range)
+          && d.stream().allMatch(CsvReaderProofs::known))) return range;
+    return null;
+  }
+
+  private static boolean known(String range) {
+    return range.equals(XSD+"int") || AssessmentRules.expectedLiteral(DataType.DATE, range, true) != DataType.UNKNOWN;
   }
 
   static String problem(JsonNode c, String reader, String range) {

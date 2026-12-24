@@ -90,8 +90,8 @@ final class CsvReaderBinding {
           && id.equals(assessed.at("/transform/id").asText()) && assessed.at("/transform/version").asInt() == 1
           && proofs.digest().equals(assessed.at("/transform/args/proofHash").textValue()), BINDING);
       // Then what it was verified under. When that has changed the proposal is not wrong, the proof is out of date.
-      if (!(RULES.equals(binding.path("rules").textValue())
-              || columns && AssessmentRules.COLUMN_VERSION.equals(binding.path("rules").textValue()))
+      String rules = binding.path("rules").textValue();
+      if (!(RULES.equals(rules) || UNION_RULES.equals(rules) || columns && AssessmentRules.columnRules(rules))
           || !pin.digest().equals(binding.path("pinHash").textValue())
           || !canonical(JSON.valueToTree(authority)).equals(canonical(binding.path("authority")))
           || !generation.equals(binding.path("mirrorGeneration").textValue())) throw new RowModelRemote.StaleProof();

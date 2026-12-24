@@ -22,6 +22,8 @@ public final class AssessmentRules {
   // Generic literals and class unions. Historical receipts never admitted either.
   static final String AUTOMATIC_VERSION = "d129-assess-v5";
   static final String COLUMN_VERSION = "d129-assess-v6";
+  // The column rules together with a typed reader on a union of datatypes.
+  static final String COLUMN_UNION_VERSION = "d129-assess-v7";
   private final boolean live;
   private boolean incompatible;
   private com.fasterxml.jackson.databind.JsonNode column;
@@ -71,9 +73,10 @@ public final class AssessmentRules {
   }
 
   static String version(TableOntology ontology, Target target, Term candidate) {
+    boolean union = readerUnion(ontology, target, candidate);
     if (ontology.columnRules() && (columnProof(ontology, candidate) || target.path().stream().limit(target.path().size()-1)
-        .map(ontology::property).filter(Objects::nonNull).anyMatch(t -> columnProof(ontology, t)))) return COLUMN_VERSION;
-    if (target.transform().typed()) return CsvReaderProofs.RULES;
+        .map(ontology::property).filter(Objects::nonNull).anyMatch(t -> columnProof(ontology, t)))) return union ? COLUMN_UNION_VERSION : COLUMN_VERSION;
+    if (target.transform().typed()) return union ? CsvReaderProofs.UNION_RULES : CsvReaderProofs.RULES;
     if (!ontology.live()) return VERSION;
     var terms = new ArrayList<Term>(List.of(candidate));
     for (String link : target.path().subList(0, target.path().size() - 1)) {
@@ -83,6 +86,22 @@ public final class AssessmentRules {
     if (ontology.automatic() && terms.stream().anyMatch(t -> ontology.proof(t) != null
         || t.range().union() && !t.objectProperty())) return AUTOMATIC_VERSION;
     return terms.stream().anyMatch(t -> t.domain().union() || t.range().union()) ? UNION_VERSION : VERSION;
+  }
+
+  /** These receipts hold only while the publication supplies column proofs. */
+  static boolean columnRules(String version) {
+    return COLUMN_VERSION.equals(version) || COLUMN_UNION_VERSION.equals(version);
+  }
+
+  /** The final verification reads a union of datatypes only with the automatic rules. */
+  static boolean automaticRules(String version) {
+    return AUTOMATIC_VERSION.equals(version) || CsvReaderProofs.UNION_RULES.equals(version)
+        || COLUMN_UNION_VERSION.equals(version);
+  }
+
+  private static boolean readerUnion(TableOntology ontology, Target target, Term term) {
+    return target.transform().typed() && ontology.live() && ontology.automatic()
+        && term.range().union() && !term.objectProperty();
   }
 
   static Result evaluate(TableOntology ontology, AssessRequest request, AssessContext context, Term candidate,
@@ -147,7 +166,8 @@ public final class AssessmentRules {
     if (!propertyType(candidate.type())) reject("CANDIDATE_TYPE_INCOMPATIBLE");
     if (!releaseAdmitted) gap("CANDIDATE_RELEASE_UNPROVEN");
     if (!ontology.hasClass(context.rowClassRef())) gap("ROW_CLASS_UNRESOLVED");
-    if (column != null) typed(target, candidate, profile);
+    boolean union = readerUnion(ontology, target, candidate);
+    if (column != null) typed(target, candidate, profile, union);
     else if (!"IDENTITY".equals(target.transform().id()) || target.transform().version() != 1
         || !target.transform().args().isEmpty()) gap("TRANSFORM_UNSUPPORTED");
     else evidence.add(new Evidence("IDENTITY_TRANSFORM", target.ordinal(), Map.of("version", 1)));
@@ -179,24 +199,25 @@ public final class AssessmentRules {
     if (column == null) terminal(ontology, subjects, candidate, profile.dataType(), profile.valueClassRef(), profile.ordinal());
     else {
       domainsHold(ontology, subjects, candidate);
-      rangesKnown(ontology, candidate, false);
+      rangesKnown(ontology, candidate, union);
     }
   }
 
-  private void typed(Target target, Term term, TargetProfile profile) {
+  private void typed(Target target, Term term, TargetProfile profile, boolean union) {
     if (!"PROPERTY".equals(term.type()) || term.objectProperty()
         || !term.rdfTypes().contains(OWL.DatatypeProperty.getURI())) {
       reject("RANGE_TYPE_INCOMPATIBLE");
       return;
     }
     triple("ASSERTED_PROPERTY_TYPE", term, RDF.type, OWL.DatatypeProperty.getURI());
-    if (term.range().declarations(false) == null || term.ranges().size() != 1) {
+    if (!union && (term.range().declarations(false) == null || term.ranges().size() != 1)) {
       gap("DATATYPE_RANGE_UNSUPPORTED");
       return;
     }
-    String range = term.ranges().iterator().next();
     String reader = target.transform().id();
-    String error = CsvReaderProofs.problem(column, reader, range);
+    String range = union ? CsvReaderProofs.member(reader, term.range().declarations()) : term.ranges().iterator().next();
+    // Without a member the values are still examined first, then the range stays in doubt.
+    String error = CsvReaderProofs.problem(column, reader, Objects.toString(range, ""));
     if (error != null) {
       switch (error) {
         case "VALUE_EVIDENCE_MISSING", "DATATYPE_RANGE_UNSUPPORTED", "CSV_READER_LIMIT" -> gap(error);

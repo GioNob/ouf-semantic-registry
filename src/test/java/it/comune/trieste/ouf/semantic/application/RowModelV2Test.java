@@ -95,6 +95,13 @@ class RowModelV2Test {
     assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group))
         .isInstanceOf(RowModelRemote.StaleProof.class);
     assertThat(CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group,true)).isEqualTo(selected);
+    // The rules for a union keep the same two requirements.
+    b.put("rules","d129-assess-v7");
+    assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group))
+        .isInstanceOf(RowModelRemote.StaleProof.class);
+    assertThat(CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group,true)).isEqualTo(selected);
+    b.put("rules","d129-assess-csv-typed-v2");
+    assertThat(CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group)).isEqualTo(selected);
     b.put("rules",CsvReaderProofs.RULES);
     for (var other : List.of(new RowModelGateway.Selectors(pin.practice(),"b".repeat(64),group.analysisId(),3),
         new RowModelGateway.Selectors(pin.practice(),group.batchId(),group.analysisId(),4)))
@@ -1886,6 +1893,37 @@ class RowModelV2Test {
     doReturn(bytes(page)).when(owner).csvEvidence(any());
     assertThatIllegalArgumentException().isThrownBy(this::assess).withMessage("CSV_COLUMNS");
     verify(owner, times(1)).attest(any());
+  }
+
+  @Test void typedColumnNeedsItsAlternativeInEveryDeclaredRange() throws Exception {
+    prepare("casi-riferimento/csv");
+    var cells = List.of("2024-02-29","2026-12-24");
+    var leaf = (ObjectNode)basis.at("/plan/leaves/1");
+    leaf.put("reader","DATE_ISO_V1");
+    ((ObjectNode)leaf.get("target")).put("propertyIri","urn:fixture:prisma:brillio");
+    ((ObjectNode)basis.at("/source/observed/columns/titolo"))
+        .put("frequenciesHash",hash(JSON.valueToTree(Map.of(cells.getFirst(),1,cells.getLast(),1))));
+    ((ObjectNode)basis.at("/source/observed/columns/sigla"))
+        .put("frequenciesHash",hash(JSON.valueToTree(Map.of("M0",1,"M1",1))));
+    var selection = new CsvReaderBinding.Selection(1,CsvReaderProofs.XSD+"date","titolo","DATE_ISO_V1");
+    var expected = new LinkedHashMap<String,Boolean>();
+    expected.put("xsd:date",true);
+    expected.put("[ owl:unionOf (xsd:dateTime xsd:date xsd:time) ]",true);
+    expected.put("xsd:date, [ owl:unionOf (xsd:dateTime xsd:date) ]",true);
+    expected.put("xsd:dateTime",false);
+    expected.put("[ owl:unionOf (xsd:dateTime xsd:time) ]",false);
+    expected.put("[ owl:unionOf (xsd:date :Modulo) ]",false);
+    expected.put("xsd:date, xsd:dateTime",false);
+    for (var range : expected.entrySet()) {
+      var mirror = RowModelMirror.synthetic(manifest.get("turtle").asText()
+          + "\n:brillio a owl:DatatypeProperty ; rdfs:domain :Modulo ; rdfs:range " + range.getKey() + " .", generation);
+      var profile = new RowModelProfile(basis,Map.of("titolo",cells,"sigla",List.of("M0","M1")));
+      profile.typed = Map.of("titolo",selection);
+      var rules = new RowModelRules(new RowModelIndex(mirror).forV2(Map.of()),profile,manifest)
+          .evaluate(RowModelAssessmentService.binding(basis)).rules();
+      assertThat(rules.stream().anyMatch(r -> r.code().equals("CSV_READER_PROVEN"))).as(range.getKey()).isEqualTo(range.getValue());
+      assertThat(rules.stream().anyMatch(r -> r.code().equals("CSV_READER_BINDING_MISMATCH"))).as(range.getKey()).isEqualTo(!range.getValue());
+    }
   }
 
   @Test void unionAllowsSubclassButConflictingOrDeprecatedTypesFail() {

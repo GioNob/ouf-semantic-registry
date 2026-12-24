@@ -16,6 +16,8 @@ public final class DiscoveryFixtures {
     return new RowModelPins.Selection(view,ontology,pin,new CsvReaderProofs(transport,RowModelJson.hash(transport)));
   }
 
+  public static String digest(RowModelPins.Selection selection) { return selection.proofs().digest(); }
+
   public static void completed(JdbcClient db,DiscoveryService service,UUID id,String type,String intent,String actor){
     long generation=service.requireActiveFrame();
     assertThat(db.sql("""
