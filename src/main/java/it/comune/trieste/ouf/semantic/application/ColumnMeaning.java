@@ -87,8 +87,11 @@ public final class ColumnMeaning {
         if (rows > 10000) throw invalid();
         var readers = summary.get("readers");
         // The size names the contract, and the keys of its readers are mandatory below.
-        var known = CONTRACTS.values().stream().filter(c -> readers.size() == 2+c.size()).findFirst().orElseThrow(ColumnMeaning::invalid);
-        object(readers, 2+known.size());
+        boolean partial = readers.has("partial");
+        var contract = CONTRACTS.entrySet().stream().filter(c -> partial(c.getKey()) == partial
+            && readers.size() == (partial ? 3 : 2)+c.getValue().size()).findFirst().orElseThrow(ColumnMeaning::invalid);
+        var known = contract.getValue();
+        if (partial && !readers.get("partial").isBoolean()) throw invalid();
         long n = count(readers, "nonNullCount", available);
         if (n + count(readers, "blankCount", available) != available) throw invalid();
         long total = 0;
@@ -100,9 +103,10 @@ public final class ColumnMeaning {
           if (valid + count(proof, "invalidCount", n) != n) throw invalid();
           for (String counter : counters) count(proof, counter, valid);
           total += valid;
-          if (n > 0 && valid == n) reader = entry.getKey();
+          if (applies(readers, entry.getKey())) reader = entry.getKey();
         }
-        if (total > n) throw invalid();
+        if (total > n || readers.path("partial").booleanValue()
+            && PartialRule.LOWEST.candidate(readers, known.keySet()) == null) throw invalid();
         var integers = readers.get(INTEGER);
         outside = integers.get("outsideIntCount").longValue() > 0;
         if (INTEGER.equals(reader)) {

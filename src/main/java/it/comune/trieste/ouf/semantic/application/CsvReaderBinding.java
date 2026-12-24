@@ -10,7 +10,8 @@ import java.util.*;
 /** A receipt reference only selects a record. All facts come from the authenticated pin and Semantic storage. */
 final class CsvReaderBinding {
   static final String MARKER = "csv-typed-v1";
-  record Selection(int ordinal, String range, String field, String reader) {}
+  /** Partial: the cells that the reader does not convert stay empty, instead of refusing the plan. */
+  record Selection(int ordinal, String range, String field, String reader, boolean partial) {}
   private record Batch(String analysisId, long expectedRevision) {
     static Batch from(JsonNode request) {
       var id = request.path("analysisId");
@@ -104,7 +105,7 @@ final class CsvReaderBinding {
           && id.equals(item.at("/details/reader").asText()) && c.get("columnHash").equals(item.at("/details/columnHash"))
           && proofs.digest().equals(item.at("/details/proofHash").asText())) matches++;
       require(matches == 1, BINDING);
-      result.put(field, new Selection(i, iri, field, id));
+      result.put(field, new Selection(i, iri, field, id, c.path("partial").booleanValue()));
     }
     for (String id : profile.evidence.keySet()) if (id.startsWith("reader-")) require(used.contains(id), BINDING);
     return Collections.unmodifiableMap(result);

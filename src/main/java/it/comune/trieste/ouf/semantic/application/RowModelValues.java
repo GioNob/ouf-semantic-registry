@@ -97,17 +97,21 @@ final class RowModelValues {
       return null;
     }
     var cells = profile.values.get(field);
-    if (profile.typed.containsKey(field) && rows.stream().noneMatch(i -> present(cells.get(i), reader)))
-      throw new Violation("VALUE_EVIDENCE_MISSING", field);
+    var selection = profile.typed.get(field);
+    boolean partial = selection != null && selection.partial(), evidence = false;
     var parts = key ? new Object[cells.size()] : null;
     for (int row = rows.nextSetBit(0); row >= 0; row = rows.nextSetBit(row + 1)) {
       String raw = cells.get(row);
       if (raw == null || trim(raw).isEmpty()) continue;
       Object value = codes != null ? codes.get(trim(raw))
           : key ? keyPart(raw, reader) : scalar(transform(raw, leaf), type, reader);
+      // The proof has recounted these cells: none of them says anything in another format.
+      if (value == null && partial) continue;
+      evidence = true;
       if (value == null) reject(field, row);
       else if (key) parts[row] = value;
     }
+    if (selection != null && !evidence) throw new Violation("VALUE_EVIDENCE_MISSING", field);
     return parts;
   }
 

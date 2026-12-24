@@ -31,6 +31,19 @@ class RowModelV2Test {
       DiscoveryAssessmentService.AuthorityGeneration policy, ObjectNode binding, UUID receipt) {}
 
   private Typed typed(String contract, String reader, String datatype, List<String> cells) throws Exception {
+    return typed(contract,reader,datatype,cells,CsvReaderProofs::sealed);
+  }
+
+  private interface Sealing { ObjectNode column(String contract, String profileHash, int ordinal, List<String> cells); }
+
+  private static ObjectNode frequencies(List<String> cells) {
+    var counts = new TreeMap<String,Integer>();
+    cells.forEach(cell -> counts.merge(cell,1,Integer::sum));
+    return JSON.createObjectNode().put("nullCount",0).put("distinctCount",counts.size())
+        .put("frequenciesHash",hash(JSON.valueToTree(counts)));
+  }
+
+  private Typed typed(String contract, String reader, String datatype, List<String> cells, Sealing sealing) throws Exception {
     prepare("casi-riferimento/csv");
     var extended = manifest.deepCopy().put("turtle", manifest.get("turtle").asText()
         + "\n:quantita a owl:DatatypeProperty ; rdfs:domain :Modulo ; rdfs:range xsd:"+datatype+" .");
@@ -39,19 +52,21 @@ class RowModelV2Test {
     var leaf = (ObjectNode)basis.at("/plan/leaves/1");
     leaf.put("reader",reader);
     ((ObjectNode)leaf.get("target")).put("propertyIri","urn:fixture:prisma:quantita");
-    var keys = List.of("M0","M1");
-    var observed = (ObjectNode)basis.at("/source/observed");
-    observed.put("fileHash","sha256:"+SemanticReadService.definitionSha256("sigla;titolo\nM0;"+cells.getFirst()+"\nM1;"+cells.getLast()+"\n"));
-    ((ObjectNode)observed.at("/columns/sigla")).put("frequenciesHash",hash(JSON.valueToTree(Map.of("M0",1,"M1",1))));
-    ((ObjectNode)observed.at("/columns/titolo")).put("frequenciesHash",hash(JSON.valueToTree(Map.of(cells.getFirst(),1,cells.getLast(),1))));
+    var keys = java.util.stream.IntStream.range(0,cells.size()).mapToObj(i -> "M"+i).toList();
+    var observed = ((ObjectNode)basis.at("/source/observed")).put("rowCount",cells.size());
+    var csv = new StringBuilder("sigla;titolo\n");
+    for (int i = 0; i < cells.size(); i++) csv.append(keys.get(i)).append(';').append(cells.get(i)).append('\n');
+    observed.put("fileHash","sha256:"+SemanticReadService.definitionSha256(csv.toString()));
+    ((ObjectNode)observed.get("columns")).<ObjectNode>set("sigla",frequencies(keys)).set("titolo",frequencies(cells));
     ((ObjectNode)basis.get("catalog")).put("hash",hash(extended));
     var profileHash = hash(basis.get("source"));
-    var c = CsvReaderProofs.sealed(contract,profileHash,1,cells);
+    var c = sealing.column(contract,profileHash,1,cells);
     String columnHash = c.get("columnHash").asText();
-    var s = JSON.createObjectNode().put("profileHash",profileHash).put("rowCount",2)
+    var s = JSON.createObjectNode().put("profileHash",profileHash).put("rowCount",cells.size())
         .put("contract",contract).put("fileHash",observed.get("fileHash").asText());
     s.set("unitProfileRef",basis.at("/source/unitProfileRef"));
-    s.putArray("columns").add(CsvReaderProofs.sealed(contract,profileHash,0,keys)).add(c);
+    s.putArray("columns").add(sealing.column(contract,profileHash,0,keys)).add(c);
+    if (contract.equals(UnreadableCellsTest.V3)) s.putObject("partialRule").put("minReadablePerMille",990).put("minValues",100);
     var technical = technicalPin(read(command())).put("profileHash",profileHash);
     technical.set("readerProofs",s);
     technical.putObject("typedColumns").put("contract",contract).put("proofHash",hash(s));
@@ -182,6 +197,87 @@ class RowModelV2Test {
         .hasMessage(CsvReaderProofs.MISMATCH);
   }
 
+  // The third contract is the second with the permission, written here by hand and not by the code under test.
+  private static Sealing partial(boolean value) {
+    return (contract,profileHash,ordinal,cells) -> UnreadableCellsTest.seal(contract,profileHash,
+        CsvReaderProofs.column(CsvReaderProofs.PROOFS_V2,ordinal,cells).put("partial",ordinal == 1 && value));
+  }
+
+  private static List<String> column(String valid, String... others) {
+    var cells = new ArrayList<>(Collections.nCopies(300-others.length,valid));
+    cells.addAll(List.of(others));
+    return cells;
+  }
+
+  private RowModelProfile bound(Typed typed, List<String> cells) {
+    validate(basis,false,false);
+    var pin = typed.pin();
+    var profile = new RowModelProfile(basis,Map.of("titolo",cells,"sigla",typed.keys()));
+    var selected = CsvReaderBinding.bind(profile,pin,(id,digest) -> typed.binding(),typed.policy(),generation,
+        new RowModelGateway.Selectors(pin.practice(),"a".repeat(64),UUID.randomUUID(),3));
+    profile.verifyReaders(pin.proofs(),selected);
+    return profile;
+  }
+
+  private RowModelAssessmentService.Result evaluate(Typed typed, RowModelProfile profile) {
+    return new RowModelRules(typed.index(),profile,typed.manifest()).evaluate(RowModelAssessmentService.binding(basis));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"INTEGER_V1,integer,7,n.d.,-,non rilevato", "DATE_ISO_V1,date,1999-10-22,n.d.,2023-02-29,0000-00-00",
+      "DATE_DMY_V1,date,22/10/1999,n.d.,31/02/2026,00/00/0000", "DATE_DMY_DASH_V1,date,22-10-1999,n.d.,31-02-2026,30-02-0000"})
+  void aPlanWithAFewUnreadableCellsPasses(String reader, String range, String valid, String a, String b, String c) throws Exception {
+    var cells = column(valid,a,b,c);
+    var typed = typed(UnreadableCellsTest.V3,reader,range,cells,partial(true));
+    var result = evaluate(typed,bound(typed,cells));
+    assertThat(result.status()).as(result.rules().toString()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(result.rules()).extracting(RowModelAssessmentService.Rule::code).contains("CSV_READER_PROVEN");
+  }
+
+  @ParameterizedTest @ValueSource(strings = {CsvReaderProofs.PROOFS_V2,UnreadableCellsTest.V3})
+  void withoutThePermissionTheSamePlanIsRefused(String contract) throws Exception {
+    var cells = column("22/10/1999","n.d.","31/02/2026","00/00/0000");
+    var typed = contract.equals(CsvReaderProofs.PROOFS_V2) ? typed(contract,"DATE_DMY_V1","date",cells)
+        : typed(contract,"DATE_DMY_V1","date",cells,partial(false));
+    assertThatThrownBy(() -> bound(typed,cells)).hasMessage("TARGET_VALUES_INVALID");
+  }
+
+  @Test void aForgedPermissionIsRefusedByTheCells() throws Exception {
+    // The counts are those of a partial column. Only the cell tells that it is a date in another form.
+    var cells = column("22/10/1999","10/1999");
+    var typed = typed(UnreadableCellsTest.V3,"DATE_DMY_V1","date",cells,partial(true));
+    assertThatThrownBy(() -> bound(typed,cells)).hasMessage(CsvReaderProofs.MISMATCH);
+  }
+
+  @Test void aColumnWithoutThePermissionStillConvertsEveryCell() throws Exception {
+    var cells = column("22/10/1999","n.d.");
+    var typed = typed(UnreadableCellsTest.V3,"DATE_DMY_V1","date",cells,partial(true));
+    var profile = bound(typed,cells);
+    assertThat(evaluate(typed,profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    var selection = new CsvReaderBinding.Selection(1,CsvReaderProofs.XSD+"date","titolo","DATE_DMY_V1",false);
+    for (var without : List.of(Map.<String,CsvReaderBinding.Selection>of(),Map.of("titolo",selection))) {
+      profile.typed = without;
+      var result = evaluate(typed,profile);
+      assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
+      assertThat(result.rules()).extracting(RowModelAssessmentService.Rule::code).contains("TARGET_VALUES_INVALID");
+    }
+  }
+
+  @Test void theIncludedRowsNeedAReadableCell() throws Exception {
+    var cells = column("22/10/1999","n.d.","-","n.d.");
+    var typed = typed(UnreadableCellsTest.V3,"DATE_DMY_V1","date",cells,partial(true));
+    var exclude = ((ArrayNode)basis.at("/plan/groups")).addObject().put("action","EXCLUDE").put("id","excluded")
+        .put("reason","Excluded by group");
+    var values = exclude.putArray("when").addObject().put("field","titolo").putArray("in").add("22/10/1999");
+    var result = evaluate(typed,bound(typed,cells));
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
+    assertThat(result.rules()).extracting(RowModelAssessmentService.Rule::code).contains("VALUE_EVIDENCE_MISSING")
+        .doesNotContain("TARGET_VALUES_INVALID");
+    // Excluding the unreadable cells leaves an ordinary column.
+    values.removeAll().add("n.d.").add("-");
+    assertThat(evaluate(typed,bound(typed,cells)).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
   @Test void anItalianReaderNeverEntersAPracticeOfTheFirstContract() throws Exception {
     var typed = typed(CsvReaderProofs.PROOFS_V1,"DATE_DMY_V1","date",List.of("22/10/1999","03/04/2026"));
     var pin = typed.pin();
@@ -240,15 +336,15 @@ class RowModelV2Test {
   }
 
   @ParameterizedTest
-  @CsvSource({"false,,false", "false,1,false", "false,2,false", "true,,false", "true,1,false", "true,2,false",
-      "true,,true", "true,1,true", "true,2,true"})
+  @CsvSource({"false,,false", "false,1,false", "false,2,false", "false,3,false", "true,,false", "true,1,false",
+      "true,2,false", "true,3,false", "true,,true", "true,1,true", "true,2,true", "true,3,true"})
   void csvAssessmentAndRedelivery(boolean codes, String readers, boolean joint) throws Exception {
     csvAssessmentAndRedelivery(codes,readers,joint,false);
   }
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.NullSource
-  @org.junit.jupiter.params.provider.ValueSource(strings={"1","2"})
+  @org.junit.jupiter.params.provider.ValueSource(strings={"1","2","3"})
   void thirdAssessmentAndRedelivery(String readers) throws Exception {
     csvAssessmentAndRedelivery(true,readers,true,true);
   }
@@ -285,8 +381,10 @@ class RowModelV2Test {
       request.put("batchId","b".repeat(64)).put("expectedRevision",0);
       for (String key : List.of("fileHash","profileHash","unitProfileRef")) transport.set(key,pin.get(key));
       transport.putArray("columns");
+      if (version.equals("3")) transport.putObject("partialRule").put("minReadablePerMille",990).put("minValues",100);
+      Sealing sealing = version.equals("3") ? partial(false) : CsvReaderProofs::sealed;
       for (String field : strings(basis.at("/source/projection/header"))) transport.withArray("columns").add(
-          CsvReaderProofs.sealed(contract,profile,transport.get("columns").size(),strings(page.at("/columns/"+field))));
+          sealing.column(contract,profile,transport.get("columns").size(),strings(page.at("/columns/"+field))));
       pin.set("readerProofs",transport);
       pin.putObject("typedColumns").put("contract",contract).put("proofHash",hash(transport));
       ((ArrayNode)basis.get("evidence")).addObject().put("id",CsvReaderBinding.MARKER).put("kind","DECLARED")
@@ -1947,7 +2045,7 @@ class RowModelV2Test {
         .put("frequenciesHash",hash(JSON.valueToTree(Map.of(cells.getFirst(),1,cells.getLast(),1))));
     ((ObjectNode)basis.at("/source/observed/columns/sigla"))
         .put("frequenciesHash",hash(JSON.valueToTree(Map.of("M0",1,"M1",1))));
-    var selection = new CsvReaderBinding.Selection(1,CsvReaderProofs.XSD+"date","titolo","DATE_ISO_V1");
+    var selection = new CsvReaderBinding.Selection(1,CsvReaderProofs.XSD+"date","titolo","DATE_ISO_V1",false);
     var expected = new LinkedHashMap<String,Boolean>();
     expected.put("xsd:date",true);
     expected.put("[ owl:unionOf (xsd:dateTime xsd:date xsd:time) ]",true);

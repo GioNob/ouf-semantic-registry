@@ -187,7 +187,7 @@ public final class AssessmentRules {
         || !target.transform().args().isEmpty()) gap("TRANSFORM_UNSUPPORTED");
     else evidence.add(new Evidence("IDENTITY_TRANSFORM", target.ordinal(), Map.of("version", 1)));
     if (missingValues(profile.nonNullCount())) gap("VALUE_EVIDENCE_MISSING");
-    if (profile.invalidCount() != 0) reject("TARGET_VALUES_INVALID");
+    if (profile.invalidCount() != 0 && (column == null || !CsvReaderProofs.applies(column, target.transform().id()))) reject("TARGET_VALUES_INVALID");
     evidence.add(new Evidence("TYPED_TARGET_PROFILE", target.ordinal(), Map.of("dataType", profile.dataType(),
         "nonNullCount", profile.nonNullCount(), "invalidCount", profile.invalidCount(),
         "targetContextDigest", context.targetContextDigest())));

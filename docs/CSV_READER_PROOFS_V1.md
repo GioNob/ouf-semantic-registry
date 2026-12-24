@@ -8,12 +8,21 @@ Gateway convalida la richiesta assess JSON v2. MCP invia un lettore ammesso dal 
 
 ## Contratti della prova
 
-Semantic accetta `ouf.csv-reader-proofs.v1` e `ouf.csv-reader-proofs.v2` con la stessa configurazione. Il contratto si legge dal pin della pratica, dove `typedColumns.contract` e `readerProofs.contract` devono coincidere, e non cambia più. I lettori di ciascun contratto, con il tipo prodotto e i contatori, sono solo nella tabella `CsvReaderProofs.CONTRACTS`.
+Semantic accetta `ouf.csv-reader-proofs.v1`, `ouf.csv-reader-proofs.v2` e `ouf.csv-reader-proofs.v3` con la stessa configurazione. Il contratto si legge dal pin della pratica, dove `typedColumns.contract` e `readerProofs.contract` devono coincidere, e non cambia più. I lettori di ciascun contratto, con il tipo prodotto e i contatori, sono solo nella tabella `CsvReaderProofs.CONTRACTS`.
 
 * La v2 aggiunge `DATE_DMY_V1` (`gg/mm/aaaa`) e `DATE_DMY_DASH_V1` (`gg-mm-aaaa`), con gli anni da 0001 a 9999. Ricerca, ricevuta e verifica R1 usano il lettore riconosciuto nella colonna.
 * `ambiguousCount` maggiore di zero segnala che nessun giorno supera 12. La verifica risponde comunque `FIT` e `CSV_READER_PROVEN` riporta il conteggio, così la persona può confermare o escludere la colonna. L'evidenza non lo contiene per interi e date ISO.
 * Un lettore italiano in una pratica v1 è rifiutato, anche senza prova. Ricevute, prove e impronte v1 restano identiche.
-* Il pacchetto `ouf.codelist-exchange.v1` nomina solo la v1. `RowModelJson` affianca in memoria le colonne chiuse della v2 e il file resta invariato.
+* Il pacchetto `ouf.codelist-exchange.v1` nomina solo la v1. `RowModelJson` affianca in memoria gli schemi di trasporto delle versioni successive e il file resta invariato.
+
+### Colonne con poche celle illeggibili (v3)
+
+La v3 ha i lettori della v2, più `partialRule` alla radice e `partial` in ogni colonna. La regola completa è in `contracts/ouf.csv-reader-proofs.v3/CONTRATTO.md`.
+
+* `partial` lo decide Onboarding. Semantic usa la regola scritta nel documento, mai una propria: rifiuta subito un `partial` vero che i conteggi escludono e ricalcola il resto dalle celle nella verifica R1. Una differenza dà `CSV_READER_PROOF_MISMATCH`.
+* Con `partial` vero la verifica della proprietà risponde `FIT` e riporta il conteggio vero in `invalidCount`. Con `partial` falso, e sempre in v1 e v2, una sola cella non valida dà `TARGET_VALUES_INVALID`.
+* Nella verifica del piano le celle illeggibili di una colonna parziale restano vuote. Se nessuna riga inclusa ha una cella leggibile, l'esito è `VALUE_EVIDENCE_MISSING`.
+* La ricerca dei significati non riceve il nome del contratto: riconosce il riepilogo v3 dal campo `readers.partial`.
 
 ## Ricevute e revisioni
 

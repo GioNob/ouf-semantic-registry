@@ -13,7 +13,8 @@ import java.util.regex.Pattern;
 
 /** Only S crosses the owner boundary. Recompute the private column, including extrema, from ordered pages. */
 record CsvReaderProofs(JsonNode transport, String digest) {
-  static final String PROOFS_V1 = "ouf.csv-reader-proofs.v1", PROOFS_V2 = "ouf.csv-reader-proofs.v2";
+  static final String PROOFS_V1 = "ouf.csv-reader-proofs.v1", PROOFS_V2 = "ouf.csv-reader-proofs.v2",
+      PROOFS_V3 = "ouf.csv-reader-proofs.v3";
   static final String RULES = "d129-assess-csv-typed-v1";
   // Only for receipts of a typed column whose declared range is a union. The others keep their version and key.
   static final String UNION_RULES = "d129-assess-csv-typed-v2";
@@ -22,6 +23,7 @@ record CsvReaderProofs(JsonNode transport, String digest) {
   static final String MISMATCH = "CSV_READER_PROOF_MISMATCH", BINDING = "CSV_READER_BINDING_MISMATCH";
   static final String CONTEXT = "SEM_ASSESS_TARGET_CONTEXT_MISMATCH";
   private static final String AMBIGUOUS = "ambiguousCount";
+  private static final Pattern DIGIT = Pattern.compile("[0-9]");
 
   /** The form a reader recognizes, the type it produces and its counters beyond validCount and invalidCount. */
   record Reader(DataType type, Pattern form, List<String> counters) {
@@ -41,7 +43,53 @@ record CsvReaderProofs(JsonNode transport, String digest) {
     var contracts = new LinkedHashMap<String,Map<String,Reader>>();
     contracts.put(PROOFS_V1, Collections.unmodifiableMap(first));
     contracts.put(PROOFS_V2, Collections.unmodifiableMap(second));
+    contracts.put(PROOFS_V3, contracts.get(PROOFS_V2));
     return Collections.unmodifiableMap(contracts);
+  }
+
+  /** The contracts that declare, column by column, whether a few unreadable cells may stay empty. */
+  static boolean partial(String contract) { return PROOFS_V3.equals(contract); }
+
+  /** When a column may be partial. Every practice keeps the rule it was opened with, inside its own document. */
+  record PartialRule(int minReadablePerMille, int minValues) {
+    /** The lowest bounds of the contract, for who sees the counts without the rule. */
+    static final PartialRule LOWEST = new PartialRule(900, 1);
+
+    static PartialRule from(JsonNode transport) {
+      if (!partial(transport.path("contract").textValue())) return null;
+      var node = transport.path("partialRule");
+      require(node.isObject() && node.size() == 2, MISMATCH);
+      var rule = new PartialRule(count(node, "minReadablePerMille", 1000), count(node, "minValues", 10000));
+      require(rule.minReadablePerMille >= LOWEST.minReadablePerMille && rule.minValues >= LOWEST.minValues, MISMATCH);
+      return rule;
+    }
+
+    /** The reader that the counts alone admit, or null. Then no invalid cell may be in another format. */
+    String candidate(JsonNode c, Set<String> readers) {
+      var found = readers.stream().filter(id -> c.path(id).path("validCount").intValue() > 0).toList();
+      if (found.size() != 1) return null;
+      var p = c.path(found.getFirst());
+      int n = c.path("nonNullCount").intValue(), valid = p.path("validCount").intValue();
+      for (String doubt : List.of(AMBIGUOUS, "leadingZeroCount", "overLimitCount")) if (p.path(doubt).intValue() != 0) return null;
+      return valid < n && n >= minValues && valid*1000L >= (long) n*minReadablePerMille ? found.getFirst() : null;
+    }
+  }
+
+  /**
+   * An invalid cell that a person can still read: emptying it would lose what it says. In the form of a date reader
+   * only a true day of year 0, a leap year like 2000. In any other form, one digit is enough.
+   */
+  private static boolean otherFormat(String value, String id, Reader reader) {
+    if (!reader.form().matcher(value).matches()) return DIGIT.matcher(value).find();
+    return reader.type() == DataType.DATE && value.contains("0000")
+        && RowModelValues.keyPart(value.replace("0000", "2000"), id) != null;
+  }
+
+  /** The reader applies to the whole column. Before the third contract no column is partial. */
+  static boolean applies(JsonNode c, String reader) {
+    var p = c.path(reader);
+    return c.path("nonNullCount").longValue() > 0 && (p.path("invalidCount").longValue() == 0
+        || c.path("partial").booleanValue() && p.path("validCount").longValue() > 0);
   }
 
   static boolean reader(String id) { return CONTRACTS.values().stream().anyMatch(readers -> readers.containsKey(id)); }
@@ -64,13 +112,15 @@ record CsvReaderProofs(JsonNode transport, String digest) {
     var marker = pin.path("typedColumns");
     var s = pin.path("readerProofs");
     var readers = CONTRACTS.get(s.path("contract").asText());
-    require(marker.isObject() && marker.size() == 2 && readers != null && s.isObject() && s.size() == 6
+    boolean partial = partial(s.path("contract").textValue());
+    require(marker.isObject() && marker.size() == 2 && readers != null && s.isObject() && s.size() == (partial ? 7 : 6)
         && s.get("contract").equals(marker.get("contract")), MISMATCH);
     require(canonical(s).getBytes(StandardCharsets.UTF_8).length <= 262144, "CSV_READER_LIMIT");
     var digest = hash(s);
     require(digest.equals(marker.path("proofHash").textValue()), MISMATCH);
     for (String key : List.of("fileHash","profileHash","unitProfileRef"))
       require(s.has(key) && s.get(key).equals(pin.get(key)), MISMATCH);
+    var rule = PartialRule.from(s);
     var columns = s.path("columns");
     int rows = count(s, "rowCount", 10000);
     require(rows > 0 && columns.isArray(), MISMATCH);
@@ -78,7 +128,7 @@ record CsvReaderProofs(JsonNode transport, String digest) {
     int ordinal = 0;
     for (var c : columns) {
       int n = count(c, "nonNullCount", rows);
-      require(c.isObject() && c.size() == 5+readers.size() && count(c, "ordinal", 511) == ordinal++
+      require(c.isObject() && c.size() == (partial ? 6 : 5)+readers.size() && count(c, "ordinal", 511) == ordinal++
           && c.path("columnHash").asText().matches("sha256:[0-9a-f]{64}")
           && count(c, "nullCount", rows) + count(c, "blankCount", rows) + n == rows, MISMATCH);
       int total = 0;
@@ -92,6 +142,9 @@ record CsvReaderProofs(JsonNode transport, String digest) {
         total += valid;
       }
       require(total <= n, MISMATCH);
+      // What the counts deny is refused here. The rest of the permission is recomputed from the cells.
+      if (partial) require(c.path("partial").isBoolean()
+          && (!c.get("partial").booleanValue() || rule.candidate(c, readers.keySet()) != null), MISMATCH);
     }
     return new CsvReaderProofs(s, digest);
   }
@@ -108,7 +161,10 @@ record CsvReaderProofs(JsonNode transport, String digest) {
     }
   }
 
-  static ObjectNode column(String contract, int ordinal, List<String> cells) {
+  /** The private column of a contract without a rule. */
+  static ObjectNode column(String contract, int ordinal, List<String> cells) { return column(contract, ordinal, cells, null); }
+
+  static ObjectNode column(String contract, int ordinal, List<String> cells, PartialRule rule) {
     int empty = 0, blank = 0, integers = 0, zeros = 0, outside = 0, over = 0;
     BigInteger min = null, max = null;
     var readers = CONTRACTS.get(contract);
@@ -151,19 +207,28 @@ record CsvReaderProofs(JsonNode transport, String digest) {
       if (readers.get(id).counters().contains(AMBIGUOUS)) proof.put(AMBIGUOUS, found.stream().anyMatch(d -> d.getDayOfMonth() > 12) ? 0
           : (int) found.stream().filter(d -> d.getDayOfMonth() != d.getMonthValue()).count());
     });
+    if (partial(contract)) {
+      String id = rule.candidate(c, readers.keySet());
+      c.put("partial", id != null && cells.stream().filter(Objects::nonNull).map(RowModelValues::trim)
+          .noneMatch(value -> otherFormat(value, id, readers.get(id))));
+    }
     return c;
   }
 
   /** The column as S carries it: its extrema are only in the hash. */
   static ObjectNode sealed(String contract, String profileHash, int ordinal, List<String> cells) {
-    var c = column(contract, ordinal, cells);
+    return sealed(contract, profileHash, ordinal, cells, null);
+  }
+
+  private static ObjectNode sealed(String contract, String profileHash, int ordinal, List<String> cells, PartialRule rule) {
+    var c = column(contract, ordinal, cells, rule);
     String columnHash = hash(JSON.createArrayNode().add(contract).add(profileHash).add(c));
     for (String id : CONTRACTS.get(contract).keySet()) ((ObjectNode)c.get(id)).remove(List.of("min","max"));
     return c.put("columnHash", columnHash);
   }
 
   void verify(int ordinal, List<String> cells) {
-    require(sealed(contract(), transport.path("profileHash").textValue(), ordinal, cells)
+    require(sealed(contract(), transport.path("profileHash").textValue(), ordinal, cells, PartialRule.from(transport))
         .equals(transport.path("columns").path(ordinal)), MISMATCH);
   }
 
@@ -185,7 +250,7 @@ record CsvReaderProofs(JsonNode transport, String digest) {
   static String problem(JsonNode c, String reader, String range) {
     if (c.path("nonNullCount").intValue() == 0) return "VALUE_EVIDENCE_MISSING";
     var p = c.path(reader);
-    if (p.path("invalidCount").intValue() != 0) return "TARGET_VALUES_INVALID";
+    if (!applies(c, reader)) return "TARGET_VALUES_INVALID";
     if (p.path("overLimitCount").intValue() != 0) return "CSV_READER_LIMIT";
     if (p.path("leadingZeroCount").intValue() != 0) return "CSV_READER_LEADING_ZERO";
     if (!Set.of(XSD+"int",XSD+"integer",XSD+"date").contains(range)) return "DATATYPE_RANGE_UNSUPPORTED";

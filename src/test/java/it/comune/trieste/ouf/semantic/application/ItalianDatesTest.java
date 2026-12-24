@@ -22,7 +22,7 @@ import org.junit.jupiter.params.provider.*;
 class ItalianDatesTest {
   private static final Path CONTRACTS = Path.of("contracts");
   private static final List<String> READERS = List.of("INTEGER_V1","DATE_ISO_V1","DATE_DMY_V1","DATE_DMY_DASH_V1");
-  private static final String NS = OntopiaReleaseTest.B, ROW = NS+"Opera", TERM = NS+"brillio";
+  static final String NS = OntopiaReleaseTest.B, ROW = NS+"Opera", TERM = NS+"brillio";
   private static final String HASH = "a".repeat(64), PROFILE = "sha256:"+"b".repeat(64);
 
   private static ObjectNode file(String name) throws Exception { return read(Files.readAllBytes(CONTRACTS.resolve(name))); }
@@ -35,7 +35,7 @@ class ItalianDatesTest {
         .map(v -> Arguments.of(v.get("id").intValue()+" "+v.get("name").asText(),file.get("profileHash").asText(),v));
   }
 
-  private static ObjectNode pin(JsonNode transport) {
+  static ObjectNode pin(JsonNode transport) {
     var pin = JSON.createObjectNode();
     for (String key : List.of("fileHash","profileHash","unitProfileRef")) pin.set(key,transport.get(key));
     pin.set("readerProofs",transport);
@@ -43,7 +43,7 @@ class ItalianDatesTest {
     return pin;
   }
 
-  private static ObjectNode transport(String contract, List<String> cells) {
+  static ObjectNode transport(String contract, List<String> cells) {
     var s = JSON.createObjectNode().put("contract",contract).put("fileHash",PROFILE).put("profileHash",PROFILE)
         .put("rowCount",cells.size());
     s.putObject("unitProfileRef").put("unitRef","table:0");
@@ -111,12 +111,25 @@ class ItalianDatesTest {
     assertThat(hash(outcomes)).isEqualTo("sha256:de86570d8489edbbbd990b00fd3d370ba0c46d4dc43927dca6bbc66105fd295b");
   }
 
+  @Test void theSecondContractIsUntouched() throws Exception {
+    // Results recorded before the third contract existed. An unreadable cell still refuses the column.
+    var table = table("xsd:date");
+    var outcomes = JSON.createArrayNode();
+    var many = new ArrayList<>(Collections.nCopies(297,"22/10/1999"));
+    many.addAll(List.of("n.d.","-","31/02/2026"));
+    for (var cells : List.of(List.of("22/10/1999","03/04/2026"),List.of("03/04/2026"),List.of("22/10/1999","n.d."),many,List.of("")))
+      outcomes.add(JSON.<JsonNode>valueToTree(assess(table,"DATE_DMY_V1",proofs(PROOFS_V2,cells))));
+    outcomes.add(JSON.<JsonNode>valueToTree(assess(table,"DATE_DMY_DASH_V1",proofs(PROOFS_V2,List.of("22-10-1999")))));
+    outcomes.add(JSON.<JsonNode>valueToTree(assess(table("xsd:int"),"INTEGER_V1",proofs(PROOFS_V2,List.of("7","-12","n.d.")))));
+    assertThat(hash(outcomes)).isEqualTo("sha256:16d01ba015c1da8ea4e72bbe4529fcdbe7bb026d03684f8fc882d368cdddf5ea");
+  }
+
   @Test void aProofNeverMixesTheContracts() {
     var cells = List.of("22/10/1999","03/04/2026");
     for (String contract : List.of(PROOFS_V1,PROOFS_V2)) {
       var other = contract.equals(PROOFS_V1) ? PROOFS_V2 : PROOFS_V1;
       refused(contract,cells,s -> s.put("contract",other));
-      refused(contract,cells,s -> s.put("contract","ouf.csv-reader-proofs.v3"));
+      refused(contract,cells,s -> s.put("contract","ouf.csv-reader-proofs.unknown"));
       var pin = pin(transport(contract,cells));
       ((ObjectNode)pin.get("typedColumns")).put("contract",other);
       assertThatThrownBy(() -> CsvReaderProofs.from(pin,RowModelLimits.CONTRACT)).hasMessage(MISMATCH);
@@ -142,7 +155,9 @@ class ItalianDatesTest {
 
   @TempDir Path temp;
 
-  private OntopiaMirrorProvider mirror(String range) throws Exception {
+  private OntopiaMirrorProvider mirror(String range) throws Exception { return mirror(temp,range); }
+
+  static OntopiaMirrorProvider mirror(Path temp, String range) throws Exception {
     return RowModelMirror.load(temp.resolve(definition(range)),OntopiaReleaseTest.TTL+"""
         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
         m:brillio a owl:DatatypeProperty ; rdfs:isDefinedBy m: ; rdfs:label "Brillio"@it ;
@@ -179,10 +194,14 @@ class ItalianDatesTest {
   }
 
   /** The published request, with the counts of the column. */
-  private static ObjectNode request(String contract, List<String> cells) throws Exception {
-    var args = read(Files.readAllBytes(Path.of("src/test/resources/column-request.json"))).put("rowClassRef",ROW).put("rowCount",cells.size());
+  static ObjectNode request(String contract, List<String> cells) throws Exception {
+    return request(sealed(contract,PROFILE,0,cells),cells.size());
+  }
+
+  static ObjectNode request(JsonNode counts, int rows) throws Exception {
+    var args = read(Files.readAllBytes(Path.of("src/test/resources/column-request.json"))).put("rowClassRef",ROW).put("rowCount",rows);
     var intent = ((ObjectNode)args.at("/intents/0")).put("intent","brillio");
-    var column = sealed(contract,PROFILE,0,cells);
+    var column = (ObjectNode)counts.deepCopy();
     var summary = ((ObjectNode)intent.get("summary")).put("nullCount",column.get("nullCount").intValue()).put("distinctCount",1);
     column.remove(List.of("ordinal","nullCount","columnHash"));
     summary.set("readers",column);

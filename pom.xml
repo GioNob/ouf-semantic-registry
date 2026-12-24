@@ -53,6 +53,10 @@
       <includes><include>transport.schema.json</include></includes>
     </resource>
     <resource>
+      <directory>contracts/ouf.csv-reader-proofs.v3</directory><targetPath>ouf.csv-reader-proofs.v3</targetPath>
+      <includes><include>transport.schema.json</include></includes>
+    </resource>
+    <resource>
       <directory>contracts/ouf.codelist.v2</directory>
       <includes><include>ouf.codelist.v2.schema.json</include></includes>
     </resource>
