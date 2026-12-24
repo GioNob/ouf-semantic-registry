@@ -28,6 +28,32 @@ Lo schema condiviso definisce i contenuti. Le seguenti convenzioni dell'involucr
 * Solo il servizio autorizzato riceve `published` e `receipt` accanto a `extensions` e `summary`. In assenza di risolti su un indice ammesso la ricevuta è negativa. In caso di supporto insufficiente o interpretazioni discordanti manca la regola e il riepilogo spiega l'astensione. A MCP si inoltra soltanto `summary`. L'approvazione THS rimane separata.
 * I due lettori usano `/codelist/index` con i selettori v1 e la sola estensione v2. La risposta è il documento senza busta, cioè il manifesto per l'ordinale −1 oppure la pagina per gli ordinali da zero a 65535. `/codelist/artifact` ammette evidenza e ricevuta con la stessa estensione. Il client deve verificare la versione anche nei passaggi successivi. Non è previsto il ripiego su v1.
 
+## Rifiuti
+
+Le rotte `/codelist` e `/assess` distinguono sempre la proposta da correggere dal resto.
+
+| Esito | Significato | Chi agisce |
+|---|---|---|
+| 400 `application/problem+json`, corpo `{"code":"…","status":400}` | Il contenuto della proposta è sbagliato | Chi l'ha scritta corregge e ripresenta |
+| 400 senza corpo | Richiesta malformata, impronta o versione che non corrisponde fra i moduli | Un tecnico, non chi propone |
+| 503 con `Retry-After` | Indice in costruzione, catalogo o banca dati non pronti | Nessuno, si ripete la stessa richiesta |
+| 409 `application/problem+json`, codice `SEM_ASSESS_BINDING_STALE`, solo su `/assess` | La verifica di una colonna numerica o di date è stata fatta con permessi, pin, mirror o regole che nel frattempo sono cambiati | Si rilegge il pin e si verifica di nuovo la colonna. Attendere non serve e la proposta non è sbagliata |
+| 409 senza corpo | Catalogo, politica o pratica cambiati | Si riparte dalla base corrente |
+
+Il corpo contiene solo il codice, mai valori, nomi di colonna o dettagli del controllo. L'insieme dei codici è chiuso ed è `ProposalRefusal.Reason`. Per i vocabolari:
+
+| Codice | Causa |
+|---|---|
+| `INPUT_DEPENDENCY` | Colonna ripetuta, colonna facoltativa non offerta, colonna principale o già offerta usata come data |
+| `CODELIST_PERIOD` | Data inesistente, periodo vuoto o invertito |
+| `ROW_SIZE` | Troppe colonne o combinazioni da confrontare, troppe osservazioni |
+| `PAIR_FIELD` | Colonna descrittiva mancante o non testuale |
+| `CODELIST_COVERAGE` | La copertura dichiarata non è quella verificata |
+
+Una prova che riguarda un'altra colonna, un altro lettore o un'altra pratica resta respinta con 400 senza corpo. Per la stessa domanda, la valutazione della colonna rilascia subito una nuova ricevuta quando la precedente è scaduta o è stata prodotta con permessi o mirror diversi.
+
+Gli altri codici riguardano righe, oggetti collegati e colonne del modello, e hanno lo stesso nome che usa Onboarding. Il limite di tempo della ricerca resta senza codice, perché dipende dal carico e non dalla proposta.
+
 ## Criterio di scelta
 
 Per ogni schema si confrontano sottoinsiemi di vie con almeno una via sul campo principale. Il confronto considera prima i distinti risolti, poi le righe risolte, quindi conflitti e ambiguità crescenti. A parità si preferiscono meno vie, meno dipendenze e il codice principale. Ogni disaccordo sul concetto per la stessa tupla fra ipotesi plausibili blocca la scelta, anche tra ipotesi con punteggi diversi.

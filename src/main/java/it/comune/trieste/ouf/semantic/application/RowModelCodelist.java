@@ -221,7 +221,7 @@ final class RowModelCodelist {
     for (var value : values) {
       String code = trim(text(value, "code"));
       String description = value.has("description") ? text(value, "description") : "";
-      require(!criterion.equals("PAIR") || !description.isEmpty(), "PAIR_DESCRIPTION");
+      proposal(!criterion.equals("PAIR") || !description.isEmpty(), "PAIR_DESCRIPTION", ProposalRefusal.Reason.PAIR_FIELD);
       require(value.size() == 1 + (counts ? 1 : 0) + (description.isEmpty() ? 0 : 1)
           && value.has("count") == counts && (!counts || value.get("count").isIntegralNumber()), "CODELIST_VALUES");
       long count = counts ? value.get("count").asLong() : 1;
@@ -377,8 +377,8 @@ final class RowModelCodelist {
         frequencies.forEach((item, count) -> values.add(item.deepCopy().put("count", count.longValue())));
       }
       var candidate = evaluate(request, false).get("candidate");
-      require(candidate.isObject() && list.path("matched").asLong() == candidate.at("/codelist/matched").asLong(),
-          "CODELIST_COVERAGE");
+      proposal(candidate.isObject() && list.path("matched").asLong() == candidate.at("/codelist/matched").asLong(),
+          ProposalRefusal.Reason.CODELIST_COVERAGE);
       require(canonical(list).equals(canonical(candidate.get("codelist")))
           && profile.maps.get(leaf.get("valueMapRef").asText()).equals(candidate.path("valueMap")), "CODELIST_PROOF");
     });

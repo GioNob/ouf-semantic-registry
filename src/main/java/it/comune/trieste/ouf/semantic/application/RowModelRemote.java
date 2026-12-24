@@ -14,6 +14,11 @@ public final class RowModelRemote {
   public static final class TooLarge extends RuntimeException {}
   public static class Stale extends RuntimeException {}
   static final class StaleEvidence extends Stale {}
+  /** A column was verified under a policy, a pin or a mirror that is no longer the current one. It is verified again. */
+  public static final class StaleProof extends Stale {
+    /** The code that already asks for a new assessment of a column. */
+    public static final String CODE = "SEM_ASSESS_BINDING_STALE";
+  }
 
   /** The live permission is missing now. It can come back, unlike an explicit denial or a revoked pin. */
   public static sealed class NotPermitted extends SecurityException permits PolicyUnavailable {
@@ -600,7 +605,7 @@ public final class RowModelRemote {
       if (release != catalog.snapshot()) throw new Stale();
       pins.requireHead(pin.digest());
       authority.requireDraft(pin.source().sourceId());
-      if (generation != null && !generation.equals(authority.generation())) throw new Stale();
+      if (generation != null && !generation.equals(authority.generation())) throw new StaleProof();
     };
     fence.run();
     var intent = intent(review, release, pageSize, pin);
@@ -675,7 +680,7 @@ public final class RowModelRemote {
     Runnable fence = () -> {
       if (release != catalog.snapshot()) throw new Stale();
       pins.requireHead(review.pin());
-      if (policy != null && !policy.equals(authority.generation())) throw new Stale();
+      if (policy != null && !policy.equals(authority.generation())) throw new StaleProof();
       authority.requireDraft(source);
     };
     fence.run();

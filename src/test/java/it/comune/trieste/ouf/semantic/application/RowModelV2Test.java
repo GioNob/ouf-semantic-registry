@@ -93,7 +93,7 @@ class RowModelV2Test {
     var selected = CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group);
     b.put("rules",AssessmentRules.COLUMN_VERSION);
     assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group))
-        .hasMessage(CsvReaderProofs.BINDING);
+        .isInstanceOf(RowModelRemote.StaleProof.class);
     assertThat(CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group,true)).isEqualTo(selected);
     b.put("rules",CsvReaderProofs.RULES);
     for (var other : List.of(new RowModelGateway.Selectors(pin.practice(),"b".repeat(64),group.analysisId(),3),
@@ -112,10 +112,31 @@ class RowModelV2Test {
     fixture.set("transport",s);
     assertThat(canonical(fixture)+"\n").isEqualTo(Files.readString(Path.of("src/test/resources/discovery/typed-r1.json"),UTF_8));
     checkReceiptRevisions(b, policy, pin, s, group);
-    b.put("rules",AssessmentRules.VERSION);
-    assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group)).hasMessage(CsvReaderProofs.BINDING);
-    b.put("rules",CsvReaderProofs.RULES).put("pinHash","different-practice");
-    assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,policy,generation,group)).hasMessage(CsvReaderProofs.BINDING);
+    var sound = b.deepCopy();
+    CsvReaderBinding.Receipts saved = (id,digest) -> b;
+    // The proof was true. What it was verified under has changed since, so the column is verified again.
+    List<java.util.function.Consumer<ObjectNode>> changes = List.of(
+        r -> r.put("rules","an-earlier-version"),
+        r -> r.put("pinHash","an-earlier-pin"),
+        r -> r.put("mirrorGeneration","an-earlier-mirror"),
+        r -> ((ObjectNode)r.get("authority")).put("version",policy.version()-1).put("sha256","b".repeat(64)));
+    for (var change : changes) {
+      b.setAll(sound.deepCopy());
+      change.accept(b);
+      assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,saved,policy,generation,group))
+          .isInstanceOf(RowModelRemote.StaleProof.class);
+      // A proof of something else stays refused, whatever has changed.
+      ((ObjectNode)b.at("/request/target")).put("ordinal",0);
+      assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,saved,policy,generation,group))
+          .isInstanceOf(IllegalArgumentException.class).hasMessage(CsvReaderProofs.BINDING);
+    }
+    b.setAll(sound.deepCopy());
+    // Any permission of the set, granted to anyone, makes a new version.
+    var changed = new DiscoveryAssessmentService.AuthorityGeneration(policy.bundleId(),policy.version()+1,"b".repeat(64));
+    assertThatThrownBy(() -> CsvReaderBinding.bind(profile,pin,receipts,changed,generation,group))
+        .isInstanceOf(RowModelRemote.StaleProof.class);
+    b.set("authority",JSON.valueToTree(changed));
+    assertThat(CsvReaderBinding.bind(profile,pin,receipts,changed,generation,group)).isEqualTo(selected);
     var exclude = ((ArrayNode)basis.at("/plan/groups")).addObject().put("action","EXCLUDE").put("id","excluded")
         .put("reason","Excluded by group");
     exclude.putArray("key");

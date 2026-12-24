@@ -44,7 +44,12 @@ final class CodelistEvidenceReader {
       // The assembled document can exceed the wire limit of a single VERIFY page.
       CodelistExchangeStore.result("evidence", hash(evidence), evidence);
     }
-    dependencies(proposal, strings(proposal.path("dependsOn")));
+    try {
+      dependencies(proposal, strings(proposal.path("dependsOn")));
+    } catch (IllegalArgumentException wrong) { // Two checks only, both on what the proposal chose.
+      throw new ProposalRefusal(wrong.getMessage(), "INVALID_INTERVAL".equals(wrong.getMessage())
+          ? ProposalRefusal.Reason.CODELIST_PERIOD : ProposalRefusal.Reason.INPUT_DEPENDENCY);
+    }
     if (!tenant.equals(evidence.path("tenant").textValue()) || !proposal.path("field").equals(evidence.get("field"))
         || !request.path("sourceId").equals(evidence.get("sourceId"))) throw new SecurityException();
   }

@@ -86,6 +86,11 @@ final class CodelistV2Verification {
     }
   }
 
+  // Fewer offered columns make fewer combinations. The time spent, instead, says nothing about the proposal.
+  private static void bounded(boolean valid) {
+    RowModelJson.proposal(valid,"CODELIST_SEARCH_LIMIT",ProposalRefusal.Reason.ROW_SIZE);
+  }
+
   static void validate(JsonNode p, JsonNode context) {
     boolean third = PROPOSAL3.equals(p.path("contract").textValue());
     if (third) shape(p,"proposal",true);
@@ -100,13 +105,14 @@ final class CodelistV2Verification {
     var fields = new HashSet<String>();
     for (var field : p.get("fields")) {
       shape(route(field,"NOTATION",null),"route");
-      require(field.size() == 2 && fields.add(field.get("field").asText()),"CODELIST_PROPOSAL");
+      require(field.size() == 2,"CODELIST_PROPOSAL");
+      proposal(fields.add(field.get("field").asText()),"CODELIST_PROPOSAL",ProposalRefusal.Reason.INPUT_DEPENDENCY);
     }
     var ignore = strings(p.get("ignoreEmpty"));
-    require(p.get("field").equals(p.at("/fields/0/field")) && fields.remove(p.get("field").asText())
+    proposal(p.get("field").equals(p.at("/fields/0/field")) && fields.remove(p.get("field").asText())
         && fields.containsAll(ignore) && ignore.size() == new HashSet<>(ignore).size()
         && !fields.contains(p.at("/validity/field").textValue())
-        && !p.get("field").equals(p.at("/validity/field")),"CODELIST_DEPENDENCY");
+        && !p.get("field").equals(p.at("/validity/field")),"CODELIST_DEPENDENCY",ProposalRefusal.Reason.INPUT_DEPENDENCY);
     for (var field : p.get("ignoreEmpty")) shape(field,"field");
   }
 
@@ -252,7 +258,7 @@ final class CodelistV2Verification {
         // An empty dictionary cannot increase any intersection. Keep one for negative diagnostics.
         if (route.keys.isEmpty() && !candidates.isEmpty()) continue;
         candidates.add(route);
-        require(candidates.size() <= 13, "CODELIST_SEARCH_LIMIT");
+        bounded(candidates.size() <= 13);
       }
     }
     if (third && candidates.stream().anyMatch(r -> !r.keys.isEmpty() && r.field.equals(proposal.get("field").asText())))
@@ -263,7 +269,7 @@ final class CodelistV2Verification {
       var routes = new ArrayList<Route>();
       for (int i=0;i<candidates.size();i++) if ((mask & (1<<i)) != 0) routes.add(candidates.get(i));
       work += (long)routes.size()*observations.size();
-      require(work <= 32_000_000L,"CODELIST_SEARCH_LIMIT");
+      bounded(work <= 32_000_000L);
       checkTime();
       var rule = ruleFor(m,routes);
       if (blocks==null) score(rule,routes,entries);

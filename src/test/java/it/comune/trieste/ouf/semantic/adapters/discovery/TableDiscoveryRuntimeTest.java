@@ -172,6 +172,20 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
           assertThat(receipt.expiresAt()).isAfter(java.time.Instant.now());
           assertThat(again.call()).isEqualTo(receipt);
         }
+        // A permission changed after the verification: the same question gets a new receipt at once.
+        var earlier = receipt;
+        var changed = new DiscoveryAssessmentService.AuthorityGeneration(AUTHORITY.bundleId(),AUTHORITY.version()+1,
+            "b".repeat(64));
+        Callable<Assessment> renewed = () -> dynamic.assess(ACTOR,changed,() -> changed,request,context);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+          var first = pool.submit(renewed);
+          var second = pool.submit(renewed);
+          receipt = first.get(20,TimeUnit.SECONDS);
+          assertThat(second.get(20,TimeUnit.SECONDS)).isEqualTo(receipt);
+        }
+        assertThat(receipt.assessRef()).isNotEqualTo(earlier.assessRef());
+        assertThat(renewed.call()).isEqualTo(receipt);
+        assertThatThrownBy(() -> dynamic.assess(ACTOR,AUTHORITY,() -> changed,request,context)).hasMessage(STALE);
       }
       receipts.add(receipt);
     }

@@ -40,6 +40,8 @@ coincidere posizione per posizione. Zero destinatari dà
 più di uno dà `MULTIPLE_MATCHES`. Una conversione fallita riporta colonna
 e righe a partire da 1, senza riportare il contenuto delle celle.
 
+Un modello da correggere riceve 400 con il codice del motivo, vedi [Rifiuti](CODELIST_V2.md#rifiuti).
+
 ## Verifica locale
 
 `RowModelReaderTest` controlla il censimento rispetto allo schema e i casi

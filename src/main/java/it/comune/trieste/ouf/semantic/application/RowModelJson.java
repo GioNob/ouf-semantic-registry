@@ -154,6 +154,15 @@ final class RowModelJson {
     if (!valid) throw new IllegalArgumentException(code);
   }
 
+  /** Like require, for what the author of the proposal can correct. */
+  static void proposal(boolean valid, ProposalRefusal.Reason reason) {
+    proposal(valid, reason.name(), reason);
+  }
+
+  static void proposal(boolean valid, String check, ProposalRefusal.Reason reason) {
+    if (!valid) throw new ProposalRefusal(check, reason);
+  }
+
   static ObjectNode read(byte[] input) {
     try {
       JsonNode root = JSON.readTree(StandardCharsets.UTF_8.newDecoder()
@@ -207,6 +216,7 @@ final class RowModelJson {
     if (error != null) throw new IllegalArgumentException(error);
   }
 
+  // The shared grammar. The caller already applied it: a violation here is a defect between the modules.
   static void validateCsvShape(JsonNode root, JsonNode value, JsonNode shape) {
     require(violation(root, value, shape, "$") == null, "CSV_LOCAL_KEY_INVALID");
   }
@@ -220,7 +230,8 @@ final class RowModelJson {
     require("CSV".equals(model.at("/source/mode").textValue())
         && "table:0".equals(model.at("/source/unitProfileRef/unitRef").textValue()), "CSV_LOCAL_KEY_INVALID");
     for (var leaf : model.at("/plan/leaves")) if (RowModelLocalKey.technical(leaf))
-      validateCsvShape(CsvKey.ROOT, leaf, CsvKey.ROOT.at("/$defs/leaf"));
+      proposal(violation(CsvKey.ROOT, leaf, CsvKey.ROOT.at("/$defs/leaf"), "$") == null,
+          ProposalRefusal.Reason.CSV_LOCAL_KEY_INVALID);
     if (RowModelLocalKey.present(model.path("plan"))) RowModelLocalKey.check(model);
     validateCsvShape(CsvKey.ROOT, model, model.has("result") ? CsvKey.MODEL : CsvKey.BASIS);
     if (model.has("result"))
