@@ -128,11 +128,17 @@ class RowModelRecoveryTest {
     assertThatThrownBy(() -> store.admit("tenant", next, claim.pin(), forged)).isInstanceOf(RowModelRemote.Stale.class);
     for (var invalid : List.of(
         new RowModelCsvStore.Review("practice", 6, 3, "current", "new", "live", "identity"),
-        new RowModelCsvStore.Review("practice", 9, 4, "current", "new", "live", "identity"),
+        new RowModelCsvStore.Review("practice", 8, 4, "current", "new", "live", "identity"),
         new RowModelCsvStore.Review("practice", 7, 3, "current", "new", "live", "other"),
         new RowModelCsvStore.Review("practice", 7, 1, "current", "new", "live", "identity"),
         new RowModelCsvStore.Review("practice", 2, 3, "current", "new", "live", "identity")))
       assertThatThrownBy(() -> store.admit("tenant", invalid, claim.pin(), absent)).isInstanceOf(RowModelRemote.Stale.class);
+    // Two skipped revisions and one new catalog: the other one went out of date for its permissions.
+    var longer = new RowModelCsvStore.Review("practice", 9, 4, "current", "new", "live", "identity");
+    assertThat(store.admit("tenant", longer, claim.pin(), absent).phase()).isEqualTo(RowModelCsvStore.Phase.READING);
+    // Another catalog must be newer than the one of the last admitted revision.
+    when(db.queryForObject(contains("pin_version"), eq(Long.class), eq("old"))).thenReturn(Long.MAX_VALUE);
+    assertThatThrownBy(() -> store.admit("tenant", next, claim.pin(), absent)).isInstanceOf(RowModelRemote.Stale.class);
   }
 
   @Test void onlyEnabledV2StartsTheAutonomousWorker(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp)
