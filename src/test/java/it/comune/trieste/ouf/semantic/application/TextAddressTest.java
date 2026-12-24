@@ -91,7 +91,8 @@ class TextAddressTest {
   }
 
   private static Hit find(ColumnIndex index, DataType type, Shape shape) {
-    var intent = new Intent("i","brillio",List.of("it"),type,shape,false);
+    var intent = new Intent("i","brillio",List.of("it"),type,shape,false,
+        shape==Shape.INTEGER ? "INTEGER_V1" : shape==Shape.DATE ? "DATE_ISO_V1" : null);
     return index.search(new Request(ColumnMeasureTest.SET,ROW,1,5,List.of(intent))).results().getFirst().hits().stream()
         .filter(h -> h.semanticId().equals(TERM)).findFirst().orElse(null);
   }

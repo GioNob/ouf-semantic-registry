@@ -126,10 +126,10 @@ class ColumnVocabularyTest {
 
   @Test void onlyAStringColumnThatIsNotADateCanUseAVocabulary() {
     for (var shape : Shape.values()) {
-      var hits=find(index,new Intent("i","porto",List.of("it"),TableDiscovery.DataType.STRING,shape,false)).hits();
+      var hits=find(index,new Intent("i","porto",List.of("it"),TableDiscovery.DataType.STRING,shape,false,shape==Shape.INTEGER ? "INTEGER_V1" : shape==Shape.DATE ? "DATE_ISO_V1" : null)).hits();
       assertThat(hits.stream().anyMatch(h -> link(h.path()))).as("%s",shape).isEqualTo(shape!=Shape.DATE);
     }
-    assertThat(find(index,new Intent("i","porto",List.of("it"),TableDiscovery.DataType.INTEGER,Shape.UNCERTAIN,false)).hits())
+    assertThat(find(index,new Intent("i","porto",List.of("it"),TableDiscovery.DataType.INTEGER,Shape.UNCERTAIN,false,null)).hits())
         .noneMatch(h -> link(h.path()));
   }
 

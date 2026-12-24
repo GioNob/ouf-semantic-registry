@@ -7,22 +7,52 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.util.*;
 import java.util.regex.Pattern;
 
 /** Only S crosses the owner boundary. Recompute the private column, including extrema, from ordered pages. */
 record CsvReaderProofs(JsonNode transport, String digest) {
-  static final String CONTRACT = "ouf.csv-reader-proofs.v1", RULES = "d129-assess-csv-typed-v1";
+  static final String PROOFS_V1 = "ouf.csv-reader-proofs.v1", PROOFS_V2 = "ouf.csv-reader-proofs.v2";
+  static final String RULES = "d129-assess-csv-typed-v1";
   // Only for receipts of a typed column whose declared range is a union. The others keep their version and key.
   static final String UNION_RULES = "d129-assess-csv-typed-v2";
   static final String INTEGER = "INTEGER_V1", DATE = "DATE_ISO_V1";
   static final String XSD = "http://www.w3.org/2001/XMLSchema#";
   static final String MISMATCH = "CSV_READER_PROOF_MISMATCH", BINDING = "CSV_READER_BINDING_MISMATCH";
   static final String CONTEXT = "SEM_ASSESS_TARGET_CONTEXT_MISMATCH";
-  private static final Pattern WHOLE = Pattern.compile("[+-]?[0-9]+");
-  private static final Pattern ISO = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}");
+  private static final String AMBIGUOUS = "ambiguousCount";
 
-  static boolean reader(String id) { return INTEGER.equals(id) || DATE.equals(id); }
+  /** The form a reader recognizes, the type it produces and its counters beyond validCount and invalidCount. */
+  record Reader(DataType type, Pattern form, List<String> counters) {
+    Reader(DataType type, String form, String... counters) { this(type, Pattern.compile(form), List.of(counters)); }
+  }
+
+  /** The readers of each contract. A practice keeps the contract it was opened with, named by its own document. */
+  static final Map<String,Map<String,Reader>> CONTRACTS = contracts();
+
+  private static Map<String,Map<String,Reader>> contracts() {
+    var first = new LinkedHashMap<String,Reader>();
+    first.put(INTEGER, new Reader(DataType.INTEGER, "[+-]?[0-9]+", "leadingZeroCount", "outsideIntCount", "overLimitCount"));
+    first.put(DATE, new Reader(DataType.DATE, "[0-9]{4}-[0-9]{2}-[0-9]{2}"));
+    var second = new LinkedHashMap<>(first);
+    second.put("DATE_DMY_V1", new Reader(DataType.DATE, "[0-9]{2}/[0-9]{2}/[0-9]{4}", AMBIGUOUS));
+    second.put("DATE_DMY_DASH_V1", new Reader(DataType.DATE, "[0-9]{2}-[0-9]{2}-[0-9]{4}", AMBIGUOUS));
+    var contracts = new LinkedHashMap<String,Map<String,Reader>>();
+    contracts.put(PROOFS_V1, Collections.unmodifiableMap(first));
+    contracts.put(PROOFS_V2, Collections.unmodifiableMap(second));
+    return Collections.unmodifiableMap(contracts);
+  }
+
+  static boolean reader(String id) { return CONTRACTS.values().stream().anyMatch(readers -> readers.containsKey(id)); }
+
+  private static DataType type(String id) {
+    return CONTRACTS.values().stream().map(readers -> readers.get(id)).filter(Objects::nonNull).findFirst().orElseThrow().type();
+  }
+
+  String contract() { return transport.path("contract").textValue(); }
+
+  Map<String,Reader> readers() { return CONTRACTS.get(contract()); }
 
   private static int count(JsonNode object, String field, int max) {
     var n = object.path(field);
@@ -33,8 +63,9 @@ record CsvReaderProofs(JsonNode transport, String digest) {
   static CsvReaderProofs from(JsonNode pin, RowModelLimits limits) {
     var marker = pin.path("typedColumns");
     var s = pin.path("readerProofs");
-    require(marker.isObject() && marker.size() == 2 && CONTRACT.equals(marker.path("contract").textValue())
-        && s.isObject() && s.size() == 6 && CONTRACT.equals(s.path("contract").textValue()), MISMATCH);
+    var readers = CONTRACTS.get(s.path("contract").asText());
+    require(marker.isObject() && marker.size() == 2 && readers != null && s.isObject() && s.size() == 6
+        && s.get("contract").equals(marker.get("contract")), MISMATCH);
     require(canonical(s).getBytes(StandardCharsets.UTF_8).length <= 262144, "CSV_READER_LIMIT");
     var digest = hash(s);
     require(digest.equals(marker.path("proofHash").textValue()), MISMATCH);
@@ -47,17 +78,17 @@ record CsvReaderProofs(JsonNode transport, String digest) {
     int ordinal = 0;
     for (var c : columns) {
       int n = count(c, "nonNullCount", rows);
-      require(c.isObject() && c.size() == 7 && count(c, "ordinal", 511) == ordinal++
+      require(c.isObject() && c.size() == 5+readers.size() && count(c, "ordinal", 511) == ordinal++
           && c.path("columnHash").asText().matches("sha256:[0-9a-f]{64}")
           && count(c, "nullCount", rows) + count(c, "blankCount", rows) + n == rows, MISMATCH);
       int total = 0;
-      for (String id : List.of(INTEGER, DATE)) {
-        var proof = c.path(id);
+      for (var entry : readers.entrySet()) {
+        var proof = c.path(entry.getKey());
+        var counters = entry.getValue().counters();
         int valid = count(proof, "validCount", n);
-        require(proof.isObject() && proof.size() == (id.equals(INTEGER) ? 5 : 2)
+        require(proof.isObject() && proof.size() == 2+counters.size()
             && valid + count(proof, "invalidCount", n) == n, MISMATCH);
-        if (id.equals(INTEGER)) for (String field : List.of("leadingZeroCount","outsideIntCount","overLimitCount"))
-          count(proof, field, valid);
+        for (String field : counters) count(proof, field, valid);
         total += valid;
       }
       require(total <= n, MISMATCH);
@@ -77,15 +108,17 @@ record CsvReaderProofs(JsonNode transport, String digest) {
     }
   }
 
-  static ObjectNode column(int ordinal, List<String> cells) {
-    int empty = 0, blank = 0, integers = 0, dates = 0, zeros = 0, outside = 0, over = 0;
+  static ObjectNode column(String contract, int ordinal, List<String> cells) {
+    int empty = 0, blank = 0, integers = 0, zeros = 0, outside = 0, over = 0;
     BigInteger min = null, max = null;
-    String first = null, last = null;
+    var readers = CONTRACTS.get(contract);
+    var dates = new LinkedHashMap<String,List<LocalDate>>();
+    readers.forEach((id, reader) -> { if (reader.type() == DataType.DATE) dates.put(id, new ArrayList<>()); });
     for (String raw : cells) {
       if (raw == null || raw.isEmpty()) { empty++; continue; }
       String value = RowModelValues.trim(raw);
       if (value.isEmpty()) { blank++; continue; }
-      if (WHOLE.matcher(value).matches()) {
+      if (readers.get(INTEGER).form().matcher(value).matches()) {
         integers++;
         int i = value.startsWith("+") || value.startsWith("-") ? 1 : 0;
         if (value.length() - i > 256) over++;
@@ -97,11 +130,11 @@ record CsvReaderProofs(JsonNode transport, String digest) {
         if (n.bitLength() > 31) outside++;
         min = min == null ? n : min.min(n);
         max = max == null ? n : max.max(n);
-      } else if (ISO.matcher(value).matches() && RowModelValues.keyPart(value, DATE) != null) {
-        dates++;
-        if (first == null || value.compareTo(first) < 0) first = value;
-        if (last == null || value.compareTo(last) > 0) last = value;
-      }
+      } else dates.forEach((id, found) -> {
+        // The forms are disjoint. A proof counts the years 0001-9999, also for the reader that converts year 0000.
+        if (readers.get(id).form().matcher(value).matches() && RowModelValues.keyPart(value, id) instanceof LocalDate date
+            && date.getYear() > 0) found.add(date);
+      });
     }
     int n = cells.size() - empty - blank;
     var c = JSON.createObjectNode().put("ordinal", ordinal).put("nullCount", empty)
@@ -110,15 +143,28 @@ record CsvReaderProofs(JsonNode transport, String digest) {
         .put("overLimitCount", over).put("leadingZeroCount", zeros).put("outsideIntCount", outside)
         .put("min", over > 0 || min == null ? null : min.toString())
         .put("max", over > 0 || max == null ? null : max.toString());
-    c.putObject(DATE).put("validCount", dates).put("invalidCount", n-dates).put("min", first).put("max", last);
+    dates.forEach((id, found) -> {
+      var proof = c.putObject(id).put("validCount", found.size()).put("invalidCount", n-found.size())
+          .put("min", found.stream().min(Comparator.naturalOrder()).map(LocalDate::toString).orElse(null))
+          .put("max", found.stream().max(Comparator.naturalOrder()).map(LocalDate::toString).orElse(null));
+      // One reader applies to the whole column, so a single day after the 12th settles the order of all its dates.
+      if (readers.get(id).counters().contains(AMBIGUOUS)) proof.put(AMBIGUOUS, found.stream().anyMatch(d -> d.getDayOfMonth() > 12) ? 0
+          : (int) found.stream().filter(d -> d.getDayOfMonth() != d.getMonthValue()).count());
+    });
     return c;
   }
 
+  /** The column as S carries it: its extrema are only in the hash. */
+  static ObjectNode sealed(String contract, String profileHash, int ordinal, List<String> cells) {
+    var c = column(contract, ordinal, cells);
+    String columnHash = hash(JSON.createArrayNode().add(contract).add(profileHash).add(c));
+    for (String id : CONTRACTS.get(contract).keySet()) ((ObjectNode)c.get(id)).remove(List.of("min","max"));
+    return c.put("columnHash", columnHash);
+  }
+
   void verify(int ordinal, List<String> cells) {
-    var c = column(ordinal, cells);
-    String columnHash = hash(JSON.createArrayNode().add(CONTRACT).add(transport.get("profileHash")).add(c));
-    for (String id : List.of(INTEGER, DATE)) ((ObjectNode)c.get(id)).remove(List.of("min","max"));
-    require(c.put("columnHash", columnHash).equals(transport.path("columns").path(ordinal)), MISMATCH);
+    require(sealed(contract(), transport.path("profileHash").textValue(), ordinal, cells)
+        .equals(transport.path("columns").path(ordinal)), MISMATCH);
   }
 
   /**
@@ -143,7 +189,7 @@ record CsvReaderProofs(JsonNode transport, String digest) {
     if (p.path("overLimitCount").intValue() != 0) return "CSV_READER_LIMIT";
     if (p.path("leadingZeroCount").intValue() != 0) return "CSV_READER_LEADING_ZERO";
     if (!Set.of(XSD+"int",XSD+"integer",XSD+"date").contains(range)) return "DATATYPE_RANGE_UNSUPPORTED";
-    if (DATE.equals(reader) != range.equals(XSD+"date")) return "RANGE_TYPE_INCOMPATIBLE";
+    if ((type(reader) == DataType.DATE) != range.equals(XSD+"date")) return "RANGE_TYPE_INCOMPATIBLE";
     if (range.equals(XSD+"int") && p.path("outsideIntCount").intValue() != 0) return "CSV_INT32_OUT_OF_RANGE";
     return null;
   }
@@ -151,8 +197,9 @@ record CsvReaderProofs(JsonNode transport, String digest) {
   JsonNode check(Target target, TargetProfile profile) {
     var transform = target.transform();
     var c = transport.path("columns").path(target.ordinal());
-    require(c.isObject() && transform.typed() && digest.equals(transform.args().path("proofHash").textValue())
-        && profile.dataType() == (INTEGER.equals(transform.id()) ? DataType.INTEGER : DataType.DATE)
+    var reader = CONTRACTS.getOrDefault(contract(), Map.of()).get(transform.id());
+    require(c.isObject() && reader != null && transform.typed() && digest.equals(transform.args().path("proofHash").textValue())
+        && profile.dataType() == reader.type()
         && profile.ordinal().equals(target.ordinal()) && profile.subjectRef().equals(target.subjectRef())
         && profile.nonNullCount() == c.path("nonNullCount").longValue()
         && profile.invalidCount() == c.path(transform.id()).path("invalidCount").longValue(), CONTEXT);

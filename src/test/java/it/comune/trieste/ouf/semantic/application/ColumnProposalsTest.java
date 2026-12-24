@@ -44,7 +44,8 @@ class ColumnProposalsTest {
 
   private record Search(ColumnIndex index, TableOntology table) {
     List<Hit> hits(String row, String title, Shape shape) {
-      var intent = new Intent("i",title,List.of("it"),TableDiscovery.DataType.STRING,shape,false);
+      var intent = new Intent("i",title,List.of("it"),TableDiscovery.DataType.STRING,shape,false,
+          shape==Shape.INTEGER ? "INTEGER_V1" : shape==Shape.DATE ? "DATE_ISO_V1" : null);
       var hits = index.search(new Request(SET,row,3,5,List.of(intent))).results().getFirst().hits();
       for (var hit : hits) {
         // The caller reads a row, its links, their classes and the column: a repeated term makes a receipt unreadable.

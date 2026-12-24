@@ -36,19 +36,20 @@ class ReaderUnionTest {
   }
 
   private static Hit find(ColumnIndex index, String row, String term, String title, List<String> cells) {
-    var c = CsvReaderProofs.column(0,cells);
+    var c = CsvReaderProofs.column(CsvReaderProofs.PROOFS_V1,0,cells);
     int n = c.get("nonNullCount").intValue();
     var shape = c.at("/DATE_ISO_V1/validCount").intValue() == n ? Shape.DATE
         : c.at("/INTEGER_V1/validCount").intValue() == n ? Shape.INTEGER : Shape.UNCERTAIN;
     var intent = new Intent("i",title,List.of("it"),DataType.STRING,shape,
-        c.at("/INTEGER_V1/outsideIntCount").intValue() > 0);
+        c.at("/INTEGER_V1/outsideIntCount").intValue() > 0,
+        shape == Shape.DATE ? DATE : shape == Shape.INTEGER ? INTEGER : null);
     return index.search(new Request(ColumnMeasureTest.SET,row,1,5,List.of(intent))).results().getFirst().hits().stream()
         .filter(h -> h.semanticId().equals(term)).findFirst().orElse(null);
   }
 
   private static CsvReaderProofs proofs(List<String> cells) {
-    var transport = JSON.createObjectNode();
-    transport.putArray("columns").add(CsvReaderProofs.column(0,cells).put("columnHash","sha256:"+HASH));
+    var transport = JSON.createObjectNode().put("contract",PROOFS_V1);
+    transport.putArray("columns").add(CsvReaderProofs.column(CsvReaderProofs.PROOFS_V1,0,cells).put("columnHash","sha256:"+HASH));
     return new CsvReaderProofs(transport,hash(transport));
   }
 

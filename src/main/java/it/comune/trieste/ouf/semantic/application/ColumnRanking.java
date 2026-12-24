@@ -187,14 +187,14 @@ final class ColumnRanking {
     }
     String reader = "IDENTITY";
     if (proven && actual!=DataType.STRING && intent.type()==DataType.STRING) {
-      String id = actual==DataType.INTEGER ? CsvReaderProofs.INTEGER : CsvReaderProofs.DATE;
+      String id = intent.reader();
       String member = CsvReaderProofs.member(id,p.ranges());
       if (member!=null && !(member.equals(CsvReaderProofs.XSD+"int") && intent.outsideInt())) reader = id;
       // The assessment would read text here, so a union promises nothing without its reader.
       else if (p.ranges().stream().anyMatch(alternatives -> alternatives.size()>1)) proven = false;
     }
     // Accepted, but as any text would be: the values say nothing in favour of an address.
-    boolean address = intent.type()==DataType.STRING && reader.equals("IDENTITY") && p.ranges().stream().anyMatch(r ->
+    boolean address = intent.type()==DataType.STRING && "IDENTITY".equals(reader) && p.ranges().stream().anyMatch(r ->
         AssessmentRules.textAsUri(DataType.STRING,r) && r.stream().noneMatch(x ->
             AssessmentRules.expectedLiteral(DataType.STRING,x,true)==DataType.STRING));
     return new Fit(proven,reader,address);

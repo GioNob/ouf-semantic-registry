@@ -14,7 +14,8 @@ public final class ColumnMeaning {
   public static final String CONTRACT = "ouf.semantic.published-batch.v2";
   public static final String VERSION = "D187-v1";
   enum Shape { UNCERTAIN, TEXT, INTEGER, CODE, DATE }
-  record Intent(String id, String title, List<String> languages, DataType type, Shape shape, boolean outsideInt) {}
+  record Intent(String id, String title, List<String> languages, DataType type, Shape shape, boolean outsideInt,
+                String reader) {}
   public record Request(UUID publicationSetId, String rowClassRef, int maxDepth, int limitPerIntent,
                         List<Intent> intents) {}
   public record Response(String contract, String ruleVersion, UUID publicationSetId, List<Result> results) {}
@@ -81,33 +82,39 @@ public final class ColumnMeaning {
       count(summary, "distinctCount", available);
       Shape shape = Shape.UNCERTAIN;
       boolean outside = false;
+      String reader = null;
       if (summary.has("readers")) {
         if (rows > 10000) throw invalid();
         var readers = summary.get("readers");
-        object(readers, 4);
+        // The size names the contract, and the keys of its readers are mandatory below.
+        var known = CONTRACTS.values().stream().filter(c -> readers.size() == 2+c.size()).findFirst().orElseThrow(ColumnMeaning::invalid);
+        object(readers, 2+known.size());
         long n = count(readers, "nonNullCount", available);
         if (n + count(readers, "blankCount", available) != available) throw invalid();
-        var integers = readers.path(INTEGER);
-        long whole = valid(integers, 5, n), dates = valid(readers.path(DATE), 2, n);
-        if (whole + dates > n) throw invalid();
-        outside = count(integers, "outsideIntCount", whole) > 0;
-        long zeros = count(integers, "leadingZeroCount", whole);
-        long over = count(integers, "overLimitCount", whole);
-        if (n > 0 && whole == n && zeros > 0) shape = Shape.CODE;
-        else if (n > 0 && whole == n && over == 0) shape = Shape.INTEGER;
-        if (n > 0 && dates == n) shape = Shape.DATE;
+        long total = 0;
+        for (var entry : known.entrySet()) {
+          var proof = readers.path(entry.getKey());
+          var counters = entry.getValue().counters();
+          object(proof, 2+counters.size());
+          long valid = count(proof, "validCount", n);
+          if (valid + count(proof, "invalidCount", n) != n) throw invalid();
+          for (String counter : counters) count(proof, counter, valid);
+          total += valid;
+          if (n > 0 && valid == n) reader = entry.getKey();
+        }
+        if (total > n) throw invalid();
+        var integers = readers.get(INTEGER);
+        outside = integers.get("outsideIntCount").longValue() > 0;
+        if (INTEGER.equals(reader)) {
+          shape = integers.get("leadingZeroCount").longValue() > 0 ? Shape.CODE
+              : integers.get("overLimitCount").longValue() == 0 ? Shape.INTEGER : Shape.UNCERTAIN;
+          if (shape != Shape.INTEGER) reader = null;
+        } else if (reader != null) shape = Shape.DATE;
         // No cell is a whole number or a date: these are words, or codes that no measure tells from words.
-        if (n > 0 && whole + dates == 0) shape = Shape.TEXT;
+        else if (n > 0 && total == 0) shape = Shape.TEXT;
       }
-      intents.add(new Intent(id, text(item, "intent", 256), List.copyOf(selected), type, shape, outside));
+      intents.add(new Intent(id, text(item, "intent", 256), List.copyOf(selected), type, shape, outside, reader));
     }
     return new Request(set, root, depth, limit, List.copyOf(intents));
-  }
-
-  private static long valid(JsonNode proof, int size, long n) {
-    object(proof, size);
-    long valid = count(proof, "validCount", n);
-    if (valid + count(proof, "invalidCount", n) != n) throw invalid();
-    return valid;
   }
 }

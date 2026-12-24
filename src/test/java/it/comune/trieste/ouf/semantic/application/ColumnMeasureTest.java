@@ -59,7 +59,7 @@ class ColumnMeasureTest {
   }
 
   static Intent intent(String title) {
-    return new Intent("i",title,List.of("it","en"),TableDiscovery.DataType.STRING,Shape.UNCERTAIN,false);
+    return new Intent("i",title,List.of("it","en"),TableDiscovery.DataType.STRING,Shape.UNCERTAIN,false,null);
   }
 
   private static long used() {
@@ -86,7 +86,7 @@ class ColumnMeasureTest {
     for (int i=0;i<8;i++) {
       var leaves = largest.getValue().leaves();
       var title = leaves.get(i%leaves.size()).property().label(List.of("it"));
-      batch.add(new Intent("i"+i,title,List.of("it","en"),TableDiscovery.DataType.STRING,Shape.UNCERTAIN,false));
+      batch.add(new Intent("i"+i,title,List.of("it","en"),TableDiscovery.DataType.STRING,Shape.UNCERTAIN,false,null));
     }
     var request = new Request(SET,largest.getKey().iterator().next(),3,5,batch);
     System.out.printf("D187 terms=%d subjects=%d index_ms=%d heap_delta=%d walks=%d%n",
@@ -105,7 +105,7 @@ class ColumnMeasureTest {
         .limit(8).map(Map.Entry::getKey).toList();
     batch.clear();
     for (String word : frequent)
-      batch.add(new Intent("c"+batch.size(),word,List.of("it"),TableDiscovery.DataType.STRING,Shape.UNCERTAIN,false));
+      batch.add(new Intent("c"+batch.size(),word,List.of("it"),TableDiscovery.DataType.STRING,Shape.UNCERTAIN,false,null));
     var dense = new Request(SET,request.rowClassRef(),3,5,List.copyOf(batch));
     start=System.nanoTime();
     var result=index.search(dense);
@@ -133,7 +133,8 @@ class ColumnMeasureTest {
         if (!index.nodes.containsKey(Set.of(root))) { absent++; writer.write("[]"); }
         else {
           var known=pair.size()<3 ? Shape.UNCERTAIN : Shape.valueOf(pair.get(2).asText());
-          var intent=new Intent("i",pair.get(1).asText(),List.of("it","en"),TableDiscovery.DataType.STRING,known,false);
+          var intent=new Intent("i",pair.get(1).asText(),List.of("it","en"),TableDiscovery.DataType.STRING,known,false,
+              known==Shape.INTEGER ? CsvReaderProofs.INTEGER : known==Shape.DATE ? CsvReaderProofs.DATE : null);
           var request=new Request(SET,root,3,5,List.of(intent));
           var r=index.search(request).results().getFirst();
           if (!r.complete()) incomplete++;

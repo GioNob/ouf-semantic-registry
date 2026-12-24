@@ -80,7 +80,7 @@ class ColumnMeaningTest {
         List.of(B+"luna",B+"latitudine"),List.of(B+"rotore",B+"orbita",B+"latitudine"));
     var uncertain=find(B+"Opera","contrasto");
     assertThat(uncertain.hits().getFirst().reasons()).doesNotContain("TYPE_COMPATIBLE");
-    var outside=new Intent("i","temperatura",List.of("it"),TableDiscovery.DataType.STRING,Shape.INTEGER,true);
+    var outside=new Intent("i","temperatura",List.of("it"),TableDiscovery.DataType.STRING,Shape.INTEGER,true,"INTEGER_V1");
     assertThat(index.search(query(B+"Opera",outside)).results().getFirst().hits()).isEmpty();
   }
 
@@ -108,7 +108,7 @@ class ColumnMeaningTest {
 
   @Test void independentReadersConjunctionAndUnknown() {
     for (String title : List.of("temperatura","giornata","duplice","contrasto","buio")) {
-      var intent = new Intent("i",title,List.of("it"),TableDiscovery.DataType.STRING,Shape.INTEGER,false);
+      var intent = new Intent("i",title,List.of("it"),TableDiscovery.DataType.STRING,Shape.INTEGER,false,"INTEGER_V1");
       var hits = index.search(query(B+"Opera",intent)).results().getFirst().hits();
       switch (title) {
         case "temperatura" -> assertThat(hits.getFirst().reader()).isEqualTo("INTEGER_V1");
@@ -116,10 +116,10 @@ class ColumnMeaningTest {
         default -> assertThat(hits).isEmpty();
       }
     }
-    var date = new Intent("i","giornata",List.of("it"),TableDiscovery.DataType.STRING,Shape.DATE,false);
+    var date = new Intent("i","giornata",List.of("it"),TableDiscovery.DataType.STRING,Shape.DATE,false,"DATE_ISO_V1");
     assertThat(index.search(query(B+"Opera",date)).results().getFirst().hits().getFirst().reader()).isEqualTo("DATE_ISO_V1");
     assertThat(find(B+"Opera","giornata").hits().getFirst().reader()).isEqualTo("IDENTITY");
-    var code = new Intent("i","temperatura",List.of("it"),TableDiscovery.DataType.STRING,Shape.CODE,false);
+    var code = new Intent("i","temperatura",List.of("it"),TableDiscovery.DataType.STRING,Shape.CODE,false,null);
     assertThat(index.search(query(B+"Opera",code)).results().getFirst().hits()).isEmpty();
     assertThat(find(B+"Opera","temperat").hits().getFirst().reasons()).contains("ABBREVIATION");
   }

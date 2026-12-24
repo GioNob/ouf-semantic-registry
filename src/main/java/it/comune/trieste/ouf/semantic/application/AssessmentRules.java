@@ -32,6 +32,7 @@ public final class AssessmentRules {
   private boolean textUris;
   private boolean incompatible;
   private com.fasterxml.jackson.databind.JsonNode column;
+  private String contract;
   private int domainDistance = Integer.MAX_VALUE;
   private int rangeDistance = Integer.MAX_VALUE;
 
@@ -142,6 +143,7 @@ public final class AssessmentRules {
     if (request.target().transform().typed()) {
       if (proofs == null) throw new IllegalArgumentException(CsvReaderProofs.CONTEXT);
       rules.column = proofs.check(request.target(), context.targetProfile());
+      rules.contract = proofs.contract();
     }
     rules.check(ontology, request.target(), context, candidate, releaseAdmitted);
     if (index != null && ontology.live() && "table:0".equals(context.profile().unitRef())
@@ -238,13 +240,17 @@ public final class AssessmentRules {
       }
       return;
     }
-    evidence.add(new Evidence("CSV_READER_PROVEN", target.ordinal(), Map.ofEntries(
-        Map.entry("contract", CsvReaderProofs.CONTRACT), Map.entry("reader", reader), Map.entry("readerVersion", 1),
+    var details = new HashMap<String,Object>(Map.ofEntries(
+        Map.entry("contract", contract), Map.entry("reader", reader), Map.entry("readerVersion", 1),
         Map.entry("physicalType", "string"), Map.entry("dataType", profile.dataType()), Map.entry("rangeIri", range),
         Map.entry("nonNullCount", profile.nonNullCount()), Map.entry("invalidCount", profile.invalidCount()),
         Map.entry("validCount", column.get(reader).get("validCount").intValue()),
         Map.entry("proofHash", target.transform().args().get("proofHash").textValue()),
-        Map.entry("columnHash", column.get("columnHash").textValue()))));
+        Map.entry("columnHash", column.get("columnHash").textValue())));
+    // A doubt on the order of day and month never blocks: the person settles it on the card.
+    var ambiguous = column.get(reader).get("ambiguousCount");
+    if (ambiguous != null) details.put("ambiguousCount", ambiguous.intValue());
+    evidence.add(new Evidence("CSV_READER_PROVEN", target.ordinal(), details));
   }
 
   private void terminal(TableOntology ontology, Set<String> subjects, Term term,
