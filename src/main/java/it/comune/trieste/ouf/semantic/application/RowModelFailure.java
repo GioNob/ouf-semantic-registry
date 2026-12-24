@@ -105,6 +105,7 @@ public final class RowModelFailure {
         case "OUTCOME_UNKNOWN", "INTERRUPTED" -> "SOURCE_OUTCOME_UNKNOWN";
         default -> "PIN";
       }, e.retryAfter);
+      case CodelistWait e -> new Retry(e.code(),Duration.ofSeconds(e.retrySeconds()));
       case RowModelCatalog.Temporary e -> new Retry("CATALOG",Duration.ofSeconds(e.retrySeconds()));
       case RowModelRemote.PolicyUnavailable e -> new Retry("AUTHORITY",Duration.ZERO);
       case RowModelRemote.NotPermitted e -> e.retryAfter == null ? null : new Retry("AUTHORITY",e.retryAfter);
@@ -133,6 +134,7 @@ public final class RowModelFailure {
         var route = "WINDOW_ENDED".equals(gateway.getMessage()) ? "DATABASE" : gateway.route;
         yield new Retry(route, gateway.retryAfter);
       }
+      case CodelistWait wait -> new Retry(wait.code(), Duration.ofSeconds(wait.retrySeconds()));
       case RowModelCatalog.Temporary catalog -> new Retry("CATALOG", Duration.ofSeconds(catalog.retrySeconds()));
       case RowModelCatalog.Unavailable catalog -> new Retry("CATALOG", Duration.ZERO);
       case RowModelGatewayClient.CredentialFailure token -> new Retry(token.route, Duration.ZERO);

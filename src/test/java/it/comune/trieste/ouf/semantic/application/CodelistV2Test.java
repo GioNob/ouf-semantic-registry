@@ -54,10 +54,11 @@ class CodelistV2Test {
 
   @Test void authorityIsLexical() {
     var policy = JSON.createObjectNode().put("source","urn:s").put("predicate","urn:p");
-    var concept = JSON.createObjectNode();
+    var concept = JSON.createObjectNode().put("iri","urn:c");
+    for (String key : List.of("types","branches","levels","notations","identifiers","labels","intervals")) concept.putArray(key);
     concept.putArray("identities").add(policy.deepCopy().put("iri","https://EXAMPLE.org/id"));
-    assertTrue(CodelistV2Resolver.identity(concept,policy.put("authority","https://EXAMPLE.org"))!=null);
-    assertTrue(CodelistV2Resolver.identity(concept,policy.put("authority","https://example.org"))==null);
+    assertTrue(CodelistV2Resolver.identity(CodelistV2Entries.of(List.of(concept)).getFirst(),policy.put("authority","https://EXAMPLE.org"))!=null);
+    assertTrue(CodelistV2Resolver.identity(CodelistV2Entries.of(List.of(concept)).getFirst(),policy.put("authority","https://example.org"))==null);
   }
 
   @Test void negotiation() throws Exception {

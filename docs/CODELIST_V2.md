@@ -2,7 +2,22 @@
 
 Il profilo `ouf.semantic.row-model.codelist-v2-enabled` parte spento. Richiede il trasporto remoto con IAM, row model v2, scambio v1, catalogo live, pubblicazione Ontopia D-180 e V50. Il worker costruisce gli indici dopo l'ammissione. VERIFY usa `CodelistV2Store` per leggere le proiezioni della stessa generazione, pubblicazione e tenant. Ogni elemento contiene `manifest` e `pages` del [contratto](../contracts/ouf.codelist.v2/).
 
-La selezione usa gli stessi schemi compatibili con proprietà e codominio del profilo v1, applica il vincolo RDF della pubblicazione e considera anche quelli oltre i primi 20. Controlla prima tutte le intestazioni. Se manca ancora una proiezione la sessione attende la costruzione con la ripresa D-155. Lo stato della pubblicazione conserva i conteggi per motivo. In `summary.explanation` MCP riceve il totale dei vocabolari non verificabili e i conteggi dei valori non trovati e dei riferimenti stabili, senza valori o riferimenti individuali. La cache LRU è condivisa da VERIFY e dai lettori nello stesso processo. Il limite `ouf.semantic.row-model.codelist-v2-cache-bytes` vale 64 MiB per default e misura i byte delle pagine e dei manifest persistiti. Un indice più grande viene verificato senza conservarlo. I contenitori Java richiedono memoria aggiuntiva.
+La selezione usa gli stessi schemi compatibili con proprietà e codominio del profilo v1, applica il vincolo RDF della pubblicazione e considera anche quelli oltre i primi 20. Controlla prima tutte le intestazioni. Se manca ancora una proiezione la sessione attende la costruzione con la ripresa D-155. Lo stato della pubblicazione conserva i conteggi per motivo. In `summary.explanation` MCP riceve il totale dei vocabolari non verificabili e i conteggi dei valori non trovati e dei riferimenti stabili, senza valori o riferimenti individuali.
+
+## Memoria dei vocabolari
+
+La selezione legge soltanto i manifesti. Una pagina chiesta da un lettore si legge da sola e si confronta con l'impronta del manifesto. I concetti stanno in memoria solo mentre una ricerca li confronta, un vocabolario alla volta per ricerca, e restano finché lo spazio non serve ad altri.
+
+| Proprietà di `ouf.semantic.row-model` | Predefinito | Significato |
+|---|---|---|
+| `codelist-heap-fraction` | 0.4 | Parte della heap che vocabolari e motori possono occupare, maggiore di 0 e minore di 1 |
+| `codelist-v2-cache-bytes` | 536870912 | Byte di heap, può soltanto abbassare il limite precedente |
+
+I pesi sono byte di heap, non byte JSON. Lo spazio si riserva prima di riempirlo e comprende le chiavi di confronto e il motore più grande della ricerca. Se lo spazio è occupato la sessione attende e riprende da sola, con causa `SEM_CODELIST_MEMORY_BUSY`. Se un vocabolario non entra nemmeno da solo la causa è `SEM_CODELIST_MEMORY_LIMIT`, compare anche nel registro del servizio con i byte richiesti e il limite, e la sessione riprova ogni 15 minuti: basta aumentare la memoria, senza ripresentare la richiesta.
+
+Un vocabolario che risulta alterato durante la lettura passa a non verificabile e la verifica riprende con gli altri.
+
+Se la heap si esaurisce il processo termina con codice 3 e il contenitore deve ripartire. Lo stesso accade quando per due minuti il processo riesce soltanto a raccogliere memoria (`SEM_MEMORY_EXHAUSTED`). La politica di riavvio è dell'installazione.
 
 ## Riferimento stabile D-182
 

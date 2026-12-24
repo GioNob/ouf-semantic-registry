@@ -40,7 +40,8 @@ ouf:
       codelist-v3-enabled: ${OUF_SEM_ROW_MODEL_CODELIST_V3_ENABLED:false}
       codelist-v2-enabled: ${OUF_SEM_ROW_MODEL_CODELIST_V2_ENABLED:false}
       codelist-v2-identities-file: ${OUF_SEM_ROW_MODEL_CODELIST_V2_IDENTITIES_FILE:}
-      codelist-v2-cache-bytes: ${OUF_SEM_ROW_MODEL_CODELIST_V2_CACHE_BYTES:67108864}
+      codelist-v2-cache-bytes: ${OUF_SEM_ROW_MODEL_CODELIST_V2_CACHE_BYTES:536870912}
+      codelist-heap-fraction: ${OUF_SEM_ROW_MODEL_CODELIST_HEAP_FRACTION:0.4}
       codelist-v1-enabled: ${OUF_SEM_ROW_MODEL_CODELIST_V1_ENABLED:false}
       live-catalog: ${OUF_SEM_ROW_MODEL_LIVE_CATALOG:false}
       v2-enabled: ${OUF_SEM_ROW_MODEL_V2_ENABLED:false}

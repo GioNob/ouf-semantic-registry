@@ -4,7 +4,9 @@ import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.*;
 import java.util.*;
+import java.util.function.LongConsumer;
 import ouf.codelist.v3.G14;
+import ouf.codelist.v3.Projection.IdentifierType;
 import ouf.codelist.v3.RowIndex;
 import static it.comune.trieste.ouf.semantic.application.CodelistV2Contract.*;
 import static it.comune.trieste.ouf.semantic.application.CodelistV2Resolver.*;
@@ -59,7 +61,7 @@ final class CodelistV2Verification {
   private final List<Observation> observations;
   private final String[] confidenceKeys;
   private final Set<String> shortKeys = new HashSet<>();
-  private final long start = System.nanoTime();
+  private long start = System.nanoTime(), asked;
   private long work;
   private boolean advanced;
 
@@ -100,6 +102,10 @@ final class CodelistV2Verification {
       confidenceKeys[i] = key;
       if (!key.isEmpty() && key.codePointCount(0,key.length())<=4) shortKeys.add(key);
     }
+  }
+
+  static CodelistV2Verification of(JsonNode proposal, JsonNode evidence) {
+    return new CodelistV2Verification(proposal,evidence,() -> {},null);
   }
 
   // Fewer offered columns make fewer combinations. The time spent, instead, says nothing about the proposal.
@@ -154,6 +160,7 @@ final class CodelistV2Verification {
       same(m,evidence.get("context"),"generation");
       search.policy = identities.policy(m.get("schemeIri").asText());
       require(thirdManifest(m)==search.third,VERSION);
+      search.asked = System.nanoTime();
       try { index.compare(search); }
       catch (IllegalArgumentException ex) {
         if (!search.third || !"G14_LIMIT".equals(ex.getMessage())) throw ex;
@@ -247,18 +254,32 @@ final class CodelistV2Verification {
     return spec;
   }
 
-  void compare(JsonNode m, List<Entry> all) {
+  /** One vocabulary ready for this search, with nothing of the search itself. */
+  record Work(JsonNode manifest, List<Entry> entries, Set<String> stable, List<Route> candidates, int primary) {}
+
+  private static JsonNode type(IdentifierType type) {
+    var json = JSON.createObjectNode().put("predicate",type.predicate()).put("value",type.value());
+    if (type.language()!=null) json.put("language",type.language());
+    if (type.datatype()!=null) json.put("datatype",type.datatype());
+    return json;
+  }
+
+  /** Asks for the room of the keys and of the largest engine: the rules of a search are compared one at a time. */
+  Work prepare(JsonNode m, List<Entry> all, LongConsumer room) {
     var target = proposal.get("target");
-    var entries = all.stream().filter(e -> eligible(e.concept(),target)).toList();
-    stable = new HashSet<>();
+    var entries = all.stream().filter(e -> e.eligible(target)).toList();
+    long bytes = HeapWeight.list(entries.size());
+    room.accept(bytes);
+    var stable = new HashSet<String>();
     if (policy!=null) for (var entry : entries)
-      if (identity(entry.concept(),policy)!=null) stable.add(entry.iri());
+      if (identity(entry,policy)!=null) stable.add(entry.iri());
+    bytes += 48L*stable.size();
+    var types = new HashSet<IdentifierType>();
+    for (var e : entries) for (var id : e.item().identifiers()) types.add(id.type());
     var identifiers = new TreeMap<String,JsonNode>();
-    for (var e : entries) for (var id : e.concept().get("identifiers")) {
-      var type = id.get("identifierType");
-      identifiers.putIfAbsent(canonical(type),type);
-    }
+    for (var one : types) identifiers.put(canonical(type(one)),type(one));
     var candidates = new ArrayList<Route>();
+    var unused = new HashSet<Route>();
     for (var field : proposal.get("fields")) {
       var specs = new ArrayList<JsonNode>();
       specs.add(route(field,"NOTATION",null));
@@ -272,14 +293,29 @@ final class CodelistV2Verification {
         }
         var route = new Route(spec,entries);
         // An empty dictionary cannot increase any intersection. Keep one for negative diagnostics.
-        if (route.keys.isEmpty() && !candidates.isEmpty()) continue;
+        boolean empty = route.keys.isEmpty();
+        if (empty && !candidates.isEmpty()) continue;
         candidates.add(route);
         bounded(candidates.size() <= 13);
+        if (empty) unused.add(route);
+        // The engine of the third profile has its own keys.
+        if (third) route.keys = Map.of();
+        else room.accept(bytes += route.bytes);
       }
     }
-    if (third && candidates.stream().anyMatch(r -> !r.keys.isEmpty() && r.field.equals(proposal.get("field").asText())))
-      candidates.removeIf(r -> r.keys.isEmpty());
+    if (third && candidates.stream().anyMatch(r -> !unused.contains(r) && r.field.equals(proposal.get("field").asText())))
+      candidates.removeAll(unused);
+    if (third) for (var route : candidates) room.accept(bytes += CodelistV3Resolver.weight(route.spec,target,entries));
     int primary = (int)candidates.stream().filter(r -> r.field.equals(proposal.get("field").asText())).count();
+    return new Work(m,entries,stable,candidates,primary);
+  }
+
+  void compare(Work ready) {
+    // Waiting for the vocabulary is not time spent searching.
+    start += System.nanoTime()-asked;
+    var candidates = ready.candidates();
+    int primary = ready.primary();
+    stable = ready.stable();
     for (int mask=1;mask<(1<<candidates.size());mask++) {
       if ((mask & ((1<<primary)-1)) == 0) continue;
       var routes = new ArrayList<Route>();
@@ -287,10 +323,10 @@ final class CodelistV2Verification {
       work += (long)routes.size()*observations.size();
       bounded(work <= 32_000_000L);
       checkTime();
-      var rule = ruleFor(m,routes);
-      if (blocks==null) score(rule,routes,entries);
+      var rule = ruleFor(ready.manifest(),routes);
+      if (blocks==null) score(rule,routes,ready.entries());
       else if (!replayed(rule)) {
-        score(rule,routes,entries);
+        score(rule,routes,ready.entries());
         save();
         advanced = true;
         checkTime();

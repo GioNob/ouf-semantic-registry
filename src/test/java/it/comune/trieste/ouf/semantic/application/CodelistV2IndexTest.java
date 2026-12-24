@@ -128,10 +128,11 @@ class CodelistV2IndexTest {
     int unique = 0, authorized = 0;
     var values = new LinkedHashSet<String>();
     for (var page : index.pages()) for (var c : page.get("concepts")) {
+      var entry = CodelistV2Entries.of(List.of(c)).getFirst();
       var refs = new HashSet<String>();
       for (var link : c.get("identities")) refs.add(link.get("iri").asText());
       if (refs.size()==1) unique++;
-      if (policy!=null && CodelistV2Resolver.identity(c,policy)!=null) authorized++;
+      if (policy!=null && CodelistV2Resolver.identity(entry,policy)!=null) authorized++;
       if (values.size()>=300 || c.get("types").isEmpty() || c.get("notations").isEmpty()
           || c.get("identifiers").isEmpty()) continue;
       var period = periods.period(c.get("intervals"));
@@ -141,7 +142,7 @@ class CodelistV2IndexTest {
             || !Set.of("PREF","ALT").contains(label.path("kind").asText()))
           continue;
         if (values.isEmpty()) target.set("rangeIri",c.at("/types/0"));
-        if (!CodelistV2Resolver.eligible(c,target)) break;
+        if (!entry.eligible(target)) break;
         values.add(c.at("/notations/0").asText());
         values.add(label.get("value").asText());
         values.add(c.at("/identifiers/0/value").asText());

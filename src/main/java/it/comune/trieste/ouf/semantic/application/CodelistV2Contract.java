@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.*;
 import java.util.*;
 import java.time.LocalDate;
 import java.time.DateTimeException;
+import ouf.codelist.v3.Projection.*;
 
 final class CodelistV2Contract {
   static final String PROFILE = "ouf.codelist.v2";
@@ -75,8 +76,13 @@ final class CodelistV2Contract {
     }
   }
 
-  record Entry(JsonNode concept, Period period) {
-    String iri() { return concept.get("iri").textValue(); }
+  record Entry(Item item, Period period, List<Identity> identities) {
+    String iri() { return item.iri(); }
+    boolean eligible(JsonNode target) {
+      return item.types().contains(target.get("rangeIri").textValue())
+          && (target.get("branchIri").isNull() || item.branches().contains(target.get("branchIri").textValue()))
+          && (target.get("level").isNull() || item.levels().contains(target.get("level").textValue()));
+    }
   }
 
   static void same(JsonNode a, JsonNode b, String... keys) {
@@ -98,7 +104,7 @@ final class CodelistV2Contract {
     var snapshot = ((ObjectNode)m).deepCopy().retain("schemeIri","edition","revisionId");
     var concepts = snapshot.putArray("concepts");
     var stats = new Anomalies();
-    var entries = new ArrayList<Entry>();
+    var entries = new CodelistV2Entries();
     String previous = "";
     for (int i=0;i<pages.size();i++) {
       var page = pages.get(i);
@@ -115,7 +121,8 @@ final class CodelistV2Contract {
         require(iri.compareTo(previous) > 0, "CODELIST_ORDER");
         previous = iri;
         concepts.add(c);
-        entries.add(new Entry(c, stats.period(c.get("intervals"))));
+        stats.period(c.get("intervals"));
+        entries.add(c);
       }
     }
     require(m.get("conceptCount").longValue() == concepts.size()
@@ -123,7 +130,7 @@ final class CodelistV2Contract {
         && stats.invalid == m.at("/anomalies/invalidIntervals").longValue()
         && stats.multiple == m.at("/anomalies/multiplePositive").longValue(), "CODELIST_INCOMPLETE");
     require(hash(snapshot).equals(m.get("snapshotHash").asText()), "CODELIST_SNAPSHOT_HASH");
-    return entries;
+    return entries.values;
   }
 
   static void validity(JsonNode validity, JsonNode context) {

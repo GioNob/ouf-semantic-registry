@@ -8,6 +8,7 @@ import static it.comune.trieste.ouf.semantic.application.CodelistV2Contract.*;
 import java.net.URI;
 import java.text.Normalizer;
 import java.util.regex.Pattern;
+import ouf.codelist.v3.Projection.IdentifierType;
 
 /** Interpreter for a frozen rule. Only a dated, unambiguous match can carry an identity. */
 final class CodelistV2Resolver {
@@ -28,15 +29,16 @@ final class CodelistV2Resolver {
     return result.toString();
   }
 
-  private static boolean contains(JsonNode items, JsonNode expected) {
-    for (var item : items) if (item.equals(expected)) return true;
-    return false;
+  /** Also the values that are null, as the language of a label without one. */
+  static List<String> texts(JsonNode array) {
+    var items = new ArrayList<String>();
+    for (var item : array) items.add(item.textValue());
+    return items;
   }
 
-  static boolean eligible(JsonNode c, JsonNode target) {
-    return contains(c.get("types"),target.get("rangeIri"))
-        && (target.get("branchIri").isNull() || contains(c.get("branches"),target.get("branchIri")))
-        && (target.get("level").isNull() || contains(c.get("levels"),target.get("level")));
+  static IdentifierType type(JsonNode t) {
+    return new IdentifierType(t.path("predicate").textValue(),t.path("value").textValue(),
+        t.path("language").textValue(),t.path("datatype").textValue());
   }
 
   static final class Route {
@@ -44,7 +46,9 @@ final class CodelistV2Resolver {
     final String field, criterion;
     final int priority;
     final Set<String> placeholders = new HashSet<>();
-    final Map<String,List<Entry>> keys = new HashMap<>();
+    Map<String,List<Entry>> keys = new HashMap<>();
+    /** Bytes of heap of the keys. */
+    long bytes;
 
     Route(JsonNode spec, List<Entry> entries) {
       this.spec = spec;
@@ -52,27 +56,28 @@ final class CodelistV2Resolver {
       criterion = spec.get("criterion").asText();
       priority = PRECEDENCE.indexOf(criterion);
       for (var p : spec.get("placeholders")) placeholders.add(key(p.asText()));
-      var policy = spec.get("labelPolicy");
+      var type = type(spec.path("identifierType"));
+      List<String> languages = texts(spec.at("/labelPolicy/languages")), kinds = texts(spec.at("/labelPolicy/kinds"));
       for (var e : entries) {
-        var c = e.concept();
+        var c = e.item();
         switch (criterion) {
-          case "NOTATION" -> { for (var v : c.get("notations")) add(v,e); }
-          case "IDENTIFIER" -> {
-            for (var v : c.get("identifiers")) if (v.get("identifierType").equals(spec.get("identifierType")))
-              add(v.get("value"),e);
-          }
+          case "NOTATION" -> { for (var v : c.notations()) add(v,e); }
+          case "IDENTIFIER" -> { for (var v : c.identifiers()) if (v.type().equals(type)) add(v.value(),e); }
           case "LABEL" -> {
-            for (var v : c.get("labels")) if (contains(policy.get("languages"),v.get("language"))
-                && contains(policy.get("kinds"),v.get("kind"))) add(v.get("value"),e);
+            for (var v : c.labels()) if (languages.contains(v.language()) && kinds.contains(v.kind())) add(v.value(),e);
           }
           default -> throw new IllegalArgumentException("SCHEMA");
         }
       }
     }
 
-    private void add(JsonNode value, Entry e) {
-      var list = keys.computeIfAbsent(key(value.asText()), k -> new ArrayList<>(1));
+    private void add(String value, Entry e) {
+      var list = keys.computeIfAbsent(key(value), k -> {
+        bytes += 40+12+24+24+HeapWeight.text(k);
+        return new ArrayList<>(1);
+      });
       if (list.isEmpty() || list.getLast() != e) list.add(e);
+      bytes += 8;
     }
 
     String key(String value) { return priority == 2 ? normalize(value) : value; }
@@ -111,7 +116,7 @@ final class CodelistV2Resolver {
     require(hash(receipt).equals(published.at("/verification/receiptHash").asText()), "CODELIST_RECEIPT_HASH");
     var obs = observations(evidence);
     require(hash(evidence).equals(receipt.get("evidenceHash").asText()), "CODELIST_EVIDENCE");
-    var entries = entries(bundle).stream().filter(e -> eligible(e.concept(),rule.get("target"))).toList();
+    var entries = entries(bundle).stream().filter(e -> e.eligible(rule.get("target"))).toList();
     rule(rule,evidence.get("context"),bundle.get("manifest"));
     var routes = new ArrayList<Route>();
     for (var r : rule.get("routes")) routes.add(new Route(r,entries));
@@ -188,7 +193,7 @@ final class CodelistV2Resolver {
       }
       var policy = rule.get("identityPolicy");
       if (policy!=null) {
-        String stable = identity(match.entry().concept(),policy);
+        String stable = identity(match.entry(),policy);
         if (stable!=null) {
           value.put("stableIri",stable).set("stablePredicate",policy.get("predicate"));
           value.set("stableSource",policy.get("source"));
@@ -199,10 +204,10 @@ final class CodelistV2Resolver {
     return value;
   }
 
-  static String identity(JsonNode concept, JsonNode policy) {
+  static String identity(Entry entry, JsonNode policy) {
     var direct = new HashSet<String>();
-    for (var link : concept.get("identities")) if (link.get("source").equals(policy.get("source"))
-        && link.get("predicate").equals(policy.get("predicate"))) direct.add(link.get("iri").asText());
+    for (var link : entry.identities()) if (link.source().equals(policy.get("source").textValue())
+        && link.predicate().equals(policy.get("predicate").textValue())) direct.add(link.iri());
     if (direct.size() != 1) return null;
     try {
       String value = direct.iterator().next();

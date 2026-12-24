@@ -154,7 +154,7 @@ class CodelistV2BridgeTest {
     for (var content : f.fixture.pages) {
       var page = mock(ResultSet.class);
       when(page.getInt(1)).thenReturn(pages.size());
-      when(page.getBytes(2)).thenReturn(JSON.writeValueAsBytes(content));
+      for (int column : new int[]{1,2}) when(page.getBytes(column)).thenReturn(JSON.writeValueAsBytes(content));
       pages.add(page);
     }
     when(first.getString(1)).thenReturn("BUILDING");
@@ -171,8 +171,11 @@ class CodelistV2BridgeTest {
       RowMapper<?> mapper = call.getArgument(1);
       return List.of(mapper.mapRow(first,0),mapper.mapRow(second,1));
     });
-    when(db.query(contains("codelist_v2_page"),any(RowMapper.class),eq(id))).thenAnswer(call -> {
+    when(db.query(contains("codelist_v2_page"),any(RowMapper.class),eq(id),anyInt())).thenAnswer(call -> {
       reads.incrementAndGet();
+      return List.of(call.<RowMapper<?>>getArgument(1).mapRow(pages.get(call.<Integer>getArgument(3)),0));
+    });
+    when(db.query(contains("codelist_v2_page"),any(RowMapper.class),eq(id))).thenAnswer(call -> {
       var result = new ArrayList<>();
       for (var page : pages) result.add(call.<RowMapper<?>>getArgument(1).mapRow(page,result.size()));
       return result;
@@ -187,26 +190,33 @@ class CodelistV2BridgeTest {
     assertEquals(0,reads.get());
     when(second.getString(4)).thenReturn("DEGRADED");
     when(second.getString(5)).thenReturn("INVALID_INTERVAL");
-    var copy = store.compatible(f.tenant,f.view,"p","r").getFirst();
-    ((ObjectNode)copy.at("/pages/0")).removeAll();
+    assertEquals(pages.size(),store.compatible(f.tenant,f.view,"p","r").getFirst().get("pages").size());
+    for (var page : pages) clearInvocations(page);
     var selection = store.select(f.tenant,f.view,"p","r");
+    selection.ready().getFirst().manifest().removeAll();
+    assertEquals(0,reads.get());
     var result = CodelistV2Verification.evaluate(f.fixture.proposal,f.fixture.evidence,selection,CodelistV2Identities.NONE,() -> {});
     assertEquals(1,result.at("/summary/degraded/INVALID_INTERVAL").asInt());
     CodelistV2Verification.prepareResponse(result,f.fixture.proposal,f.fixture.evidence);
     assertFalse(result.path("summary").has("degraded"));
     assertTrue(result.at("/summary/explanation").asText().contains("Vocabolari non verificabili (1)"));
     assertEquals(16,result.at("/receipt/rows/matched").asInt());
-    assertSame(selection.ready().getFirst(),store.select(f.tenant,f.view,"p","r").ready().getFirst());
-    for (var page : pages) verify(page,times(1)).getBytes(2);
-    assertEquals(1,reads.get());
+    // The second search finds the vocabulary in memory. Each page was read once.
+    CodelistV2Verification.evaluate(f.fixture.proposal,f.fixture.evidence,store.select(f.tenant,f.view,"p","r"),
+        CodelistV2Identities.NONE,() -> {});
+    for (var page : pages) verify(page,times(1)).getBytes(1);
+    assertEquals(pages.size(),reads.get());
+    // The limit counts what is in memory, and neither the selection nor the readers need it.
     var tiny = new CodelistV2Store(db,f.tenant,f.catalog,1);
-    for (int i=0;i<2;i++) tiny.select(f.tenant,f.view,"p","r");
-    assertEquals(3,reads.get());
+    var last = tiny.select(f.tenant,f.view,"p","r").ready().getFirst();
+    assertEquals(f.fixture.pages.get(0),last.page(0));
+    assertEquals(m,last.manifest());
+    assertEquals(pages.size()+1,reads.get());
     when(first.getString(4)).thenReturn("BUILDING");
     assertThrows(RowModelCatalog.Temporary.class,() -> store.compatible(f.tenant,f.view,"p","r"));
     when(live.vocabularies(any(),eq("p"))).thenReturn(new TableOntology.Vocabularies(Set.of("third"),true));
     assertTrue(store.compatible(f.tenant,f.view,"p","r").isEmpty());
-    assertEquals(3,reads.get());
+    assertEquals(pages.size()+1,reads.get());
   }
 
   @Test void persistedReaderIsTheReleasePort() {

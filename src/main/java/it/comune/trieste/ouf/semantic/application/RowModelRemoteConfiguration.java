@@ -174,8 +174,9 @@ public class RowModelRemoteConfiguration {
   @org.springframework.boot.autoconfigure.condition.ConditionalOnExpression(
       "${ouf.semantic.row-model.codelist-v2-enabled:false} or ${ouf.semantic.row-model.codelist-v3-enabled:false}")
   CodelistV2Store codelistV2Store(JdbcTemplate db, RowModelRemoteProperties settings, RowModelCatalog catalog,
-      @Value("${ouf.semantic.row-model.codelist-v2-cache-bytes:67108864}") long capacity) {
-    return new CodelistV2Store(db,settings.tenant(),catalog,capacity);
+      @Value("${ouf.semantic.row-model.codelist-v2-cache-bytes:536870912}") long capacity,
+      @Value("${ouf.semantic.row-model.codelist-heap-fraction:0.4}") double heapFraction) {
+    return new CodelistV2Store(db,settings.tenant(),catalog,capacity,heapFraction);
   }
 
   @Bean(destroyMethod = "close")

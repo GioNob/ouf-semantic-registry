@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.*;
 import java.util.*;
+import java.util.function.Consumer;
 
 /** Detached v2 document. No mirror, rule or lookup service is needed to read it. */
 public record CodelistV2Index(ObjectNode manifest, List<ObjectNode> pages) {
@@ -35,11 +36,16 @@ public record CodelistV2Index(ObjectNode manifest, List<ObjectNode> pages) {
       CodelistV2Exchange.bounded(page);
       pages.add(page);
     }
-    return new CodelistV2Index(seal(pins,pages,third),List.copyOf(pages));
+    return new CodelistV2Index(seal(pins,pages,third,concept -> {}),List.copyOf(pages));
   }
 
   void verify(Pins pins) {
-    require(manifest.equals(seal(pins,pages,CodelistV2Contract.thirdManifest(manifest))), "INDEX_MANIFEST");
+    require(manifest.equals(seal(pins,pages,CodelistV2Contract.thirdManifest(manifest),concept -> {})), "INDEX_MANIFEST");
+  }
+
+  /** Gets one page at a time and hands over its concepts once their shape is known. They count only if this call ends. */
+  static void verify(ObjectNode manifest, Iterable<ObjectNode> pages, Consumer<JsonNode> concepts) {
+    require(manifest.equals(seal(Pins.from(manifest),pages,CodelistV2Contract.thirdManifest(manifest),concepts)),"INDEX_MANIFEST");
   }
 
   private static ObjectNode header(Pins pins, int number, boolean third) {
@@ -47,7 +53,7 @@ public record CodelistV2Index(ObjectNode manifest, List<ObjectNode> pages) {
         .put("revisionId",pins.revisionId()).put("generation",pins.generation()).put("number",number);
   }
 
-  private static ObjectNode seal(Pins pins, List<ObjectNode> pages, boolean third) {
+  private static ObjectNode seal(Pins pins, Iterable<ObjectNode> pages, boolean third, Consumer<JsonNode> concepts) {
     var schema = CodelistV2Contract.schemaFor(third);
     var m = JSON.<ObjectNode>valueToTree(pins).put("contract",third ? CodelistV2Contract.MANIFEST3 : "ouf.codelist.manifest.v2").put("pageSize",SIZE);
     var refs = m.putArray("pages");
@@ -62,10 +68,12 @@ public record CodelistV2Index(ObjectNode manifest, List<ObjectNode> pages) {
     int count = 0;
     var anomalies = new Anomalies();
     String previous = "";
-    for (int i=0; i<pages.size(); i++) {
-      var page = pages.get(i);
+    int i = 0;
+    boolean full = true;
+    for (var page : pages) {
       var items = page.path("concepts");
-      require((i+1==pages.size() || items.size()==SIZE)
+      // Only the last page can be shorter.
+      require(full && items.size()<=SIZE
           && page.equals(header(pins,i,third).set("concepts",items))
           && violation(schema,page,schema.at("/$defs/page"),"$")==null, "INDEX_PAGE");
       for (var item : items) {
@@ -74,11 +82,14 @@ public record CodelistV2Index(ObjectNode manifest, List<ObjectNode> pages) {
         previous = iri;
         anomalies.add(item.get("intervals"));
         count++;
+        concepts.accept(item);
       }
+      full = items.size()==SIZE;
       var bytes = canonical(items).getBytes(UTF_8);
       if (i>0) digest.update((byte)',');
       digest.update(bytes,1,bytes.length-2);
       refs.addObject().put("number",i).put("conceptCount",items.size()).put("pageHash",hash(page));
+      i++;
     }
     digest.update(("],"+canonical(snapshot).substring(1)).getBytes(UTF_8));
     m.put("conceptCount",count).put("snapshotHash","sha256:"+HexFormat.of().formatHex(digest.digest()));

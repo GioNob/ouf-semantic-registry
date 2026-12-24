@@ -1,49 +1,66 @@
 package it.comune.trieste.ouf.semantic.application;
 
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
 import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
+import it.comune.trieste.ouf.semantic.application.CodelistV2Contract.Entry;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
+import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.*;
+import java.util.function.Consumer;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 
-/** Tenant-bound local access for the v2 reader. Never fall back to another generation. */
+/**
+ * Tenant-bound local access for the v2 reader. Never fall back to another generation.
+ * The selection only reads the manifests. A page is read alone, and the concepts are lent by CodelistMemory
+ * while a search compares them.
+ */
 public final class CodelistV2Store implements CodelistV2Indexes {
   private static final org.slf4j.Logger log = LoggerFactory.getLogger(CodelistV2Store.class);
   private final JdbcTemplate db;
   private final String tenant;
   private final RowModelCatalog catalog;
-  private final long capacity;
-  private long bytes;
+  final CodelistMemory memory;
   private record Key(UUID id, String digest) {}
-  private record Cached(CodelistV2Projection projection, long weight) {}
-  private final LinkedHashMap<Key,Cached> cache = new LinkedHashMap<>(16,0.75f,true);
-  private final ConcurrentMap<Key,CompletableFuture<Cached>> loading = new ConcurrentHashMap<>();
+  private record WorkKey(Key vocabulary, Object search) {}
+  private record Vocabulary(List<Entry> entries, long bytes) {}
 
   CodelistV2Store(JdbcTemplate db, String tenant) {
     this(db,tenant,null,0);
   }
 
   CodelistV2Store(JdbcTemplate db, String tenant, RowModelCatalog catalog, long capacity) {
+    this(db,tenant,catalog,capacity,.4);
+  }
+
+  /** Bytes of heap: at most this fraction of it, and capacity only lowers the limit. */
+  CodelistV2Store(JdbcTemplate db, String tenant, RowModelCatalog catalog, long capacity, double fraction) {
     require(capacity>=0,"INDEX_CACHE_BYTES");
+    require(fraction>0 && fraction<1,"INDEX_HEAP_FRACTION");
     this.db = db;
     this.tenant = tenant;
     this.catalog = catalog;
-    this.capacity = capacity;
+    // A loan lasts for a whole comparison and is not asked again, so nothing has to stay for a turn.
+    memory = new CodelistMemory(() -> Math.min(capacity,(long)(Runtime.getRuntime().maxMemory()*fraction)),Duration.ZERO);
   }
 
   private record Header(UUID id, UUID set, String digest, byte[] metadata) {}
   private record Validated(Header row, ObjectNode manifest) {}
-  private record Loaded(CodelistV2Index index, long weight) {}
   private record State(String run, String profile, String scheme, String state, String reason, Header row) {}
 
   @Override public List<ObjectNode> compatible(String tenant, RowModelCatalog.View view, String property, String range) {
-    return select(tenant,view,property,range).ready().stream().map(CodelistV2Projection::copy).toList();
+    return select(tenant,view,property,range).ready().stream().map(one -> {
+      var index = checked(((Sealed)one).header());
+      var document = JSON.createObjectNode();
+      document.set("manifest",index.manifest());
+      index.pages().forEach(document.putArray("pages")::add);
+      return document;
+    }).toList();
   }
 
   @Override public Selection select(String tenant, RowModelCatalog.View view, String property, String range) {
@@ -93,9 +110,8 @@ public final class CodelistV2Store implements CodelistV2Indexes {
         ready.add(validate(h.row(),h.scheme(),pin,h.profile()));
       }
     }
-    var projections = ready.stream().map(this::cached).toList();
     if (release!=catalog.snapshot()) throw new RowModelRemote.Stale();
-    return new Selection(projections,Map.copyOf(degraded));
+    return new Selection(ready.stream().<CodelistV2Projection>map(Sealed::new).toList(),Map.copyOf(degraded));
   }
 
   @Override public SemanticReadService.ReleaseTerm vocabulary(RowModelCatalog.View view, String scheme) {
@@ -184,37 +200,80 @@ public final class CodelistV2Store implements CodelistV2Indexes {
         row.row().set(),"ACTIVE");
   }
 
-  // Single flight per immutable seal. No shared cache lock covers SQL, parsing or waiting.
-  private CodelistV2Projection cached(Validated header) {
-    var row = header.row();
-    var key = new Key(row.id(),row.digest());
-    var flight = new CompletableFuture<Cached>();
-    var pending = loading.putIfAbsent(key,flight);
-    if (pending!=null) {
-      try { return pending.join().projection(); }
-      catch (CompletionException failure) {
-        if (failure.getCause() instanceof RuntimeException cause) throw cause;
-        throw failure;
+  private ObjectNode page(Header row, int ordinal) {
+    var found = db.query("""
+        select content from ouf_sem.codelist_v2_page where scheme_id=? and ordinal=?
+        """,(rs,i) -> read(rs.getBytes(1)),row.id(),ordinal);
+    require(found.size()==1,"INDEX_PAGE");
+    return found.getFirst();
+  }
+
+  // One page in memory at a time. The concepts are good only when the whole seal has been compared.
+  private void scan(Validated header, Consumer<JsonNode> concepts, Runnable pageRead) {
+    int pages = header.manifest().get("pages").size();
+    CodelistV2Index.verify(header.manifest(),() -> new Iterator<>() {
+      private int next;
+      @Override public boolean hasNext() {
+        if (next>0) pageRead.run();
+        return next<pages;
+      }
+      @Override public ObjectNode next() { return page(header.row(),next++); }
+    },concepts);
+  }
+
+  private Vocabulary load(Validated header, CodelistMemory.Charge charge) {
+    var entries = new CodelistV2Entries();
+    long total = header.manifest().get("conceptCount").longValue();
+    long[] expected = {0};
+    try {
+      scan(header,entries::add,() -> {
+        if (entries.bytes>expected[0])
+          charge.expect(expected[0] = entries.bytes/Math.max(1,entries.values.size())*total/20*21);
+        charge.upTo(entries.bytes);
+      });
+    } catch (IllegalArgumentException damaged) {
+      // The seal was good when it was published and nobody can correct it now. It has just left the ready ones:
+      // the next attempt compares the others and counts this one as not verifiable.
+      corrupt(header.row());
+      throw new RowModelCatalog.Temporary();
+    }
+    return new Vocabulary(List.copyOf(entries.values),entries.bytes);
+  }
+
+  private final class Sealed implements CodelistV2Projection {
+    private final Validated header;
+    private Sealed(Validated header) { this.header = header; }
+    private Validated header() { return header; }
+
+    @Override public ObjectNode manifest() { return header.manifest().deepCopy(); }
+
+    @Override public ObjectNode page(int ordinal) {
+      var pins = header.manifest().get("pages");
+      require(ordinal>=0 && ordinal<pins.size(),"INDEX_REQUEST");
+      try {
+        // The manifest is already verified, and its digest of the page names the whole content.
+        var page = CodelistV2Store.this.page(header.row(),ordinal);
+        require(hash(page).equals(pins.get(ordinal).get("pageHash").textValue()),"INDEX_PAGE");
+        return page;
+      } catch (IllegalArgumentException bad) {
+        corrupt(header.row());
+        throw bad;
       }
     }
-    try {
-      Cached hit;
-      synchronized (cache) { hit = cache.get(key); }
-      if (hit==null) {
-        var loaded = checked(header);
-        hit = new Cached(CodelistV2Projection.verified(loaded.index()),loaded.weight());
-        if (hit.weight()<=capacity) synchronized (cache) {
-          while (bytes>capacity-hit.weight()) bytes -= cache.pollFirstEntry().getValue().weight();
-          cache.put(key,hit);
-          bytes += hit.weight();
-        }
-      }
-      flight.complete(hit);
-      return hit.projection();
-    } catch (RuntimeException | Error failure) {
-      flight.completeExceptionally(failure);
-      throw failure;
-    } finally { loading.remove(key,flight); }
+
+    @Override public void compare(CodelistV2Verification search) {
+      var key = new Key(header.row().id(),header.row().digest());
+      // The work keeps the concepts even when the vocabulary leaves: it is charged for them too.
+      memory.<CodelistV2Verification.Work,Object>use(new WorkKey(key,new Object()),charge ->
+          memory.<Vocabulary,CodelistV2Verification.Work>use(key,own -> load(header,own),vocabulary ->
+              search.prepare(manifest(),vocabulary.entries(),bytes -> charge.upTo(vocabulary.bytes()+bytes))),
+          work -> {
+            search.compare(work);
+            return null;
+          });
+      // Another search can ask for the vocabulary, nobody for this work: it leaves first.
+      memory.get(key);
+    }
   }
 
   public CodelistV2Index index(String scheme, String generation) {
@@ -235,7 +294,7 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     // Explicit audit of a historical generation always re-reads the persisted bytes.
     var header = validate(matches.getFirst(),scheme,pin,null);
     require(third==CodelistV2Contract.thirdManifest(header.manifest()),"INDEX_DRIFT");
-    return checked(header).index();
+    return checked(header);
   }
 
   // A quarantined seal may have been restored. Reserve its next check before
@@ -257,7 +316,7 @@ public final class CodelistV2Store implements CodelistV2Indexes {
         """,(rs,i) -> new Probe(new Header(rs.getObject(1,UUID.class),set,rs.getString(2),rs.getBytes(3)),
             rs.getString(4),rs.getString(5),rs.getTimestamp(6)),tenant,set,generation,RowModelFailure.backoff(5).toMillis());
     for (var probe : due) {
-      try { checked(validate(probe.header(),probe.scheme(),generation,probe.profile())); }
+      try { scan(validate(probe.header(),probe.scheme(),generation,probe.profile()),concept -> {},() -> {}); }
       catch (IllegalArgumentException corrupt) { continue; }
       frame.run();
       db.update("""
@@ -292,22 +351,19 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     }
   }
 
-  private Loaded checked(Validated header) {
+  private CodelistV2Index checked(Validated header) {
     var row = header.row();
     var manifest = header.manifest();
-    long[] size = {row.metadata().length};
     try {
       var pages = db.query("""
           select ordinal,content from ouf_sem.codelist_v2_page where scheme_id=? order by ordinal
           """,(rs,i) -> {
             require(rs.getInt(1)==i,"INDEX_PAGE");
-            var data = rs.getBytes(2);
-            size[0] += data.length;
-            return read(data);
+            return read(rs.getBytes(2));
           },row.id());
       var result = new CodelistV2Index(manifest,List.copyOf(pages));
       result.verify(CodelistV2Index.Pins.from(manifest));
-      return new Loaded(result,size[0]);
+      return result;
     } catch (IllegalArgumentException bad) {
       corrupt(row);
       throw bad;
