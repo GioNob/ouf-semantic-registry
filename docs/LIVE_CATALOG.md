@@ -29,6 +29,15 @@ Entrambe le letture richiedono il grant HUMAN sulla capability `ouf.semantic.con
 
 Una proprietà dati con codominio `rdfs:Literal` ammette ogni valore letterale di tipo noto, mai un IRI. `rdf:PlainLiteral` ammette soltanto testo. Nella classifica viene prima il tipo XSD esatto, poi l'estensione da intero a decimale, infine il letterale generico. Il tipo pubblicato resta quello del lettore. La ricerca e la ricevuta applicano la regola a catalogo vivo acceso, la verifica finale al contratto `ouf.row-model.v2`. A catalogo spento e nel contratto v1 nulla cambia. Altri tipi XSD, come `xsd:int` e `xsd:gYear`, restano fuori perché richiedono il controllo dei limiti.
 
+### Testo verso un indirizzo (`xsd:anyURI`)
+
+Ogni testo è una forma lessicale valida di `xsd:anyURI` ([XSD 1.1, parte 2, 3.3.17](https://www.w3.org/TR/xmlschema11-2/#anyURI)): un indirizzo senza schema è un riferimento relativo. Con le regole della pubblicazione automatica una colonna di testo è quindi ammessa verso una proprietà dati con codominio `xsd:anyURI`, anche come membro di un'unione. Le altre dichiarazioni di codominio devono valere tutte come prima.
+
+* Le celle restano come sono: nessun prefisso (`mailto:`, `https://`) e nessuna conversione. Il tipo pubblicato resta quello del lettore, `xsd:string`.
+* La ricevuta riporta l'evidenza `TEXT_IN_ANY_URI` con `converted=false` e `addressChecked=false`: nessuno ha verificato che i valori siano indirizzi.
+* La ricerca per colonna aggiunge il motivo `TEXT_SHAPE` e mai `TYPE_COMPATIBLE`. Una colonna di soli interi, codici numerici o date non riceve la proposta.
+* Le ricevute con questa evidenza dichiarano `d129-assess-v8`, oppure `d129-assess-v9` se dipendono anche dalle regole per colonna. Le altre conservano versione e chiave, e un rifiuto precedente non blocca la nuova valutazione. La verifica finale applica la stessa regola al contratto `ouf.row-model.v2`.
+
 ### Ricerca di pubblicati
 
 Con il catalogo vivo attivo, i filtri di dominio di `search` e `search-batch` includono anche i domini storici del mirror (`mirror_domain_projection`). Possono quindi trovare termini in più anche senza pin.

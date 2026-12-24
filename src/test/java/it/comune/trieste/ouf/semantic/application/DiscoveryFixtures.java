@@ -16,6 +16,13 @@ public final class DiscoveryFixtures {
     return new RowModelPins.Selection(view,ontology,pin,new CsvReaderProofs(transport,RowModelJson.hash(transport)));
   }
 
+  /** The pins of a service that publishes ontologies by itself. */
+  public static RowModelPins livePins() {
+    var pins = org.mockito.Mockito.mock(RowModelPins.class);
+    org.mockito.Mockito.when(pins.live()).thenReturn(true);
+    return pins;
+  }
+
   public static String digest(RowModelPins.Selection selection) { return selection.proofs().digest(); }
 
   public static void completed(JdbcClient db,DiscoveryService service,UUID id,String type,String intent,String actor){

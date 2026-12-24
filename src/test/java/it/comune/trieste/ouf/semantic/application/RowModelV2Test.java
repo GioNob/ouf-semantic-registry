@@ -1926,6 +1926,36 @@ class RowModelV2Test {
     }
   }
 
+  @Test void textFitsAnAddressOnlyWithTheAutomaticRules() throws Exception {
+    prepare("casi-riferimento/csv");
+    // An address without a scheme and a phrase: neither is converted, and no reader can tell them apart.
+    var cells = List.of("info@example.test","solo per posta");
+    var leaf = (ObjectNode)basis.at("/plan/leaves/1");
+    leaf.put("reader","IDENTITY");
+    ((ObjectNode)leaf.get("target")).put("propertyIri","urn:fixture:prisma:brillio");
+    ((ObjectNode)basis.at("/source/observed/columns/titolo"))
+        .put("frequenciesHash",hash(JSON.valueToTree(Map.of(cells.getFirst(),1,cells.getLast(),1))));
+    ((ObjectNode)basis.at("/source/observed/columns/sigla"))
+        .put("frequenciesHash",hash(JSON.valueToTree(Map.of("M0",1,"M1",1))));
+    var expected = new LinkedHashMap<String,Boolean>();
+    expected.put("xsd:anyURI",true);
+    expected.put("[ owl:unionOf (xsd:anyURI xsd:date) ]",true);
+    expected.put("xsd:anyURI, xsd:date",false);
+    expected.put("xsd:date",false);
+    for (var range : expected.entrySet()) {
+      var mirror = RowModelMirror.synthetic(manifest.get("turtle").asText()
+          + "\n:brillio a owl:DatatypeProperty ; rdfs:domain :Modulo ; rdfs:range " + range.getKey() + " .", generation);
+      for (boolean automatic : List.of(true,false)) {
+        var profile = new RowModelProfile(basis,Map.of("titolo",cells,"sigla",List.of("M0","M1")));
+        var index = new RowModelIndex(mirror);
+        var rules = new RowModelRules(automatic ? index.forV2(Map.of()) : index.forV2(),profile,manifest)
+            .evaluate(RowModelAssessmentService.binding(basis)).rules();
+        assertThat(rules.stream().noneMatch(r -> Set.of("RANGE_TYPE_INCOMPATIBLE","RANGE_UNRESOLVED").contains(r.code())))
+            .as(range.getKey()+" "+automatic+" "+rules).isEqualTo(automatic && range.getValue());
+      }
+    }
+  }
+
   @Test void unionAllowsSubclassButConflictingOrDeprecatedTypesFail() {
     var mirror = RowModelMirror.synthetic(manifest.path("turtle").asText() + """
         :Special a owl:Class ; rdfs:subClassOf :Modulo .

@@ -232,7 +232,8 @@ final class RowModelValues {
     if (selection != null) {
       if (!selection.range().equals(CsvReaderProofs.member(selection.reader(), ranges))) throw new Violation("CSV_READER_BINDING_MISMATCH", field);
     } else for (var group : ranges) {
-      if (group.stream().noneMatch(r -> AssessmentRules.acceptsLiteral(actual,
+      if (!(profile.v2 && index.automatic() && AssessmentRules.textAsUri(actual, group))
+          && group.stream().noneMatch(r -> AssessmentRules.acceptsLiteral(actual,
           AssessmentRules.expectedLiteral(actual, r, profile.v2))))
         throw new Violation("RANGE_TYPE_INCOMPATIBLE", field + " " + String.join(" ", group));
     }

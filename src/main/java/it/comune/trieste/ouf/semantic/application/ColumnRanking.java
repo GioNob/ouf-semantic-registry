@@ -24,7 +24,7 @@ final class ColumnRanking {
       return classes;
     }
   }
-  private record Fit(boolean compatible, String reader) {}
+  private record Fit(boolean compatible, String reader, boolean address) {}
   private record Candidate(Leaf leaf, Match match, Fit fit, Role role, Role declared, double penalty) {
     boolean offered(boolean named) {
       if (!named && leaf.distance()>=Integer.MAX_VALUE-1) return false;
@@ -193,7 +193,11 @@ final class ColumnRanking {
       // The assessment would read text here, so a union promises nothing without its reader.
       else if (p.ranges().stream().anyMatch(alternatives -> alternatives.size()>1)) proven = false;
     }
-    return new Fit(proven,reader);
+    // Accepted, but as any text would be: the values say nothing in favour of an address.
+    boolean address = intent.type()==DataType.STRING && reader.equals("IDENTITY") && p.ranges().stream().anyMatch(r ->
+        AssessmentRules.textAsUri(DataType.STRING,r) && r.stream().noneMatch(x ->
+            AssessmentRules.expectedLiteral(DataType.STRING,x,true)==DataType.STRING));
+    return new Fit(proven,reader,address);
   }
 
   private List<Candidate> candidates(Node node) {
@@ -385,6 +389,7 @@ final class ColumnRanking {
       if (leaf.identification()!=null && named) reasons.add(leaf.identification());
       if (abbreviated || candidate.match.abbreviated()) reasons.add("ABBREVIATION");
       if (intent.shape()==Shape.CODE) reasons.add("CODE_SHAPE");
+      if (candidate.fit.address && reasons.size()<6) reasons.add("TEXT_SHAPE");
       if (candidate.fit.compatible && reasons.size()<6) reasons.add("TYPE_COMPATIBLE");
       keep(texts,hit(path,p,true,score,reasons,candidate.fit.reader));
     }

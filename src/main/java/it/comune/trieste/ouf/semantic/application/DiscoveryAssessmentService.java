@@ -192,6 +192,7 @@ public class DiscoveryAssessmentService {
             selected == null ? null : selected.codelists(),
             selected == null || selected.codelists() == null || negotiation == null ? List.of()
                 : negotiation.applicable(selected.view(), term.iri()));
+    String rules = result.version(AssessmentRules.version(ontology, request.target(), term));
     List<CsvTerm> terms = List.of();
     if (selected != null && pins.live() && result.verdict() == Verdict.FIT) {
       terms = ontology.csvTerms(context.rowClassRef(), request.target().path(), context.targetProfile().valueClassRef(),
@@ -205,7 +206,6 @@ public class DiscoveryAssessmentService {
       }
     }
     String evidenceHash = hash(encode(ref.termRef() == null ? discovered : published));
-    String rules = AssessmentRules.version(ontology, request.target(), term);
     if (result.conditional() && !AssessmentRules.COLUMN_VERSION.equals(rules)) rules = AssessmentRules.CODELIST_VERSION;
     var binding = new Binding(rules, scope, mirrorGeneration, generation, request, context,
         discovered, published, evidenceHash, result, expiresAt.toString(), selected == null ? null : selected.pinHash(), null);
@@ -433,7 +433,8 @@ public class DiscoveryAssessmentService {
         !context.catalogHash().equals(current.catalogHash()) || !context.rowClassRef().equals(current.rowClassRef()) ||
         !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION, AssessmentRules.AUTOMATIC_VERSION,
             AssessmentRules.CODELIST_VERSION, CsvReaderProofs.RULES, AssessmentRules.COLUMN_VERSION,
-            CsvReaderProofs.UNION_RULES, AssessmentRules.COLUMN_UNION_VERSION)
+            CsvReaderProofs.UNION_RULES, AssessmentRules.COLUMN_UNION_VERSION,
+            AssessmentRules.TEXT_URI_VERSION, AssessmentRules.COLUMN_TEXT_URI_VERSION)
             .contains(binding.rules())) throw stale();
     if (AssessmentRules.automaticRules(binding.rules())
         && (selected == null || !selected.ontology().automatic())) throw stale();

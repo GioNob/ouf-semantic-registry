@@ -241,6 +241,50 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
         .hasMessage(STALE);
   }
 
+  @Test void textInAnAddressRangeGetsAReceiptThatAnEarlierRefusalNeverBlocks() throws Exception {
+    var member = importRange("<http://www.w3.org/2001/XMLSchema#anyURI>");
+    UUID set = publish(member.revision(),key());
+    var pins = DiscoveryFixtures.livePins();
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("release",set,"sha256:"+CATALOG),ontology.generation());
+    var transport = json.createObjectNode();
+    transport.putArray("columns");
+    String pin = "sha256:"+OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    var before = DiscoveryFixtures.typed(view,ontology,pin,transport);
+    var after = DiscoveryFixtures.typed(view,new TableOntology(mirror,true,Map.of()),pin,transport);
+    var profile = new Profile(key(),1,"table:0",PROFILE.schemaHash(),PROFILE.profileDigest());
+    org.mockito.Mockito.when(pins.current(ACTOR.tenantId())).thenReturn(view);
+    var dynamic = new DiscoveryAssessmentService(db,json,new ReviewBatchProperties(true,10,
+        java.time.Duration.ofHours(1),1024),ontology,rdf);
+    dynamic.configure(transactions,Optional.of(pins));
+    var batch = OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    var request = new AssessRequest(batch,1L,new CandidateRef(null,null,member.revision()),
+        new Target(0,ROW_CLASS,List.of(member.iri()),new Transform("IDENTITY",1,json.createObjectNode())));
+    var target = new TargetProfile(0,ROW_CLASS,DataType.STRING,120L,0L,null);
+    var fields = new TreeMap<String,Object>(Map.of("ordinal",0,"subjectRef",ROW_CLASS,"dataType",DataType.STRING,
+        "nonNullCount",120,"invalidCount",0));
+    var context = new AssessContext(profile,CATALOG,ROW_CLASS,OntopiaSnapshot.sha256(json.writeValueAsBytes(fields)),target,null,null);
+    var receipts = new ArrayList<Assessment>();
+    for (var selected : List.of(before,after,before,after)) {
+      org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(selected);
+      receipts.add(dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context));
+    }
+    assertThat(receipts.subList(2,4)).isEqualTo(receipts.subList(0,2));
+    assertThat(receipts).extracting(Assessment::verdict).startsWith(Verdict.INCOMPATIBLE,Verdict.FIT);
+    assertThat(receipts.get(1).evidence()).extracting(Evidence::code).contains("TEXT_IN_ANY_URI");
+    assertThat(receipts.subList(0,2)).extracting(r -> db.sql("select binding->>'rules' from ouf_sem.discovery_assessment where assess_ref=:ref")
+        .param("ref",r.assessRef()).query(String.class).single())
+        .containsExactly("d129-assess-v2","d129-assess-v8");
+    var adopter = new ProposalCommandService(db,json,null,null,governance,interchange,null,null,null,null,null,dynamic);
+    adopter.assessmentTransactions(transactions);
+    var current = new CurrentContext(profile.profileDigest(),CATALOG,ROW_CLASS);
+    assertThat(adopter.adoptAssessed(ACTOR,key(),batch,receipts.get(1).assessRef(),current,AUTHORITY,() -> AUTHORITY))
+        .containsEntry("revisionId",member.revision().toString()).containsEntry("status","ACTIVE");
+    // The receipt is read only with the rules that admitted it.
+    org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(before);
+    assertThatThrownBy(() -> adopter.adoptAssessed(ACTOR,key(),batch,receipts.get(1).assessRef(),current,AUTHORITY,() -> AUTHORITY))
+        .hasMessage(STALE);
+  }
+
   @Test void manifestMembershipAndStableAssessmentUnderContention() throws Exception {
     var member = importProperty();
     var other = importProperty();

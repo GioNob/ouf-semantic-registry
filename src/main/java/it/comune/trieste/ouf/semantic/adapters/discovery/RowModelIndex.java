@@ -198,8 +198,11 @@ public final class RowModelIndex {
     link(iri, new Subject(owner, false), Set.of(target), inverse);
   }
 
+  /** The rules of the automatic publication, which alone admit unions of datatypes and text in an address range. */
+  public boolean automatic() { return ontology != null && ontology.automatic(); }
+
   public List<Set<String>> literalGroups(String iri, Subject owner, boolean inverse) {
-    if (ontology == null || !ontology.automatic())
+    if (!automatic())
       return literal(iri, owner, inverse).stream().map(Set::of).toList();
     if (inverse) throw new Violation("INVERSE_LITERAL", iri);
     var facts = ontology.facts(property(iri, false));

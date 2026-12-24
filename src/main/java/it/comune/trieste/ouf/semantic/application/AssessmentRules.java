@@ -24,7 +24,12 @@ public final class AssessmentRules {
   static final String COLUMN_VERSION = "d129-assess-v6";
   // The column rules together with a typed reader on a union of datatypes.
   static final String COLUMN_UNION_VERSION = "d129-assess-v7";
+  // Only for receipts that accepted text in an address range, without and with the column rules.
+  static final String TEXT_URI_VERSION = "d129-assess-v8";
+  static final String COLUMN_TEXT_URI_VERSION = "d129-assess-v9";
+  private static final String TEXT_URI = "TEXT_IN_ANY_URI";
   private final boolean live;
+  private boolean textUris;
   private boolean incompatible;
   private com.fasterxml.jackson.databind.JsonNode column;
   private int domainDistance = Integer.MAX_VALUE;
@@ -63,6 +68,11 @@ public final class AssessmentRules {
 
   record Result(Verdict verdict, List<Evidence> evidence, List<String> gaps, List<String> reasons) {
     boolean conditional() { return evidence.stream().anyMatch(e -> REQUIRED.equals(e.code())); }
+    /** The version of the rules that this outcome needed, given the one its declarations need. */
+    String version(String rules) {
+      if (evidence.stream().noneMatch(e -> TEXT_URI.equals(e.code()))) return rules;
+      return columnRules(rules) ? COLUMN_TEXT_URI_VERSION : TEXT_URI_VERSION;
+    }
   }
 
   // A row-model result never qualifies as a D-129 FIT receipt.
@@ -90,13 +100,15 @@ public final class AssessmentRules {
 
   /** These receipts hold only while the publication supplies column proofs. */
   static boolean columnRules(String version) {
-    return COLUMN_VERSION.equals(version) || COLUMN_UNION_VERSION.equals(version);
+    return COLUMN_VERSION.equals(version) || COLUMN_UNION_VERSION.equals(version)
+        || COLUMN_TEXT_URI_VERSION.equals(version);
   }
 
   /** The final verification reads a union of datatypes only with the automatic rules. */
   static boolean automaticRules(String version) {
     return AUTOMATIC_VERSION.equals(version) || CsvReaderProofs.UNION_RULES.equals(version)
-        || COLUMN_UNION_VERSION.equals(version);
+        || COLUMN_UNION_VERSION.equals(version) || TEXT_URI_VERSION.equals(version)
+        || COLUMN_TEXT_URI_VERSION.equals(version);
   }
 
   private static boolean readerUnion(TableOntology ontology, Target target, Term term) {
@@ -126,6 +138,7 @@ public final class AssessmentRules {
                          boolean releaseAdmitted, CsvReaderProofs proofs, RowModelIndex index,
                          List<RowModelNegotiation.Vocabulary> configured) {
     var rules = new AssessmentRules(ontology.live());
+    rules.textUris = ontology.live() && ontology.automatic();
     if (request.target().transform().typed()) {
       if (proofs == null) throw new IllegalArgumentException(CsvReaderProofs.CONTEXT);
       rules.column = proofs.check(request.target(), context.targetProfile());
@@ -330,6 +343,11 @@ public final class AssessmentRules {
         var compatible = members.stream().filter(r -> acceptsLiteral(actual, expectedLiteral(actual, r, live)))
             .sorted().findFirst();
         if (compatible.isPresent()) literalRange(compatible.get(), actual, live);
+        else if (textUris && textAsUri(actual, members)) {
+          rangeDistance = Math.min(rangeDistance, 1);
+          evidence.add(new Evidence(TEXT_URI, ordinal, Map.of("rangeIri", XSD + "anyURI", "dataType", actual,
+              "converted", false, "addressChecked", false)));
+        }
         else if (members.stream().anyMatch(r -> expectedLiteral(actual, r, live) == DataType.UNKNOWN))
           gap("DATATYPE_RANGE_UNSUPPORTED");
         else literalRange(members.iterator().next(), actual, live);
@@ -377,6 +395,14 @@ public final class AssessmentRules {
 
   public static boolean acceptsLiteral(DataType actual, DataType expected) {
     return actual == expected || actual == DataType.INTEGER && expected == DataType.DECIMAL;
+  }
+
+  /**
+   * Every text is a lexical anyURI (XSD 1.1, part 2, 3.3.17): an address without a scheme is a relative one.
+   * The cells stay as they are, and nothing here proves that they are addresses.
+   */
+  static boolean textAsUri(DataType actual, Set<String> range) {
+    return actual == DataType.STRING && range.contains(XSD + "anyURI");
   }
 
   private void literalRange(String range, DataType actual, boolean generic) {
