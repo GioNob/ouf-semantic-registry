@@ -138,7 +138,8 @@ class ColumnMeaningTest {
     for (int i=6;i>=0;i--) {
       String iri=B+"edge"+i;
       many.put(iri,new ColumnIndex.Term(iri,UUID.randomUUID(),"1",source.kind(),B,source.labels(),
-          source.forms(),Set.of(),source.domains(),source.ranges(),false));
+          source.forms(),Set.of(),source.domains(),source.ranges(),false,
+          new ColumnIndex.Meaning(source.meaning().names(),"altra "+i,0)));
     }
     var graph=new ColumnIndex(many,ColumnMeasureTest.GENERICS);
     var request=new Request(ColumnMeasureTest.SET,root,1,5,List.of(ColumnMeasureTest.intent("luna latitudine")));
@@ -151,7 +152,12 @@ class ColumnMeaningTest {
         B+"edge0",B+"edge1",B+"edge2",B+"edge3",B+"edge4");
     assertThat(graph.search(request)).isEqualTo(graph.search(request));
     var other=new Request(request.publicationSetId(),root,1,1,request.intents());
-    assertThat(graph.search(other).results().getFirst().hits()).containsExactly(result.hits().getFirst());
+    // Alone, it needs nothing to be told apart.
+    assertThat(graph.search(other).results().getFirst().hits()).singleElement()
+        .isEqualTo(new Hit(result.hits().getFirst().semanticId(),"1.0.0",result.hits().getFirst().revisionId(),
+            result.hits().getFirst().path(),"luna → latitudine",result.hits().getFirst().score(),
+            result.hits().getFirst().reasons(),"IDENTITY"));
+    assertThat(result.hits()).extracting(Hit::label).doesNotHaveDuplicates().allMatch(l -> l.startsWith("luna → latitudine (…"));
   }
 
   @Test void directLexicalMatchCannotBypassGenericPenalty() {
@@ -188,7 +194,7 @@ class ColumnMeaningTest {
     terms.put(iri,new ColumnIndex.Term(iri,UUID.randomUUID(),"1",range==null ? ColumnIndex.Kind.CLASS : ColumnIndex.Kind.LITERAL,
         iri.substring(0,cut),Map.of("",label),ColumnLexicon.Forms.of(Map.of("it",List.of(label)),iri.substring(cut)),
         Set.copyOf(parents),range==null ? List.of() : List.of(Set.of(domain==null ? "http://www.w3.org/2002/07/owl#Thing" : domain)),
-        range==null ? List.of() : List.of(Set.of(range)),false));
+        range==null ? List.of() : List.of(Set.of(range)),false,new ColumnIndex.Meaning(Set.of(label),"",0)));
   }
 
   @Test void theOnlyTextBesideTheCodeTeachesTheWordForName() {

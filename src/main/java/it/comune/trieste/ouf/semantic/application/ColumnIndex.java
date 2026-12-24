@@ -10,9 +10,11 @@ import org.apache.jena.vocabulary.*;
 /** One immutable, already authorized publication. A subject may have multiple proven types. */
 final class ColumnIndex {
   enum Kind { CLASS, LINK, LITERAL }
+  /** What a person can read of a term, and how much it declares: names and comments in Italian, or in what it has. */
+  record Meaning(Set<String> names, String comment, long declarations) {}
   record Term(String iri, UUID revision, String version, Kind kind, String namespace,
               Map<String,String> labels, ColumnLexicon.Forms forms, Set<String> parents,
-              List<Set<String>> domains, List<Set<String>> ranges, boolean vocabulary) {
+              List<Set<String>> domains, List<Set<String>> ranges, boolean vocabulary, Meaning meaning) {
     String label(List<String> languages) {
       for (String lang : languages) {
         String label = labels.getOrDefault(lang, labels.get(lang.split("-",2)[0]));
@@ -76,10 +78,37 @@ final class ColumnIndex {
     });
     if (local.isBlank()) local=display.firstEntry().getValue();
     display.putIfAbsent("",display.getOrDefault("it",display.getOrDefault("en",local)));
+    var comments = new TreeMap<String,TreeSet<String>>();
+    subject.listProperties(RDFS.comment).forEachRemaining(s -> {
+      if (s.getObject().isLiteral()) add(comments,s.getLanguage(),s.getString().replaceAll("\\s+"," "));
+    });
+    var comment = comments.containsKey("it") ? comments.get("it")
+        : comments.values().stream().flatMap(Set::stream).collect(java.util.stream.Collectors.toCollection(TreeSet::new));
+    var meaning = new Meaning(names.containsKey("it") ? Set.copyOf(names.get("it")) : Set.of(display.get("")),
+        String.join(" ",comment),subject.listProperties().toList().size());
     return new Term(iri,revision,version,kind,subject.getNameSpace(),Map.copyOf(display),
         ColumnLexicon.Forms.of(forms,local),Set.copyOf(parents),
         kind == Kind.CLASS ? List.of() : freeze(domain), kind == Kind.CLASS ? List.of() : freeze(range),
-        kind == Kind.LINK && selective(schemes.apply(iri),asserted.vocabularies()));
+        kind == Kind.LINK && selective(schemes.apply(iri),asserted.vocabularies()),meaning);
+  }
+
+  /** The properties that say nothing another one does not say too. A person would read the same proposal twice. */
+  private static Set<String> repeated(Collection<Term> terms) {
+    record Reading(Kind kind, String label, String comment, Set<Set<String>> domains, Set<Set<String>> ranges) {}
+    var readings = new HashMap<Reading,List<Term>>();
+    var repeated = new HashSet<String>();
+    // The one that declares more comes first. The name only makes the choice stable.
+    terms.stream().filter(t -> t.kind() != Kind.CLASS)
+        .sorted(Comparator.comparingInt((Term t) -> t.meaning().names().size()).reversed()
+            .thenComparing(t -> !t.vocabulary()).thenComparing(t -> -t.meaning().declarations()).thenComparing(Term::iri))
+        .forEach(t -> {
+          var kept = readings.computeIfAbsent(new Reading(t.kind(),t.labels().get(""),t.meaning().comment(),
+              Set.copyOf(t.domains()),Set.copyOf(t.ranges())),k -> new ArrayList<>());
+          if (kept.stream().anyMatch(k -> k.meaning().names().containsAll(t.meaning().names())
+              && (k.vocabulary() || !t.vocabulary()))) repeated.add(t.iri());
+          else kept.add(t);
+        });
+    return repeated;
   }
 
   /** The values of a column can choose between the active vocabularies of a category. A range that admits more
@@ -137,10 +166,13 @@ final class ColumnIndex {
   record Node(List<Term> classes, Set<String> words, List<Edge> edges, List<Leaf> leaves) {}
   final ColumnLexicon lexicon;
   final Map<Set<String>,Node> nodes;
+  final Map<String,Term> terms;
 
   ColumnIndex(Map<String,Term> input, ColumnLexicon.Generics generics) {
     var terms = new TreeMap<>(input);
     lexicon = new ColumnLexicon(terms,generics);
+    terms.keySet().removeAll(repeated(input.values()));
+    this.terms = terms;
     var graph = new HashMap<Set<String>,Node>();
     var links = new HashMap<String,Edge>();
     var byDomain = new HashMap<String,List<Term>>();

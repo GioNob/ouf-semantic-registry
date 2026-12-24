@@ -88,6 +88,7 @@ final class ColumnRanking {
       if (!kind.isEmpty() && all.contains(kind.getFirst()) && !chosen.contains(kind.getFirst()))
         chosen.set(limit-1,kind.getFirst());
     chosen.sort(ORDER);
+    chosen.replaceAll(new Differences(index.terms,intent.languages(),List.copyOf(chosen))::shown);
     String state = !complete ? "INCOMPLETE" : chosen.isEmpty() ? "NONE" : "PROPOSALS";
     return new Result(intent.id(),state,all.size()>limit,complete,List.copyOf(chosen));
   }
@@ -315,8 +316,58 @@ final class ColumnRanking {
     if (leaf) steps.add(p);
     String label = String.join(" → ",steps.stream().map(t -> t.label(intent.languages())).toList())
         .replaceAll("[\\p{Cc}\\s]+"," ").strip();
-    if (label.codePointCount(0,label.length())>90) label = label.substring(0,label.offsetByCodePoints(0,89))+"…";
-    return new Hit(p.iri(),p.version(),p.revision(),steps.stream().map(Term::iri).toList(),label,
+    return new Hit(p.iri(),p.version(),p.revision(),steps.stream().map(Term::iri).toList(),clip(label,90),
         (int)Math.round(score*10000),List.copyOf(reasons),reader);
+  }
+
+  private static String clip(String text, int size) {
+    return text.codePointCount(0,text.length()) <= size ? text : text.substring(0,text.offsetByCodePoints(0,size-1))+"…";
+  }
+
+  /** Proposals of one column that read the same also show the first thing their ontologies declare differently. */
+  private record Differences(Map<String,Term> terms, List<String> languages, List<Hit> hits) {
+    Hit shown(Hit hit) {
+      var others = hits.stream().filter(h -> h!=hit && h.label().equals(hit.label())).toList();
+      if (others.isEmpty()) return hit;
+      String difference = clip(difference(hit,others),44);
+      return new Hit(hit.semanticId(),hit.semanticVersion(),hit.revisionId(),hit.path(),
+          clip(hit.label(),87-difference.codePointCount(0,difference.length()))+" ("+difference+")",
+          hit.score(),hit.reasons(),hit.reader());
+    }
+
+    private String difference(Hit hit, List<Hit> others) {
+      List<java.util.function.Function<Term,String>> aspects = List.of(
+          t -> String.join(", ",new TreeSet<>(t.meaning().names())), t -> t.meaning().comment(),
+          t -> names(t.ranges()), t -> names(t.domains()));
+      for (var aspect : aspects) for (int i=hit.path().size()-1; i>=0; i--) {
+        int at = i;
+        String own = aspect.apply(terms.get(hit.path().get(i)));
+        var theirs = others.stream().filter(h -> h.path().size()>at).map(h -> aspect.apply(terms.get(h.path().get(at)))).toList();
+        if (theirs.size()<others.size() || theirs.contains(own)) continue;
+        String difference = readable(own,theirs);
+        if (!difference.isEmpty()) return difference;
+      }
+      return local(hit.semanticId());
+    }
+
+    /** A long text starts from the first word that differs. A technical name is refused by the caller. */
+    private static String readable(String own, List<String> theirs) {
+      var words = List.of(own.split("\\s+"));
+      int same = 0;
+      while (same < words.size()-1) {
+        String prefix = String.join(" ",words.subList(0,same+1))+" ";
+        if (theirs.stream().noneMatch(t -> t.startsWith(prefix))) break;
+        same++;
+      }
+      return (same==0 ? "" : "…")+String.join(" ",words.subList(same,words.size()).stream()
+          .filter(w -> !w.contains("://") && !w.toLowerCase(Locale.ROOT).startsWith("urn:")).toList()).replaceAll("\\p{Cc}","").strip();
+    }
+
+    private String names(List<Set<String>> declared) {
+      return String.join(", ",declared.stream().flatMap(Set::stream).distinct().sorted()
+          .map(iri -> terms.containsKey(iri) ? terms.get(iri).label(languages) : local(iri)).toList());
+    }
+
+    private static String local(String iri) { return iri.replaceFirst(".*[/#:](?=.)",""); }
   }
 }

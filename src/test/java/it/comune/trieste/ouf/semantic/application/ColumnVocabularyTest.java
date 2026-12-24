@@ -137,7 +137,8 @@ class ColumnVocabularyTest {
     var many=new HashMap<>(terms);
     var source=terms.get(F+"haLampada");
     for (int i=0;i<7;i++) many.put(F+"altra"+i,new ColumnIndex.Term(F+"altra"+i,UUID.randomUUID(),"1",source.kind(),F,
-        source.labels(),source.forms(),Set.of(),source.domains(),source.ranges(),true));
+        source.labels(),source.forms(),Set.of(),source.domains(),source.ranges(),true,
+        new ColumnIndex.Meaning(source.meaning().names(),"altra "+i,0)));
     var result=find(new ColumnIndex(many,GENERICS),intent("tipologia lampada"));
     assertThat(result.hits()).hasSize(5);
     assertThat(result.hasMore()).isTrue();
