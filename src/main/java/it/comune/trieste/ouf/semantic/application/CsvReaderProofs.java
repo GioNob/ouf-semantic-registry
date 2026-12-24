@@ -122,7 +122,7 @@ record CsvReaderProofs(JsonNode transport, String digest) {
       require(s.has(key) && s.get(key).equals(pin.get(key)), MISMATCH);
     var rule = PartialRule.from(s);
     var columns = s.path("columns");
-    int rows = count(s, "rowCount", 10000);
+    int rows = count(s, "rowCount", RowModelLimits.CONTRACT.rows());
     require(rows > 0 && columns.isArray(), MISMATCH);
     limits.check(rows, columns.size());
     int ordinal = 0;

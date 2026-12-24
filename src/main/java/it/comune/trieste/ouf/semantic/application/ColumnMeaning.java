@@ -84,7 +84,7 @@ public final class ColumnMeaning {
       boolean outside = false;
       String reader = null;
       if (summary.has("readers")) {
-        if (rows > 10000) throw invalid();
+        if (rows > RowModelLimits.CONTRACT.rows()) throw invalid();
         var readers = summary.get("readers");
         // The size names the contract, and the keys of its readers are mandatory below.
         boolean partial = readers.has("partial");

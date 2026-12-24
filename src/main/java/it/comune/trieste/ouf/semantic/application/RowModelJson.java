@@ -49,6 +49,16 @@ final class RowModelJson {
       var versions = definitions.putObject("readerProofs").putArray("oneOf");
       for (String id : CsvReaderProofs.CONTRACTS.keySet())
         versions.add(id.equals(CsvReaderProofs.PROOFS_V1) ? first : schema(id + "/transport"));
+      admitLargeFiles(ROOT);
+    }
+
+    // The frozen files count up to 10000 rows. Observations are distinct values, not rows.
+    private static void admitLargeFiles(JsonNode node) {
+      for (var field : node.path("properties").properties())
+        if (field.getKey().endsWith("Count") && !field.getKey().equals("observationCount")
+            && field.getValue().path("maximum").asInt() == 10_000)
+          ((ObjectNode) field.getValue()).put("maximum", RowModelLimits.CONTRACT.rows());
+      node.forEach(Exchange::admitLargeFiles);
     }
   }
 

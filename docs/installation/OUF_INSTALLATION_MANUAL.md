@@ -778,7 +778,11 @@ fra repliche e riavvii. Drenare o isolare prima di ruotarla. Non inserire chiavi
 CSV o prove di produzione nel repository o nei log.
 
 Le proprietà `ouf.semantic.row-model.csv` consentono di ridurre i massimi
-`max-rows=10000`, `max-columns=512`, `max-cells=2000000` e `page-rows=512`.
+`max-columns=512`, `max-cells=2000000` e `page-rows=512`. `max-rows`
+(`OUF_SEM_ROW_MODEL_CSV_MAX_ROWS`) vale 10000 e arriva a 1000000: è il numero di righe
+di un file e va tenuto uguale a quello di Onboarding. Oltre il limite Semantic risponde
+subito 413, prima di leggere le righe. Restano fermi 2 milioni di celle e 32 MiB di
+pagine per verifica: un file di 100.000 righe e 7 colonne li rispetta.
 V34 registra la testa in `row_model_csv_review`. V35 aggiunge l'identità cifrata
 del servizio e la vista `row_model_csv_status`. V36 conserva in ogni verifica
 la versione del pin all'ammissione. Aggiornare le repliche prima di ammettere

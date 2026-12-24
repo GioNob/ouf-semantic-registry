@@ -1268,15 +1268,47 @@ class RowModelV2Test {
     assertThat(sent.at("/model/result/rules").findValuesAsText("code")).containsOnlyOnce("NODE_KEY_REPEATED");
   }
 
-  @Test void tenThousandRowsIncludeTheLastKey() throws Exception {
+  @ParameterizedTest @ValueSource(ints = {10_000,10_001,100_000})
+  void everyRowUpToTheLastKey(int rows) throws Exception {
     linked("INTEGER_V1", "peso");
-    var codes = java.util.stream.IntStream.range(0, 10_000).mapToObj(Integer::toString)
+    var codes = java.util.stream.IntStream.range(0, rows).mapToObj(Integer::toString)
         .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
     var profile = population(codes, Collections.nCopies(codes.size(), "A"));
     assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
-    codes.set(9999, "000");
+    codes.set(rows-1, "000");
     assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code)
         .containsOnlyOnce("NODE_KEY_REPEATED");
+  }
+
+  /** The lease of a verification is 30 seconds and the last step, after the last page, does not renew it. */
+  @Test @org.junit.jupiter.api.Timeout(30) void aLargeFileIsVerifiedInBoundedPages() throws Exception {
+    prepare("casi-riferimento/csv");
+    int rows = 100_000;
+    var columns = new LinkedHashMap<String,List<String>>();
+    columns.put("sigla", java.util.stream.IntStream.range(0, rows).mapToObj(i -> "M" + i).toList());
+    columns.put("titolo", java.util.stream.IntStream.range(0, rows).mapToObj(i -> "Titolo " + i % 7).toList());
+    var observed = ((ObjectNode) basis.at("/source/observed")).put("rowCount", rows);
+    columns.forEach((name, cells) -> ((ObjectNode) observed.get("columns")).set(name, frequencies(cells)));
+    var profileHash = hash(basis.get("source"));
+    var large = new RowModelNegotiation.Source(source.sourceId(), source.profileId(), 1, source.unitRef(),
+        source.schemaHash(), profileHash, source.contracts(), List.of(), List.of(), List.of());
+    remote = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of(large)), store, csv);
+    doAnswer(call -> {
+      int offset = read(call.getArgument(0, byte[].class)).get("offset").asInt(), end = Math.min(offset + 512, rows);
+      pages++;
+      var page = JSON.createObjectNode().put("profileHash", profileHash).put("offset", offset);
+      if (end == rows) page.putNull("nextOffset");
+      else page.put("nextOffset", end);
+      page.set("columns", JSON.valueToTree(columns.entrySet().stream()
+          .collect(java.util.stream.Collectors.toMap(Map.Entry::getKey, e -> e.getValue().subList(offset, end)))));
+      return bytes(page);
+    }).when(owner).csvEvidence(any());
+    doAnswer(call -> {
+      sent = read(call.getArgument(0, byte[].class));
+      return bytes(ack());
+    }).when(owner).attest(any());
+    assertThat(assess().get("state").asText()).as("%s", sent).isEqualTo("PASS");
+    assertThat(pages).isEqualTo(196);
   }
 
   @Test void groupOverlapDuplicateMissingKeysAndUnmotivatedExclusionFail() throws Exception {

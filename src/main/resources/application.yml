@@ -46,6 +46,9 @@ ouf:
       live-catalog: ${OUF_SEM_ROW_MODEL_LIVE_CATALOG:false}
       v2-enabled: ${OUF_SEM_ROW_MODEL_V2_ENABLED:false}
       csv-key-file: ${OUF_SEM_ROW_MODEL_CSV_KEY_FILE:}
+      csv:
+        # The most rows of a file, up to 1000000. Onboarding has the same ceiling.
+        max-rows: ${OUF_SEM_ROW_MODEL_CSV_MAX_ROWS:10000}
       enabled: ${OUF_SEM_ROW_MODEL_ENABLED:false}
       catalog-hash: ${OUF_SEM_ROW_MODEL_CATALOG_HASH:}
       remote-enabled: ${OUF_SEM_ROW_MODEL_REMOTE_ENABLED:false}
