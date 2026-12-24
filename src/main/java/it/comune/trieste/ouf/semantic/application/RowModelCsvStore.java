@@ -338,12 +338,16 @@ final class RowModelCsvStore {
     }
     if (steps == 1) return;
     // An unadmitted VERIFYING revision cannot have a receipt. Each skipped
-    // revision needs a STALE transition, evidenced by the owner's pin serial.
-    if (steps > (review.version - last.version) / 2 || last.pin.equals(review.pin)) throw new RowModelRemote.Stale();
+    // revision takes two transitions of the owner, VERIFYING and STALE, counted
+    // by its version. The catalog need not have moved: the permissions or the
+    // proofs of the columns can go out of date on the same pin. A pin that did
+    // move must be newer than the last one admitted.
+    if (steps > (review.version - last.version) / 2) throw new RowModelRemote.Stale();
     Long previous = db.queryForObject("""
         select pin_version from ouf_sem.row_model_csv_review where scope_hash=?
         """, Long.class, last.scope);
-    if (previous == null || serial - previous < steps - 1) throw new RowModelRemote.Stale();
+    if (previous == null || (last.pin.equals(review.pin) ? serial != previous : serial <= previous))
+      throw new RowModelRemote.Stale();
   }
 
   Progress admit(String tenant, Review review, String intent, com.fasterxml.jackson.databind.JsonNode change) {

@@ -385,6 +385,26 @@ class RowModelCsvStoreRuntimeTest {
     }
   }
 
+  @Test void skippedRevisionNeedsTwoOwnerTransitionsAndNoNewCatalog() {
+    var store = restart(0);
+    var previous = new RowModelCsvStore.Review(scope, 2, 1, "first", scope, "pin", "identity");
+    store.admit(scope, previous, "intent", RowModelJson.JSON.missingNode());
+    String next = scope + "-next";
+    try {
+      // Revision 2 went out of date for its permissions before it got here: the catalog is the same.
+      var early = new RowModelCsvStore.Review(scope, 5, 3, "third", next, "pin", "identity");
+      assertThatThrownBy(() -> store.admit(scope, early, "intent-3", RowModelJson.JSON.missingNode()))
+          .isInstanceOf(RowModelRemote.Stale.class);
+      var third = new RowModelCsvStore.Review(scope, 6, 3, "third", next, "pin", "identity");
+      var claim = store.admit(scope, third, "intent-3", RowModelJson.JSON.missingNode()).claim();
+      store.check(claim);
+      assertThatThrownBy(() -> store.sending(claim, previous, page)).isInstanceOf(RowModelRemote.Stale.class);
+    } finally {
+      db.update("delete from ouf_sem.row_model_csv_review where practice_hash=?", scope);
+      db.update("delete from ouf_sem.row_model_csv_checkpoint where scope_hash=?", next);
+    }
+  }
+
   @Test void lateCallbackCanCloseOnlyItsOwnSealedRevision() {
     var store = restart(0);
     var previous = new RowModelCsvStore.Review(scope, 2, 1, "first", scope, "pin", "identity");
