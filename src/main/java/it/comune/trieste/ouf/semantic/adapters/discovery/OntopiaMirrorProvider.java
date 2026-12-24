@@ -270,6 +270,20 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     return candidate(entry, 1, List.of("ASSERTED_CSV_PATH"));
   }
 
+  public record Vocabulary(String title, Candidate copy) {}
+
+  /** A vocabulary of the verified copy with its Italian title. Null when the copy holds no such title. */
+  public Vocabulary vocabulary(String iri) {
+    var corpus = index == null || !admits(iri) ? null : index.corpus(OntopiaSnapshot.Kind.VOCABULARY.name());
+    if (corpus == null) return null;
+    var entry = corpus.terms().stream().filter(e -> e.uri().equals(iri)).findFirst().orElse(null);
+    if (entry == null) return null;
+    var copy = exact(entry);
+    // Several vocabularies are named only by dct:title, which the verified copy keeps among its labels.
+    String title = copy.labels().getOrDefault("it", copiedLabel(entry));
+    return title == null ? null : new Vocabulary(title, copy);
+  }
+
   private Candidate candidate(OntopiaIndex.Entry entry, double score, List<String> reasons) {
     var definition = entry.definition();
     String source = tableSource(entry);

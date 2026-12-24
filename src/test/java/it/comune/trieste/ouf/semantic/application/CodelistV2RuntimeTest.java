@@ -39,14 +39,16 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     return new CodelistV2Worker(db,tx,TENANT,new RowModelNegotiation(true,List.of()));
   }
 
-  private RowModelCatalog.Release publish(int epoch) throws Exception {
+  private RowModelCatalog.Release publish(int epoch) throws Exception { return publish(epoch,""); }
+
+  private RowModelCatalog.Release publish(int epoch, String statements) throws Exception {
     var dir = temp.resolve("mirror"+epoch);
     RowModelMirror.load(dir,OntopiaReleaseTest.TTL + """
         m:elemento a x:Strumento ; skos:inScheme m:elenco ; skos:notation "entry-%d" ; skos:exactMatch m:ref .
         m:empty a skos:ConceptScheme .
         m:invalid a skos:ConceptScheme .
         m:malformed a skos:Concept ; skos:inScheme m:invalid ; skos:notation m:ref .
-        """.formatted(epoch));
+        """.formatted(epoch) + statements);
     var settings = RowModelMirror.settings(dir);
     var mirror = new OntopiaMirrorProvider(settings,true);
     var publisher = spy(new OntopiaPublication(db,discovery,settings,"D-180"));
@@ -344,5 +346,65 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
       restart().advance(release);
       assertEquals(1L,CodelistV2Store.status(db,TENANT,set).get("attempts"));
     }
+  }
+
+  @org.junit.jupiter.api.Order(7)
+  @Test void publishedVocabularyIsNamedByItsRevision() throws Exception {
+    String scheme = OntopiaReleaseTest.B+"elenco", unnamed = OntopiaReleaseTest.B+"muto";
+    String statements = """
+        m:elenco rdfs:label "Elenco di prova"@it , "Sample list"@en ; rdfs:comment "Voci di prova"@it ;
+          dct:publisher <https://example.test/ente> .
+        m:muto a skos:ConceptScheme ; rdfs:label "Unnamed list"@en .
+        m:duplice a skos:ConceptScheme ; dct:title "Elenco a due mani"@it ;
+          dct:publisher <https://example.test/ente> , <https://example.test/altro> .
+        m:voce a x:Strumento , skos:Concept ; skos:inScheme m:muto , m:duplice ; skos:notation "1" .
+        """;
+    var release = publish(12,statements);
+    restart().advance(release);
+    var catalog = mock(RowModelCatalog.class);
+    when(catalog.snapshot()).thenReturn(release);
+    var store = new CodelistV2Store(db,TENANT,catalog,1<<20);
+    var set = release.view().catalog().publicationSetId();
+    var named = store.vocabulary(release.view(),scheme);
+    var silent = store.vocabulary(release.view(),unnamed).revisionId();
+    var artifact = db.queryForObject("""
+        select ar.revision_id from ouf_sem.semantic_artifact a join ouf_sem.artifact_active_revision ar using(artifact_id)
+        where a.semantic_id=?
+        """,UUID.class,OntopiaReleaseTest.B+"Opera");
+    var unknown = UUID.randomUUID();
+    var reads = new SemanticReadService(org.springframework.jdbc.core.simple.JdbcClient.create(db),JSON,262144);
+    reads.configureVocabularies(Optional.of(store));
+
+    var ids = List.of(silent,named.revisionId(),unknown,artifact);
+    var answer = reads.publishedTerms(ids);
+    assertEquals(List.of(silent,unknown),answer.missing());
+    assertEquals(List.of(named.revisionId(),artifact),
+        answer.terms().stream().map(SemanticReadService.PublishedTerm::revisionId).toList());
+    assertEquals(new SemanticReadService.PublishedTerm(named.revisionId(),scheme,"VOCABULARY",named.semanticVersion(),
+        new SemanticReadService.LocalizedText("Elenco di prova","Sample list"),
+        new SemanticReadService.LocalizedText("Voci di prova",null),"https://example.test/ente",null,
+        "licenza mancante",set,"ACTIVE"),answer.terms().getFirst());
+
+    // A name declared only as dct:title counts, also with two declared publishers.
+    var shared = reads.publishedTerms(List.of(store.vocabulary(release.view(),OntopiaReleaseTest.B+"duplice").revisionId()));
+    assertEquals("Elenco a due mani",shared.terms().getFirst().label().it());
+    assertEquals("D-180",shared.terms().getFirst().publisher());
+
+    // A practice under review keeps the revision of the publication it was opened with.
+    var next = publish(13,statements);
+    restart().advance(next);
+    when(catalog.snapshot()).thenReturn(next);
+    assertNotEquals(named.revisionId(),store.vocabulary(next.view(),scheme).revisionId());
+    assertEquals(answer.terms().getFirst(),reads.publishedTerms(ids).terms().getFirst());
+
+    var foreign = new SemanticReadService(org.springframework.jdbc.core.simple.JdbcClient.create(db),JSON,262144);
+    foreign.configureVocabularies(Optional.of(new CodelistV2Store(db,"other",catalog,0)));
+    assertEquals(List.of(silent,named.revisionId(),unknown),foreign.publishedTerms(ids).missing());
+
+    // Without the national copy only the names of the vocabularies are lost.
+    doThrow(new RowModelCatalog.Temporary()).when(catalog).snapshot();
+    answer = reads.publishedTerms(ids);
+    assertEquals(List.of(silent,named.revisionId(),unknown),answer.missing());
+    assertEquals(artifact,answer.terms().getFirst().revisionId());
   }
 }

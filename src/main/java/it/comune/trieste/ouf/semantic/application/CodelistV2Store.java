@@ -2,14 +2,19 @@ package it.comune.trieste.ouf.semantic.application;
 
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
 import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
+import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import java.util.*;
 import java.util.concurrent.*;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 
 /** Tenant-bound local access for the v2 reader. Never fall back to another generation. */
 public final class CodelistV2Store implements CodelistV2Indexes {
+  private static final org.slf4j.Logger log = LoggerFactory.getLogger(CodelistV2Store.class);
   private final JdbcTemplate db;
   private final String tenant;
   private final RowModelCatalog catalog;
@@ -111,6 +116,72 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     if (rows.isEmpty() || rows.stream().anyMatch(r -> "BUILDING".equals(r.state())
         || r.state()==null && !"DONE".equals(r.run()) && !"BLOCKED".equals(r.run()))) throw new RowModelCatalog.Temporary();
     return null;
+  }
+
+  private record Published(Header row, String scheme, String generation, String policy) {}
+
+  /**
+   * The published vocabularies among these revisions, named by the national copy. A name is only an aid for the
+   * reader: without the copy or the index the vocabulary is left out and the other terms are still returned.
+   */
+  List<SemanticReadService.PublishedTerm> published(List<UUID> revisions) {
+    if (catalog==null || revisions.isEmpty()) return List.of();
+    try {
+      // One manifest for each vocabulary, never its pages. Older publications stay readable for open practices.
+      var rows = new NamedParameterJdbcTemplate(db).query("""
+          with recent as materialized (
+            select r.id,r.generation,r.publication_set_id,o.policy_ref from ouf_sem.codelist_v2_run r
+            join ouf_sem.ontopia_release o using(publication_set_id)
+            join ouf_sem.semantic_publication_set p using(publication_set_id)
+            where r.tenant_id=:tenant and r.serving and p.status='PUBLISHED'
+            order by p.publication_no desc limit 32
+          )
+          select s.id,r.publication_set_id,s.index_hash,s.manifest,s.scheme,r.generation,r.policy_ref
+          from recent r join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
+          where s.state='READY' and convert_from(s.manifest,'UTF8')::jsonb->>'revisionId' in (:revisions)
+          """,Map.of("tenant",tenant,"revisions",revisions.stream().map(UUID::toString).toList()),
+          (rs,i) -> new Published(new Header(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),
+              rs.getString(3),rs.getBytes(4)),rs.getString(5),rs.getString(6),rs.getString(7)));
+      if (rows.isEmpty()) return List.of();
+      var mirror = catalog.snapshot().evaluator().mirror();
+      var terms = new LinkedHashMap<UUID,SemanticReadService.PublishedTerm>();
+      for (var row : rows) {
+        try {
+          var pins = CodelistV2Index.Pins.from(validate(row.row(),row.scheme(),row.generation(),null).manifest());
+          var revision = UUID.fromString(pins.revisionId());
+          if (terms.containsKey(revision)) continue; // The same vocabulary sealed in the other format.
+          var term = named(mirror.vocabulary(row.scheme()),revision,pins,row);
+          if (term!=null) terms.put(revision,term);
+        } catch (IllegalArgumentException | SafeRdfParser.UnsafeRdf corrupt) { /* Leave out only this vocabulary. */ }
+      }
+      return List.copyOf(terms.values());
+    } catch (RowModelCatalog.Unavailable | DataAccessException unavailable) {
+      log.warn("vocabulary names not available cause={}",unavailable.getClass().getSimpleName());
+      return List.of();
+    }
+  }
+
+  private static SemanticReadService.PublishedTerm named(OntopiaMirrorProvider.Vocabulary vocabulary, UUID revision,
+      CodelistV2Index.Pins pins, Published row) {
+    if (vocabulary==null) return null;
+    var copy = vocabulary.copy();
+    CandidateAdoptionService.Metadata metadata;
+    var companion = copy.ontologyProvenance();
+    var model = new PublishedRdfSnapshot().verifiedModel(copy.content(),copy.mediaType(),
+        OntopiaPublication.digest(copy.content()));
+    var subject = model.getResource(row.scheme());
+    try {
+      metadata = CandidateAdoptionService.metadata(subject,companion,OntopiaPublication.digest(companion));
+    } catch (GovernanceService.Conflict ambiguous) {
+      // Several declared publishers: show the authority of the publication instead of choosing one.
+      metadata = new CandidateAdoptionService.Metadata(null,null,CandidateAdoptionService.descriptions(subject));
+    } finally { model.close(); }
+    String license = metadata.license();
+    return new SemanticReadService.PublishedTerm(revision,row.scheme(),"VOCABULARY",pins.edition(),
+        new SemanticReadService.LocalizedText(vocabulary.title(),copy.labels().get("en")),
+        new SemanticReadService.LocalizedText(metadata.descriptions().get("it"),metadata.descriptions().get("en")),
+        metadata.publisher()==null ? row.policy() : metadata.publisher(),license,license==null ? "licenza mancante" : null,
+        row.row().set(),"ACTIVE");
   }
 
   // Single flight per immutable seal. No shared cache lock covers SQL, parsing or waiting.

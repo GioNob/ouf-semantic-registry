@@ -130,7 +130,7 @@ final class OntopiaPublication {
     return JSON.valueToTree(labels);
   }
 
-  private static String digest(byte[] bytes) {
+  static String digest(byte[] bytes) {
     try { return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)); }
     catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
   }

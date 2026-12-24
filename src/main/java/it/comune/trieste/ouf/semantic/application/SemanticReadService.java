@@ -32,6 +32,13 @@ public class SemanticReadService {
     this.catalog = catalog.orElse(null);
   }
 
+  private CodelistV2Store vocabularies;
+
+  @org.springframework.beans.factory.annotation.Autowired
+  void configureVocabularies(Optional<CodelistV2Store> vocabularies) {
+    this.vocabularies = vocabularies.orElse(null);
+  }
+
   @org.springframework.beans.factory.annotation.Autowired(required=false)
   void configureSearchSnapshot(PlatformTransactionManager transactions) {
     var snapshot = new TransactionTemplate(transactions);
@@ -141,6 +148,10 @@ public class SemanticReadService {
         }).list();
     var byId = new HashMap<UUID, PublishedTerm>();
     for (var term : rows) byId.put(term.revisionId(), term);
+    var unresolved = revisionIds.stream().filter(id -> !byId.containsKey(id)).toList();
+    // Vocabularies of the national copy live in the sealed indexes, not among the published artifacts.
+    if (vocabularies != null && !unresolved.isEmpty())
+      for (var term : vocabularies.published(unresolved)) byId.put(term.revisionId(), term);
     var terms = new ArrayList<PublishedTerm>();
     var missing = new ArrayList<UUID>();
     for (var id : revisionIds) {
