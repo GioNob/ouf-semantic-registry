@@ -341,9 +341,10 @@ public class DiscoveryAssessmentService {
     }
     String key = RowModelJson.hash(RowModelJson.JSON.valueToTree(identity));
     if (reader) {
-      // The practice fixes the revision, so the caller cannot ask again under a new one. Each expired
-      // receipt stays as evidence and names its successor, the same for every concurrent caller.
-      for (var previous = expired(key); previous.isPresent(); previous = expired(key))
+      // The practice fixes the revision, so the caller cannot ask again under a new one. Each receipt that
+      // expired, or whose policy or mirror changed, stays as evidence and names its successor, the same for
+      // every concurrent caller.
+      for (var previous = superseded(key, binding); previous.isPresent(); previous = superseded(key, binding))
         key = RowModelJson.hash(RowModelJson.JSON.valueToTree(List.of(key, previous.get())));
     }
     String payload = encode(binding);
@@ -369,9 +370,13 @@ public class DiscoveryAssessmentService {
     return receipt;
   }
 
-  private Optional<UUID> expired(String key) {
-    return db.sql("select assess_ref from ouf_sem.discovery_assessment where logical_key=:key and expires_at<=clock_timestamp()")
-        .param("key", key).query(UUID.class).optional();
+  private Optional<UUID> superseded(String key, Binding current) {
+    return db.sql("""
+        select assess_ref from ouf_sem.discovery_assessment where logical_key=:key
+          and (expires_at<=clock_timestamp() or binding->'authority'<>cast(:authority as jsonb)
+            or binding->>'mirrorGeneration'<>:mirror)
+        """).param("key", key).param("authority", encode(current.authority()))
+        .param("mirror", current.mirrorGeneration()).query(UUID.class).optional();
   }
 
   private void fenceRelease(String tenant, RowModelPins.Selection selected) {

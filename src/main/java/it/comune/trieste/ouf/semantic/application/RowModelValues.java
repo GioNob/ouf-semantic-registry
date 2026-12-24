@@ -86,7 +86,7 @@ final class RowModelValues {
     var leaf = profile.leaves.get(field);
     String reader = leaf.get("reader").asText();
     if (indexed(leaf)) {
-      require(!key, "IDENTITY_INPUT");
+      proposal(!key, "IDENTITY_INPUT", ProposalRefusal.Reason.NODE_KEY);
       return null;
     }
     var type = output(reader);

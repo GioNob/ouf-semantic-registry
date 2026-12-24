@@ -75,6 +75,64 @@ class RowModelApiTest {
     assertThat(response.getContentAsByteArray()).isEmpty();
   }
 
+  private org.springframework.mock.web.MockHttpServletResponse post(String route) throws Exception {
+    var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(api).build();
+    return mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post("/api/internal/v1/semantic/row-model/" + route).contentType("application/json").content("{}")
+        .accept("application/json")
+        .with(req -> bind(req, client, "SERVICE", Set.of(ASSESS)))).andReturn().getResponse();
+  }
+
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(ProposalRefusal.Reason.class)
+  void aWrongProposalCarriesOnlyItsCode(ProposalRefusal.Reason reason) throws Exception {
+    // The detail never leaves the module, even when it quotes the request.
+    var refusal = ProposalRefusalTest.refusal("$.plan.leaves.Codice fiscale", reason);
+    when(remote.assess(any(), anyString(), any())).thenThrow(refusal);
+    when(remote.codelist(any(), anyString(), any())).thenThrow(refusal);
+    for (String route : List.of("assess", "codelist")) {
+      var response = post(route);
+      assertThat(response.getStatus()).isEqualTo(400);
+      assertThat(response.getContentType()).isEqualTo("application/problem+json");
+      assertThat(new ObjectMapper().readTree(response.getContentAsByteArray()))
+          .isEqualTo(new ObjectMapper().createObjectNode().put("code", reason.name()).put("status", 400));
+    }
+  }
+
+  @Test void aDefectBetweenTheModulesHasNoCode() throws Exception {
+    when(remote.assess(any(), anyString(), any())).thenThrow(new IllegalArgumentException("LEAF_COVERAGE"));
+    when(remote.codelist(any(), anyString(), any())).thenThrow(new IllegalArgumentException("CODELIST_PAGE"));
+    for (String route : List.of("assess", "codelist")) {
+      var response = post(route);
+      assertThat(response.getStatus()).isEqualTo(400);
+      assertThat(response.getContentAsByteArray()).isEmpty();
+    }
+  }
+
+  @Test void aProofVerifiedUnderAnotherPolicyAsksForANewOne() throws Exception {
+    when(remote.assess(any(), anyString(), any())).thenThrow(new RowModelRemote.StaleProof());
+    when(remote.codelist(any(), anyString(), any())).thenThrow(new RowModelRemote.Stale());
+    var response = post("assess");
+    assertThat(response.getStatus()).isEqualTo(409);
+    assertThat(response.getContentType()).isEqualTo("application/problem+json");
+    assertThat(new ObjectMapper().readTree(response.getContentAsByteArray())).isEqualTo(
+        new ObjectMapper().createObjectNode().put("code", "SEM_ASSESS_BINDING_STALE").put("status", 409));
+    // Any other change starts again from the current base, as before.
+    var other = post("codelist");
+    assertThat(other.getStatus()).isEqualTo(409);
+    assertThat(other.getContentAsByteArray()).isEmpty();
+  }
+
+  @Test void anIndexUnderConstructionWaits() throws Exception {
+    var building = mock(RowModelCatalog.Temporary.class);
+    when(building.retrySeconds()).thenReturn(5L);
+    when(remote.codelist(any(), anyString(), any())).thenThrow(building);
+    var response = post("codelist");
+    assertThat(response.getStatus()).isEqualTo(503);
+    assertThat(response.getHeader("Retry-After")).isEqualTo("5");
+    assertThat(response.getContentAsByteArray()).isEmpty();
+  }
+
   @Test void catalogRequiresServiceTenantClientScopeAndFreshPolicy() throws Exception {
     var body = request(client, "SERVICE", Set.of(READ));
     body.setMethod("POST");

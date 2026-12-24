@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.application;
 
+import static it.comune.trieste.ouf.semantic.application.ProposalRefusal.Reason.*;
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import static it.comune.trieste.ouf.semantic.application.RowModelProfile.include;
 
@@ -65,7 +66,7 @@ final class RowModelV2Checks {
   private boolean text(String field) { return profile.columns.get(field).path("type").asText().equals("string"); }
 
   private void dependency(String field, String input, List<String> deps) {
-    require(deps.contains(input) && profile.arrays.get(field).equals(profile.arrays.get(input)), "INPUT_DEPENDENCY");
+    proposal(deps.contains(input) && profile.arrays.get(field).equals(profile.arrays.get(input)), INPUT_DEPENDENCY);
   }
 
   void leaves(JsonNode model) {
@@ -76,32 +77,34 @@ final class RowModelV2Checks {
           || LIST_IDENTIFIER.equals(leaf.at("/target/propertyIri").textValue())) continue;
       ObjectNode basis = model.deepCopy();
       basis.remove("result");
-      require(LEGACY_LIST_BASIS.equals(hash(basis)), "LIST_TARGET");
+      proposal(LEGACY_LIST_BASIS.equals(hash(basis)), LIST_TARGET);
     }
+    // Known here, before a reservation: a repeated request then gets the same answer.
+    if (!profile.schema) profile.groups.values().forEach(this::conditions);
   }
 
   private void leaf(String field, JsonNode leaf) {
     if (!include(leaf)) return;
     var deps = strings(leaf.get("dependsOn"));
-    for (String dep : deps) require(include(profile.leaves.get(dep)), "EXCLUDED_DEPENDENCY");
+    for (String dep : deps) proposal(include(profile.leaves.get(dep)), EXCLUDED_DEPENDENCY);
     if (leaf.has("nativeList")) {
       var list = leaf.get("nativeList");
-      require(text(field) && leaf.path("verdict").asText().equals("FIT"), "LIST_TYPE");
+      proposal(text(field) && leaf.path("verdict").asText().equals("FIT"), LIST_TYPE);
       if (list.has("listField")) {
         String input = list.get("listField").asText();
-        require(deps.contains(input) && profile.arrays.get(field).equals(profile.arrays.get(input)), "LIST_DEPENDENCY");
-        require("LIST".equals(profile.leaves.get(input).at("/nativeList/kind").asText()), "LIST_DEPENDENCY");
+        proposal(deps.contains(input) && profile.arrays.get(field).equals(profile.arrays.get(input)), LIST_DEPENDENCY);
+        proposal("LIST".equals(profile.leaves.get(input).at("/nativeList/kind").asText()), LIST_DEPENDENCY);
       } else {
         String term = leaf.at("/target/propertyIri").asText();
-        require(deps.isEmpty() && !profile.schema && (LIST_IDENTIFIER.equals(term)
-            || "urn:ns:dcterms:identifier".equals(term)), "LIST_TARGET");
+        proposal(deps.isEmpty() && !profile.schema && (LIST_IDENTIFIER.equals(term)
+            || "urn:ns:dcterms:identifier".equals(term)), LIST_TARGET);
         if (list.has("scope")) {
           require(strings(leaf.get("evidenceRefs")).stream().anyMatch(id -> profile.kind(id).equals("ATTESTED")),
               "LIST_ATTESTATION");
         }
       }
     }
-    if (leaf.has("transformations")) require(text(field), "TRANSFORM_TYPE");
+    if (leaf.has("transformations")) proposal(text(field), TRANSFORM_TYPE);
     if (leaf.has("constructor")) {
       var constructor = leaf.get("constructor");
       boolean point = "POINT_FROM_LAT_LON_V1".equals(constructor.path("constructorId").asText());
@@ -110,11 +113,11 @@ final class RowModelV2Checks {
       for (var arg : constructor.get("inputs")) {
         String input = arg.get("fieldName").asText();
         if (!input.equals(field)) dependency(field, input, deps);
-        require(seen.add(input) && (point ? !profile.columns.get(input).path("type").asText().equals("boolean")
-            : text(input)), "INPUT_DEPENDENCY");
+        proposal(seen.add(input) && (point ? !profile.columns.get(input).path("type").asText().equals("boolean")
+            : text(input)), INPUT_DEPENDENCY);
         roles.add(arg.path("role").asText());
       }
-      require(seen.contains(field) && (!point || roles.equals(Set.of("lat", "lon"))), "INPUT_DEPENDENCY");
+      proposal(seen.contains(field) && (!point || roles.equals(Set.of("lat", "lon"))), INPUT_DEPENDENCY);
     }
     if (indexed(leaf)) {
       var rule = leaf.at("/codelist/rule");
@@ -141,13 +144,26 @@ final class RowModelV2Checks {
       String kind = profile.schema ? (pair ? "ATTESTED" : "DECLARED") : "OBSERVED";
       require(text(field) && list.get("propertyIri").equals(leaf.at("/target/propertyIri"))
           && strings(leaf.get("evidenceRefs")).contains(id) && profile.kind(id).equals(kind), "CODELIST_PIN");
-      require(list.has("descriptionField") == pair, "PAIR_FIELD");
+      proposal(list.has("descriptionField") == pair, PAIR_FIELD);
       if (list.has("descriptionField")) {
         String input = list.get("descriptionField").asText();
         dependency(field, input, deps);
-        require(text(input), "PAIR_FIELD");
+        proposal(text(input), PAIR_FIELD);
       }
     }
+  }
+
+  private Map<String, Set<String>> conditions(JsonNode group) {
+    var tests = new HashMap<String, Set<String>>();
+    for (var when : group.get("when")) {
+      String field = when.get("field").asText();
+      proposal(include(profile.leaves.get(field)), EXCLUDED_CONDITION);
+      var values = new HashSet<>(strings(when.get("in")));
+      if (tests.containsKey(field)) values.retainAll(tests.get(field));
+      proposal(!values.isEmpty(), "GROUP_EMPTY", GROUP_CONDITION);
+      tests.put(field, values);
+    }
+    return tests;
   }
 
   // Standalone partition checks have no pinned vocabulary or node assessment.
@@ -159,16 +175,8 @@ final class RowModelV2Checks {
     String fallback = null;
     var dimensions = new TreeSet<String>();
     for (var item : profile.groups.entrySet()) {
-      var tests = new HashMap<String, Set<String>>();
-      for (var when : item.getValue().get("when")) {
-        String field = when.get("field").asText();
-        require(include(profile.leaves.get(field)), "EXCLUDED_CONDITION");
-        var values = new HashSet<>(strings(when.get("in")));
-        if (tests.containsKey(field)) values.retainAll(tests.get(field));
-        require(!values.isEmpty(), "GROUP_EMPTY");
-        tests.put(field, values);
-        dimensions.add(field);
-      }
+      var tests = conditions(item.getValue());
+      dimensions.addAll(tests.keySet());
       if (tests.isEmpty()) fallback = item.getKey();
       else conditions.put(item.getKey(), tests);
     }

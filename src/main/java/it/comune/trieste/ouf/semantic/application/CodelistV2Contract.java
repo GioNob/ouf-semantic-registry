@@ -129,10 +129,10 @@ final class CodelistV2Contract {
   static void validity(JsonNode validity, JsonNode context) {
     shape(validity,"validity");
     String from = validity.get("from").textValue(), until = validity.get("until").textValue();
-    require((from == null || date(from)) && (until == null || date(until))
+    require(date(context.path("observedDate").textValue()), "CODELIST_PERIOD");
+    proposal((from == null || date(from)) && (until == null || date(until))
         && (from == null || until == null || from.compareTo(until) < 0)
-        && (!validity.has("date") || date(validity.get("date").asText()))
-        && date(context.path("observedDate").textValue()), "CODELIST_PERIOD");
+        && (!validity.has("date") || date(validity.get("date").asText())), ProposalRefusal.Reason.CODELIST_PERIOD);
     if (validity.has("observedDate")) same(validity,context,"sourceCurrent","observedDate");
   }
 

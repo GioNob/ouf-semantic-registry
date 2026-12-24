@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.application;
 
+import static it.comune.trieste.ouf.semantic.application.ProposalRefusal.Reason.*;
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -55,7 +56,7 @@ final class RowModelProfile {
     groups = index(plan.get("groups"), "id");
     leaves = index(plan.get("leaves"), "field");
     maps = index(plan.get("valueMaps"), "valueMapRef");
-    require(columns.keySet().equals(leaves.keySet()), "LEAF_COVERAGE");
+    proposal(columns.keySet().equals(leaves.keySet()), LEAF_COVERAGE);
     Set<String> used = new HashSet<>();
     leaves.forEach((field, leaf) -> {
       if (include(leaf)) included.add(field);
@@ -64,7 +65,7 @@ final class RowModelProfile {
     require(used.equals(maps.keySet()), "MAP_REFERENCE");
     if (v2 && !schema && !localKey && RowModelLocalKey.governed(model))
       for (var group : groups.values()) if (include(group))
-        require(included.containsAll(strings(group.path("key"))), "CSV_LOCAL_KEY_USAGE");
+        proposal(included.containsAll(strings(group.path("key"))), CSV_LOCAL_KEY_USAGE);
     groups(projection.path("key"), included);
     nodes(included);
     leaves.forEach(this::leaf);
@@ -166,24 +167,27 @@ final class RowModelProfile {
   }
 
   private void groups(JsonNode declared, Set<String> included) {
-    require(groups.values().stream().anyMatch(RowModelProfile::include), "NO_RECORD_GROUP");
+    proposal(groups.values().stream().anyMatch(RowModelProfile::include), NO_RECORD_GROUP);
     int defaults = 0;
     for (var group : groups.values()) {
-      if (v2 && !include(group)) require(!group.path("reason").asText().isBlank(), "EXCLUSION_REASON");
+      if (v2 && !include(group)) proposal(!group.path("reason").asText().isBlank(), "EXCLUSION_REASON", GROUP_REASON);
       var key = strings(group.path("key"));
-      require(mandatory.containsAll(key) && included.containsAll(key), "RECORD_KEY");
+      proposal(mandatory.containsAll(key) && included.containsAll(key), RECORD_KEY);
       if (v2 && !localKey && include(group) && key.size() > 1)
-        for (String field : key) require(columns.get(field).path("enum").size() != 1, "KEY_NOT_MINIMAL");
-      if (schema && include(group) && !declared.isEmpty()) require(declared.equals(group.get("key")), "DECLARED_KEY_ORDER");
+        for (String field : key)
+          proposal(columns.get(field).path("enum").size() != 1, "KEY_NOT_MINIMAL", KEY_UNIQUENESS_OR_MINIMALITY);
+      if (schema && include(group) && !declared.isEmpty())
+        proposal(declared.equals(group.get("key")), "DECLARED_KEY_ORDER", RECORD_KEY);
       keys.addAll(key);
       if (group.get("when").isEmpty()) defaults++;
     }
-    require(defaults <= 1, "DUPLICATE_DEFAULT");
+    proposal(defaults <= 1, DUPLICATE_DEFAULT);
     for (var group : groups.values()) for (var condition : group.get("when")) {
       String field = condition.get("field").asText();
-      require(columns.containsKey(field) && !keys.contains(field) && arrays.get(field).isEmpty(), "GROUP_CONDITION");
+      proposal(columns.containsKey(field) && !keys.contains(field) && arrays.get(field).isEmpty(), GROUP_CONDITION);
       var enumeration = columns.get(field).path("enum");
-      if (!enumeration.isEmpty()) require(strings(enumeration).containsAll(strings(condition.get("in"))), "GROUP_ENUM");
+      if (!enumeration.isEmpty())
+        proposal(strings(enumeration).containsAll(strings(condition.get("in"))), "GROUP_ENUM", GROUP_CONDITION);
     }
   }
 
@@ -191,43 +195,43 @@ final class RowModelProfile {
     var roots = plan.get("roots");
     var resolved = new HashSet<String>();
     for (String name : nodes.keySet()) {
-      require(!roots.has(name), "ROOT_SHADOW");
+      proposal(!roots.has(name), ROOT_SHADOW);
       var chain = new LinkedHashSet<String>();
       String parent = name;
       while (!roots.has(parent) && !resolved.contains(parent)) {
-        require(nodes.containsKey(parent), "UNKNOWN_PARENT");
-        require(chain.add(parent), "NODE_CYCLE");
+        proposal(nodes.containsKey(parent), UNKNOWN_PARENT);
+        proposal(chain.add(parent), NODE_CYCLE);
         parent = nodes.get(parent).get("parent").asText();
       }
       for (String id : chain.reversed()) {
         var node = nodes.get(id);
         proofs(node);
         String portion = node.get("portion").asText();
-        require(arrays.containsKey(portion), "NODE_PORTION");
+        proposal(arrays.containsKey(portion), NODE_PORTION);
         var ancestor = nodes.get(node.get("parent").asText());
         if (ancestor != null) {
           String base = ancestor.get("portion").asText();
-          require(base.equals(portion) || portion.startsWith(base + "/"), "NODE_SCOPE");
+          proposal(base.equals(portion) || portion.startsWith(base + "/"), NODE_SCOPE);
         }
         for (var step : node.get("path")) {
           var key = strings(step.get("key"));
-          require(included.containsAll(key), "NODE_KEY");
-          for (String field : key) require(arrays.get(portion).containsAll(arrays.get(field)), "KEY_SCOPE");
+          proposal(included.containsAll(key), NODE_KEY);
+          for (String field : key) proposal(arrays.get(portion).containsAll(arrays.get(field)), KEY_SCOPE);
           if (v2) {
             for (String field : key) {
               var component = leaves.get(field);
-              require(!component.has("constructor") && !component.has("transformations")
-                  && !component.has("valueMapRef") && !component.has("nativeList"), "IDENTITY_INPUT");
+              proposal(!component.has("constructor") && !component.has("transformations")
+                  && !component.has("valueMapRef") && !component.has("nativeList"), "IDENTITY_INPUT", NODE_KEY);
             }
           }
           if (step.has("recordGroup")) {
             var target = groups.get(step.get("recordGroup").asText());
-            if (v2) require(target != null && target.path("classIri").equals(step.get("classIri"))
+            if (v2) proposal(target != null && target.path("classIri").equals(step.get("classIri"))
                 && (!step.has("identityScope") || step.get("identityScope").equals(target.get("scope")))
                 && (!new HashSet<>(key).equals(new HashSet<>(strings(target.path("key"))))
-                    || key.equals(strings(target.path("key")))), "RECORD_GROUP_IDENTITY");
-            require(target != null && include(target) && signature(key).equals(signature(strings(target.get("key")))),
-                "RECORD_GROUP_REF");
+                    || key.equals(strings(target.path("key")))), "RECORD_GROUP_IDENTITY", RECORD_GROUP_REF);
+            proposal(target != null && include(target) && signature(key).equals(signature(strings(target.get("key")))),
+                RECORD_GROUP_REF);
           }
         }
         order.add(id);
@@ -242,10 +246,10 @@ final class RowModelProfile {
 
   private void leaf(String field, JsonNode leaf) {
     proofs(leaf);
-    if (v2 && !include(leaf)) require(!leaf.path("reason").asText().isBlank(), "EXCLUSION_REASON");
+    if (v2 && !include(leaf)) proposal(!leaf.path("reason").asText().isBlank(), "EXCLUSION_REASON", LEAF_COVERAGE);
     for (String dep : strings(leaf.get("dependsOn"))) {
-      require(columns.containsKey(dep) && !field.equals(dep), "DEPENDENCY_REF");
-      require(arrays.get(field).containsAll(arrays.get(dep)), "ARRAY_DEPENDENCY");
+      proposal(columns.containsKey(dep) && !field.equals(dep), "DEPENDENCY_REF", INPUT_DEPENDENCY);
+      proposal(arrays.get(field).containsAll(arrays.get(dep)), "ARRAY_DEPENDENCY", INPUT_DEPENDENCY);
     }
     if (include(leaf)) owner(field, leaf.get("target"));
     for (var choice : leaf.get("alternatives")) owner(field, choice.get("target"));
@@ -254,12 +258,12 @@ final class RowModelProfile {
   private void owner(String field, JsonNode target) {
     String name = target.get("node").asText();
     var node = nodes.get(name);
-    require(node != null || plan.get("roots").has(name), "UNKNOWN_TARGET");
+    proposal(node != null || plan.get("roots").has(name), "UNKNOWN_TARGET", UNKNOWN_PARENT);
     if (node != null) {
       String portion = node.get("portion").asText();
-      require(arrays.get(field).containsAll(arrays.get(portion)), "TARGET_SCOPE");
+      proposal(arrays.get(field).containsAll(arrays.get(portion)), "TARGET_SCOPE", NODE_SCOPE);
       if (v2 && schema && !portion.isEmpty())
-        require(field.equals(portion) || field.startsWith(portion + "/"), "TARGET_PORTION");
+        proposal(field.equals(portion) || field.startsWith(portion + "/"), "TARGET_PORTION", NODE_PORTION);
     }
   }
 }

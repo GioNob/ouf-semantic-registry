@@ -87,7 +87,7 @@ final class CodelistV2Exchange {
       keys.addAll(List.of("context","observationCount","evidenceHash"));
       shape(request.get("evidenceHash"),"hash");
       shape(request.get("observationCount"),"positive");
-      require(request.get("observationCount").longValue() <= 100000,"CODELIST_LIMIT");
+      proposal(request.get("observationCount").longValue() <= 100000,"CODELIST_LIMIT",ProposalRefusal.Reason.ROW_SIZE);
       if (request.has("offset")) {
         keys.addAll(List.of("offset","observations","pageHash"));
         shape(request.get("offset"),"count");
@@ -102,7 +102,7 @@ final class CodelistV2Exchange {
       }
     } else {
       keys.add("evidence");
-      require(request.at("/evidence/observations").size() <= 100000,"CODELIST_LIMIT");
+      proposal(request.at("/evidence/observations").size() <= 100000,"CODELIST_LIMIT",ProposalRefusal.Reason.ROW_SIZE);
       observations(request.get("evidence"),third);
     }
     require(request.size() == keys.size() && keys.stream().allMatch(request::has),"CODELIST_REQUEST");

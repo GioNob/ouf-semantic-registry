@@ -8,6 +8,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Semaphore;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.ResponseEntity;
@@ -322,12 +323,24 @@ public final class RowModelApi implements RowModelDatabaseErrors {
     if (missing.retryAfter != null) response.header("Retry-After", Long.toString(seconds(missing.retryAfter)));
     return response.build();
   }
+  /** Only the reason crosses the boundary: no detail, value or column name. */
+  @ExceptionHandler(ProposalRefusal.class)
+  ResponseEntity<Map<String,Object>> wrong(ProposalRefusal refusal) {
+    invalid(refusal);
+    return code(400, refusal.reason.name());
+  }
+  private static ResponseEntity<Map<String,Object>> code(int status, String code) {
+    return ResponseEntity.status(status).contentType(org.springframework.http.MediaType.APPLICATION_PROBLEM_JSON)
+        .body(Map.of("code", code, "status", status));
+  }
   @ExceptionHandler({IllegalArgumentException.class, IOException.class})
   ResponseEntity<Void> invalid(Exception refused) {
-    // The caller learns nothing more. The operator needs the failed check: fixed codes and positions, never content.
+    // Without a code the caller knows that the proposal is not the cause.
+    // The operator needs the failed check: fixed codes and positions, never content.
     String code = refused.getMessage();
     var where = java.util.Arrays.stream(refused.getStackTrace())
-        .filter(f -> f.getClassName().startsWith("it.comune.trieste.ouf.") && !f.getMethodName().equals("require"))
+        .filter(f -> f.getClassName().startsWith("it.comune.trieste.ouf.")
+            && !Set.of("require", "proposal", "bounded").contains(f.getMethodName()))
         .findFirst().map(f -> f.getFileName() + ":" + f.getLineNumber()).orElse("UNKNOWN");
     org.slf4j.LoggerFactory.getLogger(RowModelApi.class).warn("ROW_MODEL_REQUEST_REJECTED code={} at={}",
         code != null && code.matches("[A-Z][A-Z0-9_]{2,63}") ? code : refused.getClass().getSimpleName(), where);
@@ -335,6 +348,12 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   }
   @ExceptionHandler(RowModelRemote.TooLarge.class)
   ResponseEntity<Void> tooLarge() { return ResponseEntity.status(413).build(); }
+  /** Waiting cannot renew the proof and the proposal is not wrong: the caller has the column verified again. */
+  @ExceptionHandler(RowModelRemote.StaleProof.class)
+  ResponseEntity<Map<String,Object>> stale(RowModelRemote.StaleProof failure) {
+    ProblemHandler.rowConflict(failure);
+    return code(409, RowModelRemote.StaleProof.CODE);
+  }
   @ExceptionHandler(RowModelRemote.Stale.class)
   ResponseEntity<Void> stale(RowModelRemote.Stale failure) { return ProblemHandler.rowConflict(failure); }
   @ExceptionHandler(RowModelGateway.Rejected.class)

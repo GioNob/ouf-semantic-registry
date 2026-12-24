@@ -82,17 +82,19 @@ final class CsvReaderBinding {
       var assessed = request.path("target");
       var path = path(profile, target);
       var assessedBatch = Batch.from(request);
-      require(batch.equals(assessedBatch)
-          && (RULES.equals(binding.path("rules").textValue())
-              || columns && AssessmentRules.COLUMN_VERSION.equals(binding.path("rules").textValue()))
-          && pin.digest().equals(binding.path("pinHash").textValue())
-          && authority != null && canonical(JSON.valueToTree(authority)).equals(canonical(binding.path("authority")))
-          && generation.equals(binding.path("mirrorGeneration").textValue())
+      // First what the proof is about: a proof of something else is refused and never verified again.
+      require(batch.equals(assessedBatch) && authority != null
           && "FIT".equals(binding.at("/result/verdict").textValue())
           && profile.plan.at("/roots/record").equals(binding.at("/context/rowClassRef"))
           && path.equals(strings(assessed.path("path"))) && assessed.path("ordinal").asInt(-1) == i
           && id.equals(assessed.at("/transform/id").asText()) && assessed.at("/transform/version").asInt() == 1
           && proofs.digest().equals(assessed.at("/transform/args/proofHash").textValue()), BINDING);
+      // Then what it was verified under. When that has changed the proposal is not wrong, the proof is out of date.
+      if (!(RULES.equals(binding.path("rules").textValue())
+              || columns && AssessmentRules.COLUMN_VERSION.equals(binding.path("rules").textValue()))
+          || !pin.digest().equals(binding.path("pinHash").textValue())
+          || !canonical(JSON.valueToTree(authority)).equals(canonical(binding.path("authority")))
+          || !generation.equals(binding.path("mirrorGeneration").textValue())) throw new RowModelRemote.StaleProof();
       if (binding.hasNonNull("csv")) require(path.getLast().equals(binding.at("/csv/term/iri").asText())
           && "COLUMN".equals(binding.at("/csv/term/role").asText()), BINDING);
       int matches = 0;
