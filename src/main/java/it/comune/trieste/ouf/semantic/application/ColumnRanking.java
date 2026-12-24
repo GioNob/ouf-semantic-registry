@@ -15,15 +15,29 @@ final class ColumnRanking {
       .thenComparingInt(h -> h.path().size()).thenComparing(h -> String.join("\0",h.path()));
   private record Path(Node node, List<Edge> steps, int extra) {}
   private record Fit(boolean compatible, String reader) {}
-  private record Candidate(Leaf leaf, Match match, Fit fit, Role role, double penalty) {}
+  private record Candidate(Leaf leaf, Match match, Fit fit, Role role, double penalty) {
+    boolean offered(boolean named) {
+      if (!named && leaf.distance()>=Integer.MAX_VALUE-1) return false;
+      return match.touched() || named && leaf.identification()!=null;
+    }
+  }
+  /** The share of the title that a text explains decides how much of its worth remains. */
+  private record Worth(double direct, double identity, double silent, double penalty) {
+    double bound() { return Math.max(direct,identity-silent)-penalty; }
+    double score(double coverage) { return Math.max(coverage*direct,coverage*identity-silent)-penalty; }
+  }
   private final Intent intent;
   private final ColumnIndex index;
   private final Title title;
+  /** What the shape of the values suggests: words are the name of an object, numbers are its code. */
+  private final Role preferred;
   private final Node root;
   private final Map<Node,List<Candidate>> candidates = new IdentityHashMap<>();
   private final Map<Term,Match> matches = new IdentityHashMap<>(), own = new IdentityHashMap<>();
   // Texts and vocabularies are ranked apart. Neither may push the other kind out of the proposals.
   private final List<Hit> texts = new ArrayList<>(), vocabularies = new ArrayList<>();
+  /** The code or the name that comes after the other one of the same object. */
+  private final Map<List<String>,List<String>> follows = new HashMap<>();
   private int evaluations;
   private boolean truncated;
 
@@ -32,6 +46,11 @@ final class ColumnRanking {
     this.root = root;
     this.intent = intent;
     title = index.lexicon.new Title(intent.title());
+    preferred = switch (intent.shape()) {
+      case TEXT -> Role.NAME;
+      case INTEGER, CODE -> Role.IDENTIFIER;
+      case DATE, UNCERTAIN -> null;
+    };
   }
 
   static Response search(ColumnIndex index, Request request, int maxPaths) {
@@ -80,17 +99,39 @@ final class ColumnRanking {
     if (!texts.isEmpty()) best = Math.max(best,texts.getFirst().score());
     int first = best;
     // A vocabulary slightly above the texts of its own link must not shorten their window.
-    var all = java.util.stream.Stream.concat(vocabularies.stream().filter(h -> h.score() >= first-WINDOW),
-        texts.stream().filter(h -> h.score() >= texts.getFirst().score()-WINDOW)).sorted(ORDER).toList();
+    var all = shaped(java.util.stream.Stream.concat(vocabularies.stream().filter(h -> h.score() >= first-WINDOW),
+        texts.stream().filter(h -> h.score() >= texts.getFirst().score()-WINDOW)).sorted(ORDER).toList());
     var chosen = new ArrayList<>(all.subList(0,Math.min(limit,all.size())));
     // The values decide between the two kinds, so the best of each stays among the proposals.
     if (limit > 1) for (var kind : List.of(vocabularies,texts))
-      if (!kind.isEmpty() && all.contains(kind.getFirst()) && !chosen.contains(kind.getFirst()))
-        chosen.set(limit-1,kind.getFirst());
-    chosen.sort(ORDER);
+      all.stream().filter(kind::contains).findFirst().filter(h -> !chosen.contains(h))
+          .ifPresent(h -> chosen.set(limit-1,h));
+    // The published order is that of the scores: one point apart is enough.
+    for (int i=1; i<chosen.size(); i++) {
+      Hit before = chosen.get(i-1), hit = chosen.get(i);
+      if (hit.score() > before.score()) hit = scored(hit,before.score());
+      if (ORDER.compare(before,hit) > 0) hit = scored(hit,before.score()-1);
+      chosen.set(i,hit);
+    }
     chosen.replaceAll(new Differences(index.terms,intent.languages(),List.copyOf(chosen))::shown);
     String state = !complete ? "INCOMPLETE" : chosen.isEmpty() ? "NONE" : "PROPOSALS";
     return new Result(intent.id(),state,all.size()>limit,complete,List.copyOf(chosen));
+  }
+
+  private List<Hit> shaped(List<Hit> hits) {
+    var shaped = new ArrayList<>(hits);
+    for (var hit : hits) {
+      var before = follows.get(hit.path());
+      int place = shaped.indexOf(hit);
+      for (int i=place+1; i<shaped.size(); i++)
+        if (shaped.get(i).path().equals(before)) { shaped.add(place,shaped.remove(i)); break; }
+    }
+    return shaped;
+  }
+
+  private static Hit scored(Hit hit, int score) {
+    return new Hit(hit.semanticId(),hit.semanticVersion(),hit.revisionId(),hit.path(),hit.label(),score,
+        hit.reasons(),hit.reader());
   }
 
   private static DataType expected(String range) {
@@ -107,7 +148,7 @@ final class ColumnRanking {
       case INTEGER -> DataType.INTEGER;
       case CODE -> DataType.STRING;
       case DATE -> DataType.DATE;
-      case UNCERTAIN -> intent.type()==DataType.STRING ? DataType.UNKNOWN : intent.type();
+      case UNCERTAIN, TEXT -> intent.type()==DataType.STRING ? DataType.UNKNOWN : intent.type();
     };
     var match = fit(p,actual);
     // Choose one representation for the entire conjunction, never one per clause.
@@ -238,6 +279,22 @@ final class ColumnRanking {
       keep(vocabularies,hit(path,path.steps.getLast().link(),false,best-cost,reasons,"IDENTITY"));
   }
 
+  private Worth worth(Candidate candidate, boolean named, boolean row, double fraction, double cost) {
+    var leaf = candidate.leaf;
+    double penalty = cost + candidate.penalty;
+    if (candidate.role!=null && intent.shape()!=Shape.UNCERTAIN && intent.shape()!=Shape.TEXT
+        && !(candidate.role==Role.IDENTIFIER && preferred==Role.IDENTIFIER)) penalty += .12;
+    return new Worth(candidate.match.touched() ? .3+.7*candidate.match.fraction() : 0,
+        named && leaf.identification()!=null ? .3+.7*(row ? 1 : fraction) : 0,
+        candidate.penalty>0 ? 0 : .20*candidate.match.silent()+.03*leaf.distance(),penalty);
+  }
+
+  private double coverage(Candidate candidate, Map<Integer,Double> used) {
+    var explained = new HashMap<>(used);
+    merge(explained,candidate.match);
+    return title.coverage(explained,candidate.role);
+  }
+
   private void consider(Path path) {
     if (path.steps.size()>=2 && !named(path.steps.getLast())) return;
     if (detour(path)) return;
@@ -279,24 +336,31 @@ final class ColumnRanking {
       consider(path,used,fraction,cost,reasons);
       if (truncated) return;
     }
-    for (var candidate : candidates.computeIfAbsent(path.node,this::candidates)) {
+    var here = candidates.computeIfAbsent(path.node,this::candidates);
+    // The code and the name of the same object: the shape of the values decides which comes first, unless the
+    // title says more of the other one. The first takes the place of the second, which follows it.
+    Candidate first = null;
+    double level = 0, most = 0;
+    for (var c : here) if (preferred!=null && c.role==preferred && c.offered(named)) {
+      double score = worth(c,named,row,fraction,cost).score(coverage(c,used));
+      if (score>=THRESHOLD && (first==null || score>level)) { first = c; level = score; }
+    }
+    if (first!=null) most = coverage(first,used);
+    for (var c : here) if (first!=null && c.role!=null && c.role!=preferred && c.offered(named)) {
+      double coverage = coverage(c,used);
+      if (coverage>most) continue;
+      level = Math.max(level,worth(c,named,row,fraction,cost).score(coverage));
+      follows.put(iris(path,c.leaf.property()),iris(path,first.leaf.property()));
+    }
+    for (var candidate : here) {
       var leaf = candidate.leaf;
       var p = leaf.property();
-      if (!named && leaf.distance()>=Integer.MAX_VALUE-1) continue;
-      if (!candidate.match.touched() && (!named || leaf.identification()==null)) continue;
-      double direct = candidate.match.touched() ? .3+.7*candidate.match.fraction() : 0;
-      double identity = named && leaf.identification()!=null ? .3+.7*(row ? 1 : fraction) : 0;
-      double silent = candidate.penalty>0 ? 0 : .20*candidate.match.silent()+.03*leaf.distance();
-      boolean code = intent.shape()==Shape.CODE || intent.shape()==Shape.INTEGER;
-      double penalty = cost + candidate.penalty;
-      if (candidate.role!=null && intent.shape()!=Shape.UNCERTAIN && !(candidate.role==Role.IDENTIFIER && code))
-        penalty += .12;
-      if (!competitive(texts,Math.max(direct,identity-silent)-penalty)) continue;
+      if (!candidate.offered(named)) continue;
+      var worth = worth(candidate,named,row,fraction,cost);
+      double raised = candidate==first ? level : 0;
+      if (!competitive(texts,Math.max(raised,worth.bound()))) continue;
       if (++evaluations > MAX_EVALUATIONS) { truncated=true; return; }
-      var explained = new HashMap<>(used);
-      merge(explained,candidate.match);
-      double coverage = title.coverage(explained,candidate.role);
-      double score = Math.max(coverage*direct,coverage*identity-silent)-penalty;
+      double score = Math.max(raised,worth.score(coverage(candidate,used)));
       if (!competitive(texts,score)) continue;
       var reasons = new ArrayList<String>();
       if (candidate.match.touched()) reasons.add("PROPERTY_LABEL");
@@ -310,10 +374,17 @@ final class ColumnRanking {
     }
   }
 
-  private Hit hit(Path path, Term p, boolean leaf, double score, List<String> reasons, String reader) {
+  private static List<Term> steps(Path path, Term leaf) {
     var steps = new ArrayList<Term>();
     for (var step : path.steps) steps.add(step.link());
-    if (leaf) steps.add(p);
+    if (leaf!=null) steps.add(leaf);
+    return steps;
+  }
+
+  private static List<String> iris(Path path, Term leaf) { return steps(path,leaf).stream().map(Term::iri).toList(); }
+
+  private Hit hit(Path path, Term p, boolean leaf, double score, List<String> reasons, String reader) {
+    var steps = steps(path,leaf ? p : null);
     String label = String.join(" → ",steps.stream().map(t -> t.label(intent.languages())).toList())
         .replaceAll("[\\p{Cc}\\s]+"," ").strip();
     return new Hit(p.iri(),p.version(),p.revision(),steps.stream().map(Term::iri).toList(),clip(label,90),

@@ -393,7 +393,7 @@ class ColumnMeaningTest {
     var json=RowModelJson.JSON;
     var args=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(getClass().getResourceAsStream("/column-request.json"));
     var request=parse(args);
-    assertThat(request.intents()).extracting(Intent::shape).containsExactly(Shape.UNCERTAIN,Shape.UNCERTAIN);
+    assertThat(request.intents()).extracting(Intent::shape).containsExactly(Shape.TEXT,Shape.UNCERTAIN);
     for (String pointer : List.of("", "/intents/0","/intents/0/summary","/intents/0/summary/readers",
         "/intents/0/summary/readers/INTEGER_V1","/intents/0/summary/readers/DATE_ISO_V1")) {
       var wrong=args.deepCopy();
@@ -406,6 +406,9 @@ class ColumnMeaningTest {
     }
     var summary=(com.fasterxml.jackson.databind.node.ObjectNode)args.at("/intents/0/summary");
     var integers=(com.fasterxml.jackson.databind.node.ObjectNode)summary.at("/readers/INTEGER_V1");
+    // A single number among the words, and the values have no clear shape.
+    integers.put("validCount",1).put("invalidCount",99);
+    assertThat(parse(args).intents().getFirst().shape()).isEqualTo(Shape.UNCERTAIN);
     integers.put("validCount",100);
     assertThatThrownBy(() -> parse(args)).isInstanceOf(IllegalArgumentException.class);
     integers.put("invalidCount",0);

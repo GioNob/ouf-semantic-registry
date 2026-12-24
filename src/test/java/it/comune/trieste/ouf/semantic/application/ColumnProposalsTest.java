@@ -104,4 +104,23 @@ class ColumnProposalsTest {
     assertThat(hits).filteredOn(h -> h.semanticId().equals(B+"beta")).singleElement()
         .satisfies(h -> assertThat(h.label()).contains(shown));
   }
+
+  @ParameterizedTest @EnumSource(Shape.class)
+  void theShapeOfTheValuesOrdersNameAndCode(Shape shape, @TempDir Path temp) throws Exception {
+    var search = search(temp.resolve("m"),"");
+    boolean words = shape==Shape.TEXT, code = shape==Shape.CODE || shape==Shape.INTEGER;
+    // Generic on both sides: without a clear shape the order is that of the path.
+    var borgo = search.paths("borgo",shape);
+    assertThat(borgo).containsExactlyElementsOf(words ? List.of(List.of(B+"haBorgo",NAME),List.of(B+"haBorgo",CODE))
+        : List.of(List.of(B+"haBorgo",CODE),List.of(B+"haBorgo",NAME)));
+    // The code of the class is declared as such by its family.
+    var valle = search.paths("valle",shape);
+    int own = valle.indexOf(List.of(B+"haValle",B+"sigla")), name = valle.indexOf(List.of(B+"haValle",NAME));
+    if (words) assertThat(name).isNotNegative().isLessThan(own);
+    if (code) assertThat(own).isZero();
+    // A title that says which one it wants is not overruled.
+    assertThat(search.paths("codice borgo",shape).getFirst()).containsExactly(B+"haBorgo",CODE);
+    assertThat(search.paths("codice valle",shape).getFirst()).containsExactly(B+"haValle",B+"sigla");
+    if (!code) assertThat(search.paths("nome valle",shape).getFirst()).containsExactly(B+"haValle",NAME);
+  }
 }

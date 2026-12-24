@@ -13,7 +13,7 @@ public final class ColumnMeaning {
   private ColumnMeaning() {}
   public static final String CONTRACT = "ouf.semantic.published-batch.v2";
   public static final String VERSION = "D187-v1";
-  enum Shape { UNCERTAIN, INTEGER, CODE, DATE }
+  enum Shape { UNCERTAIN, TEXT, INTEGER, CODE, DATE }
   record Intent(String id, String title, List<String> languages, DataType type, Shape shape, boolean outsideInt) {}
   public record Request(UUID publicationSetId, String rowClassRef, int maxDepth, int limitPerIntent,
                         List<Intent> intents) {}
@@ -96,6 +96,8 @@ public final class ColumnMeaning {
         if (n > 0 && whole == n && zeros > 0) shape = Shape.CODE;
         else if (n > 0 && whole == n && over == 0) shape = Shape.INTEGER;
         if (n > 0 && dates == n) shape = Shape.DATE;
+        // No cell is a whole number or a date: these are words, or codes that no measure tells from words.
+        if (n > 0 && whole + dates == 0) shape = Shape.TEXT;
       }
       intents.add(new Intent(id, text(item, "intent", 256), List.copyOf(selected), type, shape, outside));
     }
