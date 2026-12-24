@@ -580,13 +580,14 @@ public final class RowModelRemote {
         binding.basisHash(), scope(practice, command), pin.digest(), hash(identity));
   }
 
-  // What is being verified. Permissions are not part of it: every step checks the live ones.
+  // What is being verified. Permissions are not part of it: every step checks the live ones. Nor is the length of a page:
+  // up to 512 it was, and a verification already open must find itself again.
   private String intent(RowModelCsvStore.Review review, RowModelCatalog.Release release, int pageSize, RowModelPins.Pin pin) {
     String basisHash = review.basis();
     if (pin.proofs() != null) return CsvReaderRecovery.PREFIX + hash(JSON.createArrayNode().add(basisHash)
-        .add(release.view().generation()).add(pageSize).add(pin.digest()).add(pin.proofs().digest()).add(review.identity()));
+        .add(release.view().generation()).add(Math.min(pageSize, 512)).add(pin.digest()).add(pin.proofs().digest()).add(review.identity()));
     return RowModelCsvStore.intent(JSON.createArrayNode().add(basisHash)
-        .add(release.view().generation()).add(pageSize));
+        .add(release.view().generation()).add(Math.min(pageSize, 512)));
   }
 
   private ObjectNode review(ObjectNode command, ObjectNode basis, RowModelCatalog.Release release,

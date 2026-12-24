@@ -710,7 +710,7 @@ class RowModelV2Test {
     assertThat(request.get("analysisId")).isEqualTo(basis.get("analysisId"));
     assertThat(request.get("practiceRef").asText()).isEqualTo(UUID.fromString(request.get("practiceRef").asText()).toString());
     assertThat(request.get("expectedVersion").isIntegralNumber()).isTrue();
-    assertThat(request.get("limit").asInt()).isBetween(1, 512);
+    assertThat(request.get("limit").asInt()).isBetween(1, RowModelLimits.CONTRACT.pageRows());
     assertThat(request.get("profileHash").textValue()).isEqualTo(hash(basis.get("source")));
     int offset = request.get("offset").asInt();
     var page = JSON.createObjectNode().put("offset", offset).put("profileHash", hash(basis.get("source")));
@@ -1294,7 +1294,8 @@ class RowModelV2Test {
         source.schemaHash(), profileHash, source.contracts(), List.of(), List.of(), List.of());
     remote = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of(large)), store, csv);
     doAnswer(call -> {
-      int offset = read(call.getArgument(0, byte[].class)).get("offset").asInt(), end = Math.min(offset + 512, rows);
+      var asked = read(call.getArgument(0, byte[].class));
+      int offset = asked.get("offset").asInt(), end = Math.min(offset + asked.get("limit").asInt(), rows);
       pages++;
       var page = JSON.createObjectNode().put("profileHash", profileHash).put("offset", offset);
       if (end == rows) page.putNull("nextOffset");
@@ -1308,7 +1309,7 @@ class RowModelV2Test {
       return bytes(ack());
     }).when(owner).attest(any());
     assertThat(assess().get("state").asText()).as("%s", sent).isEqualTo("PASS");
-    assertThat(pages).isEqualTo(196);
+    assertThat(pages).isEqualTo(13);
   }
 
   @Test void groupOverlapDuplicateMissingKeysAndUnmotivatedExclusionFail() throws Exception {

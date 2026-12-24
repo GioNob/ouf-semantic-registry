@@ -26,6 +26,7 @@ class RowModelReplicaTest {
   @Autowired TransactionTemplate tx;
   private static final Instant START = Instant.parse("2026-12-01T10:00:00Z");
   private final List<Long> offsets = new ArrayList<>();
+  final List<Integer> limits = new ArrayList<>();
   private final RowModelGateway owner = mock(RowModelGateway.class);
 
   @BeforeEach void checkBeforeDispatch() {
@@ -74,7 +75,7 @@ class RowModelReplicaTest {
       assertThat(page.properties()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder(
           "practiceRef", "analysisId", "expectedVersion", "profileHash", "offset", "limit");
       assertThat(page.path("profileHash").asText()).isEqualTo(source.profileHash());
-      assertThat(page.path("limit").asInt()).isEqualTo(512);
+      limits.add(page.path("limit").asInt());
       int i = page.get("offset").asInt();
       offsets.add((long) i);
       if (interruptEvidence && offsets.size() == 2) throw new RowModelGateway.Unavailable(Duration.ofHours(5));
@@ -143,9 +144,26 @@ class RowModelReplicaTest {
   }
 
   private RowModelRemote dynamic(long elapsed, RowModelCatalog catalog) {
+    return dynamic(elapsed, catalog, RowModelLimits.CONTRACT);
+  }
+
+  private RowModelRemote dynamic(long elapsed, RowModelCatalog catalog, RowModelLimits allowed) {
     var clock = Clock.fixed(START.plusSeconds(elapsed), ZoneOffset.UTC);
     return new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of()), new RowModelProofs(db),
-        new RowModelCsvStore(db, tx, key, clock), new RowModelPins(tenant, catalog, owner, db, clock));
+        new RowModelCsvStore(db, tx, key, clock), new RowModelPins(tenant, catalog, owner, db, clock, allowed));
+  }
+
+  /** A new version, or another setting, must find the verification again and read only what is missing. */
+  @Test void theLengthOfAPageDoesNotRestartAnOpenVerification() {
+    doReturn(canonical(pin()).getBytes(UTF_8)).when(owner).pin(source.profileId(), 1);
+    var catalog = mock(RowModelCatalog.class);
+    when(catalog.snapshot()).thenReturn(RowModelV2Test.release);
+    assertThatThrownBy(() -> dynamic(0, catalog, new RowModelLimits(10_000, 512, 2_000_000, 512))
+        .assess(command, tenant, this::grant)).isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThat(dynamic(18_001, catalog).assess(command, tenant, this::grant).path("state").asText()).isEqualTo("PASS");
+    assertThat(offsets).containsExactly(0L, 1L, 1L);
+    assertThat(limits).containsExactly(512, 512, 8192);
+    verify(owner).attest(any());
   }
 
   static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> deliveryOrders() {
@@ -509,7 +527,7 @@ class RowModelReplicaTest {
     var profile = new RowModelProfile(basis, Map.of());
     assertThatThrownBy(() -> new RowModelLimits(1, 512, 2000000, 512).check(profile.rowCount, profile.columns.size()))
         .isInstanceOf(RowModelRemote.TooLarge.class);
-    assertThatIllegalArgumentException().isThrownBy(() -> new RowModelLimits(10000, 512, 2000000, 513));
+    assertThatIllegalArgumentException().isThrownBy(() -> new RowModelLimits(10000, 512, 2000000, 32769));
   }
 
   @Test void catalogChangeDuringEvidenceCannotAttest() {

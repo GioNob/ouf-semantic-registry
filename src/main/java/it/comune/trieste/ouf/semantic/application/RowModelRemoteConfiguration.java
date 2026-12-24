@@ -108,7 +108,7 @@ public class RowModelRemoteConfiguration {
       JdbcTemplate db, RowModelNegotiation negotiation, @Value("${ouf.semantic.row-model.csv.max-rows:10000}") int rows,
       @Value("${ouf.semantic.row-model.csv.max-columns:512}") int columns,
       @Value("${ouf.semantic.row-model.csv.max-cells:2000000}") int cells,
-      @Value("${ouf.semantic.row-model.csv.page-rows:512}") int pageRows) {
+      @Value("${ouf.semantic.row-model.csv.page-rows:8192}") int pageRows) {
     return new RowModelPins(settings.tenant(), catalog, gateway, db, Clock.systemUTC(),
         new RowModelLimits(rows, columns, cells, pageRows), negotiation.csvReaderProofsV1(), negotiation.codelistV1Enabled());
   }

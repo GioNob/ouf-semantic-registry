@@ -9,8 +9,6 @@ import java.util.function.Function;
 
 /** One bounded, read-only snapshot. Never attest a prefix or mix offsets from different profiles. */
 final class RowModelCsv {
-  private static final int PAGE = 512;
-
   /** Only called on a negotiated, owner-pinned basis, after collecting the entire CSV. */
   static RowModelAssessmentService.Receipt assessLocal(ObjectNode basis, RowModelCatalog.Release release,
       Map<String, List<String>> columns, RowModelCodelist codes) {
@@ -55,7 +53,7 @@ final class RowModelCsv {
     fence.run();
     var claim = store.open(hash(scope), RowModelCsvStore.intent(pin));
     return store.attempt(claim, () -> {
-      var result = collect(gateway::csvEvidence, request.put("profileHash", profileHash).put("limit", PAGE),
+      var result = collect(gateway::csvEvidence, request.put("profileHash", profileHash).put("limit", RowModelLimits.CONTRACT.pageRows()),
           profileHash, profile, fence, store, claim);
       fence.run();
       // Verify the whole population before releasing the claim, even after a restart.
@@ -117,7 +115,8 @@ final class RowModelCsv {
         return Map.of();
       }
       int size = columns.elements().next().size();
-      require(size <= request.get("limit").intValue() && offset + size <= profile.rowCount, "CSV_PAGE_SIZE");
+      // A page already verified may be longer than the pages asked for now.
+      require((cached || size <= request.get("limit").intValue()) && offset + size <= profile.rowCount, "CSV_PAGE_SIZE");
       for (var entry : result.entrySet()) {
         var cells = columns.get(entry.getKey());
         require(cells.isArray() && cells.size() == size, "CSV_ALIGNMENT");
