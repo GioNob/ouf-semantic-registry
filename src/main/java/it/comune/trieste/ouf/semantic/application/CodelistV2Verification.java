@@ -32,8 +32,23 @@ final class CodelistV2Verification {
     void advance(byte[] progress);
   }
   /** All that a search keeps of the rules already compared. The chain proves which ones and in what order. */
-  private record Progress(int compared, String chain, Candidate best, Candidate diagnostic,
-                          String[] agreement, boolean divergent) {}
+  private record Progress(int compared, String chain, Choice firm, Choice weak, Candidate diagnostic) {}
+  /** The best of the plausible rules, and whether any two of them read the same value differently. */
+  private static final class Choice {
+    private Candidate best;
+    private String[] agreement;
+    private boolean divergent;
+    private Choice() {}
+    private Choice(int size) { agreement = new String[size]; }
+    private void add(Candidate candidate, String[] iris) {
+      if (best == null || ORDER.compare(candidate,best)<0) best = candidate;
+      // Compare all plausible pairs, even if the current winner does not resolve this tuple.
+      for (int i=0;i<iris.length;i++) if (iris[i] != null) {
+        if (agreement[i] != null && !agreement[i].equals(iris[i])) divergent = true;
+        agreement[i] = iris[i];
+      }
+    }
+  }
   private static final com.fasterxml.jackson.databind.ObjectMapper STATE = JSON.copy().setVisibility(
       com.fasterxml.jackson.annotation.PropertyAccessor.FIELD,
       com.fasterxml.jackson.annotation.JsonAutoDetect.Visibility.ANY);
@@ -42,7 +57,6 @@ final class CodelistV2Verification {
   private final Runnable fence;
   private final JsonNode proposal;
   private final List<Observation> observations;
-  private final String[] agreement;
   private final String[] confidenceKeys;
   private final Set<String> shortKeys = new HashSet<>();
   private final long start = System.nanoTime();
@@ -57,10 +71,11 @@ final class CodelistV2Verification {
           java.time.Duration.ZERO,"VERIFY_PROGRESS");
     require(elapsed<120_000_000_000L,"CODELIST_SEARCH_LIMIT");
   }
-  private Candidate best, diagnostic;
+  /** Rules with their own support, and rules that only a person can confirm. The second never beat the first. */
+  private Choice firm, weak;
+  private Candidate diagnostic;
   private Set<String> stable = Set.of();
   private ObjectNode policy;
-  private boolean divergent;
   private Progress saved;
   private int compared;
   private String chain = "";
@@ -76,7 +91,8 @@ final class CodelistV2Verification {
       var field = proposal.at("/validity/field").asText();
       observations.sort(Comparator.comparing(o -> o.fields().getOrDefault(field,"")));
     }
-    agreement = new String[observations.size()];
+    firm = new Choice(observations.size());
+    weak = new Choice(observations.size());
     confidenceKeys = new String[observations.size()];
     for (int i=0;i<observations.size();i++) {
       String raw = observations.get(i).fields().get(proposal.get("field").asText());
@@ -281,7 +297,11 @@ final class CodelistV2Verification {
     if (data==null) return;
     try { saved = STATE.readValue(data,Progress.class); }
     catch (java.io.IOException otherVersion) { throw restart(); }
-    if (saved.compared<1 || saved.agreement==null || saved.agreement.length!=observations.size()) throw restart();
+    if (saved.compared<1 || !fits(saved.firm) || !fits(saved.weak)) throw restart();
+  }
+
+  private boolean fits(Choice choice) {
+    return choice!=null && choice.agreement!=null && choice.agreement.length==observations.size();
   }
 
   // Another version of the rules can leave a different prefix. Discard it and start again, never stop.
@@ -297,17 +317,16 @@ final class CodelistV2Verification {
     if (saved==null) return false;
     if (compared==saved.compared) {
       if (!chain.equals(saved.chain)) throw restart();
-      best = saved.best;
+      firm = saved.firm;
+      weak = saved.weak;
       diagnostic = saved.diagnostic;
-      divergent = saved.divergent;
-      System.arraycopy(saved.agreement,0,agreement,0,agreement.length);
       saved = null;
     }
     return true;
   }
 
   private void save() {
-    try { blocks.advance(STATE.writeValueAsBytes(new Progress(compared,chain,best,diagnostic,agreement,divergent))); }
+    try { blocks.advance(STATE.writeValueAsBytes(new Progress(compared,chain,firm,weak,diagnostic))); }
     catch (java.io.IOException invalid) { throw new IllegalArgumentException("CODELIST_CHECKPOINT"); }
   }
 
@@ -416,13 +435,17 @@ final class CodelistV2Verification {
     // are not independent support. Normalize for confidence only, never for lexical lookup.
     if (d.matched == 0 || !resolvedShort.isEmpty() && longKeys.size()<5
         && (5*d.matched < 4*(d.total-d.missing) || 5*resolvedShort.size() < 4*shortKeys.size()
-        || codes.size()<5 && confirmed.size()<2)) return;
-    if (best == null || ORDER.compare(candidate,best)<0) best = candidate;
-    // Compare all plausible pairs, even if the current winner does not resolve this tuple.
-    for (int i=0;i<iris.length;i++) if (iris[i] != null) {
-      if (agreement[i] != null && !agreement[i].equals(iris[i])) divergent = true;
-      agreement[i] = iris[i];
+        || codes.size()<5 && confirmed.size()<2)) {
+      // With three classes a person confirms the meaning of every column. A few codes that cover the column
+      // are worth the question: a regional file never has more than a handful of provinces.
+      if (third && (covers(d) || covers(counts.rows))) weak.add(candidate,iris);
+      return;
     }
+    firm.add(candidate,iris);
+  }
+
+  private static boolean covers(CodelistV2Resolver.Coverage seen) {
+    return seen.matched>0 && 5*seen.matched >= 4*(seen.total-seen.missing);
   }
 
   private ObjectNode result(JsonNode evidence, boolean proposed) {
@@ -430,6 +453,8 @@ final class CodelistV2Verification {
     result.putArray("extensions").add(third ? THIRD : PROFILE);
     var summary = result.putObject("summary").put("contract",third ? "ouf.codelist.summary.v3" : "ouf.codelist.summary.v2");
     summary.put("meaning","Collegamento al concetto del vocabolario valido alla data di riferimento");
+    var choice = firm.best == null ? weak : firm;
+    var best = choice.best;
     var candidate = best == null ? diagnostic : best;
     var counts = candidate == null ? new Counts() : candidate.counts;
     if (candidate == null) for (var obs : observations) {
@@ -441,7 +466,7 @@ final class CodelistV2Verification {
     if (!third) summary.putObject("notFound").put("distinct",counts.distinct.notFound).put("rows",counts.rows.notFound);
     String reason = !proposed || counts.distinct.matched == 0 ? "INCOMPATIBLE"
         : best == null && third && !candidate.exact ? "NO_EXACT_MATCH"
-        : best == null ? "INSUFFICIENT_SUPPORT" : divergent ? "DIVERGENT_IRIS" : null;
+        : best == null ? "INSUFFICIENT_SUPPORT" : choice.divergent ? "DIVERGENT_IRIS" : null;
     if (!third) summary.putObject("stableReference").put("distinct",reason==null ? counts.stableDistinct : 0)
         .put("rows",reason==null ? counts.stableRows : 0);
     if (reason != null) {
@@ -470,6 +495,8 @@ final class CodelistV2Verification {
     summary.put("explanation",counts.status().equals("VERIFIED")
         ? "Ogni tupla presente ha una corrispondenza univoca."
         : "Solo una parte delle tuple presenti ha una corrispondenza univoca.");
+    if (choice == weak) summary.put("explanation","Pochi codici diversi, che potrebbero comparire anche in altri elenchi. "
+        + "Verifica che l’elenco sia quello giusto.");
     var assessment = UUID.randomUUID().toString();
     var receipt = counts.receipt(evidence,rule,assessment);
     result.set("receipt",receipt);

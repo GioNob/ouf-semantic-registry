@@ -34,6 +34,8 @@ Per ogni schema si confrontano sottoinsiemi di vie con almeno una via sul campo 
 
 Le stringhe fino a quattro scalari hanno poco spazio per distinguere elenchi indipendenti. Quando concorrono alla scelta e mancano cinque forme lunghe risolte, si richiede almeno l'80% sia delle tuple presenti sia delle forme brevi distinte. Servono almeno cinque forme risolte oppure due forme confermate anche da un'altra colonna con contenuto diverso. In questo controllo si accorpano varianti di maiuscole e spazi. La ricerca lessicale continua a conservare zeri e spazi. È una soglia prudenziale, senza garanzia statistica. Le frequenze non possono sostituire la varietà.
 
+Nella ricerca v3 il significato di ogni colonna è sempre confermato da una persona. Per questo una regola senza varietà sufficiente non viene scartata, se ha almeno una corrispondenza esatta e copre almeno l'80% delle righe presenti oppure delle forme distinte: per esempio le sigle delle poche province di un file regionale. L'elenco viene proposto e `explanation` chiede di verificarlo. Una regola con varietà sufficiente prevale sempre.
+
 ## Dimensionamento e ripresa
 
 Con `OUF_TEST_MIRROR` impostata sulla copia locale del mirror verificabile, eseguire `mvn -o -Dtest=CodelistV2IndexTest#realGeneration test`. La prova misura costruzione e controllo dei sigilli, dimensione e heap campionato. Sul vocabolario più numeroso misura VERIFY con codice, etichetta e identificativo collegato. `directUnique` conta le voci con una sola destinazione diretta distinta tra tutti i riferimenti. `authorized` applica la configurazione indicata da `OUF_SEM_ROW_MODEL_CODELIST_V2_IDENTITIES_FILE`, se presente.

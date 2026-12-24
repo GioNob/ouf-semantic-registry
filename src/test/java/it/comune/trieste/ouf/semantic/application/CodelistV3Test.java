@@ -252,6 +252,32 @@ class CodelistV3Test {
     closedAbstention(result.get("summary"),1,3);
   }
 
+  /** A regional file names four provinces, thousands of times, with a few typing errors. */
+  @Test void aFewCodesThatCoverTheColumnAreWorthTheQuestion() throws Exception {
+    for (int errors : List.of(0,3)) for (int others : List.of(0,700)) {
+      var f = codes("GO","PN","TS","UD","RO","VI");
+      for (var code : List.of("GO","PN","TS","UD")) f.observe(code,500);
+      for (int i=0;i<errors;i++) f.observe("Q"+i,1);
+      if (others>0) f.observe("ZZ",others);
+      var result = f.verify(f.base);
+      boolean proposed = others==0 || errors==0; // 4 of 5 different codes, or most of the rows
+      assertEquals(proposed,result.has("published"),errors+" "+others);
+      assertEquals(proposed ? "" : "INSUFFICIENT_SUPPORT",result.at("/summary/reason").asText());
+      assertEquals(2000,result.at("/summary/rows/positive").asInt());
+      if (proposed) assertTrue(result.at("/summary/explanation").asText().contains("Verifica che l’elenco sia quello giusto"));
+    }
+    var enough = codes("GO","PN","TS","UD","RO","VI");
+    for (var code : List.of("GO","PN","TS","UD","RO")) enough.observe(code,1);
+    assertFalse(enough.verify(enough.base).at("/summary/explanation").asText().contains("Verifica"));
+  }
+
+  private static CodelistV2SelectionTest codes(String... notations) throws Exception {
+    var f = third(notations); // The same words as labels and as codes: one form for each province.
+    for (int i=0;i<notations.length;i++) ((ObjectNode)f.pages.get(0).at("/concepts/"+i)).putArray("notations").add(notations[i]);
+    CodelistV2SelectionTest.seal(f.base);
+    return f;
+  }
+
   /** A long cell weighs on the choice of the vocabulary exactly as any other cell without a match. */
   @Test void longCellsNeverSupportTheRule() throws Exception {
     for (int unmatched : List.of(1,2)) {
