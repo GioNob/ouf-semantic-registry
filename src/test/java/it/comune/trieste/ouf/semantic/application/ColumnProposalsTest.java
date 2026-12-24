@@ -8,6 +8,7 @@ import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import java.nio.file.Path;
 import java.util.*;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.*;
@@ -65,7 +66,10 @@ class ColumnProposalsTest {
 
   private static Search search(OntopiaMirrorProvider provider) {
     var plan = OntopiaRelease.prepare(provider,true);
-    return new Search(new ColumnIndex(project(plan,provider),GENERICS),new TableOntology(provider,true,Map.of()));
+    var proofs = new HashMap<String,TableOntology.Proof>();
+    plan.forEach((iri,item) -> { if (item.reason()==null && !item.derivation().isEmpty())
+      proofs.put(iri,new TableOntology.Proof(UUID.randomUUID(),item.domain(),item.range(),item.derivation())); });
+    return new Search(new ColumnIndex(project(plan,provider),GENERICS),new TableOntology(provider,true,proofs));
   }
 
   private static String text(String local, String more) {
@@ -122,5 +126,58 @@ class ColumnProposalsTest {
     assertThat(search.paths("codice borgo",shape).getFirst()).containsExactly(B+"haBorgo",CODE);
     assertThat(search.paths("codice valle",shape).getFirst()).containsExactly(B+"haValle",B+"sigla");
     if (!code) assertThat(search.paths("nome valle",shape).getFirst()).containsExactly(B+"haValle",NAME);
+  }
+
+  @ParameterizedTest @EnumSource(Shape.class)
+  void onlyADeclaredRoleOrdersNameAndCode(Shape shape, @TempDir Path temp) throws Exception {
+    // Elsewhere "number" is the head of declared codes. This one declares nothing, and only its name resembles them.
+    String text = " a owl:DatatypeProperty ; rdfs:range xsd:string ; ", code = "rdfs:subPropertyOf l:identifier ; ";
+    var search = search(temp.resolve("m"),"""
+        b:ramoNumero %1$s %2$s rdfs:label "numero del ramo"@it ; rdfs:domain b:Valle ; rdfs:isDefinedBy b: .
+        b:tronco_numero %1$s %2$s rdfs:label "numero del tronco"@it ; rdfs:domain b:Valle ; rdfs:isDefinedBy b: .
+        l:fogliaNumero %1$s %2$s rdfs:label "numero della foglia"@it ; rdfs:domain b:Valle ; rdfs:isDefinedBy l: .
+        b:casellaNumero %1$s rdfs:label "numero di casella"@it ; rdfs:domain b:Casella ; rdfs:isDefinedBy b: .
+        """.formatted(text,code));
+    if (shape!=Shape.DATE) assertThat(search.paths("casella",shape).getFirst())
+        .containsExactly(B+"haCasella",B+"casellaNumero");
+  }
+
+  @Test void noPathComesBack(@TempDir Path temp) throws Exception {
+    var search = search(temp.resolve("m"),"""
+        b:eCasellaDi a owl:ObjectProperty ; rdfs:label "è casella di"@it ; rdfs:isDefinedBy b: ; owl:inverseOf b:haCasella .
+        b:usaCasella a owl:ObjectProperty ; rdfs:label "è usata dal rifugio come casella"@it ; rdfs:isDefinedBy b: ;
+          rdfs:domain b:Casella ; rdfs:range b:Rifugio .
+        """);
+    assertThat(search.paths("casella",Shape.TEXT)).contains(List.of(B+"haCasella",NAME));
+    for (String title : List.of("casella","rifugio casella","luogo casella","usata casella"))
+      assertThat(search.paths(title,Shape.TEXT)).allSatisfy(p -> assertThat(p).doesNotContain(B+"eCasellaDi",B+"usaCasella"));
+  }
+
+  @Test void anObjectOfTheSameClass(@TempDir Path temp) throws Exception {
+    String link = " a owl:ObjectProperty ; rdfs:isDefinedBy b: ; ";
+    var search = search(temp.resolve("m"),
+        "b:haVicino"+link+"rdfs:label \"ha luogo vicino\"@it ; rdfs:domain b:Luogo ; rdfs:range b:Luogo .\n"
+        +"b:haGemello"+link+"rdfs:label \"ha gemello\"@it ; rdfs:domain b:Borgo ; rdfs:range b:Borgo .\n"
+        +"w:borghi a skos:ConceptScheme ; rdfs:label \"Borghi\"@it .\n"
+        +"w:b1 a skos:Concept, b:Borgo ; skos:inScheme w:borghi ; skos:prefLabel \"Uno\"@it ; skos:notation \"1\" .\n");
+    // The row is a shelter and its neighbour is any place: two classes, a readable receipt.
+    assertThat(search.paths("vicino",Shape.TEXT)).contains(List.of(B+"haVicino",NAME));
+    assertThat(search.paths("vicino",Shape.TEXT)).allSatisfy(p -> assertThat(p).containsOnlyOnce(B+"haVicino"));
+    // From a village to a village: only the vocabulary itself, whose receipt names no second class.
+    assertThat(search.hits(B+"Borgo","gemello",Shape.TEXT)).extracting(Hit::path).containsExactly(List.of(B+"haGemello"));
+  }
+
+  @Test @EnabledIfSystemProperty(named = "column.mirror.dir", matches = ".+")
+  void theColumnsSeenInPractice() throws Exception {
+    var search = search(new OntopiaMirrorProvider(RowModelMirror.settings(Path.of(System.getProperty("column.mirror.dir"))),true));
+    String o = "https://w3id.org/italia/onto/";
+    for (String row : List.of("PARK/ParkingFacility","CulturalHeritage/CulturalInstituteOrSite","POI/PointOfInterest","ACCO/Accommodation"))
+      for (String title : List.of("cap","via","comune","email","sito web","telefono","indirizzo"))
+        if (search.index.nodes.containsKey(Set.of(o+row))) {
+          var hits = search.hits(o+row,title,title.equals("cap") ? Shape.INTEGER : Shape.TEXT);
+          assertThat(hits).extracting(Hit::label).doesNotHaveDuplicates();
+          System.out.println("PROPOSTE "+row+" "+title);
+          for (var h : hits) System.out.println("PROPOSTE   "+h.score()+" "+h.label()+" "+h.reasons());
+        }
   }
 }

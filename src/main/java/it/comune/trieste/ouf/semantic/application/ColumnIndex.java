@@ -163,7 +163,7 @@ final class ColumnIndex {
   /** A text. A link with a vocabulary needs none, because its destination node is already an answer. */
   record Leaf(Term property, int distance, String identification) {}
   record Edge(Term link, Set<String> targets, int extra) {}
-  record Node(List<Term> classes, Set<String> words, List<Edge> edges, List<Leaf> leaves) {}
+  record Node(List<Term> classes, Set<String> kin, Set<String> words, List<Edge> edges, List<Leaf> leaves) {}
   final ColumnLexicon lexicon;
   final Map<Set<String>,Node> nodes;
   final Map<String,Term> terms;
@@ -205,6 +205,7 @@ final class ColumnIndex {
     classes.forEach(c -> words.addAll(c.forms().words()));
     var ancestors = ancestors(roots,terms);
     var applicable = new TreeMap<String,Term>();
+    var kin = Set.copyOf(ancestors.keySet());
     ancestors.put(THING,UNIVERSAL);
     for (var parent : ancestors.keySet())
       for (var term : byDomain.getOrDefault(parent,List.of())) applicable.put(term.iri(),term);
@@ -232,7 +233,7 @@ final class ColumnIndex {
       else if (d==0 && !Collections.disjoint(words,p.forms().words())) reason = "CLASS_NAMED_PROPERTY";
       leaves.add(new Leaf(p,d,reason));
     }
-    return new Node(classes,Set.copyOf(words),List.copyOf(edges),List.copyOf(leaves));
+    return new Node(classes,kin,Set.copyOf(words),List.copyOf(edges),List.copyOf(leaves));
   }
 
   Response search(Request request) {

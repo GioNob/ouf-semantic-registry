@@ -13,9 +13,19 @@ final class ColumnRanking {
   private static final int MAX_EVALUATIONS = 24000;
   private static final Comparator<Hit> ORDER = Comparator.comparingInt(Hit::score).reversed()
       .thenComparingInt(h -> h.path().size()).thenComparing(h -> String.join("\0",h.path()));
-  private record Path(Node node, List<Edge> steps, int extra) {}
+  /** The classes left behind, each also as the link that left it declares it. A closed path has no texts and goes no further. */
+  private record Path(Node node, List<Edge> steps, int extra, Set<String> left, boolean closed) {
+    Set<String> here(String root) { return steps.isEmpty() ? Set.of(root) : steps.getLast().targets(); }
+
+    Set<String> leaving(Edge edge, Set<String> here) {
+      var classes = new HashSet<>(left);
+      classes.addAll(here);
+      for (var group : edge.link().domains()) for (var c : group) if (node.kin().contains(c)) classes.add(c);
+      return classes;
+    }
+  }
   private record Fit(boolean compatible, String reader) {}
-  private record Candidate(Leaf leaf, Match match, Fit fit, Role role, double penalty) {
+  private record Candidate(Leaf leaf, Match match, Fit fit, Role role, Role declared, double penalty) {
     boolean offered(boolean named) {
       if (!named && leaf.distance()>=Integer.MAX_VALUE-1) return false;
       return match.touched() || named && leaf.identification()!=null;
@@ -59,13 +69,15 @@ final class ColumnRanking {
     var rankings = request.intents().stream().map(i -> new ColumnRanking(index,root,i)).toList();
     var paths = new ArrayList<Path>();
     var possible = new IdentityHashMap<Node,List<Edge>>();
-    paths.add(new Path(root,List.of(),0));
+    paths.add(new Path(root,List.of(),0,Set.of(),false));
     boolean complete = true;
-    // Breadth first, lexical edge order. Returning to a class is legal, repeating an IRI is not.
+    // Breadth first, lexical edge order. A path never comes back to a class: the way back through an inverse
+    // only finds the object it left, and a receipt that names a class twice cannot be read.
     for (int i=0; i<paths.size(); i++) {
       var path = paths.get(i);
       for (var ranking : rankings) if (!ranking.truncated) ranking.consider(path);
-      if (!complete || path.steps.size() == request.maxDepth()) continue;
+      if (!complete || path.closed || path.steps.size() == request.maxDepth()) continue;
+      var here = path.here(request.rowClassRef());
       // At depth >= 2 an unnamed destination costs at least .60. Even a perfect
       // lexical match cannot reach .55. Keep every prefix for longer paths.
       var edges = path.steps.size()>=1 && path.steps.size()+1==request.maxDepth()
@@ -73,7 +85,10 @@ final class ColumnRanking {
               .filter(e -> rankings.stream().anyMatch(r -> r.named(e))).toList())
           : path.node.edges();
       for (var edge : edges) {
-        if (path.steps.contains(edge)) continue;
+        if (!Collections.disjoint(edge.targets(),path.left)) continue;
+        // From an object to another of its class only the vocabulary is an answer: its receipt ends at the link.
+        boolean closed = !Collections.disjoint(edge.targets(),here);
+        if (closed && !edge.link().vocabulary()) continue;
         int extra = Math.min(3,path.extra+edge.extra());
         if (path.steps.size()+1==request.maxDepth() && !path.steps.isEmpty()) {
           boolean possibleHit = false;
@@ -86,7 +101,7 @@ final class ColumnRanking {
         if (paths.size() == maxPaths) { complete = false; break; }
         var steps = new ArrayList<>(path.steps);
         steps.add(edge);
-        paths.add(new Path(index.nodes.get(edge.targets()),List.copyOf(steps),extra));
+        paths.add(new Path(index.nodes.get(edge.targets()),List.copyOf(steps),extra,path.leaving(edge,here),closed));
       }
     }
     var results = new ArrayList<Result>();
@@ -198,14 +213,14 @@ final class ColumnRanking {
       }
       var match = title.best(p.forms(),help);
       if (match.touched() || leaf.identification()!=null)
-        result.add(new Candidate(leaf,match,fit,role,0));
+        result.add(new Candidate(leaf,match,fit,role,index.lexicon.declared(p.iri()),0));
     }
     for (Leaf leaf : node.leaves()) {
       var p = leaf.property();
       Role role = index.lexicon.generics.role(p.iri());
       if (role==null) continue;
       var fit = fit(p);
-      if (fit!=null) result.add(new Candidate(leaf,title.best(p.forms(),help),fit,role,specifics.contains(role) ? .20 : .02));
+      if (fit!=null) result.add(new Candidate(leaf,title.best(p.forms(),help),fit,role,role,specifics.contains(role) ? .20 : .02));
     }
     // Generic leaves are scored in a second pass but ties use the entire IRI sequence.
     result.sort(Comparator.comparing(c -> c.leaf.property().iri()));
@@ -336,17 +351,18 @@ final class ColumnRanking {
       consider(path,used,fraction,cost,reasons);
       if (truncated) return;
     }
+    if (path.closed) return;
     var here = candidates.computeIfAbsent(path.node,this::candidates);
-    // The code and the name of the same object: the shape of the values decides which comes first, unless the
-    // title says more of the other one. The first takes the place of the second, which follows it.
+    // The declared code and name of the same object: the shape of the values decides which comes first, unless
+    // the title says more of the other one. The first takes the place of the second, which follows it.
     Candidate first = null;
     double level = 0, most = 0;
-    for (var c : here) if (preferred!=null && c.role==preferred && c.offered(named)) {
+    for (var c : here) if (preferred!=null && c.declared==preferred && c.offered(named)) {
       double score = worth(c,named,row,fraction,cost).score(coverage(c,used));
       if (score>=THRESHOLD && (first==null || score>level)) { first = c; level = score; }
     }
     if (first!=null) most = coverage(first,used);
-    for (var c : here) if (first!=null && c.role!=null && c.role!=preferred && c.offered(named)) {
+    for (var c : here) if (first!=null && c.declared!=null && c.declared!=preferred && c.offered(named)) {
       double coverage = coverage(c,used);
       if (coverage>most) continue;
       level = Math.max(level,worth(c,named,row,fraction,cost).score(coverage));

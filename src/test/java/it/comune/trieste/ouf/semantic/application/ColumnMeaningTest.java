@@ -88,8 +88,10 @@ class ColumnMeaningTest {
     var result = find(A+"Occultazione","rotore orbita latitudine");
     assertThat(result.hits().getFirst().path()).containsExactly(B+"rotore",B+"orbita",B+"latitudine");
     assertThat(result.hits().getFirst().reasons()).contains("LINK_LABEL","CLASS_LABEL","PROPERTY_LABEL");
+    // The way back to the class it left is no destination.
     var cycle = find(A+"Occultazione","luna ritorno name");
-    assertThat(cycle.hits()).anyMatch(h -> h.path().containsAll(List.of(B+"luna",B+"ritorno")));
+    assertThat(cycle.hits()).noneMatch(h -> h.path().containsAll(List.of(B+"luna",B+"ritorno")));
+    assertThat(find(A+"Occultazione","luna name").hits()).anyMatch(h -> h.path().contains(B+"luna"));
     assertThat(find(A+"Occultazione","zzzzzzz").state()).isEqualTo("NONE");
     var req = query(A+"Occultazione",ColumnMeasureTest.intent("luna latitudine"));
     var cut = ColumnRanking.search(index,req,1).results().getFirst();

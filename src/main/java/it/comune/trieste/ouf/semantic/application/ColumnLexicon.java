@@ -79,7 +79,7 @@ final class ColumnLexicon {
   private final Map<String,Double> weights;
   private final Map<String,String> stems;
   private final Map<String,Signal> signals;
-  private final Map<String,Role> roles;
+  private final Map<String,Role> roles, declared;
   final Generics generics;
 
   ColumnLexicon(Map<String,ColumnIndex.Term> terms, Generics generics) {
@@ -102,6 +102,7 @@ final class ColumnLexicon {
       families.put(term.iri(), top);
       votes.add(term.forms().heads(), top, term.namespace());
     }
+    declared = Map.copyOf(assigned);
     votes.namesBesideCodes(terms, families.keySet(), assigned, generics);
     var learned = votes.signals(generics);
     for (var term : terms.values()) {
@@ -180,6 +181,8 @@ final class ColumnLexicon {
   }
 
   Role role(String iri) { return roles.get(iri); }
+  /** The role that the ontology gives to a property, never one learned from the words of its name. */
+  Role declared(String iri) { return declared.get(iri); }
   private double weight(String word) { return weights.getOrDefault(word, 1.0); }
 
   record Match(double fraction, Map<Integer,Double> used, double silent) {
