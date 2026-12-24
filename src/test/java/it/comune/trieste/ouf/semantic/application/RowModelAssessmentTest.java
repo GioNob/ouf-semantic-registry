@@ -34,8 +34,8 @@ class RowModelAssessmentTest {
     var request = new AssessRequest(hash,1L,new CandidateRef(null,null,UUID.randomUUID()),target);
     var profile = new TargetProfile(0,id,DataType.INTEGER,2L,0L,null);
     var context = new AssessContext(new Profile("p",1,"table:0",hash,hash),hash,id,hash,profile,null,null);
-    var s = JSON.createObjectNode();
-    s.putArray("columns").add(CsvReaderProofs.column(0,List.of("-2147483648","2147483647"))
+    var s = JSON.createObjectNode().put("contract",CsvReaderProofs.PROOFS_V1);
+    s.putArray("columns").add(CsvReaderProofs.column(CsvReaderProofs.PROOFS_V1,0,List.of("-2147483648","2147483647"))
         .put("columnHash","sha256:"+hash));
     var proofs = new CsvReaderProofs(s,"sha256:"+hash);
     var result = AssessmentRules.evaluate(table,request,context,table.property(amount),true,proofs);

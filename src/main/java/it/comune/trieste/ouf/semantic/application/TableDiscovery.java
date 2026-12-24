@@ -65,7 +65,9 @@ public final class TableDiscovery {
 
   public record Transform(String id, Integer version, JsonNode args) {
     boolean typed() {
-      if (!CsvReaderProofs.reader(id)) {
+      // The readers added after the first contract also exist without a proof, and stay unverified there.
+      if (!CsvReaderProofs.reader(id)
+          || !CsvReaderProofs.CONTRACTS.get(CsvReaderProofs.PROOFS_V1).containsKey(id) && !args.has("proofHash")) {
         RowModelJson.require(!args.has("proofHash"), CsvReaderProofs.CONTEXT);
         return false;
       }

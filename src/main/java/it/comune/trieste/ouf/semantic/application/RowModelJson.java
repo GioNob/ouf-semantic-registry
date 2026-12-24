@@ -42,6 +42,20 @@ final class RowModelJson {
 
   private static class Exchange {
     static final JsonNode ROOT = schema("exchange");
+    static {
+      // The frozen package names the first contract only. Its closed columns stay beside those of the later ones.
+      var proofs = (ObjectNode) ROOT.at("/$defs/readerProofs");
+      var contract = ((ObjectNode) proofs.get("properties")).putObject("contract").putArray("enum");
+      var columns = ((ObjectNode) proofs.at("/properties/columns")).remove("items");
+      var versions = proofs.putArray("oneOf");
+      for (String id : CsvReaderProofs.CONTRACTS.keySet()) {
+        contract.add(id);
+        var version = versions.addObject().putObject("properties");
+        version.putObject("contract").put("const", id);
+        version.putObject("columns").set("items", id.equals(CsvReaderProofs.PROOFS_V1) ? columns
+            : schema(id + "/transport").at("/properties/columns/items"));
+      }
+    }
   }
 
   static void exchange(JsonNode value, String kind) {

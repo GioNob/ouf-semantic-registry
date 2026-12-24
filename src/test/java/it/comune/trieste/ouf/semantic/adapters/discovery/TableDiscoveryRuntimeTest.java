@@ -194,15 +194,19 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
     assertThat(receipts.getFirst().assessRef()).isNotEqualTo(receipts.getLast().assessRef());
   }
 
-  @Test void aDayInAUnionOfDatatypesGetsAReceiptThatAnEarlierRefusalNeverBlocks() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"ouf.csv-reader-proofs.v1,DATE_ISO_V1","ouf.csv-reader-proofs.v2,DATE_ISO_V1",
+      "ouf.csv-reader-proofs.v2,DATE_DMY_V1"})
+  void aDayInAUnionOfDatatypesGetsAReceiptThatAnEarlierRefusalNeverBlocks(String contract, String reader) throws Exception {
     var member = importRange("[ <http://www.w3.org/2002/07/owl#unionOf> (<%1$sdate> <%1$sdateTime> <%1$stime>) ]"
         .formatted("http://www.w3.org/2001/XMLSchema#"));
     UUID set = publish(member.revision(),key());
     var pins = org.mockito.Mockito.mock(RowModelPins.class);
     var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("release",set,"sha256:"+CATALOG),ontology.generation());
-    var transport = json.createObjectNode();
-    transport.putArray("columns").addObject().put("nonNullCount",120).put("columnHash","sha256:"+"e".repeat(64))
-        .putObject("DATE_ISO_V1").put("validCount",120).put("invalidCount",0);
+    var transport = json.createObjectNode().put("contract",contract);
+    var proof = transport.putArray("columns").addObject().put("nonNullCount",120).put("columnHash","sha256:"+"e".repeat(64))
+        .putObject(reader).put("validCount",120).put("invalidCount",0);
+    if (reader.equals("DATE_DMY_V1")) proof.put("ambiguousCount",120);
     String pin = "sha256:"+OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
     // Without the automatic rules the outcome is still the one of the earlier version, under the same pin.
     var before = DiscoveryFixtures.typed(view,ontology,pin,transport);
@@ -215,7 +219,7 @@ class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedD
     var batch = OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
     var args = json.createObjectNode().put("proofHash",DiscoveryFixtures.digest(before));
     var request = new AssessRequest(batch,1L,new CandidateRef(null,null,member.revision()),
-        new Target(0,ROW_CLASS,List.of(member.iri()),new Transform("DATE_ISO_V1",1,args)));
+        new Target(0,ROW_CLASS,List.of(member.iri()),new Transform(reader,1,args)));
     var target = new TargetProfile(0,ROW_CLASS,DataType.DATE,120L,0L,null);
     var fields = new TreeMap<String,Object>(Map.of("ordinal",0,"subjectRef",ROW_CLASS,"dataType",DataType.DATE,
         "nonNullCount",120,"invalidCount",0));

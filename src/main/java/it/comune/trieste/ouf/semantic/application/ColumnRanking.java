@@ -130,7 +130,7 @@ final class ColumnRanking {
     }
     String reader = "IDENTITY";
     if (proven && actual!=DataType.STRING && intent.type()==DataType.STRING) {
-      String id = actual==DataType.INTEGER ? CsvReaderProofs.INTEGER : CsvReaderProofs.DATE;
+      String id = intent.reader();
       String member = CsvReaderProofs.member(id,p.ranges());
       if (member!=null && !(member.equals(CsvReaderProofs.XSD+"int") && intent.outsideInt())) reader = id;
       // The assessment would read text here, so a union promises nothing without its reader.

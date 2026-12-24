@@ -43,7 +43,7 @@ final class CsvReaderBinding {
     var file = profile.evidence.get("file");
     var marker = declared(profile, MARKER);
     require(file != null && "OBSERVED".equals(file.path("kind").asText()) && "table:0".equals(file.path("ref").asText())
-        && pin.fileHash().equals(file.path("detail").textValue()) && CONTRACT.equals(marker.path("ref").textValue())
+        && pin.fileHash().equals(file.path("detail").textValue()) && proofs.contract().equals(marker.path("ref").textValue())
         && proofs.digest().equals(marker.path("detail").textValue()), MISMATCH);
     var keys = new HashSet<>(profile.keys);
     for (var node : profile.nodes.values()) for (var step : node.path("path")) keys.addAll(strings(step.path("key")));
@@ -59,6 +59,7 @@ final class CsvReaderBinding {
         require(refs.stream().noneMatch(r -> MARKER.equals(r) || r.startsWith("reader-")), BINDING);
         continue;
       }
+      require(proofs.readers().containsKey(id), BINDING);
       String assessment = "assessment-"+i, proof = "reader-"+i;
       used.add(proof);
       var target = leaf.path("target");

@@ -4,7 +4,16 @@
 
 `ouf.semantic.row-model.csv-reader-proofs-v1` è disattivata per difetto. L'attivazione richiede il percorso remoto v2 con pin dinamico. Onboarding apre la pratica e invia il pin autenticato con il marcatore `typedColumns` e il documento di trasporto in `readerProofs`. La configurazione storica conserva i propri formati e le proprie impronte.
 
-Gateway convalida la richiesta assess JSON v2. MCP invia `INTEGER_V1` o `DATE_ISO_V1`, versione 1, con il solo argomento `proofHash`. Il profilo contiene `ordinal`, `subjectRef`, `dataType`, `nonNullCount` e `invalidCount`. La risposta esprime `bindingHash` in esadecimale. L'evidenza `assessment-N` nel piano usa il prefisso `sha256:`.
+Gateway convalida la richiesta assess JSON v2. MCP invia un lettore ammesso dal contratto della pratica, versione 1, con il solo argomento `proofHash`. Il profilo contiene `ordinal`, `subjectRef`, `dataType`, `nonNullCount` e `invalidCount`. La risposta esprime `bindingHash` in esadecimale. L'evidenza `assessment-N` nel piano usa il prefisso `sha256:`.
+
+## Contratti della prova
+
+Semantic accetta `ouf.csv-reader-proofs.v1` e `ouf.csv-reader-proofs.v2` con la stessa configurazione. Il contratto si legge dal pin della pratica, dove `typedColumns.contract` e `readerProofs.contract` devono coincidere, e non cambia più. I lettori di ciascun contratto, con il tipo prodotto e i contatori, sono solo nella tabella `CsvReaderProofs.CONTRACTS`.
+
+* La v2 aggiunge `DATE_DMY_V1` (`gg/mm/aaaa`) e `DATE_DMY_DASH_V1` (`gg-mm-aaaa`), con gli anni da 0001 a 9999. Ricerca, ricevuta e verifica R1 usano il lettore riconosciuto nella colonna.
+* `ambiguousCount` maggiore di zero segnala che nessun giorno supera 12. La verifica risponde comunque `FIT` e `CSV_READER_PROVEN` riporta il conteggio, così la persona può confermare o escludere la colonna. L'evidenza non lo contiene per interi e date ISO.
+* Un lettore italiano in una pratica v1 è rifiutato, anche senza prova. Ricevute, prove e impronte v1 restano identiche.
+* Il pacchetto `ouf.codelist-exchange.v1` nomina solo la v1. `RowModelJson` affianca in memoria le colonne chiuse della v2 e il file resta invariato.
 
 ## Ricevute e revisioni
 
@@ -33,7 +42,7 @@ Semantic conserva intento, posizione, pagine cifrate e tentativi. Onboarding rip
 | `READY` | Solo una sonda positiva della stessa causa nota abilita una nuova finestra. La sessione di cifratura resta la stessa. |
 | `SUPERSEDED` | L'ammissione di una revisione successiva valida chiude il checkpoint precedente anche durante una sospensione. Pagine, ricevute e storico rimangono disponibili. |
 
-Le attese crescono da 5 a 15, 60, 300 e 900 secondi con jitter fino al 20%. Semantic rispetta `Retry-After`. Per le sonde esterne Semantic verifica prima che l'emittente OAuth rilasci un token per la rotta interessata, poi invia una richiesta HEAD mTLS. La risposta 204 riporta `OUF-Ready-Profile` uguale a `ouf.csv-reader-proofs.v1`, ripete `OUF-Ready-Scope` e `OUF-Ready-Cause` e fornisce un valore positivo di `OUF-Ready-Epoch`. Le cause verso Onboarding sono `PIN`, `EVIDENCE` e `ATTEST`. Per le sonde entranti su catalog e assess Gateway delega al servizio Onboarding la capacità di lettura.
+Le attese crescono da 5 a 15, 60, 300 e 900 secondi con jitter fino al 20%. Semantic rispetta `Retry-After`. Per le sonde esterne Semantic verifica prima che l'emittente OAuth rilasci un token per la rotta interessata, poi invia una richiesta HEAD mTLS. La risposta 204 riporta `OUF-Ready-Profile` uguale a `ouf.csv-reader-proofs.v1`, ripete `OUF-Ready-Scope` e `OUF-Ready-Cause` e fornisce un valore positivo di `OUF-Ready-Epoch`. Il profilo identifica il protocollo della sonda e resta lo stesso per le pratiche v2. Le cause verso Onboarding sono `PIN`, `EVIDENCE` e `ATTEST`. Per le sonde entranti su catalog e assess Gateway delega al servizio Onboarding la capacità di lettura.
 
 ## Ritorno al predecessore
 
