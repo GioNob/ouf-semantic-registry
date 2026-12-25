@@ -33,11 +33,30 @@ e, se presente, dopo. Dopo `stripTrailingZeros()` si controllano
 Ingestion applica questi due controlli in `LotCells.decimal` e UDP in
 `lotScalar`. Gli ingressi dei costruttori usano il proprio lettore.
 
-La chiave originale del gruppo resta unica dopo il solo trim. L'indice
+## Righe ferme
+
+Una riga sbagliata non fa bocciare il modello: resta ferma e le altre si
+controllano. È ferma una riga senza gruppo, con la chiave vuota o ripetuta, con
+la chiave di un nodo collegato vuota o incompleta (se il nodo non è facoltativo
+e assente), oppure con tutte le celle vuote, anche se il gruppo residuo la
+escluderebbe. Quali righe entrano lo decide Onboarding: Semantic controlla
+almeno tutte quelle che possono entrare, quindi anche i valori delle righe con
+la chiave ripetuta. Se nessuna riga è utilizzabile resta l'errore.
+
+- L'unicità di un nodo collegato conta solo la prima riga di ogni chiave
+  ripetuta.
+- `KEY_NOT_MINIMAL` si giudica solo se nessuna riga è ferma.
+- `LIST_MISSING` guarda solo le righe non ferme.
+
+## Chiavi e riferimenti
+
+Le chiavi originali del gruppo si confrontano dopo il solo trim. L'indice
 dei destinatari conta le tuple convertite per gruppo. I lettori devono
-coincidere posizione per posizione. Zero destinatari dà
-`RECORD_REFERENCE_UNRESOLVED`, uno risolve il riferimento anche se ripetuto,
-più di uno dà `MULTIPLE_MATCHES`. Una conversione fallita riporta colonna
+coincidere posizione per posizione. Un destinatario risolve il riferimento anche
+se ripetuto, più di uno dà `MULTIPLE_MATCHES`. Zero destinatari dà
+`RECORD_REFERENCE_UNRESOLVED` quando le destinazioni mancanti distinte, su tutto
+il file, sono più delle righe ferme: ogni riga ferma ne spiega al massimo una.
+Una conversione fallita riporta colonna
 e righe a partire da 1, senza riportare il contenuto delle celle.
 
 Un modello da correggere riceve 400 con il codice del motivo, vedi [Rifiuti](CODELIST_V2.md#rifiuti).
