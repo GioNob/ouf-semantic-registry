@@ -781,8 +781,12 @@ Le proprietà `ouf.semantic.row-model.csv` consentono di ridurre i massimi
 `max-columns=512`, `max-cells=2000000` e `page-rows=512`. `max-rows`
 (`OUF_SEM_ROW_MODEL_CSV_MAX_ROWS`) vale 10000 e arriva a 1000000: è il numero di righe
 di un file e va tenuto uguale a quello di Onboarding. Oltre il limite Semantic risponde
-subito 413, prima di leggere le righe. Restano fermi 2 milioni di celle e 32 MiB di
-pagine per verifica: un file di 100.000 righe e 7 colonne li rispetta.
+subito 413, prima di leggere le righe. Restano fermi 2 milioni di celle.
+`max-bytes` (`OUF_SEM_ROW_MODEL_CSV_MAX_BYTES`) è il peso massimo delle pagine di un file:
+vale 128 MiB, cioè 64 byte per cella, e arriva a 1 GiB. Le pagine stanno in memoria durante
+la verifica: alzarlo solo insieme alla memoria del servizio.
+L'archivio delle verifiche dei vocabolari ha limite e conservazione propri: vedere
+[CODELIST_V1](../CODELIST_V1.md#conservazione-dellarchivio).
 V34 registra la testa in `row_model_csv_review`. V35 aggiunge l'identità cifrata
 del servizio e la vista `row_model_csv_status`. V36 conserva in ogni verifica
 la versione del pin all'ammissione. Aggiornare le repliche prima di ammettere

@@ -79,7 +79,7 @@ public class RowModelRemoteConfiguration {
 
   @Bean RowModelCsvStore rowModelCsvStore(JdbcTemplate db, PlatformTransactionManager manager,
       RowModelNegotiation negotiation, @Value("${ouf.semantic.row-model.csv-key-file:}") String file,
-      RowModelRemoteProperties settings)
+      RowModelRemoteProperties settings, @Value("${ouf.semantic.row-model.csv.max-bytes:134217728}") int maxBytes)
       throws java.io.IOException {
     SecretKeySpec key = null;
     if (negotiation.v2Enabled()) {
@@ -99,7 +99,7 @@ public class RowModelRemoteConfiguration {
     String destination = SemanticReadService.definitionSha256(String.join("\n", settings.tenant(),
         settings.onboardingClient(), settings.clientId(), settings.attestUri().toASCIIString(),
         settings.tokenEndpoint().toASCIIString()));
-    return new RowModelCsvStore(db, new TransactionTemplate(manager), key, Clock.systemUTC(), destination);
+    return new RowModelCsvStore(db, new TransactionTemplate(manager), key, Clock.systemUTC(), destination, maxBytes);
   }
 
   @Bean
@@ -113,13 +113,21 @@ public class RowModelRemoteConfiguration {
         new RowModelLimits(rows, columns, cells, pageRows), negotiation.csvReaderProofsV1(), negotiation.codelistV1Enabled());
   }
 
+  @Bean CodelistArchive codelistArchive(@Value("${ouf.semantic.row-model.codelist-store-bytes:1073741824}") long bytes,
+      @Value("${ouf.semantic.row-model.codelist-retention:P7D}") String retention,
+      @Value("${ouf.semantic.row-model.codelist-retention-when-full:PT1H}") String whenFull,
+      @Value("${ouf.semantic.row-model.codelist-index-publications:8}") int publications) {
+    return CodelistArchive.configured(bytes, java.time.Duration.parse(retention), java.time.Duration.parse(whenFull),
+        publications);
+  }
+
   @Bean RowModelRemote rowModelRemote(RowModelCatalog catalog, RowModelGateway gateway,
       RowModelNegotiation negotiation, JdbcTemplate db, RowModelCsvStore csv, java.util.Optional<RowModelPins> pins,
       @Value("${ouf.semantic.row-model.codelist-v2-enabled:false}") boolean second,
       @Value("${ouf.semantic.row-model.codelist-v2-identities-file:}") String file,
-      org.springframework.beans.factory.ObjectProvider<CodelistV2Indexes> indexes) {
+      org.springframework.beans.factory.ObjectProvider<CodelistV2Indexes> indexes, CodelistArchive archive) {
     var identities = second ? CodelistV2Identities.load(file) : CodelistV2Identities.NONE;
-    var remote = new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db,identities), csv,
+    var remote = new RowModelRemote(catalog, gateway, negotiation, new RowModelProofs(db,identities,archive), csv,
         negotiation.v2Enabled() ? pins.orElseThrow() : null);
     if (second || negotiation.codelistV3Enabled()) {
       if (!negotiation.v2Enabled() || !negotiation.codelistV1Enabled())
@@ -150,6 +158,32 @@ public class RowModelRemoteConfiguration {
         failures.increment();
       }
     }, 0, 5, TimeUnit.SECONDS);
+    return worker::shutdownNow;
+  }
+
+  @Bean(destroyMethod = "close")
+  @ConditionalOnProperty(name = "ouf.semantic.row-model.v2-enabled", havingValue = "true")
+  @ConditionalOnProperty(name = "ouf.semantic.row-model.codelist-v1-enabled", havingValue = "true")
+  AutoCloseable codelistRetention(RowModelPins pins, RowModelRemoteProperties settings, RowModelCsvStore vault,
+      CodelistArchive archive, MeterRegistry metrics, JdbcTemplate db, PlatformTransactionManager manager) {
+    var store = new RowModelProofs(db, CodelistV2Identities.NONE, archive).exchangeStore(vault);
+    var retention = new CodelistRetention(db, new TransactionTemplate(manager), settings.tenant(), store, pins, archive);
+    var errors = metrics.counter("ouf.semantic.row.model.codelist.store.errors");
+    var released = metrics.counter("ouf.semantic.row.model.codelist.store.released");
+    var waiting = metrics.gauge("ouf.semantic.row.model.codelist.store.waiting", new AtomicInteger());
+    var used = metrics.gauge("ouf.semantic.row.model.codelist.store.bytes", new java.util.concurrent.atomic.AtomicLong());
+    metrics.gauge("ouf.semantic.row.model.codelist.store.limit", archive, CodelistArchive::bytes);
+    var worker = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("codelist-retention").factory());
+    worker.scheduleWithFixedDelay(() -> {
+      try {
+        var report = retention.run();
+        released.increment(report.released());
+        waiting.set(report.waiting());
+        used.set(report.used());
+      } catch (RuntimeException | Error unavailable) { // The next round starts from what is stored.
+        errors.increment();
+      }
+    }, 1, 1, TimeUnit.MINUTES);
     return worker::shutdownNow;
   }
 

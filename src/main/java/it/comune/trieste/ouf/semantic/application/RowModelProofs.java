@@ -10,14 +10,17 @@ final class RowModelProofs {
   private final JdbcTemplate db;
   final CodelistV2Identities identities;
   RowModelProofs(JdbcTemplate db) { this(db,CodelistV2Identities.NONE); }
-  RowModelProofs(JdbcTemplate db, CodelistV2Identities identities) {
+  final CodelistArchive archive;
+  RowModelProofs(JdbcTemplate db, CodelistV2Identities identities) { this(db,identities,CodelistArchive.DEFAULT); }
+  RowModelProofs(JdbcTemplate db, CodelistV2Identities identities, CodelistArchive archive) {
+    this.archive = archive;
     this.db = db;
     this.identities = identities;
   }
 
   CodelistExchangeStore exchangeStore(RowModelCsvStore vault) { return new CodelistExchangeStore(db, vault, this); }
   CodelistIndexStore indexes() { return new CodelistIndexStore(db); }
-  CodelistSessions sessions() { return new CodelistSessions(db, java.time.Clock.systemUTC()); }
+  CodelistSessions sessions() { return new CodelistSessions(db, java.time.Clock.systemUTC(), archive); }
 
   void save(CodelistSessions.Claim claim, String pin, ObjectNode result) {
     var receipt = result.path("receipt");
@@ -30,6 +33,21 @@ final class RowModelProofs {
         candidate.at("/rule/vocabulary/indexRef").textValue(), canonical(receipt), hash(receipt),
         candidate.isObject() ? canonical(candidate) : null,
         result.has("descriptor") ? canonical(result.get("descriptor")) : null);
+  }
+
+  /** From here on a model leaves with these proofs: they never expire. */
+  void cite(String tenant, java.util.Set<String> assessments) {
+    if (assessments.isEmpty()) return;
+    var ids = assessments.stream().map(UUID::fromString).toArray(UUID[]::new);
+    int cited = db.update(connection -> {
+      var update = connection.prepareStatement("""
+          update ouf_sem.codelist_receipt set cited_at=coalesce(cited_at,now()) where tenant_id=? and assessment_ref=any(?)
+          """);
+      update.setString(1, tenant);
+      update.setArray(2, connection.createArrayOf("uuid", ids));
+      return update;
+    });
+    if (cited != ids.length) throw new RowModelRemote.StaleProof();
   }
 
   void requireBinding(String tenant, UUID assessment, String binding) {

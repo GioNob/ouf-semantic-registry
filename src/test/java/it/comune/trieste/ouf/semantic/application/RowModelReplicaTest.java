@@ -725,17 +725,17 @@ class RowModelReplicaTest {
     var props = new RowModelRemoteProperties(tenant, "producer", temp.resolve("release"), temp.resolve("catalog"),
         gateway.resolve("attest"), gateway.resolve("catalog-changed"), issuer, "consumer", temp.resolve("client"));
     assertThatIllegalArgumentException().isThrownBy(() ->
-        config.rowModelCsvStore(db, manager, negotiation, file.toString(), props)).withMessage("CSV_KEY_FILE");
+        config.rowModelCsvStore(db, manager, negotiation, file.toString(), props, 64 << 20)).withMessage("CSV_KEY_FILE");
     for (int length : new int[]{0, 31, 33}) {
       Files.write(file, new byte[length]);
       assertThatIllegalArgumentException().isThrownBy(() ->
-          config.rowModelCsvStore(db, manager, negotiation, file.toString(), props)).withMessage("CSV_KEY_SIZE");
+          config.rowModelCsvStore(db, manager, negotiation, file.toString(), props, 64 << 20)).withMessage("CSV_KEY_SIZE");
     }
     Files.write(file, key.getEncoded());
-    var first = config.rowModelCsvStore(db, manager, negotiation, file.toString(), props);
+    var first = config.rowModelCsvStore(db, manager, negotiation, file.toString(), props, 64 << 20);
     var claim = first.open(scope, "file");
     first.append(claim, claim.cursor(), 1, command);
-    var sibling = config.rowModelCsvStore(db, manager, negotiation, file.toString(), props);
+    var sibling = config.rowModelCsvStore(db, manager, negotiation, file.toString(), props, 64 << 20);
     assertThat(sibling.load(claim, 0)).isEqualTo(command);
     sibling.complete(claim);
     assertThat(props.tokenEndpoint().getHost()).isNotEqualTo(props.attestUri().getHost());

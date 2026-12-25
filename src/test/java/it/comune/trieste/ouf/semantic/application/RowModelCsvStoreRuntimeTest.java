@@ -275,6 +275,39 @@ class RowModelCsvStoreRuntimeTest {
     assertThat(restarted.load(resumed, 0)).isEqualTo(page);
   }
 
+  /** Two million cells fit the contract: their text must fit too, and the installation decides how much. */
+  @Test void aFileWithLongTextsIsReadWithinTheLimitOfTheInstallation() throws Exception {
+    var basis = (com.fasterxml.jackson.databind.node.ObjectNode) RowModelJson.read(java.nio.file.Files.readAllBytes(
+        java.nio.file.Path.of("contracts/ouf.row-model.v1/casi-riferimento/csv.json"))).get("model");
+    int rows = 20;
+    ((com.fasterxml.jackson.databind.node.ObjectNode) basis.at("/source/observed")).put("rowCount", rows);
+    var draft = new RowModelProfile(basis, java.util.Map.of());
+    String profile = RowModelJson.hash(basis.get("source")), text = "x".repeat(1_900_000);
+    var gateway = org.mockito.Mockito.mock(RowModelGateway.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+    org.mockito.Mockito.doAnswer(call -> {
+      int offset = RowModelJson.read(call.<byte[]>getArgument(0)).get("offset").intValue();
+      var answer = RowModelJson.JSON.createObjectNode().put("profileHash", profile).put("offset", offset);
+      if (offset + 1 < rows) answer.put("nextOffset", offset + 1);
+      else answer.putNull("nextOffset");
+      var columns = answer.putObject("columns");
+      for (String field : draft.included) columns.putArray(field).add(field.equals("titolo") ? text : "M" + offset);
+      return RowModelJson.canonical(answer).getBytes(UTF_8);
+    }).when(gateway).csvEvidence(org.mockito.Mockito.any());
+    var command = RowModelJson.JSON.createObjectNode();
+    var small = new RowModelCsvStore(db, tx, key, Clock.fixed(start, ZoneOffset.UTC), "", 32 << 20);
+    var refused = small.open(scope, "intent");
+    assertThatThrownBy(() -> RowModelCsv.evidence(gateway, command, profile, draft, () -> {}, small, refused, 512))
+        .isInstanceOf(RowModelRemote.TooLarge.class);
+    // With the ordinary limit the same pages go on.
+    var store = restart(60);
+    var claim = store.open(scope, "intent");
+    assertThat(claim.cursor().pages()).isPositive();
+    var columns = RowModelCsv.evidence(gateway, command, profile, draft, () -> {}, store, claim, 512);
+    assertThat(columns.get("titolo")).hasSize(rows);
+    assertThat(db.queryForObject("select byte_count from ouf_sem.row_model_csv_checkpoint where scope_hash=?",
+        Integer.class, scope)).isGreaterThan(32 << 20);
+  }
+
   @Test void localCompositeKeyIsRecheckedAcrossEncryptedPagesAfterRestart() throws Exception {
     var vector = RowModelLocalKeyTest.vector("V2");
     var basis = RowModelLocalKeyTest.basis(vector.get("revision2"));

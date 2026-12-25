@@ -34,7 +34,37 @@ Configurare `index-readers` con i due client di servizio distinti da Onboarding,
 
 Il worker riprende una richiesta dovuta ogni cinque secondi. Attese di 5, 15, 60, 300 e 900 secondi più jitter fino al 20%, rispettando Retry-After. Massimo 128 tentativi o 24 ore. Una prenotazione interrotta consuma il tentativo. Dopo l'esaurimento la sonda usa la stessa lettura idempotente del pin con grant e catalogo attuali. Solo un esito positivo consente la nuova sessione automatica con storico e contatori cumulativi. Dopo una sonda negativa attendere almeno un'ora e rispettare eventuali attese maggiori. Revoca e divergenze impediscono la ripresa.
 
-Limiti locali di 8 richieste pendenti per fonte, 64 per tenant, 2 MiB per richiesta di verifica, 64 MiB per sessione di pagine cifrate e 1 GiB per tenant per pagine di evidenza e artefatti. La quota locale richiede dimensionamento e ritiro governato. Nessuna eliminazione automatica. Restano da qualificare memoria per l'indice completo, chiavi, riavvio reale multiprocesso e integrazione IAM con Gateway e lettori. Nessun alert reale.
+Limiti locali di 8 richieste pendenti per fonte, 64 per tenant, 2 MiB per richiesta di verifica, 64 MiB per sessione di pagine cifrate e, per tenant, `codelist-store-bytes` per pagine di evidenza e artefatti. Restano da qualificare memoria per l'indice completo, chiavi, riavvio reale multiprocesso e integrazione IAM con Gateway e lettori. Nessun alert reale.
+
+### Conservazione dell'archivio
+
+`CodelistRetention` passa ogni minuto e libera ciò che nessuno cita più. Vale per tutti i profili delle verifiche.
+
+| Stato | Significato | Passa a |
+| --- | --- | --- |
+| RECENTE | Pagine o prova usate entro la conservazione | FERMA quando la conservazione finisce |
+| FERMA | Nessuno le ha usate | IN DOMANDA quando un processo prende il turno di dieci minuti |
+| IN DOMANDA | Semantic chiede a Onboarding il pin della pratica, senza transazioni aperte | RECENTE se la pratica cita ancora la prova. LIBERATA se non la cita più. FERMA se Onboarding non risponde |
+| CITATA | La prova è in un modello accettato e inviato a Onboarding | Nessuno, resta per sempre |
+
+* Un rifiuto (403 o 404) può essere un permesso che manca per poco: libera solo se dura per una conservazione intera. Un guasto di rete, del servizio o dell'identità non libera mai nulla.
+* Il turno e ogni risposta sono salvati e confrontati con l'ultimo uso. Due processi insieme, o un arresto a metà, non cancellano ciò che è stato usato nel frattempo. La cancellazione di una prova è una sola transazione.
+* Le pagine escono nella stessa transazione che sigilla la prova, che ha lo stesso contenuto. Una risposta persa si richiede come prima. Le pagine scadute si raccolgono di nuovo dall'inizio.
+* Un modello che arriva con una prova scaduta riceve 409 `SEM_ASSESS_BINDING_STALE`: Onboarding verifica di nuovo la colonna.
+* Esiti senza corrispondenze e astensioni scadono senza domanda, perché nessun modello può citarli.
+* Le ricevute con un candidato presenti prima di V54 contano come citate: nessuno aveva annotato quali modelli fossero partiti.
+* Gli indici dei vocabolari restano per le ultime `codelist-index-publications` pubblicazioni e finché una prova li usa. Gli altri scadono dopo la conservazione.
+
+Se lo spazio manca davvero, la verifica aspetta e riprende da sola al tentativo successivo dopo che qualcosa si è liberato (al più un'ora). Intanto la conservazione si accorcia a `codelist-retention-when-full`, sempre chiedendo prima alla pratica. Il log riporta `SEM_CODELIST_STORE_FULL` con spazio usato, limite e verifiche in attesa, poi `SEM_CODELIST_STORE_AVAILABLE`. Se tutto ciò che occupa spazio è citato serve un limite più alto.
+
+| Proprietà `ouf.semantic.row-model.` | Variabile | Valore di serie |
+| --- | --- | --- |
+| `codelist-store-bytes` | `OUF_SEM_ROW_MODEL_CODELIST_STORE_BYTES` | 1073741824, minimo 256 MiB |
+| `codelist-retention` | `OUF_SEM_ROW_MODEL_CODELIST_RETENTION` | P7D, minimo un giorno |
+| `codelist-retention-when-full` | `OUF_SEM_ROW_MODEL_CODELIST_RETENTION_WHEN_FULL` | PT1H |
+| `codelist-index-publications` | `OUF_SEM_ROW_MODEL_CODELIST_INDEX_PUBLICATIONS` | 8 |
+
+Metriche `ouf.semantic.row.model.codelist.store`: `bytes`, `limit`, `waiting`, `released`, `errors`.
 
 ### Vincoli da riallineare con il proprietario
 

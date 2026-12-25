@@ -43,12 +43,19 @@ ouf:
       codelist-v2-cache-bytes: ${OUF_SEM_ROW_MODEL_CODELIST_V2_CACHE_BYTES:536870912}
       codelist-heap-fraction: ${OUF_SEM_ROW_MODEL_CODELIST_HEAP_FRACTION:0.4}
       codelist-v1-enabled: ${OUF_SEM_ROW_MODEL_CODELIST_V1_ENABLED:false}
+      # Archive of the verifications. What a practice or an accepted model cites never expires (docs/CODELIST_V1.md).
+      codelist-store-bytes: ${OUF_SEM_ROW_MODEL_CODELIST_STORE_BYTES:1073741824}
+      codelist-retention: ${OUF_SEM_ROW_MODEL_CODELIST_RETENTION:P7D}
+      codelist-retention-when-full: ${OUF_SEM_ROW_MODEL_CODELIST_RETENTION_WHEN_FULL:PT1H}
+      codelist-index-publications: ${OUF_SEM_ROW_MODEL_CODELIST_INDEX_PUBLICATIONS:8}
       live-catalog: ${OUF_SEM_ROW_MODEL_LIVE_CATALOG:false}
       v2-enabled: ${OUF_SEM_ROW_MODEL_V2_ENABLED:false}
       csv-key-file: ${OUF_SEM_ROW_MODEL_CSV_KEY_FILE:}
       csv:
         # The most rows of a file, up to 1000000. Onboarding has the same ceiling.
         max-rows: ${OUF_SEM_ROW_MODEL_CSV_MAX_ROWS:10000}
+        # The most bytes of the pages of a file, up to 1 GiB. The memory of the service must hold them.
+        max-bytes: ${OUF_SEM_ROW_MODEL_CSV_MAX_BYTES:134217728}
       enabled: ${OUF_SEM_ROW_MODEL_ENABLED:false}
       catalog-hash: ${OUF_SEM_ROW_MODEL_CATALOG_HASH:}
       remote-enabled: ${OUF_SEM_ROW_MODEL_REMOTE_ENABLED:false}

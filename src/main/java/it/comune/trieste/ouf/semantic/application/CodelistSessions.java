@@ -18,8 +18,12 @@ final class CodelistSessions {
   private final JdbcTemplate db;
   private final TransactionTemplate tx;
   private final Clock clock;
+  private final CodelistArchive archive;
 
-  CodelistSessions(JdbcTemplate db, Clock clock) {
+  CodelistSessions(JdbcTemplate db, Clock clock) { this(db, clock, CodelistArchive.DEFAULT); }
+
+  CodelistSessions(JdbcTemplate db, Clock clock, CodelistArchive archive) {
+    this.archive = archive;
     this.db = db;
     this.clock = clock;
     tx = new TransactionTemplate(new DataSourceTransactionManager(Objects.requireNonNull(db.getDataSource())));
@@ -60,11 +64,8 @@ final class CodelistSessions {
           and not exists (select 1 from ouf_sem.codelist_pending p join ouf_sem.codelist_session s
             using(tenant_id,operation) where tenant_id=? and source_hash=? and state in ('OPEN','PAUSED','RUNNING')
             and (next_at > ? or ? and state='RUNNING'))
-          and coalesce((select sum(stored_bytes) from ouf_sem.codelist_upload where tenant_id=?),0)
-            + coalesce((select sum(octet_length(sealed)) from ouf_sem.codelist_artifact where tenant_id=?),0)
-            < 1073741824
-        """, Boolean.class, tenant, tenant, source, tenant, source, Timestamp.from(clock.instant()), unknown, tenant, tenant);
-    if (!Boolean.TRUE.equals(ready)) return 0;
+        """, Boolean.class, tenant, tenant, source, tenant, source, Timestamp.from(clock.instant()), unknown);
+    if (!Boolean.TRUE.equals(ready) || !archive.room(db, tenant, 1)) return 0;
     return db.queryForObject("select nextval('ouf_sem.codelist_ready_epoch')", Long.class);
   }
 
@@ -137,8 +138,18 @@ final class CodelistSessions {
         if (sealed != null) admit(tenant,operation,source,sealed);
         return current(tenant, operation);
       }
-      var c = current(tenant, operation);
-      if ("DONE".equals(c.state())) return c;
+      Claim c;
+      try { c = current(tenant, operation); }
+      catch (org.springframework.dao.EmptyResultDataAccessException expired) {
+        // Its retention ended just now: the next attempt finds it free.
+        throw new RowModelGateway.Unavailable(Duration.ofSeconds(1));
+      }
+      if ("DONE".equals(c.state())) {
+        db.update("""
+            update ouf_sem.codelist_session set used_at=now(),denied_at=null where tenant_id=? and operation=? and session_no=?
+            """, tenant, operation, c.session());
+        return c;
+      }
       if ("BLOCKED".equals(c.state())) {
         // Only a new authorized request can supply a fresh sealed actor. A due
         // worker cannot reopen a revocation. Keep the fence and retry history.
@@ -163,6 +174,19 @@ final class CodelistSessions {
     });
   }
 
+  /** A page confirmed long ago whose upload has expired: it is collected again. */
+  void collectAgain(String tenant, String operation, ObjectNode page) {
+    db.update("""
+        with expired as (
+          delete from ouf_sem.codelist_session where tenant_id=? and operation=? and state='DONE'
+            and not exists (select from ouf_sem.codelist_chunk where tenant_id=? and page_offset=? and page_hash=?)
+          returning operation
+        )
+        delete from ouf_sem.codelist_session s using expired where s.tenant_id=? and s.operation=expired.operation
+          and s.state='RENEWED'
+        """, tenant, operation, tenant, page.get("offset").intValue(), page.get("pageHash").asText(), tenant);
+  }
+
   Claim healthy(Claim c) {
     if (!"OPEN".equals(c.state())) return c;
     return tx.execute(status -> {
@@ -171,11 +195,7 @@ final class CodelistSessions {
       String reason = db.queryForObject("""
           select reason from ouf_sem.codelist_session where tenant_id=? and operation=? and session_no=?
           """, String.class, c.tenant(), c.operation(), c.session());
-      if ("STORE_FULL".equals(reason) && !Boolean.TRUE.equals(db.queryForObject("""
-          select coalesce((select sum(stored_bytes) from ouf_sem.codelist_upload where tenant_id=?),0)
-              + coalesce((select sum(octet_length(sealed)) from ouf_sem.codelist_artifact where tenant_id=?),0)
-              < 1073741824
-          """, Boolean.class,c.tenant(),c.tenant()))) throw new RowModelGateway.Unavailable(Duration.ofHours(1),"STORE_FULL");
+      if ("STORE_FULL".equals(reason) && !archive.room(db, c.tenant(), 1)) throw new RowModelGateway.Unavailable(Duration.ofHours(1),"STORE_FULL");
       // Older sessions recorded exception names. Require the store probe for unclassified causes too.
       if (!"PIN".equals(reason) && !"CATALOG".equals(reason) && !"AUTHORITY".equals(reason)) {
         Boolean ready = db.queryForObject("""
@@ -239,7 +259,7 @@ final class CodelistSessions {
       db.update("delete from ouf_sem.codelist_pending where tenant_id=? and operation=?", c.tenant(), c.operation());
       check(c);
       db.update("""
-          update ouf_sem.codelist_session set state='DONE',checkpoint='RECEIPT',reason=null
+          update ouf_sem.codelist_session set state='DONE',checkpoint='RECEIPT',reason=null,used_at=now()
           where tenant_id=? and operation=? and session_no=?
           """, c.tenant(), c.operation(), c.session());
     });

@@ -121,7 +121,7 @@ Solo CSV v2 usa `ouf.onboarding.row-model.evidence.read` su `/csv-evidence`.
 La richiesta riporta `practiceRef,analysisId,expectedVersion,profileHash,offset,limit`.
 Ogni pagina restituisce `profileHash,offset,columns,nextOffset`. Controllare che il
 profilo autorizzi tutte e sole le colonne INCLUDE. Il client richiede 512 righe per
-pagina, fino a 4096 pagine, 2 MiB per pagina e 32 MiB complessivi in memoria sul filo.
+pagina, fino a 4096 pagine, 2 MiB per pagina e `csv.max-bytes` complessivi (128 MiB) in memoria sul filo.
 Una pagina corta avanza del numero effettivo di righe. Semantic salva insieme
 pagina intermedia cifrata e cursore. Una risposta transitoria restituisce 503
 con `Retry-After`. Solo una nuova richiesta autorizzata può riprendere la lettura.

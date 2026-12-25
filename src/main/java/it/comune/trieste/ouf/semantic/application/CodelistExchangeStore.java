@@ -33,7 +33,17 @@ final class CodelistExchangeStore {
 
   private static String upload(ObjectNode request) {
     if (CodelistV2Exchange.selected(request)) return CodelistV2Exchange.attestation(request);
-    return hash(JSON.createArrayNode().add(request.get("proposal")).add(request.get("evidenceHash")));
+    return hash(JSON.createArrayNode().add(request.get("proposal")).add(evidenceHash(request)));
+  }
+
+  private static String evidenceHash(ObjectNode request) {
+    return request.has("evidenceHash") ? request.get("evidenceHash").asText() : hash(request.get("evidence"));
+  }
+
+  /** How the practice cites this verification, whether its evidence is still in pages or already assembled. */
+  static String attestation(ObjectNode request) {
+    return CodelistV2Exchange.selected(request) ? CodelistV2Exchange.attestation(request)
+        : CodelistEvidenceReader.attestation(request.get("proposal"), evidenceHash(request));
   }
 
   static ObjectNode binding(ObjectNode request) {
@@ -44,19 +54,58 @@ final class CodelistExchangeStore {
 
   private void capacity(String tenant, long bytes) {
     db.query("select pg_advisory_xact_lock(hashtextextended(?, 251))", (rs,i) -> true, tenant);
-    if (!Boolean.TRUE.equals(db.queryForObject("""
-        select coalesce((select sum(stored_bytes) from ouf_sem.codelist_upload where tenant_id=?),0)
-             + coalesce((select sum(octet_length(sealed)) from ouf_sem.codelist_artifact where tenant_id=?),0)
-             + ? <= 1073741824
-        """, Boolean.class, tenant, tenant, bytes))) throw new RowModelGateway.Unavailable(Duration.ofMinutes(5),"STORE_FULL");
+    if (!proofs.archive.room(db, tenant, bytes)) throw new RowModelGateway.Unavailable(Duration.ofMinutes(5),"STORE_FULL");
   }
 
   private static String pageKey(String tenant, String id, int offset) {
     return "page/" + tenant + "/" + id + "/" + offset;
   }
 
-  // Do not permanently block an otherwise valid page that arrived ahead of its prefix.
-  void checkPrefix(String tenant, ObjectNode page) {
+  /** The sealed evidence takes the place of its pages when the verification ends. Null while there is none. */
+  ObjectNode sealedEvidence(String tenant, ObjectNode request) {
+    var rows = db.query("""
+        select a.operation,a.sealed from ouf_sem.codelist_receipt r join ouf_sem.codelist_artifact a using(tenant_id,operation)
+        where r.tenant_id=? and r.attestation=? and a.kind='evidence' order by a.operation limit 1
+        """, (rs,i) -> read(vault.material("artifact/" + rs.getString(1) + "/evidence", rs.getBytes(2), false)),
+        tenant, attestation(request));
+    if (rows.isEmpty()) return null;
+    var evidence = rows.getFirst().required("content");
+    require(hash(evidence).equals(evidenceHash(request)), "CODELIST_CONTENT");
+    return (ObjectNode)evidence;
+  }
+
+  private boolean sealed(String tenant, ObjectNode page) {
+    var evidence = sealedEvidence(tenant, page);
+    if (evidence == null) return false;
+    var items = evidence.path("observations");
+    int offset = page.get("offset").intValue();
+    for (var item : page.get("observations")) if (!item.equals(items.path(offset++))) throw new RowModelRemote.Stale();
+    return true;
+  }
+
+  /** Any page still stored names the practice to ask. */
+  ObjectNode firstPage(String tenant, String id) {
+    var rows = db.query("""
+        select page_offset,sealed from ouf_sem.codelist_chunk where tenant_id=? and upload_id=? order by page_offset limit 1
+        """, (rs,i) -> read(vault.material(pageKey(tenant, id, rs.getInt(1)), rs.getBytes(2), false)), tenant, id);
+    return rows.isEmpty() ? null : rows.getFirst();
+  }
+
+  boolean delete(String tenant, String id) {
+    db.update("delete from ouf_sem.codelist_chunk where tenant_id=? and upload_id=?", tenant, id);
+    return db.update("delete from ouf_sem.codelist_upload where tenant_id=? and upload_id=?", tenant, id) == 1;
+  }
+
+  private void touch(String tenant, String id) {
+    db.update("update ouf_sem.codelist_upload set used_at=now(),denied_at=null where tenant_id=? and upload_id=?", tenant, id);
+  }
+
+  /**
+   * Do not permanently block an otherwise valid page that arrived ahead of its prefix.
+   * @return whether this page is already stored
+   */
+  boolean checkPrefix(String tenant, ObjectNode page) {
+    touch(tenant, upload(page));
     var cursors = db.query("""
         select binding,next_offset from ouf_sem.codelist_upload where tenant_id=? and upload_id=?
         """, (rs,i) -> {
@@ -64,21 +113,28 @@ final class CodelistExchangeStore {
           return rs.getInt(2);
         }, tenant, upload(page));
     int offset = page.get("offset").intValue();
+    if (cursors.isEmpty() && sealed(tenant, page)) return true;
     int next = cursors.isEmpty() ? 0 : cursors.getFirst();
     if (offset > next) throw new RowModelRemote.Stale();
-    if (offset < next) append(tenant, page, true);
+    if (offset == next) return false;
+    append(tenant, page, true);
+    return true;
   }
 
   void append(String tenant, ObjectNode page, boolean replay) {
     String id = upload(page), binding = hash(binding(page));
     int offset = page.get("offset").intValue(), end = offset + page.get("observations").size();
     String digest = page.get("pageHash").asText();
-    if (!replay && offset == 0) db.update("""
-        insert into ouf_sem.codelist_upload values (?,?,?,0,0) on conflict do nothing
-        """, tenant, id, binding);
+    if (!replay && offset == 0) {
+      if (sealed(tenant, page)) return;
+      db.update("""
+          insert into ouf_sem.codelist_upload values (?,?,?,0,0) on conflict do nothing
+          """, tenant, id, binding);
+    }
     var cursors = db.queryForList("""
         select next_offset from ouf_sem.codelist_upload where tenant_id=? and upload_id=? and binding=?
         """ + (replay ? "" : " for update"), Integer.class, tenant, id, binding);
+    if (cursors.isEmpty() && sealed(tenant, page)) return;
     if (cursors.isEmpty() || cursors.getFirst() < offset) throw new RowModelRemote.Stale();
     String key = pageKey(tenant, id, offset);
     if (cursors.getFirst() > offset) {
@@ -113,6 +169,7 @@ final class CodelistExchangeStore {
     var evidence = CodelistV2Exchange.selected(finish) ? JSON.createObjectNode() : context;
     if (evidence != context) evidence.set("context",context);
     var items = evidence.putArray("observations");
+    touch(tenant, id);
     db.query("""
         select page_offset,page_hash,sealed from ouf_sem.codelist_chunk join ouf_sem.codelist_upload
         using(tenant_id,upload_id) where tenant_id=? and upload_id=? and binding=? and next_offset=?
@@ -125,6 +182,10 @@ final class CodelistExchangeStore {
               && rs.getString(2).equals(page.path("pageHash").asText()) && binding(page).equals(finish), "CODELIST_PREFIX");
           page.get("observations").forEach(items::add);
         }, tenant, id, hash(finish), finish.get("observationCount").intValue());
+    if (items.isEmpty()) {
+      var saved = sealedEvidence(tenant, finish);
+      if (saved != null) saved.path("observations").forEach(items::add);
+    }
     if (items.size() != request.remove("observationCount").intValue()
         || !hash(evidence).equals(request.remove("evidenceHash").textValue())) throw new RowModelRemote.Stale();
     request.set("evidence", evidence);
@@ -145,6 +206,8 @@ final class CodelistExchangeStore {
         """, second ? CodelistV2Exchange.attestation(request) : CodelistEvidenceReader.attestation(request.get("proposal"),request.get("evidence")),
         group == null ? null : group.batchId(), group == null ? null : group.expectedRevision(),
         claim.tenant(), claim.operation()) != 1) throw new RowModelRemote.Stale();
+    // The proof sealed here has the same content, and may need the space of the pages.
+    delete(claim.tenant(), upload(request));
     if (second) {
       CodelistV2Exchange.check(result.get("published"),receipt,proofs.identities);
       save(claim,receipt,"receipt",result.at("/published/verification/receiptHash"),receipt);

@@ -39,7 +39,18 @@ final class RowModelCsvStore {
     this(db, tx, key, clock, "");
   }
 
+  /** Two million cells, the contract, with 64 bytes each. */
+  static final int MAX_BYTES = 128 << 20;
+  /** The most bytes of pages for one file. */
+  private final int maxBytes;
+
   RowModelCsvStore(JdbcTemplate db, TransactionTemplate tx, SecretKey key, Clock clock, String destination) {
+    this(db, tx, key, clock, destination, MAX_BYTES);
+  }
+
+  RowModelCsvStore(JdbcTemplate db, TransactionTemplate tx, SecretKey key, Clock clock, String destination, int maxBytes) {
+    if (maxBytes < RowModelRemote.LIMIT || maxBytes > 1 << 30) throw new IllegalArgumentException("CSV_MAX_BYTES");
+    this.maxBytes = maxBytes;
     this.destination = destination;
     readers = new CsvReaderRecovery(db, tx, clock, destination);
     this.db = db;
@@ -47,6 +58,8 @@ final class RowModelCsvStore {
     this.key = key;
     this.clock = clock;
   }
+
+  void requireSize(int bytes) { if (bytes > maxBytes) throw new RowModelRemote.TooLarge(); }
 
   record Cursor(int pages, long offset, int bytes) {}
   record Claim(String scope, String pin, UUID session, int attempt, Instant deadline, Cursor cursor, boolean daily) {

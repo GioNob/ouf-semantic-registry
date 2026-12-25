@@ -104,7 +104,10 @@ public final class CodelistIndexStore {
     String digest = source.hash();
     String metadata = canonical(JSON.valueToTree(manifest));
     fence.run();
-    db.update("""
+    // Renew the use first: what is found in use cannot expire before it is read.
+    if (db.update("""
+        update ouf_sem.codelist_value_index set used_at=now() where tenant_id=? and generation=? and scheme=?
+        """,tenant,generation,manifest.schemeIri()) == 0) db.update("""
         insert into ouf_sem.codelist_value_index (tenant_id,generation,scheme,index_hash,manifest)
         values (?,?,?,?,cast(? as jsonb)) on conflict do nothing
         """,tenant,generation,manifest.schemeIri(),digest,metadata);
@@ -166,7 +169,8 @@ public final class CodelistIndexStore {
     projection.remove(List.of("localMap","localMapRef"));
     String digest = hash(projection);
     String ref = "urn:ouf:codelist:index:" + digest;
-    db.update("""
+    if (db.update("update ouf_sem.codelist_index set used_at=now() where tenant_id=? and index_ref=?", tenant, ref) == 0)
+      db.update("""
         insert into ouf_sem.codelist_index
         (tenant_id,publication_set,scheme,revision,format_version,projection_hash,index_ref,catalog_hash,generation)
         values (?,?,?,?,1,?,?,?,?) on conflict do nothing

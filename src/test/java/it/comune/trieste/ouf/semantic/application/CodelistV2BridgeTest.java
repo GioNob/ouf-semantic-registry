@@ -37,7 +37,12 @@ class CodelistV2BridgeTest {
       assertNull(ctx.getStartupFailure());
       assertTrue(ctx.getBeansOfType(CodelistV2Indexes.class).isEmpty());
       assertFalse(ctx.containsBean("codelistV2Worker"));
+      assertTrue(ctx.containsBean("codelistRetention"));
+      assertEquals(CodelistArchive.DEFAULT,ctx.getBean(CodelistArchive.class));
     });
+    for (String wrong : java.util.List.of("codelist-store-bytes=1024","codelist-retention=PT1H","codelist-index-publications=0",
+        "csv.max-bytes=1024"))
+      context.withPropertyValues("ouf.semantic.row-model."+wrong).run(ctx -> assertNotNull(ctx.getStartupFailure(),wrong));
     context.withPropertyValues("ouf.semantic.row-model.codelist-v3-enabled=true").run(ctx -> {
       assertNull(ctx.getStartupFailure());
       assertTrue(ctx.getBean(RowModelNegotiation.class).codelistV3Enabled());

@@ -98,7 +98,7 @@ final class RowModelCsv {
       }
       if (raw.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
       bytes += raw.length;
-      if (bytes > 32 * 1024 * 1024) throw new RowModelRemote.TooLarge();
+      store.requireSize(bytes);
       ObjectNode response;
       try { response = read(raw); }
       catch (IllegalArgumentException malformed) {

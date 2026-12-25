@@ -407,4 +407,45 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     assertEquals(List.of(silent,named.revisionId(),unknown),answer.missing());
     assertEquals(artifact,answer.terms().getFirst().revisionId());
   }
+
+  @org.junit.jupiter.api.Order(8)
+  @Test void oldIndexesExpireExceptTheLatestAndTheCitedOnes() throws Exception {
+    var scheme = OntopiaReleaseTest.B+"elenco";
+    var cited = publish(20);
+    restart().advance(cited);
+    var old = publish(21);
+    restart().advance(old);
+    var latest = publish(22);
+    restart().advance(latest);
+    var store = new CodelistV2Store(db,TENANT);
+    var index = store.index(scheme,cited.view().generation());
+    var rule = JSON.createObjectNode().put("contract","ouf.codelist.rule.v2");
+    rule.putObject("rule").set("indexHash",index.manifest().get("indexHash"));
+    db.update("""
+        insert into ouf_sem.codelist_receipt(tenant_id,operation,assessment_ref,pin_hash,receipt,receipt_hash,candidate,cited_at)
+        values (?,'retention',gen_random_uuid(),'p','{}','h',cast(? as jsonb),now())
+        """,TENANT,canonical(rule));
+    try {
+      var retention = new CodelistRetention(db,tx,TENANT,null,null,
+          new CodelistArchive(1L<<30,java.time.Duration.ofDays(7),java.time.Duration.ofHours(1),1));
+      retention.run();
+      assertNotNull(store.index(scheme,old.view().generation()));
+      db.update("update ouf_sem.codelist_v2_run set used_at=now()-interval '8 days' where tenant_id=?",TENANT);
+      while (retention.run().released()>0);
+      assertEquals(index,store.index(scheme,cited.view().generation()));
+      assertThrows(IllegalArgumentException.class,() -> store.index(scheme,old.view().generation()));
+      assertNotNull(store.index(scheme,latest.view().generation()));
+      assertEquals("DONE",CodelistV2Store.status(db,TENANT,latest.view().catalog().publicationSetId()).get("state"));
+      var counts = new ArrayList<Long>();
+      for (var release : List.of(cited,old,latest)) counts.add(db.queryForObject("""
+          select count(s.id)+count(distinct r.id) from ouf_sem.codelist_v2_run r left join ouf_sem.codelist_v2_scheme s
+          on s.run_id=r.id where r.tenant_id=? and r.publication_set_id=?
+          """,Long.class,TENANT,release.view().catalog().publicationSetId()));
+      assertEquals(List.of(2L,0L,4L),counts);
+      // The next publication is indexed as before.
+      var next = publish(23);
+      restart().advance(next);
+      assertNotNull(store.index(scheme,next.view().generation()));
+    } finally { db.update("delete from ouf_sem.codelist_receipt where tenant_id=? and operation='retention'",TENANT); }
+  }
 }

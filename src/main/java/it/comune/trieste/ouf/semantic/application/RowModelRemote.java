@@ -252,7 +252,8 @@ public final class RowModelRemote {
   }
 
   private ObjectNode reserveVerification(ObjectNode request, String tenant, Authority authority, Runnable authorize) {
-    if (request.has("offset")) proofs.exchangeStore(csv).checkPrefix(tenant,request);
+    if (request.has("offset") && !proofs.exchangeStore(csv).checkPrefix(tenant,request))
+      proofs.sessions().collectAgain(tenant,hash(request),request);
     var wire = request;
     if (request.has("context") && !request.has("offset")) request = proofs.exchangeStore(csv).assemble(tenant, request);
     String operation = hash(request);
@@ -496,10 +497,20 @@ public final class RowModelRemote {
       if (!head.digest().equals(current.digest())) throw new Stale();
     }
     if (indexed && release != catalog.snapshot()) throw new Stale();
+    if (indexed) cite(command, receipt);
     byte[] response = gateway.attest(body);
     if (release != catalog.snapshot()) throw new Stale();
     authority.require(sourceRef);
     return acknowledge(response, version.longValue(), receipt.result().status().name(), false, codesV2(basis));
+  }
+
+  // Only an accepted model outlives its practice. Before that, the practice itself cites the proofs.
+  private void cite(ObjectNode command, RowModelAssessmentService.Receipt receipt) {
+    if (receipt.result().status() != RowModelAssessmentService.Status.PASS) return;
+    var refs = new TreeSet<String>();
+    for (var leaf : command.at("/basis/plan/leaves"))
+      if (indexed(leaf)) refs.add(leaf.at("/codelist/verification/assessmentRef").asText());
+    proofs.cite(command.at("/basis/tenant").asText(), refs);
   }
 
   private RowModelGateway.Selectors validateCommand(ObjectNode command) {
@@ -634,6 +645,7 @@ public final class RowModelRemote {
             : release.evaluator().assess(canonical(basis).getBytes(UTF_8), release.manifest(), columns, codes);
         body = callback(command, basis, release, evaluation);
         fence.run();
+        cite(command, evaluation);
         csv.sending(claim, review, body, authority.actor());
       }
       return deliver(claim, review, body, authority, release);

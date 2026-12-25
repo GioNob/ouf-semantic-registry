@@ -128,6 +128,32 @@ public final class RowModelPins {
     }
   }
 
+  /** GONE is a certain answer. A refusal can also be a grant that is missing for a while: only its duration counts. */
+  enum Citation { CITED, GONE, DENIED, UNREACHABLE }
+
+  /** Asks the owner whether the practice still cites this verification. It neither moves the head nor grants anything. */
+  Citation cites(UUID profile, int version, String profileName, RowModelGateway.Selectors selectors, String attestation) {
+    boolean second = !CODELIST.equals(profileName);
+    try {
+      byte[] raw = second ? gateway.verificationPinV2(profile, version, () -> {}, selectors)
+          : gateway.verificationPin(profile, version, () -> {}, selectors);
+      if (raw == null || raw.length == 0 || raw.length > RowModelRemote.LIMIT) return Citation.UNREACHABLE;
+      var pin = read(raw);
+      var hashes = pin.path("evidenceHashes");
+      if (!tenant.equals(pin.path("tenant").textValue()) || !pin.path("state").isTextual() || !hashes.isArray()
+          || !profile.toString().equals(pin.at("/unitProfileRef/profileId").textValue())
+          || pin.at("/unitProfileRef/profileVersion").asInt() != version) return Citation.UNREACHABLE;
+      return "ACTIVE".equals(pin.get("state").textValue()) && strings(hashes).contains(attestation)
+          ? Citation.CITED : Citation.GONE;
+    } catch (RowModelGateway.Rejected refused) {
+      // The first exchange has one answer for a closed practice and for a missing grant.
+      return second ? Citation.GONE : Citation.DENIED;
+    } catch (RowModelGateway.Unavailable waiting) {
+      return List.of("HTTP_403","HTTP_404").contains(Objects.toString(waiting.getMessage(), ""))
+          ? Citation.DENIED : Citation.UNREACHABLE;
+    } catch (RuntimeException unknown) { return Citation.UNREACHABLE; }
+  }
+
   Membership membership(ObjectNode command) {
     var values = new HashMap<String,String>();
     RowModelGateway.Selectors group = null;
@@ -144,6 +170,9 @@ public final class RowModelPins {
           tenant, UUID.fromString(uuid(ref.path("assessmentRef"))), ref.path("receiptHash").textValue(),
           command.path("practiceRef").asText(), command.path("analysisId").asText(),
           command.at("/basis/source/sourceId").asText());
+      if (entries.isEmpty() && Boolean.FALSE.equals(db.queryForObject("""
+          select exists(select from ouf_sem.codelist_receipt where tenant_id=? and assessment_ref=?)
+          """, Boolean.class, tenant, UUID.fromString(uuid(ref.path("assessmentRef")))))) throw new RowModelRemote.StaleProof();
       if (entries.size() != 1) throw new SecurityException();
       var entry = entries.getFirst();
       if (!values.isEmpty() && !Objects.equals(group, entry.group())) throw new SecurityException();
