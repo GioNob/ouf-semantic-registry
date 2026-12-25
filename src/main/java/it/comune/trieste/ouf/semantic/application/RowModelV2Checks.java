@@ -65,7 +65,7 @@ final class RowModelV2Checks {
   private final BitSet held = new BitSet();
   private final Set<List<Object>> missingDestinations = new HashSet<>();
   private final Map<String, Object[]> converted = new HashMap<>();
-  private final Map<String, Map<List<Object>, Integer>> destinations = new HashMap<>();
+  private final Map<String, Set<List<Object>>> destinations = new HashMap<>();
   RowModelV2Checks(RowModelProfile profile) { this.profile = profile; }
 
   private boolean text(String field) { return profile.columns.get(field).path("type").asText().equals("string"); }
@@ -221,7 +221,7 @@ final class RowModelV2Checks {
   private void csvGroups(Map<String, Map<String, Set<String>>> tests, String fallback, RowModelValues values) {
     if (!profile.values.keySet().containsAll(profile.included)) throw new Violation("VALUE_EVIDENCE_MISSING", "CSV");
     var includedRows = new BitSet();
-    var identities = new HashMap<String, Map<List<String>, Integer>>();
+    var identities = new HashMap<String, Map<List<Object>, Integer>>();
     String incompleteGroup = null, incompleteNode = null;
     boolean gap = false;
     for (int i = 0; i < profile.rowCount; i++) {
@@ -245,15 +245,14 @@ final class RowModelV2Checks {
       if (key == null) continue; // An approved exclusion is not a held row.
       String node = incompleteNode(row);
       if (!key.isEmpty()) {
-        var identity = new ArrayList<String>(key.size());
-        for (String field : key)
-          identity.add(RowModelValues.trim(Objects.toString(profile.values.get(field).get(row), "")));
-        if (identity.contains("")) {
+        if (key.stream().anyMatch(field -> blank(field, row))) {
           if (incompleteGroup == null) incompleteGroup = group;
           held.set(row);
           continue;
         }
-        // Keep one destination per original spelling, but convert every occurrence.
+        // Two spellings with the same reading are the same record, as in LotGraph.parts of UDP.
+        var identity = new ArrayList<Object>(key.size());
+        for (String field : key) identity.add(keyPart(field, row));
         var firstRows = identities.computeIfAbsent(group, ignored -> new HashMap<>());
         var first = firstRows.putIfAbsent(identity, row);
         if (first != null) {
@@ -283,8 +282,8 @@ final class RowModelV2Checks {
       // The held row may be the one that needs every component.
       if (held.isEmpty()) minimal(group, firstRows.keySet());
       if (targets.contains(group) && converted.keySet().containsAll(key)) {
-        var index = new HashMap<List<Object>, Integer>();
-        for (int row : firstRows.values()) if (includedRows.get(row)) index.merge(tuple(key, row), 1, Integer::sum);
+        var index = new HashSet<List<Object>>();
+        for (int row : firstRows.values()) if (includedRows.get(row)) index.add(tuple(key, row));
         destinations.put(group, index);
       }
     });
@@ -294,6 +293,14 @@ final class RowModelV2Checks {
   private boolean blank(String field, int row) {
     String cell = profile.values.get(field).get(row);
     return cell == null || RowModelValues.trim(cell).isEmpty();
+  }
+
+  // An unreadable cell keeps its spelling here: the conversion reports it.
+  private Object keyPart(String field, int row) {
+    String cell = profile.values.get(field).get(row);
+    var leaf = profile.leaves.get(field);
+    var part = leaf.has("valueMapRef") ? null : RowModelValues.keyPart(cell, leaf.get("reader").asText());
+    return part == null ? RowModelValues.trim(cell) : part;
   }
 
   // The first linked node this row cannot identify. An absent optional node is not a defect.
@@ -308,8 +315,8 @@ final class RowModelV2Checks {
     return null;
   }
 
-  // CSV partition and original key uniqueness use source spelling. Only referenced
-  // groups need a second index, with one count per distinct original destination.
+  // The CSV partition uses the source spelling, the keys their reading.
+  // Only referenced groups need an index of their destinations.
   private Set<String> prepare(RowModelValues values, BitSet rows) {
     var targets = new HashSet<String>();
     var columns = new HashSet<String>();
@@ -355,11 +362,10 @@ final class RowModelV2Checks {
     for (int row = represented.nextSetBit(0); row >= 0; row = represented.nextSetBit(row + 1)) {
       var tuple = tuple(key, row);
       if (target != null) {
-        int matches = destinations.getOrDefault(target, Map.of()).getOrDefault(tuple, 0);
         // A held row is one record: it explains one missing destination of the whole file.
-        if (matches == 0 && missingDestinations.add(List.of(target, tuple)) && missingDestinations.size() > heldRows)
+        if (!destinations.getOrDefault(target, Set.of()).contains(tuple)
+            && missingDestinations.add(List.of(target, tuple)) && missingDestinations.size() > heldRows)
           throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
-        if (matches > 1) throw new Violation("MULTIPLE_MATCHES", target);
       } else if (!repeated && !repeatedRows.get(row) && !tuple.contains(null) && !seen.add(tuple)) {
         onRepeated.run();
         repeated = true;
@@ -368,11 +374,11 @@ final class RowModelV2Checks {
   }
 
   // A proper subset can be unique only if some single-component deletion is unique.
-  private static void minimal(String group, Set<List<String>> tuples) {
+  private static void minimal(String group, Set<List<Object>> tuples) {
     int width = tuples.iterator().next().size();
     if (width < 2) return;
     for (int omitted = 0; omitted < width; omitted++) {
-      var reduced = new HashSet<List<String>>();
+      var reduced = new HashSet<List<Object>>();
       for (var tuple : tuples) {
         var projection = new ArrayList<>(tuple);
         projection.remove(omitted);

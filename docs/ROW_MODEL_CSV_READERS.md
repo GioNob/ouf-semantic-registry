@@ -50,10 +50,11 @@ la chiave ripetuta. Se nessuna riga è utilizzabile resta l'errore.
 
 ## Chiavi e riferimenti
 
-Le chiavi originali del gruppo si confrontano dopo il solo trim. L'indice
-dei destinatari conta le tuple convertite per gruppo. I lettori devono
-coincidere posizione per posizione. Un destinatario risolve il riferimento anche
-se ripetuto, più di uno dà `MULTIPLE_MATCHES`. Zero destinatari dà
+Due chiavi si confrontano dopo la lettura del tipo, come in UDP: «7» e «07»
+letti come numeri sono la stessa chiave, letti come testo no. Con `VALUE_MAP`
+si confronta il codice dopo il trim. Due righe con la stessa chiave sono ferme.
+I lettori di riferimento e chiave devono coincidere posizione per posizione.
+Un riferimento a una chiave ripetuta non è un errore. Zero destinatari dà
 `RECORD_REFERENCE_UNRESOLVED` quando le destinazioni mancanti distinte, su tutto
 il file, sono più delle righe ferme: ogni riga ferma ne spiega al massimo una.
 Una conversione fallita riporta colonna

@@ -1128,23 +1128,43 @@ class RowModelV2Test {
     assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("LIST_MISSING");
   }
 
-  @Test void referenceRequiresExactlyOneConvertedDestination() throws Exception {
+  @Test void convertedSpellingsOfOneKeyAreOneHeldRecord() throws Exception {
     linked("INTEGER_V1", "titolo").put("recordGroup", "all");
     for (int i : List.of(0, 2)) ((ObjectNode) basis.at("/plan/leaves/" + i)).put("reader", "TEXT_NFC_TRIM_V1");
     var profile = population(List.of("1", "2", "3"), List.of("C", "C", "A\u0300"));
     profile.values.put("sigla", List.of("A\u0300", "À", "C"));
-    var ambiguous = evaluate(profile);
-    assertThat(ambiguous.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
-    assertThat(ambiguous.rules()).extracting(RowModelAssessmentService.Rule::code)
-        .containsOnlyOnce("MULTIPLE_MATCHES").doesNotContain("KEY_COMPLETENESS_UNIQUENESS", "NODE_KEY_REPEATED");
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
 
-    // The collision is harmless when neither spelling is referenced.
+    // Nor does it matter when neither spelling is referenced.
     profile = population(List.of("1", "2", "3", "4"), List.of("C", "C", "D", "C"));
     profile.values.put("sigla", List.of("A\u0300", "À", "C", "D"));
     assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
     profile.values.put("sigla", List.of("À", " À ", "C", "D"));
     profile.values.put(stepField(), List.of("C", "C", "D", "À"));
     assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @Test void recordKeysAreComparedAfterTheirReader() throws Exception {
+    linked("INTEGER_V1", "titolo").put("recordGroup", "all");
+    // As text these are two records. No row is held, so a missing destination is an error.
+    assertThat(evaluate(keyed("7", "07", "8", "7")).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(evaluate(keyed("7", "07", "8", "9")).rules()).extracting(RowModelAssessmentService.Rule::code)
+        .contains("RECORD_REFERENCE_UNRESOLVED");
+    // As numbers they are the same record: both rows are held, the others go on.
+    for (int i : List.of(0, 2)) {
+      ((ObjectNode) basis.at("/plan/leaves/" + i)).put("reader", "INTEGER_V1");
+      ((ObjectNode) basis.at("/plan/leaves/" + i + "/target")).put("propertyIri", "urn:fixture:prisma:peso");
+    }
+    for (String reference : List.of("7", "007", "9"))
+      assertThat(evaluate(keyed("7", "07", "8", reference)).rules()).as(reference).filteredOn(r -> r.status().equals("FAIL"))
+          .extracting(RowModelAssessmentService.Rule::code).isEmpty();
+  }
+
+  /** Three rows that all refer to the same record. */
+  private RowModelProfile keyed(String first, String second, String third, String reference) {
+    var profile = population(List.of("1", "2", "3"), Collections.nCopies(3, reference));
+    profile.values.put(basis.at("/plan/groups/0/key/0").asText(), List.of(first, second, third));
+    return profile;
   }
 
   private String stepField() { return basis.at("/plan/leaves/2/field").asText(); }
