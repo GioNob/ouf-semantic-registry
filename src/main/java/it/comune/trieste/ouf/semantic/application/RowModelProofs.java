@@ -27,8 +27,8 @@ final class RowModelProofs {
     var candidate = result.path(result.has("published") ? "published" : "candidate");
     db.update("""
         insert into ouf_sem.codelist_receipt
-        (tenant_id,operation,assessment_ref,pin_hash,index_ref,receipt,receipt_hash,candidate,descriptor)
-        values (?,?,?,?,?,cast(? as jsonb),?,cast(? as jsonb),cast(? as jsonb))
+        (tenant_id,operation,assessment_ref,pin_hash,index_ref,receipt,receipt_hash,candidate,descriptor,cited_at)
+        values (?,?,?,?,?,cast(? as jsonb),?,cast(? as jsonb),cast(? as jsonb),null)
         """, claim.tenant(), claim.operation(), UUID.fromString(receipt.get("assessmentRef").asText()), pin,
         candidate.at("/rule/vocabulary/indexRef").textValue(), canonical(receipt), hash(receipt),
         candidate.isObject() ? canonical(candidate) : null,

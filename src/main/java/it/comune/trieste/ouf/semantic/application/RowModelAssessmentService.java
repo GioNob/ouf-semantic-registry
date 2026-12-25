@@ -18,7 +18,10 @@ import org.springframework.stereotype.Service;
 @ConditionalOnProperty(name = "ouf.semantic.row-model.enabled", havingValue = "true")
 @ConditionalOnProperty(name = "ouf.semantic.row-model.remote-enabled", havingValue = "false", matchIfMissing = true)
 public final class RowModelAssessmentService {
-  public enum Status { VERIFICATO_SU_SCHEMA, DA_RIVEDERE, BLOCKED, PASS }
+  public enum Status { VERIFICATO_SU_SCHEMA, DA_RIVEDERE, BLOCKED, PASS;
+
+    boolean approvable() { return this == PASS || this == VERIFICATO_SU_SCHEMA; }
+  }
   public record Binding(String profileHash, String planHash, String basisHash) {}
   @JsonInclude(JsonInclude.Include.NON_NULL)
   public record Rule(String code, String status, String severity, String owner, String phase,

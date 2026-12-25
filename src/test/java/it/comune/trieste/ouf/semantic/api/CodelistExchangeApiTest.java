@@ -50,6 +50,19 @@ class CodelistExchangeApiTest {
     return message;
   }
 
+  @Test void onlyExpiredPagesAskForRestart() throws Exception {
+    when(settings.onboardingClient()).thenReturn("O");
+    when(settings.tenant()).thenReturn("tenant-a");
+    when(remote.prepareCodelist(any(),anyString(),any()))
+        .thenThrow(new RowModelRemote.PagesExpired()).thenThrow(new RowModelRemote.Stale());
+    var expired = send("O",V.at("/VERIFY/request"));
+    assertEquals(409,expired.path("status").asInt());
+    assertEquals(json.createObjectNode().put("code","CODELIST_PAGES_EXPIRED"),expired.get("body"));
+    var conflict = send("O",V.at("/VERIFY/request"));
+    assertEquals(409,conflict.path("status").asInt());
+    assertTrue(conflict.get("body").isNull());
+  }
+
   @Test void missingPolicyIsNotDenial() throws Exception {
     when(settings.onboardingClient()).thenReturn("O");
     when(settings.tenant()).thenReturn("tenant-a");

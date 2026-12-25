@@ -96,8 +96,17 @@ final class CodelistExchangeStore {
     return db.update("delete from ouf_sem.codelist_upload where tenant_id=? and upload_id=?", tenant, id) == 1;
   }
 
-  private void touch(String tenant, String id) {
-    db.update("update ouf_sem.codelist_upload set used_at=now(),denied_at=null where tenant_id=? and upload_id=?", tenant, id);
+  private boolean touch(String tenant, String id) {
+    return db.update("update ouf_sem.codelist_upload set used_at=now(),denied_at=null where tenant_id=? and upload_id=?", tenant, id) == 1;
+  }
+
+  private List<Integer> cursors(String tenant, String id, String binding, boolean lock) {
+    return db.query("""
+        select binding,next_offset from ouf_sem.codelist_upload where tenant_id=? and upload_id=?
+        """ + (lock ? " for update" : ""), (rs,i) -> {
+          if (!binding.equals(rs.getString(1))) throw new RowModelRemote.Stale();
+          return rs.getInt(2);
+        }, tenant, id);
   }
 
   /**
@@ -105,15 +114,12 @@ final class CodelistExchangeStore {
    * @return whether this page is already stored
    */
   boolean checkPrefix(String tenant, ObjectNode page) {
-    touch(tenant, upload(page));
-    var cursors = db.query("""
-        select binding,next_offset from ouf_sem.codelist_upload where tenant_id=? and upload_id=?
-        """, (rs,i) -> {
-          if (!hash(binding(page)).equals(rs.getString(1))) throw new RowModelRemote.Stale();
-          return rs.getInt(2);
-        }, tenant, upload(page));
+    String id = upload(page);
+    touch(tenant, id);
+    var cursors = cursors(tenant, id, hash(binding(page)), false);
     int offset = page.get("offset").intValue();
     if (cursors.isEmpty() && sealed(tenant, page)) return true;
+    if (cursors.isEmpty() && offset > 0) throw new RowModelRemote.PagesExpired();
     int next = cursors.isEmpty() ? 0 : cursors.getFirst();
     if (offset > next) throw new RowModelRemote.Stale();
     if (offset == next) return false;
@@ -131,10 +137,9 @@ final class CodelistExchangeStore {
           insert into ouf_sem.codelist_upload values (?,?,?,0,0) on conflict do nothing
           """, tenant, id, binding);
     }
-    var cursors = db.queryForList("""
-        select next_offset from ouf_sem.codelist_upload where tenant_id=? and upload_id=? and binding=?
-        """ + (replay ? "" : " for update"), Integer.class, tenant, id, binding);
+    var cursors = cursors(tenant, id, binding, !replay);
     if (cursors.isEmpty() && sealed(tenant, page)) return;
+    if (cursors.isEmpty() && offset > 0) throw new RowModelRemote.PagesExpired();
     if (cursors.isEmpty() || cursors.getFirst() < offset) throw new RowModelRemote.Stale();
     String key = pageKey(tenant, id, offset);
     if (cursors.getFirst() > offset) {
@@ -169,7 +174,7 @@ final class CodelistExchangeStore {
     var evidence = CodelistV2Exchange.selected(finish) ? JSON.createObjectNode() : context;
     if (evidence != context) evidence.set("context",context);
     var items = evidence.putArray("observations");
-    touch(tenant, id);
+    boolean present = touch(tenant, id);
     db.query("""
         select page_offset,page_hash,sealed from ouf_sem.codelist_chunk join ouf_sem.codelist_upload
         using(tenant_id,upload_id) where tenant_id=? and upload_id=? and binding=? and next_offset=?
@@ -184,6 +189,7 @@ final class CodelistExchangeStore {
         }, tenant, id, hash(finish), finish.get("observationCount").intValue());
     if (items.isEmpty()) {
       var saved = sealedEvidence(tenant, finish);
+      if (saved == null && !present) throw new RowModelRemote.PagesExpired();
       if (saved != null) saved.path("observations").forEach(items::add);
     }
     if (items.size() != request.remove("observationCount").intValue()

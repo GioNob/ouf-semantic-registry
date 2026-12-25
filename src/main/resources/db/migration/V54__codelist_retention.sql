@@ -10,9 +10,8 @@ alter table ouf_sem.codelist_value_index add column used_at timestamptz not null
 alter table ouf_sem.codelist_v2_run add column used_at timestamptz not null default now();
 
 -- Set before the model that cites the proof leaves for its owner, and never cleared.
-alter table ouf_sem.codelist_receipt add column cited_at timestamptz;
--- Until now nobody recorded which models left: a proof that could be in one counts as cited.
-update ouf_sem.codelist_receipt set cited_at=now() where candidate is not null;
+-- Older writers omit this column. Only writers tracking citations can explicitly insert null.
+alter table ouf_sem.codelist_receipt add column cited_at timestamptz default now();
 
 create index codelist_session_idle on ouf_sem.codelist_session(tenant_id,used_at) where state='DONE';
 create index codelist_receipt_attestation on ouf_sem.codelist_receipt(tenant_id,attestation) where attestation is not null;

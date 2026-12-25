@@ -45,14 +45,14 @@ Limiti locali di 8 richieste pendenti per fonte, 64 per tenant, 2 MiB per richie
 | RECENTE | Pagine o prova usate entro la conservazione | FERMA quando la conservazione finisce |
 | FERMA | Nessuno le ha usate | IN DOMANDA quando un processo prende il turno di dieci minuti |
 | IN DOMANDA | Semantic chiede a Onboarding il pin della pratica, senza transazioni aperte | RECENTE se la pratica cita ancora la prova. LIBERATA se non la cita più. FERMA se Onboarding non risponde |
-| CITATA | La prova è in un modello accettato e inviato a Onboarding | Nessuno, resta per sempre |
+| CITATA | La prova è in un modello inviato a Onboarding con esito `PASS` o `VERIFICATO_SU_SCHEMA` | Nessuno, resta per sempre |
 
-* Un rifiuto (403 o 404) può essere un permesso che manca per poco: libera solo se dura per una conservazione intera. Un guasto di rete, del servizio o dell'identità non libera mai nulla.
+* Solo un pin valido senza la prova o la chiusura esplicita della pratica consentono il rilascio immediato. Un rifiuto, anche una risposta HTTP estranea come 302 o 405, deve durare per una conservazione intera. Un guasto di rete, del servizio o dell'identità azzera il conteggio.
 * Il turno e ogni risposta sono salvati e confrontati con l'ultimo uso. Due processi insieme, o un arresto a metà, non cancellano ciò che è stato usato nel frattempo. La cancellazione di una prova è una sola transazione.
-* Le pagine escono nella stessa transazione che sigilla la prova, che ha lo stesso contenuto. Una risposta persa si richiede come prima. Le pagine scadute si raccolgono di nuovo dall'inizio.
+* Le pagine escono nella stessa transazione che sigilla la prova, che ha lo stesso contenuto. Una risposta persa si richiede come prima. Dopo la scadenza, una pagina successiva o la chiusura riceve 409 con `{"code":"CODELIST_PAGES_EXPIRED"}`. Onboarding ricomincia dalla pagina zero.
 * Un modello che arriva con una prova scaduta riceve 409 `SEM_ASSESS_BINDING_STALE`: Onboarding verifica di nuovo la colonna.
 * Esiti senza corrispondenze e astensioni scadono senza domanda, perché nessun modello può citarli.
-* Le ricevute con un candidato presenti prima di V54 contano come citate: nessuno aveva annotato quali modelli fossero partiti.
+* V54 considera citate anche le ricevute già presenti e quelle inserite dalla versione precedente. La nuova versione scrive esplicitamente `cited_at` nullo fino alla citazione.
 * Gli indici dei vocabolari restano per le ultime `codelist-index-publications` pubblicazioni e finché una prova li usa. Gli altri scadono dopo la conservazione.
 
 Se lo spazio manca davvero, la verifica aspetta e riprende da sola al tentativo successivo dopo che qualcosa si è liberato (al più un'ora). Intanto la conservazione si accorcia a `codelist-retention-when-full`, sempre chiedendo prima alla pratica. Il log riporta `SEM_CODELIST_STORE_FULL` con spazio usato, limite e verifiche in attesa, poi `SEM_CODELIST_STORE_AVAILABLE`. Se tutto ciò che occupa spazio è citato serve un limite più alto.

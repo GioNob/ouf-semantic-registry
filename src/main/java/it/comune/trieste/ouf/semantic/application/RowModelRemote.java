@@ -13,6 +13,9 @@ public final class RowModelRemote {
   public static final int LIMIT = 2 * 1024 * 1024;
   public static final class TooLarge extends RuntimeException {}
   public static class Stale extends RuntimeException {}
+  public static final class PagesExpired extends Stale {
+    public static final String CODE = "CODELIST_PAGES_EXPIRED";
+  }
   static final class StaleEvidence extends Stale {}
   /** A column was verified under a policy, a pin or a mirror that is no longer the current one. It is verified again. */
   public static final class StaleProof extends Stale {
@@ -506,7 +509,7 @@ public final class RowModelRemote {
 
   // Only an accepted model outlives its practice. Before that, the practice itself cites the proofs.
   private void cite(ObjectNode command, RowModelAssessmentService.Receipt receipt) {
-    if (receipt.result().status() != RowModelAssessmentService.Status.PASS) return;
+    if (!receipt.result().status().approvable()) return;
     var refs = new TreeSet<String>();
     for (var leaf : command.at("/basis/plan/leaves"))
       if (indexed(leaf)) refs.add(leaf.at("/codelist/verification/assessmentRef").asText());

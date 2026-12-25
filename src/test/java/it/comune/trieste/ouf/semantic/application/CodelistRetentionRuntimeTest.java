@@ -7,6 +7,8 @@ import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.node.*;
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -264,6 +266,13 @@ class CodelistRetentionRuntimeTest {
     assertEquals(0,count("upload"));
     assertEquals(1,count("session"));
     f.owner.set("evidenceHashes",hashes);
+    var next = page.deepCopy();
+    next.remove("pageHash");
+    next.put("offset",1);
+    ((ArrayNode)next.get("observations")).remove(0);
+    next.put("pageHash",hash(next));
+    assertThrows(RowModelRemote.PagesExpired.class, () -> send(next));
+    assertThrows(RowModelRemote.PagesExpired.class, () -> send(CodelistExchangeStore.binding(page)));
     send(page);
     assertEquals(1,count("chunk"));
     assertTrue(send(CodelistExchangeStore.binding(page)).has("published"));
@@ -286,8 +295,8 @@ class CodelistRetentionRuntimeTest {
           """,f.tenant,ref);
       db.update("insert into ouf_sem.codelist_page values (?,?,0,'h','{}')",f.tenant,ref);
     }
-    db.update("insert into ouf_sem.codelist_receipt(tenant_id,operation,assessment_ref,pin_hash,index_ref,receipt,receipt_hash) "
-        + "values (?,'o',gen_random_uuid(),'p','used','{}','h')",f.tenant);
+    db.update("insert into ouf_sem.codelist_receipt(tenant_id,operation,assessment_ref,pin_hash,index_ref,receipt,receipt_hash,cited_at) "
+        + "values (?,'o',gen_random_uuid(),'p','used','{}','h',null)",f.tenant);
     db.update("insert into ouf_sem.codelist_evaluation values (?,'e','b',?::jsonb,'h')",f.tenant,
         "{\"summary\":{},\"candidate\":{\"rule\":{\"vocabulary\":{\"indexRef\":\"evaluated\"}}}}");
     db.update("insert into ouf_sem.codelist_value_index(tenant_id,generation,scheme,index_hash,manifest) values (?,'g','s','h','{}')",f.tenant);
@@ -306,6 +315,7 @@ class CodelistRetentionRuntimeTest {
     var pins = new RowModelPins(f.tenant,f.catalog,f.gateway,db,Clock.systemUTC());
     var id = UUID.fromString(f.owner.at("/unitProfileRef/profileId").asText());
     var attestation = f.owner.at("/evidenceHashes/0").asText();
+    f.owner.putArray("extensions").add(CODELIST);
     var active = JSON.writeValueAsBytes(f.owner);
     var revoked = JSON.writeValueAsBytes(f.owner.deepCopy().put("state","REVOKED"));
     var foreign = JSON.writeValueAsBytes(f.owner.deepCopy().put("tenant","other"));
@@ -313,7 +323,7 @@ class CodelistRetentionRuntimeTest {
         .thenThrow(new RowModelGateway.Rejected()).thenThrow(new RowModelGateway.Unavailable(Duration.ZERO,"HTTP_500","PIN"));
     var answers = new ArrayList<RowModelPins.Citation>();
     for (String asked : List.of(attestation,hash(f.owner),attestation,attestation,attestation,attestation,attestation))
-      answers.add(pins.cites(id,1,CODELIST,null,asked));
+      answers.add(pins.cites(id,1,CODELIST,null,f.owner.get("practiceRef").asText(),asked));
     assertEquals(List.of(RowModelPins.Citation.CITED,RowModelPins.Citation.GONE,RowModelPins.Citation.GONE,
         RowModelPins.Citation.UNREACHABLE,RowModelPins.Citation.UNREACHABLE,RowModelPins.Citation.DENIED,
         RowModelPins.Citation.UNREACHABLE),answers);
@@ -341,4 +351,206 @@ class CodelistRetentionRuntimeTest {
   }
 
   private interface Executable extends org.junit.jupiter.api.function.Executable {}
+
+  private void owner(RuntimeException e) throws Exception {
+    doThrow(e).when(f.gateway).verificationPinV2(any(),anyInt(),any(),isNull());
+  }
+  /** The real private method of RowModelRemote, with the status the evaluator gave. */
+  private void leave(RowModelAssessmentService.Status status) throws Exception {
+    var command = JSON.createObjectNode();
+    var basis = command.putObject("basis").put("tenant",f.tenant);
+    var code = basis.putObject("plan").putArray("leaves").addObject().putObject("codelist");
+    code.putObject("rule");
+    code.putObject("verification").put("assessmentRef",assessment());
+    var result = new RowModelAssessmentService.Result(status,null,List.of());
+    var method = RowModelRemote.class.getDeclaredMethod("cite",ObjectNode.class,RowModelAssessmentService.Receipt.class);
+    method.setAccessible(true);
+    method.invoke(service(),command,new RowModelAssessmentService.Receipt(null,null,result));
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"PASS","VERIFICATO_SU_SCHEMA"})
+  void everyApprovableModelKeepsItsProof(String status) throws Exception {
+    send(f.request);
+    leave(RowModelAssessmentService.Status.valueOf(status));
+    practiceMovesOn();
+    age("8 days");
+    retention().run();
+    assertEquals(1,count("receipt"));
+  }
+
+  @Test void previousWriterOmittingCitationKeepsItsProof() throws Exception {
+    send(f.request);
+    assertNull(db.queryForObject("select cited_at from ouf_sem.codelist_receipt where tenant_id=?",java.sql.Timestamp.class,f.tenant));
+    // Reinsert the same receipt with the column list known to the previous writer.
+    tx.executeWithoutResult(status -> {
+      db.execute("create temp table old_receipt on commit drop as select * from ouf_sem.codelist_receipt with no data");
+      db.update("insert into old_receipt select * from ouf_sem.codelist_receipt where tenant_id=?",f.tenant);
+      db.update("delete from ouf_sem.codelist_artifact where tenant_id=?",f.tenant);
+      db.update("delete from ouf_sem.codelist_receipt where tenant_id=?",f.tenant);
+      db.update("""
+          insert into ouf_sem.codelist_receipt(tenant_id,operation,assessment_ref,pin_hash,index_ref,receipt,receipt_hash,
+              candidate,descriptor,attestation,batch_id,expected_revision)
+          select tenant_id,operation,assessment_ref,pin_hash,index_ref,receipt,receipt_hash,
+              candidate,descriptor,attestation,batch_id,expected_revision from old_receipt
+          """);
+    });
+    f.owner.put("state","CLOSED");
+    age("8 days");
+    retention().run();
+    assertEquals(1,count("receipt"));
+    assertNotNull(db.queryForObject("select cited_at from ouf_sem.codelist_receipt where tenant_id=?",java.sql.Timestamp.class,f.tenant));
+  }
+
+  @ParameterizedTest @ValueSource(strings = {"missingCatalog","foreignPractice","unknownState"})
+  void malformedPinsCannotReleaseProofs(String defect) throws Exception {
+    send(f.request);
+    practiceMovesOn();
+    switch (defect) {
+      case "missingCatalog" -> f.owner.remove("catalog");
+      case "foreignPractice" -> f.owner.put("practiceRef",UUID.randomUUID().toString());
+      case "unknownState" -> f.owner.put("state","UNKNOWN");
+    }
+    age("8 days");
+    retention().run();
+    assertEquals(1,count("receipt"));
+  }
+  // A refusal must last: a day of 403, a week of outage, a minute of 403.
+  @Test void outageRestartsTheRefusalPeriod() throws Exception {
+    send(f.request);
+    age("8 days");
+    owner(new RowModelGateway.Unavailable(Duration.ZERO,"HTTP_403","PIN"));
+    retention().run();
+    owner(new RowModelGateway.Unavailable(Duration.ZERO,"HTTP_503","PIN"));
+    for (int i=0;i<8;i++) { age("1 day"); retention().run(); }
+    owner(new RowModelGateway.Unavailable(Duration.ZERO,"HTTP_403","PIN"));
+    age("11 minutes");
+    retention().run();
+    assertEquals(1,count("receipt"));
+  }
+  // A proxy in between answers 302, 400, 405...: RowModelGatewayClient.acceptJoint says Rejected.
+  @Test void unexpectedHttpResponseNeedsAFullRefusalPeriod() throws Exception {
+    send(f.request);
+    age("8 days");
+    owner(new RowModelGateway.Rejected());
+    retention().run();
+    assertEquals(1,count("receipt"));
+    age("8 days");
+    assertEquals(1,retention().run().released());
+  }
+
+  /** Another operating system process sends models while this one releases. */
+  public static class Citer {
+    public static void main(String[] a) throws Exception {
+      var source = new org.springframework.jdbc.datasource.SingleConnectionDataSource(
+          System.getenv("OUF_SEM_DB_URL"),"ouf","ouf",true);
+      var proofs = new RowModelProofs(new JdbcTemplate(source));
+      var in = new BufferedReader(new InputStreamReader(System.in));
+      System.out.println("READY");
+      for (String id; (id = in.readLine()) != null && !id.isEmpty();) {
+        String out;
+        try { proofs.cite(a[0],Set.of(id)); out = "CITED"; }
+        catch (RowModelRemote.StaleProof gone) { out = "STALE"; }
+        System.out.println(id+" "+out);
+      }
+    }
+  }
+  @Test void oneLeaseAtATimeWithFiveRowsWithoutStatistics() throws Exception {
+    send(f.request);
+    duplicateProofs(4);
+    age("8 days");
+    clearInvocations(f.gateway);
+    tx.executeWithoutResult(status -> {
+      // Temporary tables have no auto-analyze. Keep the planner test isolated from other tenants.
+      for (String table : List.of("session","receipt")) {
+        db.execute("create temp table idle_"+table+" (like ouf_sem.codelist_"+table+" including indexes) on commit drop");
+        db.update("insert into idle_"+table+" select * from ouf_sem.codelist_"+table+" where tenant_id=?",f.tenant);
+      }
+      db.execute("set local enable_material = off");
+      db.execute("set local enable_hashjoin = off");
+      db.execute("set local enable_mergejoin = off");
+      var isolated = new JdbcTemplate(db.getDataSource()) {
+        @Override public <T> List<T> query(String sql, org.springframework.jdbc.core.RowMapper<T> mapper, Object... args) {
+          if (!sql.contains("returning due_id") || !sql.contains("codelist_session")) return super.query(sql,mapper,args);
+          var rows = super.query(sql.replace("ouf_sem.codelist_session","idle_session")
+              .replace("ouf_sem.codelist_receipt","idle_receipt"),mapper,args);
+          assertTrue(rows.size() <= 1);
+          return rows;
+        }
+      };
+      retention(isolated,LIMITS).run();
+      assertEquals(5,db.queryForObject("select count(*) from idle_session where asked_at is not null",Integer.class));
+    });
+    verify(f.gateway,times(5)).verificationPinV2(any(),anyInt(),any(),isNull());
+  }
+
+  @Test void concurrentCitationAndReleaseAcrossProcesses() throws Exception {
+    send(f.request);
+    duplicateProofs(600);
+    raceCitationAndRelease();
+  }
+
+  private void duplicateProofs(int n) {
+    for (String t : List.of("session","evaluation","receipt","artifact")) {
+      var cols = db.queryForList("select column_name from information_schema.columns where table_schema='ouf_sem' and table_name=? order by ordinal_position",
+          String.class,"codelist_"+t);
+      var pick = new ArrayList<String>();
+      for (var c : cols) pick.add(c.equals("operation") ? "operation||'-'||n" : c.equals("assessment_ref") ? "gen_random_uuid()" : c);
+      db.update("insert into ouf_sem.codelist_"+t+"("+String.join(",",cols)+") select "+String.join(",",pick)
+          +" from ouf_sem.codelist_"+t+",generate_series(1,?) n where tenant_id=?",n,f.tenant);
+    }
+  }
+
+  private void raceCitationAndRelease() throws Exception {
+    f.owner.putArray("evidenceHashes");
+    age("8 days");
+    for (String t : List.of("session","receipt")) db.execute("analyze ouf_sem.codelist_"+t);
+    String cp = System.getProperty("surefire.test.class.path",System.getProperty("java.class.path"));
+    var args = java.nio.file.Files.createTempFile("cp",".txt");
+    args.toFile().deleteOnExit();
+    java.nio.file.Files.writeString(args,"-cp \""+cp.replace('\\','/')+"\"");
+    var child = new ProcessBuilder(System.getProperty("java.home")+"/bin/java","@"+args,Citer.class.getName(),
+        f.tenant).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+    var out = new BufferedReader(new InputStreamReader(child.getInputStream()));
+    String line;
+    while (!"READY".equals(line = out.readLine())) assertNotNull(line);
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var sink = new PrintStream(child.getOutputStream(),true,StandardCharsets.UTF_8);
+      var asked = Collections.synchronizedSet(new LinkedHashSet<String>());
+      var chance = new Random(501);
+      // The other process cites the very proof whose owner is being asked, a few milliseconds before or after the release.
+      doAnswer(call -> {
+        String id = db.queryForObject("""
+            select r.assessment_ref::text from ouf_sem.codelist_session s join ouf_sem.codelist_receipt r using(tenant_id,operation)
+            where tenant_id=? order by s.asked_at desc nulls last limit 1
+            """,String.class,f.tenant);
+        asked.add(id);
+        sink.println(id);
+        Thread.sleep(0,chance.nextInt(1000000));
+        if (chance.nextBoolean()) Thread.sleep(chance.nextInt(8));
+        return JSON.writeValueAsBytes(f.owner);
+      }).when(f.gateway).verificationPinV2(any(),anyInt(),any(),isNull());
+      var release = pool.submit(() -> {
+        try {
+          int released = 0;
+          for (int i=0;i<14;i++) released += retention().run().released();
+          return released;
+        } finally { sink.println(); }
+      });
+      var said = new HashMap<String,String>();
+      while ((line = out.readLine()) != null) { var p = line.split(" "); said.put(p[0],p[1]); }
+      var ids = new ArrayList<>(asked);
+      assertEquals(601,ids.size());
+      int cited=0,stale=0;
+      int released = release.get(120,TimeUnit.SECONDS);
+      var left = new HashSet<>(db.queryForList("select assessment_ref::text from ouf_sem.codelist_receipt where tenant_id=?",String.class,f.tenant));
+      for (var id : ids) {
+        if ("CITED".equals(said.get(id))) { cited++; assertTrue(left.contains(id),"citata e cancellata"); }
+        else { stale++; assertFalse(left.contains(id)); }
+      }
+      assertEquals(stale,released);
+      assertEquals(ids.size(),cited+stale);
+      assertEquals(cited,left.size());
+      assertEquals(cited*2,count("artifact"));
+    }
+  }
 }

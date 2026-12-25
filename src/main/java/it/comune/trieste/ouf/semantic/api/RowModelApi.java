@@ -354,6 +354,11 @@ public final class RowModelApi implements RowModelDatabaseErrors {
     ProblemHandler.rowConflict(failure);
     return code(409, RowModelRemote.StaleProof.CODE);
   }
+  @ExceptionHandler(RowModelRemote.PagesExpired.class)
+  ResponseEntity<Map<String,String>> expired(RowModelRemote.PagesExpired failure) {
+    ProblemHandler.rowConflict(failure);
+    return ResponseEntity.status(409).body(Map.of("code", RowModelRemote.PagesExpired.CODE));
+  }
   @ExceptionHandler(RowModelRemote.Stale.class)
   ResponseEntity<Void> stale(RowModelRemote.Stale failure) { return ProblemHandler.rowConflict(failure); }
   @ExceptionHandler(RowModelGateway.Rejected.class)

@@ -114,21 +114,19 @@ final class CodelistRetention {
       var lease = lease(kind, idle);
       if (lease == null) break;
       var answer = kind == Kind.PAGES ? pages(lease.id()) : proof(lease.id());
-      if (answer == RowModelPins.Citation.UNREACHABLE) silent++;
-      else {
-        silent = 0;
-        if (apply(lease, answer)) released++;
-      }
+      silent = answer == RowModelPins.Citation.UNREACHABLE ? silent + 1 : 0;
+      if (apply(lease, answer)) released++;
     }
     return released;
   }
 
   private Lease lease(Kind kind, Duration idle) {
     var rows = db.query("""
-        update ouf_sem.%1$s set asked_at=clock_timestamp() from (
+        with due as materialized (
           select x.%2$s due_id from ouf_sem.%1$s x where x.tenant_id=? and x.used_at<now()-make_interval(secs => ?)
             and (x.asked_at is null or x.asked_at<now()-make_interval(secs => ?)) and %4$s
-          order by x.asked_at nulls first,x.used_at limit 1 for update of x skip locked) due
+          order by x.asked_at nulls first,x.used_at limit 1 for update of x skip locked)
+        update ouf_sem.%1$s set asked_at=clock_timestamp() from due
         where tenant_id=? and %2$s=due_id and %3$s returning due_id,used_at,asked_at
         """.formatted(kind.table, kind.id, kind.current, kind.ready), (rs,i) -> new Lease(kind, rs.getString(1), rs.getTimestamp(2),
             rs.getTimestamp(3)), tenant, seconds(idle), seconds(LEASE), tenant);
@@ -140,9 +138,11 @@ final class CodelistRetention {
     try { request = store.firstPage(tenant, id); }
     catch (IllegalArgumentException | SecurityException unreadable) { return RowModelPins.Citation.UNREACHABLE; }
     // The sealed proof has the same content.
-    if (request == null || store.sealedEvidence(tenant, request) != null) return RowModelPins.Citation.GONE;
+    if (request == null) return RowModelPins.Citation.UNREACHABLE;
+    if (store.sealedEvidence(tenant, request) != null) return RowModelPins.Citation.GONE;
     return pins.cites(UUID.fromString(request.get("profileId").asText()), request.get("profileVersion").asInt(),
-        request.at("/extensions/0").asText(), RowModelPins.selectors(request), CodelistExchangeStore.attestation(request));
+        request.at("/extensions/0").asText(), RowModelPins.selectors(request), request.at("/context/practiceRef").textValue(),
+        CodelistExchangeStore.attestation(request));
   }
 
   private record Proof(ObjectNode receipt, String attestation, String batch, int revision, UUID profile, int version) {}
@@ -166,7 +166,7 @@ final class CodelistRetention {
       case CodelistV2Contract.RECEIPT3 -> CodelistV2Contract.THIRD;
       default -> CODELIST;
     };
-    return pins.cites(proof.profile(), proof.version(), profile, group, proof.attestation());
+    return pins.cites(proof.profile(), proof.version(), profile, group, receipt.path("practiceRef").textValue(), proof.attestation());
   }
 
   private boolean apply(Lease lease, RowModelPins.Citation answer) {
@@ -181,7 +181,12 @@ final class CodelistRetention {
       if (answer == RowModelPins.Citation.GONE || answer == RowModelPins.Citation.DENIED && refused.getFirst())
         return kind == Kind.PAGES ? store.delete(tenant, lease.id()) : deleteProof(lease.id());
       db.update("update ouf_sem.%s set %s where tenant_id=? and %s=? and %s".formatted(kind.table,
-          answer == RowModelPins.Citation.CITED ? "used_at=now(),denied_at=null" : "denied_at=coalesce(denied_at,now())",
+          switch (answer) {
+            case CITED -> "used_at=now(),denied_at=null";
+            case DENIED -> "denied_at=coalesce(denied_at,now())";
+            case UNREACHABLE -> "denied_at=null";
+            case GONE -> throw new IllegalStateException();
+          },
           kind.id, kind.current), tenant, lease.id());
       return false;
     }));

@@ -132,7 +132,8 @@ public final class RowModelPins {
   enum Citation { CITED, GONE, DENIED, UNREACHABLE }
 
   /** Asks the owner whether the practice still cites this verification. It neither moves the head nor grants anything. */
-  Citation cites(UUID profile, int version, String profileName, RowModelGateway.Selectors selectors, String attestation) {
+  Citation cites(UUID profile, int version, String profileName, RowModelGateway.Selectors selectors,
+      String practice, String attestation) {
     boolean second = !CODELIST.equals(profileName);
     try {
       byte[] raw = second ? gateway.verificationPinV2(profile, version, () -> {}, selectors)
@@ -143,11 +144,22 @@ public final class RowModelPins {
       if (!tenant.equals(pin.path("tenant").textValue()) || !pin.path("state").isTextual() || !hashes.isArray()
           || !profile.toString().equals(pin.at("/unitProfileRef/profileId").textValue())
           || pin.at("/unitProfileRef/profileVersion").asInt() != version) return Citation.UNREACHABLE;
-      return "ACTIVE".equals(pin.get("state").textValue()) && strings(hashes).contains(attestation)
-          ? Citation.CITED : Citation.GONE;
+      if (!JSON.createArrayNode().add(profileName).equals(pin.get("extensions"))
+          || (selectors != null) != pin.has("typedColumns")
+          || practice == null || !practice.equals(pin.path("practiceRef").textValue()))
+        return Citation.UNREACHABLE;
+      stableDigest(pin);
+      String state = pin.get("state").textValue();
+      boolean closed = "REVOKED".equals(state) || "CLOSED".equals(state);
+      // The exchange schema describes ACTIVE pins. Check the same envelope for a terminal state.
+      var envelope = closed ? pin.deepCopy().put("state","ACTIVE") : pin;
+      String kind = "collection:0".equals(pin.at("/unitProfileRef/unitRef").textValue()) ? "pinApi" : "pinCsv";
+      if (second) secondEnvelope(envelope, kind);
+      else exchange(envelope, kind);
+      if (closed) return Citation.GONE;
+      return strings(hashes).contains(attestation) ? Citation.CITED : Citation.GONE;
     } catch (RowModelGateway.Rejected refused) {
-      // The first exchange has one answer for a closed practice and for a missing grant.
-      return second ? Citation.GONE : Citation.DENIED;
+      return Citation.DENIED;
     } catch (RowModelGateway.Unavailable waiting) {
       return List.of("HTTP_403","HTTP_404").contains(Objects.toString(waiting.getMessage(), ""))
           ? Citation.DENIED : Citation.UNREACHABLE;

@@ -174,7 +174,7 @@ class CodelistPinClientTest {
         assertEquals(7200,assertThrows(RowModelGateway.Unavailable.class,
             () -> RowModelGatewayClient.acceptJoint(response,route)).retryAfter.getSeconds());
       }
-      for (int status : List.of(400,409,410,422)) {
+      for (int status : List.of(301,302,400,405,409,410,421,422,431)) {
         when(response.statusCode()).thenReturn(status);
         assertThrows(RowModelGateway.Rejected.class,() -> RowModelGatewayClient.acceptJoint(response,route));
       }
