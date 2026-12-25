@@ -50,6 +50,7 @@ ouf:
       codelist-index-publications: ${OUF_SEM_ROW_MODEL_CODELIST_INDEX_PUBLICATIONS:8}
       live-catalog: ${OUF_SEM_ROW_MODEL_LIVE_CATALOG:false}
       v2-enabled: ${OUF_SEM_ROW_MODEL_V2_ENABLED:false}
+      families-enabled: ${OUF_SEM_ROW_MODEL_FAMILIES_ENABLED:false}
       csv-key-file: ${OUF_SEM_ROW_MODEL_CSV_KEY_FILE:}
       csv:
         # The most rows of a file, up to 1000000. Onboarding has the same ceiling.

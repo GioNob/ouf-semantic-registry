@@ -438,6 +438,27 @@ class RowModelApiTest {
     assertThat(api.missingTerm().getBody()).containsExactly(entry("code", "SEM_TERM_NOT_IN_RELEASE"));
   }
 
+  @Test void familiesDefaultsTo404AndUsesTermsAuthorityAndMissingTermCode() throws Exception {
+    var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(api).build();
+    var post = org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post("/api/internal/v1/semantic/row-model/families").contentType("application/json").content("{}");
+    assertThat(mvc.perform(post).andReturn().getResponse().getStatus()).isEqualTo(404);
+    org.springframework.test.util.ReflectionTestUtils.setField(api, "familiesEnabled", true);
+    assertThatThrownBy(() -> api.families(request(client, "HUMAN", Set.of(READ)))).isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> api.families(request(UUID.randomUUID().toString(), "SERVICE", Set.of(READ))))
+        .isInstanceOf(SecurityException.class);
+    assertThatThrownBy(() -> api.families(request(client, "SERVICE", Set.of(ASSESS)))).isInstanceOf(SecurityException.class);
+    verifyNoInteractions(remote);
+    when(remote.families(any(), any(), eq(reads))).thenAnswer(call -> {
+      call.getArgument(1, RowModelRemote.Authority.class).require(null);
+      throw new RowModelRemote.TermNotInRelease();
+    });
+    var response = mvc.perform(post.with(req -> bind(req, client, "SERVICE", Set.of(READ))))
+        .andReturn().getResponse();
+    assertThat(response.getStatus()).isEqualTo(422);
+    assertThat(response.getContentAsString()).isEqualTo("{\"code\":\"SEM_TERM_NOT_IN_RELEASE\"}");
+  }
+
   @Test void catalogRejectsIdempotencyHeaderInV2() throws Exception {
     var req = request(client, "SERVICE", Set.of(READ));
     req.addHeader("Idempotency-Key", UUID.randomUUID().toString());

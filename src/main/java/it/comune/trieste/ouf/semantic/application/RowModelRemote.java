@@ -138,34 +138,53 @@ public final class RowModelRemote {
   public static final class TermNotInRelease extends RuntimeException {}
 
   public ObjectNode terms(byte[] input, Authority authority, SemanticReadService reads) {
-    if (!negotiation.v2Enabled()) throw new SecurityException();
-    authority.require(null);
-    if (input.length > LIMIT) throw new TooLarge();
-    var request = read(input);
-    var terms = request.path("terms");
-    require(request.size() == 3 && request.path("catalog").isObject() && request.path("generation").isTextual()
-        && terms.isArray() && !terms.isEmpty() && terms.size() <= 512, "ROW_TERMS");
-    var ids = new ArrayList<String>(terms.size());
-    for (var term : terms) {
+    return releaseLookup(input, authority, reads, false);
+  }
+
+  public ObjectNode families(byte[] input, Authority authority, SemanticReadService reads) {
+    return releaseLookup(input, authority, reads, true);
+  }
+
+  private static List<String> orderedIris(JsonNode values) {
+    var ids = new ArrayList<String>(values.size());
+    for (var term : values) {
       String iri = term.textValue();
       require(iri != null && iri.length() <= 2048 && java.net.URI.create(iri).isAbsolute()
           && (ids.isEmpty() || ids.getLast().compareTo(iri) < 0), "ROW_TERM_IRI");
       ids.add(iri);
     }
+    return ids;
+  }
+
+  private ObjectNode releaseLookup(byte[] input, Authority authority, SemanticReadService reads, boolean families) {
+    if (!negotiation.v2Enabled()) throw new SecurityException();
+    authority.require(null);
+    if (input.length > LIMIT) throw new TooLarge();
+    var request = read(input);
+    var terms = request.path("terms");
+    require(request.size() == (families ? 4 : 3) && request.path("catalog").isObject() && request.path("generation").isTextual()
+        && terms.isArray() && !terms.isEmpty() && terms.size() <= 512, "ROW_TERMS");
+    var ids = orderedIris(terms);
+    var roots = request.path("roots");
+    if (families) require(roots.isArray() && roots.size() <= 32, "ROW_ROOTS");
+    List<String> requested = families ? orderedIris(roots) : List.of();
     var release = catalog.snapshot();
     var view = release.view();
     if (!JSON.valueToTree(view.catalog()).equals(request.get("catalog"))
         || !wireGeneration(view).equals(request.get("generation").textValue())) throw new Stale();
     var rows = reads.releaseTerms(view.catalog().publicationSetId(), ids);
     var result = JSON.<ObjectNode>valueToTree(view).put("generation",wireGeneration(view));
-    var ordered = result.putArray("terms");
+    var ordered = result.putArray(families ? "families" : "terms");
     for (String id : ids) {
       var row = rows.get(id);
       // Vocabularies of the national copy live in the sealed indexes, not among the published terms.
       if (row == null && (secondCodes != null || thirdCodes != null))
         row = (secondCodes != null ? secondCodes : thirdCodes).vocabulary(view,id);
       if (row == null) throw new TermNotInRelease();
-      ordered.add(JSON.valueToTree(row));
+      if (families) {
+        var matches = release.evaluator().table().familyRoots(id, row.artifactType(), requested);
+        ordered.addObject().put("iri", id).set("roots", JSON.valueToTree(matches));
+      } else ordered.add(JSON.valueToTree(row));
     }
     if (canonical(result).getBytes(UTF_8).length > LIMIT) throw new TooLarge();
     if (release != catalog.snapshot()) throw new Stale();

@@ -228,6 +228,40 @@ public class TableOntology {
     return Map.copyOf(parents);
   }
 
+  // Keep the conservative graph separate from subclass proofs and build it only on first use.
+  private volatile FamilyHierarchy families;
+
+  private FamilyHierarchy families() {
+    var graph = families;
+    if (graph != null) return graph;
+    synchronized (this) {
+      if (families == null) families = new FamilyHierarchy(entries("CLASS"));
+      return families;
+    }
+  }
+
+  public List<String> familyRoots(String iri, String type, List<String> roots) {
+    if (roots.isEmpty()) return List.of();
+    var seeds = new HashSet<String>();
+    if ("CLASS".equals(type)) {
+      if (!hasClass(iri)) return roots.contains(iri) ? List.of(iri) : List.of();
+      seeds.add(iri);
+    } else {
+      var term = property(iri, type);
+      if (term == null) return List.of();
+      for (var role : List.of(term.domain(), term.range())) {
+        seeds.addAll(role.named());
+        if (role.declarations() != null) role.declarations().forEach(seeds::addAll);
+      }
+      var entry = ("PROPERTY".equals(type) ? properties : relationships).get(iri);
+      seeds.addAll(entry.domain().named());
+      seeds.addAll(entry.range().named());
+      if (entry.domain().anonymous() || entry.range().anonymous())
+        FamilyHierarchy.propertyClasses(entry, seeds);
+    }
+    return families().reachable(seeds, roots);
+  }
+
   private static List<RDFNode> objects(Resource subject, Property predicate) {
     return subject.listProperties(predicate).toList().stream().map(Statement::getObject).toList();
   }

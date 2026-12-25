@@ -725,6 +725,16 @@ Il limite richiesta è 65536 byte per `csv-evidence` e `catalog-changed`, 2 MiB 
 `ouf.semantic.row-model.read`, corpo JSON e senza `Idempotency-Key`.
 La lettura `catalog` continua a richiedere un corpo di zero byte.
 
+`ouf.semantic.row-model.families-enabled` (`OUF_SEM_ROW_MODEL_FAMILIES_ENABLED`)
+vale `false` di serie. Con il servizio remoto v2 attivo, il POST privato
+`/api/internal/v1/semantic/row-model/families` restituisce 404 finché è spento.
+Se abilitato usa gli stessi controlli di `terms` e lo stesso limite di 2 MiB
+per richiesta e risposta. Onboarding invia `catalog`, `generation`, `terms`
+(da 1 a 512 IRI) e `roots` (fino a 32 IRI), con liste ordinate senza duplicati.
+La risposta contiene `catalog`, `generation` e `families`, una voce `{iri, roots}`
+per termine. Le radici segnalano legami possibili nella copia locale, anche
+attraverso unioni e intersezioni. La decisione resta alla persona in THS.
+
 Con IAM e i tre interruttori row-model attivi, per CSV non configurare singoli file
 in `ouf.semantic.row-model.sources`. Il percorso storico SCHEMA usa ancora la lista
 per le collezioni (`collection:0`). Non convertire pratiche precedenti.

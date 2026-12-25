@@ -36,6 +36,8 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   private final boolean v2, codes;
   @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.index-readers:}")
   private String indexReaders = "";
+  @org.springframework.beans.factory.annotation.Value("${ouf.semantic.row-model.families-enabled:false}")
+  private boolean familiesEnabled;
   private final Semaphore assessments = new Semaphore(2);
 
   public RowModelApi(RowModelRemote remote, RowModelRemoteProperties settings, RowModelNegotiation negotiation,
@@ -204,6 +206,16 @@ public final class RowModelApi implements RowModelDatabaseErrors {
     if (!v2) throw new SecurityException();
     var authority = authorize(request, READ);
     return remote.terms(request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1), authority, reads);
+  }
+
+  @PostMapping(value = "/families", consumes = "application/json")
+  @SemanticCapability(READ)
+  public ResponseEntity<ObjectNode> families(HttpServletRequest request) throws IOException {
+    if (!familiesEnabled) return ResponseEntity.notFound().build();
+    if (!v2) throw new SecurityException();
+    var authority = authorize(request, READ);
+    return ResponseEntity.ok(remote.families(request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1),
+        authority, reads));
   }
 
   @ExceptionHandler(RowModelRemote.TermNotInRelease.class)
