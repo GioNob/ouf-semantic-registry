@@ -17,7 +17,7 @@ class CodelistV3Test {
   }
 
   @Test void ownerVectorsAndRejections() throws Exception {
-    assertEquals("sha256:b10355c3b3fc49175aa1b35d0ec2e4f8e886bda39cec7be6c074a89d8e349266",
+    assertEquals("sha256:6b95131acf5ab5609067dc523d27b18cf10886e5d8a3f38d23fc7b1e73843457",
         CodelistExchangeTest.sha(ROOT.resolve("manifest.json")));
     try (var schema = getClass().getResourceAsStream("/contracts/ouf.codelist.v3.schema.json")) {
       assertTrue(Arrays.equals(Files.readAllBytes(ROOT.resolve("ouf.codelist.v3.schema.json")),schema.readAllBytes()));
@@ -42,8 +42,8 @@ class CodelistV3Test {
         }
       }
     }
-    assertEquals(53, cases);
-    assertEquals(48, failures);
+    assertEquals(64, cases);
+    assertEquals(52, failures);
   }
 
   @Test void similarityAloneCannotSelectVocabulary() throws Exception {

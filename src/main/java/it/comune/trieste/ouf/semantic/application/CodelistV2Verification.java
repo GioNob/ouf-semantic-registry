@@ -376,8 +376,10 @@ final class CodelistV2Verification {
     var rule = JSON.createObjectNode().put("ruleVersion",1).put("unmatchedPolicy","PENDING");
     if (third) {
       rule.put("unmatchedPolicy","CONTINUE");
-      for (String key : List.of("engineHash","listsHash"))
-        rule.set(key,schemaFor(true).at("/$defs/rule/properties/"+key+"/const"));
+      // A new rule always carries the current engine, the first of the accepted ones.
+      var pins = schemaFor(true).at("/$defs/rule/properties");
+      rule.set("engineHash",pins.at("/engineHash/enum/0"));
+      rule.set("listsHash",pins.at("/listsHash/const"));
     }
     for (String name : List.of("indexRef","indexHash","snapshotHash","publicationSetId","generation","revisionId","edition"))
       rule.set(name,m.get(name));
