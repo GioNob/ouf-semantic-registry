@@ -1034,7 +1034,10 @@ class RowModelV2Test {
     var codes = Arrays.asList("1", null, " ");
     assertThat(evaluate(population(codes, Arrays.asList("A", null, null))).status())
         .isEqualTo(RowModelAssessmentService.Status.PASS);
-    assertThat(evaluate(population(codes, Arrays.asList("A", "B", null))).rules())
+    // Half a key identifies nothing: only that row is held.
+    assertThat(evaluate(population(codes, Arrays.asList("A", "B", null))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(evaluate(population(Arrays.asList("1", null), Arrays.asList(null, "B"))).rules())
         .extracting(RowModelAssessmentService.Rule::code).contains("NODE_KEY_INCOMPLETE");
     step.putArray("key").add("titolo");
     step.put("recordGroup", "all").put("optionalKey", false);
@@ -1077,7 +1080,52 @@ class RowModelV2Test {
     linked("INTEGER_V1", "peso");
     var result = evaluate(population(List.of("1", "01", "1", " "), List.of("A", "B", "C", "D")));
     assertThat(result.rules()).extracting(RowModelAssessmentService.Rule::code)
-        .containsOnlyOnce("NODE_KEY_REPEATED", "NODE_KEY_INCOMPLETE");
+        .containsOnlyOnce("NODE_KEY_REPEATED").doesNotContain("NODE_KEY_INCOMPLETE");
+  }
+
+  @Test void aRowWithoutItsLinkedKeyIsHeldAlone() throws Exception {
+    linked("INTEGER_V1", "peso");
+    var key = basis.at("/plan/groups/0/key/0").asText();
+    assertThat(evaluate(population(Arrays.asList("1", null, "2"), List.of("A", "B", "C"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(evaluate(population(Arrays.asList(null, " "), List.of("A", "B"))).rules())
+        .extracting(RowModelAssessmentService.Rule::code).contains("NODE_KEY_INCOMPLETE");
+    // The complete row stands for its record even when an incomplete one comes first.
+    var profile = population(Arrays.asList(null, "1", "1"), List.of("A", "B", "C"));
+    profile.values.put(key, List.of("M0", "M0", "M1"));
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("NODE_KEY_REPEATED");
+    // The other cells of a held row are not judged.
+    ((ObjectNode) basis.at("/plan/leaves/2")).put("reader", "INTEGER_V1");
+    ((ObjectNode) basis.at("/plan/leaves/2/target")).put("propertyIri", "urn:fixture:prisma:peso").put("node", "record");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("node", "linked");
+    assertThat(evaluate(population(Arrays.asList("1", null), List.of("1", "bad"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @Test void aRowWithoutItsLinkedKeyIsNotADestination() throws Exception {
+    linked("INTEGER_V1", "peso");
+    var node = ((ArrayNode) basis.at("/plan/nodes")).addObject().put("id", "other").put("parent", "record")
+        .put("portion", "").put("reason", "Altro modulo.");
+    node.putArray("evidenceRefs").add("file");
+    node.putArray("path").add(basis.at("/plan/nodes/0/path/0").deepCopy());
+    ((ObjectNode) node.at("/path/0")).put("recordGroup", basis.at("/plan/groups/0/id").asText())
+        .putArray("key").add(stepField());
+    // The held row explains one missing destination, not two.
+    assertThat(evaluate(population(Arrays.asList("1", "2", null), List.of("M2", "M2", "M0"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(evaluate(population(Arrays.asList("1", "2", null), List.of("M2", "Z", "M0"))).rules())
+        .extracting(RowModelAssessmentService.Rule::code).contains("RECORD_REFERENCE_UNRESOLVED");
+  }
+
+  @Test void aHeldRowWithoutItsListDoesNotBlockTheOthers() throws Exception {
+    prepare("casi-riferimento/liste");
+    var profile = new RowModelProfile(basis, Map.of());
+    profile.values.put("sigla", Arrays.asList("M0", null));
+    profile.values.put("lista", Arrays.asList("A", null));
+    profile.values.put("voce", List.of("X", "Y"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put("sigla", List.of("M0", "M1"));
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("LIST_MISSING");
   }
 
   @Test void referenceRequiresExactlyOneConvertedDestination() throws Exception {
@@ -1130,6 +1178,38 @@ class RowModelV2Test {
         .extracting(RowModelAssessmentService.Rule::code).contains("RECORD_REFERENCE_UNRESOLVED");
   }
 
+  @Test void aRepeatedRecordKeyDoesNotRepeatItsLinkedNode() throws Exception {
+    linked("INTEGER_V1", "peso");
+    var profile = population(List.of("1", "1", "2"), List.of("A", "A", "B"));
+    profile.values.put(basis.at("/plan/groups/0/key/0").asText(), List.of("M0", "M0", "M1"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    // Different records still cannot share the node.
+    profile.values.put(basis.at("/plan/groups/0/key/0").asText(), List.of("M0", "M1", "M2"));
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("NODE_KEY_REPEATED");
+  }
+
+  // Three missing destinations, one held row.
+  @Test void oneHeldRowDoesNotExcuseEveryMissingDestination() throws Exception {
+    var step = linked("INTEGER_V1");
+    step.put("recordGroup", basis.at("/plan/groups/0/id").asText()).putArray("key").add(stepField());
+    var profile = population(List.of("1", "2", "3", "4"), List.of("Z1", "Z2", "Z3", "Z4"));
+    profile.values.put(basis.at("/plan/groups/0/key/0").asText(), Arrays.asList("M0", "M1", "M2", null));
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code)
+        .contains("RECORD_REFERENCE_UNRESOLVED");
+  }
+
+  // Onboarding represents a short or long row as empty cells.
+  @Test void anUnreadableRowIsHeldEvenWithAnExcludedDefaultGroup() throws Exception {
+    var step = linked("INTEGER_V1");
+    step.put("recordGroup", basis.at("/plan/groups/0/id").asText()).putArray("key").add(stepField());
+    var groups = (ArrayNode) basis.at("/plan/groups");
+    ((ObjectNode) groups.get(0)).putArray("when").addObject().put("field", stepField()).putArray("in").add("M1");
+    groups.addObject().put("id", "skip").put("action", "EXCLUDE").put("reason", "Fuori perimetro.").putArray("when");
+    var profile = population(Arrays.asList("1", null), Arrays.asList("M1", null));
+    profile.values.put(basis.at("/plan/groups/0/key/0").asText(), Arrays.asList("M0", null));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
   @ParameterizedTest
   @CsvSource({"bad,1,1", "1,bad,2"})
   void bothOccurrencesOfARecordKeyAreConverted(String first, String second, int row) throws Exception {
@@ -1168,13 +1248,17 @@ class RowModelV2Test {
     assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("GROUP_GAP");
   }
 
-  @Test void compareLargeCsvWithAndWithoutHeldRows(TestReporter reporter) throws Exception {
-    linked("INTEGER_V1");
-    var clean = population(Collections.nCopies(100_000, "1"), Collections.nCopies(100_000, "A"));
-    var mixed = population(Collections.nCopies(100_000, "1"), Collections.nCopies(100_000, "A"));
+  @Test void compareLargeCsvWithAndWithoutHeldRows() throws Exception {
+    linked("INTEGER_V1", "peso");
+    var codes = java.util.stream.IntStream.range(0, 100_000).mapToObj(Integer::toString).toList();
+    var clean = population(codes, Collections.nCopies(100_000, "A"));
+    var mixed = population(new ArrayList<>(codes), Collections.nCopies(100_000, "A"));
     var field = basis.at("/plan/groups/0/key/0").asText();
     var keys = new ArrayList<>(mixed.values.get(field));
-    for (int i = 0; i < 1000; i++) keys.set(i * 100, i < 500 ? null : "D" + i / 2);
+    // One thousand held rows: without their key, with a repeated key, without the linked key.
+    for (int i = 0; i < 1000; i++)
+      if (i < 800) keys.set(i * 100, i < 400 ? null : "D" + i / 2);
+      else mixed.values.get("peso").set(i * 100, null);
     mixed.values.put(field, keys);
     for (int round = 0; round < 4; round++) {
       for (var profile : round % 2 == 0 ? List.of(clean, mixed) : List.of(mixed, clean)) {
@@ -1182,7 +1266,7 @@ class RowModelV2Test {
         var result = evaluate(profile);
         long millis = (System.nanoTime() - start) / 1_000_000;
         assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.PASS);
-        if (round > 0) reporter.publishEntry(profile == clean ? "clean-ms" : "mixed-ms", Long.toString(millis));
+        if (round > 0) System.out.printf("rows=100000 held=%d ms=%d%n", profile == clean ? 0 : 1000, millis);
       }
     }
   }

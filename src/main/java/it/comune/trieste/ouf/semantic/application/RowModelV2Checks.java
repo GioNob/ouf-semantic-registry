@@ -59,7 +59,11 @@ final class RowModelV2Checks {
 
   private final RowModelProfile profile;
   private BitSet represented = new BitSet();
-  private boolean hasHeldRows;
+  // Later occurrences of a record key: their values are checked, their nodes are counted once.
+  private final BitSet repeatedRows = new BitSet();
+  // Rows that cannot enter, as far as Semantic can tell. Only Onboarding decides.
+  private final BitSet held = new BitSet();
+  private final Set<List<Object>> missingDestinations = new HashSet<>();
   private final Map<String, Object[]> converted = new HashMap<>();
   private final Map<String, Map<List<Object>, Integer>> destinations = new HashMap<>();
   RowModelV2Checks(RowModelProfile profile) { this.profile = profile; }
@@ -218,7 +222,7 @@ final class RowModelV2Checks {
     if (!profile.values.keySet().containsAll(profile.included)) throw new Violation("VALUE_EVIDENCE_MISSING", "CSV");
     var includedRows = new BitSet();
     var identities = new HashMap<String, Map<List<String>, Integer>>();
-    String incompleteGroup = null;
+    String incompleteGroup = null, incompleteNode = null;
     boolean gap = false;
     for (int i = 0; i < profile.rowCount; i++) {
       int row = i;
@@ -229,44 +233,79 @@ final class RowModelV2Checks {
         group = entry.getKey();
       }
       if (group == null) group = fallback;
+      // An unreadable row arrives without any cell, so no group can claim it.
+      boolean empty = profile.included.stream().allMatch(field -> blank(field, row));
+      if (empty) held.set(row);
       if (group == null) {
         gap = true;
+        held.set(row);
         continue;
       }
       var key = profile.groupKeys.get(group);
       if (key == null) continue; // An approved exclusion is not a held row.
+      String node = incompleteNode(row);
       if (!key.isEmpty()) {
         var identity = new ArrayList<String>(key.size());
         for (String field : key)
           identity.add(RowModelValues.trim(Objects.toString(profile.values.get(field).get(row), "")));
         if (identity.contains("")) {
           if (incompleteGroup == null) incompleteGroup = group;
+          held.set(row);
           continue;
         }
         // Keep one destination per original spelling, but convert every occurrence.
         var firstRows = identities.computeIfAbsent(group, ignored -> new HashMap<>());
-        if (firstRows.putIfAbsent(identity, row) != null) hasHeldRows = true;
+        var first = firstRows.putIfAbsent(identity, row);
+        if (first != null) {
+          held.set(first);
+          held.set(row);
+          if (includedRows.get(first)) repeatedRows.set(row);
+          else firstRows.put(identity, row);
+        }
+      } else if (empty) continue;
+      if (node != null) {
+        if (incompleteNode == null) incompleteNode = node;
+        held.set(row);
+        continue;
       }
       includedRows.set(row);
     }
-    hasHeldRows |= gap || incompleteGroup != null;
     if (includedRows.isEmpty()) {
       if (gap) throw new Violation("GROUP_GAP", "when");
       if (incompleteGroup != null) throw new Violation("KEY_COMPLETENESS_UNIQUENESS", incompleteGroup);
+      if (incompleteNode != null) throw new Violation("NODE_KEY_INCOMPLETE", incompleteNode);
       if (profile.localKey) throw new Violation("GROUP_PARTITION", "CSV");
     }
     var targets = values == null ? Set.<String>of() : prepare(values, includedRows);
     identities.forEach((group, firstRows) -> {
       var key = profile.groupKeys.get(group);
       if (values != null && key.stream().anyMatch(values::invalid)) return;
-      minimal(group, firstRows.keySet());
+      // The held row may be the one that needs every component.
+      if (held.isEmpty()) minimal(group, firstRows.keySet());
       if (targets.contains(group) && converted.keySet().containsAll(key)) {
         var index = new HashMap<List<Object>, Integer>();
-        for (int row : firstRows.values()) index.merge(tuple(key, row), 1, Integer::sum);
+        for (int row : firstRows.values()) if (includedRows.get(row)) index.merge(tuple(key, row), 1, Integer::sum);
         destinations.put(group, index);
       }
     });
     represented = includedRows;
+  }
+
+  private boolean blank(String field, int row) {
+    String cell = profile.values.get(field).get(row);
+    return cell == null || RowModelValues.trim(cell).isEmpty();
+  }
+
+  // The first linked node this row cannot identify. An absent optional node is not a defect.
+  private String incompleteNode(int row) {
+    for (var node : profile.nodes.entrySet()) for (var step : node.getValue().get("path")) {
+      var key = step.get("key");
+      int missing = 0;
+      for (var field : key) if (blank(field.asText(), row)) missing++;
+      boolean optional = step.get("optionalKey").asBoolean() && !step.has("recordGroup");
+      if (missing > 0 && !(optional && missing == key.size())) return node.getKey();
+    }
+    return null;
   }
 
   // CSV partition and original key uniqueness use source spelling. Only referenced
@@ -282,6 +321,7 @@ final class RowModelV2Checks {
         columns.addAll(profile.groupKeys.get(target));
       }
     }
+    values.select(rows);
     for (String field : profile.included) {
       var parts = values.convertCsv(field, rows, columns.contains(field));
       if (parts != null) converted.put(field, parts);
@@ -311,16 +351,16 @@ final class RowModelV2Checks {
     }
     var seen = HashSet.<List<Object>>newHashSet(target == null ? represented.cardinality() : 0);
     boolean repeated = false;
+    int heldRows = held.cardinality();
     for (int row = represented.nextSetBit(0); row >= 0; row = represented.nextSetBit(row + 1)) {
       var tuple = tuple(key, row);
-      int missing = Collections.frequency(tuple, null);
-      if (target == null && missing == key.size() && step.get("optionalKey").asBoolean()) continue;
-      if (missing > 0) throw new Violation("NODE_KEY_INCOMPLETE", id);
       if (target != null) {
         int matches = destinations.getOrDefault(target, Map.of()).getOrDefault(tuple, 0);
-        if (matches == 0 && !hasHeldRows) throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
+        // A held row is one record: it explains one missing destination of the whole file.
+        if (matches == 0 && missingDestinations.add(List.of(target, tuple)) && missingDestinations.size() > heldRows)
+          throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
         if (matches > 1) throw new Violation("MULTIPLE_MATCHES", target);
-      } else if (!repeated && !seen.add(tuple)) {
+      } else if (!repeated && !repeatedRows.get(row) && !tuple.contains(null) && !seen.add(tuple)) {
         onRepeated.run();
         repeated = true;
       }
