@@ -1095,8 +1095,107 @@ class RowModelV2Test {
     profile.values.put("sigla", List.of("A\u0300", "À", "C", "D"));
     assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
     profile.values.put("sigla", List.of("À", " À ", "C", "D"));
+    profile.values.put(stepField(), List.of("C", "C", "D", "À"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  private String stepField() { return basis.at("/plan/leaves/2/field").asText(); }
+
+  @Test void onlyHeldRowsAllowMissingDestinations() throws Exception {
+    var step = linked("INTEGER_V1");
+    var field = stepField();
+    var target = basis.at("/plan/groups/0/id").asText();
+    step.put("recordGroup", target).putArray("key").add(field);
+    var id = basis.at("/plan/groups/0/key/0").asText();
+    var profile = population(List.of("1", "2"), List.of("M1", "M0"));
+    profile.values.put(id, List.of("M0", " "));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put(id, List.of("M0", "M0"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put(id, Arrays.asList("M0", null));
+    profile.values.put(field, Arrays.asList("M1", null));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    ((ObjectNode) basis.at("/plan/leaves/2")).put("reader", "TEXT_NFC_TRIM_V1");
     assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code)
-        .contains("KEY_COMPLETENESS_UNIQUENESS");
+        .contains("RECORD_REFERENCE_UNRESOLVED");
+
+    ((ObjectNode) basis.at("/plan/leaves/2")).put("reader", "IDENTITY");
+    var groups = (ArrayNode) basis.at("/plan/groups");
+    ((ObjectNode) groups.get(0)).putArray("when").addObject().put("field", field).putArray("in").add("M1");
+    assertThat(evaluate(population(List.of("1", "2"), List.of("M1", "M0"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+    groups.addObject().put("id", "skip").put("action", "EXCLUDE").put("reason", "Fuori perimetro.")
+        .putArray("when");
+    assertThat(evaluate(population(List.of("1", "2"), List.of("M1", "M0"))).rules())
+        .extracting(RowModelAssessmentService.Rule::code).contains("RECORD_REFERENCE_UNRESOLVED");
+  }
+
+  @ParameterizedTest
+  @CsvSource({"bad,1,1", "1,bad,2"})
+  void bothOccurrencesOfARecordKeyAreConverted(String first, String second, int row) throws Exception {
+    linked("INTEGER_V1");
+    var profile = population(List.of(first, second), List.of("A", "B"));
+    profile.values.put(basis.at("/plan/groups/0/key/0").asText(), List.of("A", "A"));
+    invalidCells(evaluate(profile), basis.at("/plan/leaves/1/field").asText(), "[" + row + "]");
+  }
+
+  @Test void mixedCsvChecksOnlyCompleteGroupedRows() throws Exception {
+    linked("INTEGER_V1");
+    var group = (ObjectNode) basis.at("/plan/groups/0");
+    group.putArray("when").addObject().put("field", stepField()).putArray("in").add("A");
+    var numbers = new ArrayList<>(Collections.nCopies(301, "1"));
+    var labels = new ArrayList<>(Collections.nCopies(301, "A"));
+    assertThat(evaluate(population(numbers, labels)).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    // Onboarding represents short/long rows and repeated headers as empty cells.
+    for (int i = 0; i < 3; i++) {
+      numbers.set(i, null);
+      labels.set(i, null);
+    }
+    numbers.set(3, "bad");
+    numbers.set(4, "bad");
+    var profile = population(numbers, labels);
+    var field = group.at("/key/0").asText();
+    var keys = new ArrayList<>(profile.values.get(field));
+    Collections.fill(keys.subList(0, 4), null);
+    keys.set(4, " ");
+    Collections.fill(keys.subList(5, 8), "D");
+    profile.values.put(field, keys);
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    labels.set(8, "B");
+    numbers.set(8, "bad");
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    Collections.fill(labels, "B");
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("GROUP_GAP");
+  }
+
+  @Test void compareLargeCsvWithAndWithoutHeldRows(TestReporter reporter) throws Exception {
+    linked("INTEGER_V1");
+    var clean = population(Collections.nCopies(100_000, "1"), Collections.nCopies(100_000, "A"));
+    var mixed = population(Collections.nCopies(100_000, "1"), Collections.nCopies(100_000, "A"));
+    var field = basis.at("/plan/groups/0/key/0").asText();
+    var keys = new ArrayList<>(mixed.values.get(field));
+    for (int i = 0; i < 1000; i++) keys.set(i * 100, i < 500 ? null : "D" + i / 2);
+    mixed.values.put(field, keys);
+    for (int round = 0; round < 4; round++) {
+      for (var profile : round % 2 == 0 ? List.of(clean, mixed) : List.of(mixed, clean)) {
+        long start = System.nanoTime();
+        var result = evaluate(profile);
+        long millis = (System.nanoTime() - start) / 1_000_000;
+        assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+        if (round > 0) reporter.publishEntry(profile == clean ? "clean-ms" : "mixed-ms", Long.toString(millis));
+      }
+    }
+  }
+
+  @Test void apiRecordKeyMustStillMatchTheDeclaredKey() throws Exception {
+    prepare("casi-riferimento/prima");
+    var key = (ArrayNode) basis.at("/plan/groups/0/key");
+    var component = key.get(0);
+    key.removeAll();
+    assertThatIllegalArgumentException().isThrownBy(() -> new RowModelProfile(basis, Map.of()))
+        .withMessage("DECLARED_KEY_ORDER");
+    key.add(component).add(component);
+    assertThatIllegalArgumentException().isThrownBy(() -> validate(basis)).withMessageContaining("uniqueItems");
   }
 
   @Test void referenceResolvesEvenWhenOnlyTheConvertedSpellingMatches() throws Exception {
@@ -1312,7 +1411,7 @@ class RowModelV2Test {
     assertThat(pages).isEqualTo(13);
   }
 
-  @Test void groupOverlapDuplicateMissingKeysAndUnmotivatedExclusionFail() throws Exception {
+  @Test void groupOverlapNoUsableKeysAndUnmotivatedExclusionFail() throws Exception {
     prepare("casi-riferimento/csv");
     var groups = (ArrayNode) basis.at("/plan/groups");
     var first = (ObjectNode) groups.get(0);
@@ -1322,10 +1421,12 @@ class RowModelV2Test {
     profile.values.put(other, List.of("x", "y"));
     for (String value : List.of("x", " ")) {
       profile.values.put(id, List.of("x", value));
-      assertThatThrownBy(new RowModelV2Checks(profile)::groups)
-          .isInstanceOfSatisfying(RowModelIndex.Violation.class,
-              e -> assertThat(e.code).isEqualTo("KEY_COMPLETENESS_UNIQUENESS"));
+      new RowModelV2Checks(profile).groups();
     }
+    profile.values.put(id, Arrays.asList(null, " "));
+    assertThatThrownBy(new RowModelV2Checks(profile)::groups)
+        .isInstanceOfSatisfying(RowModelIndex.Violation.class,
+            e -> assertThat(e.code).isEqualTo("KEY_COMPLETENESS_UNIQUENESS"));
     var specific = first.deepCopy().put("id", "first");
     specific.putArray("when").addObject().put("field", other).putArray("in").add("x");
     groups.add(specific);

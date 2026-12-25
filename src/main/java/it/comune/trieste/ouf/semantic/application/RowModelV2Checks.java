@@ -59,6 +59,7 @@ final class RowModelV2Checks {
 
   private final RowModelProfile profile;
   private BitSet represented = new BitSet();
+  private boolean hasHeldRows;
   private final Map<String, Object[]> converted = new HashMap<>();
   private final Map<String, Map<List<Object>, Integer>> destinations = new HashMap<>();
   RowModelV2Checks(RowModelProfile profile) { this.profile = profile; }
@@ -216,7 +217,9 @@ final class RowModelV2Checks {
   private void csvGroups(Map<String, Map<String, Set<String>>> tests, String fallback, RowModelValues values) {
     if (!profile.values.keySet().containsAll(profile.included)) throw new Violation("VALUE_EVIDENCE_MISSING", "CSV");
     var includedRows = new BitSet();
-    var membership = new String[Math.toIntExact(profile.rowCount)];
+    var identities = new HashMap<String, Map<List<String>, Integer>>();
+    String incompleteGroup = null;
+    boolean gap = false;
     for (int i = 0; i < profile.rowCount; i++) {
       int row = i;
       String group = null;
@@ -226,29 +229,43 @@ final class RowModelV2Checks {
         group = entry.getKey();
       }
       if (group == null) group = fallback;
-      if (group == null) throw new Violation("GROUP_GAP", "when");
-      if (!include(profile.groups.get(group))) continue;
+      if (group == null) {
+        gap = true;
+        continue;
+      }
+      var key = profile.groupKeys.get(group);
+      if (key == null) continue; // An approved exclusion is not a held row.
+      if (!key.isEmpty()) {
+        var identity = new ArrayList<String>(key.size());
+        for (String field : key)
+          identity.add(RowModelValues.trim(Objects.toString(profile.values.get(field).get(row), "")));
+        if (identity.contains("")) {
+          if (incompleteGroup == null) incompleteGroup = group;
+          continue;
+        }
+        // Keep one destination per original spelling, but convert every occurrence.
+        var firstRows = identities.computeIfAbsent(group, ignored -> new HashMap<>());
+        if (firstRows.putIfAbsent(identity, row) != null) hasHeldRows = true;
+      }
       includedRows.set(row);
-      membership[row] = group;
     }
-
+    hasHeldRows |= gap || incompleteGroup != null;
+    if (includedRows.isEmpty()) {
+      if (gap) throw new Violation("GROUP_GAP", "when");
+      if (incompleteGroup != null) throw new Violation("KEY_COMPLETENESS_UNIQUENESS", incompleteGroup);
+      if (profile.localKey) throw new Violation("GROUP_PARTITION", "CSV");
+    }
     var targets = values == null ? Set.<String>of() : prepare(values, includedRows);
-    var identities = new HashMap<String, Set<List<String>>>();
-    for (int row = includedRows.nextSetBit(0); row >= 0; row = includedRows.nextSetBit(row + 1)) {
-      String group = membership[row];
-      var key = strings(profile.groups.get(group).path("key"));
-      if (key.isEmpty() || values != null && key.stream().anyMatch(values::invalid)) continue;
-      var identity = new ArrayList<String>(key.size());
-      for (String field : key) identity.add(RowModelValues.trim(Objects.toString(profile.values.get(field).get(row), "")));
-      if (identity.contains("") || !identities.computeIfAbsent(group, ignored -> new HashSet<>()).add(identity))
-        throw new Violation("KEY_COMPLETENESS_UNIQUENESS", group);
-      if (targets.contains(group) && converted.keySet().containsAll(key))
-        destinations.computeIfAbsent(group, ignored -> new HashMap<>()).merge(tuple(key, row), 1, Integer::sum);
-    }
-    if (profile.localKey) {
-      if (includedRows.isEmpty()) throw new Violation("GROUP_PARTITION", "CSV");
-      identities.forEach(RowModelV2Checks::minimal);
-    }
+    identities.forEach((group, firstRows) -> {
+      var key = profile.groupKeys.get(group);
+      if (values != null && key.stream().anyMatch(values::invalid)) return;
+      minimal(group, firstRows.keySet());
+      if (targets.contains(group) && converted.keySet().containsAll(key)) {
+        var index = new HashMap<List<Object>, Integer>();
+        for (int row : firstRows.values()) index.merge(tuple(key, row), 1, Integer::sum);
+        destinations.put(group, index);
+      }
+    });
     represented = includedRows;
   }
 
@@ -262,7 +279,7 @@ final class RowModelV2Checks {
       if (step.has("recordGroup")) {
         String target = step.get("recordGroup").asText();
         targets.add(target);
-        columns.addAll(strings(profile.groups.get(target).get("key")));
+        columns.addAll(profile.groupKeys.get(target));
       }
     }
     for (String field : profile.included) {
@@ -285,7 +302,7 @@ final class RowModelV2Checks {
     if (represented.isEmpty() || !converted.keySet().containsAll(key)) return;
     String target = step.path("recordGroup").textValue();
     if (target != null) {
-      var names = strings(profile.groups.get(target).get("key"));
+      var names = profile.groupKeys.get(target);
       if (!converted.keySet().containsAll(names)) return;
       // UDP tags each component with the reader, even for equal lexical results.
       for (int i = 0; i < key.size(); i++)
@@ -301,7 +318,7 @@ final class RowModelV2Checks {
       if (missing > 0) throw new Violation("NODE_KEY_INCOMPLETE", id);
       if (target != null) {
         int matches = destinations.getOrDefault(target, Map.of()).getOrDefault(tuple, 0);
-        if (matches == 0) throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
+        if (matches == 0 && !hasHeldRows) throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
         if (matches > 1) throw new Violation("MULTIPLE_MATCHES", target);
       } else if (!repeated && !seen.add(tuple)) {
         onRepeated.run();

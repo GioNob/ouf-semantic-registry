@@ -248,9 +248,17 @@ class RowModelLocalKeyTest {
             }
             var result = new RowModelRules(release.evaluator().second(), profile, read(release.manifest()))
                 .evaluate(RowModelAssessmentService.binding(model));
+            // The frozen vectors predate partial CSV acceptance. Losing the first
+            // composite tuple leaves two rows distinguishable by either component.
+            String id = mutation.get("id").asText();
+            if ("trim-duplicate".equals(id)) {
+              assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+              return;
+            }
+            String failure = Set.of("null", "empty-cell", "spaces").contains(id) ? "KEY_NOT_MINIMAL" : expected;
             assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
             assertThat(result.rules()).filteredOn(rule -> "FAIL".equals(rule.status()))
-                .extracting(RowModelAssessmentService.Rule::code).containsExactly(expected);
+                .extracting(RowModelAssessmentService.Rule::code).containsExactly(failure);
           }
           default -> throw new AssertionError(stage);
         }
@@ -290,9 +298,23 @@ class RowModelLocalKeyTest {
     profile.values.put("zona", Arrays.asList(null, "", "01"));
     new RowModelV2Checks(profile).groups();
     profile.values.get("numero").set(1, "01");
+    new RowModelV2Checks(profile).groups();
+  }
+
+  @Test void minimalityUsesEveryDistinctCompleteTuple() throws Exception {
+    var model = basis(vector("V2").get("revision1"));
+    ((ObjectNode) model.at("/source/observed")).put("rowCount", 4);
+    var profile = new RowModelProfile(model, Map.of());
+    var key = strings(model.at("/plan/groups/0/key"));
+    for (String field : profile.included) profile.values.put(field, Collections.nCopies(4, "x"));
+    profile.values.put(key.getFirst(), List.of("A", "A", "A", "B"));
+    profile.values.put(key.getLast(), List.of("1", "2", "2", "1"));
+    new RowModelV2Checks(profile).groups();
+    profile.values.put(key.getFirst(), List.of("A", "B", "C", "A"));
+    profile.values.put(key.getLast(), List.of("1", "1", "1", " "));
     assertThatThrownBy(() -> new RowModelV2Checks(profile).groups())
         .isInstanceOfSatisfying(it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Violation.class,
-            failure -> assertThat(failure.code).isEqualTo("KEY_COMPLETENESS_UNIQUENESS"));
+            failure -> assertThat(failure.code).isEqualTo("KEY_NOT_MINIMAL"));
   }
 
   @Test void frozenFileAndHeaderCannotBeSubstituted() throws Exception {
