@@ -295,7 +295,7 @@ ea755b5aeab0b15563c9a55ced5a44a06bc345a04ef3071aab5092915ae1d9d7  src/main/java/
 7f86a036ddfcb3217f40621117a7d4492c4207ecb32196c8726578932d59ef3b  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelRemoteConfiguration.java
 5a8c4b5b2ab968da743988149cbf721f8d9870d8607ae6f0b065062fda7201fb  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelRemoteProperties.java
 3c64cf6d4c90bb9a1abf1997b155333609614186f3d64936cd600da1c995547f  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelRules.java
-f8873ed49e1c3dda6663ff091d16aec3b51421672745e69f41efb66532800384  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelV2Checks.java
+e62ea1b6c3c595744f638150fc689af9aa675e597acf8407632cd36f73bcfe57  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelV2Checks.java
 834095426f6be0be4c7f702d887c084c6fbabd479b5b269692eb6915df1849f7  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelValues.java
 eee89abacf1ec84f6a88820243bcf5b1a295630022a852d8b0f7c35d910b8f56  src/main/java/it/comune/trieste/ouf/semantic/application/SemanticReadService.java
 3a729963cde03321bea4f278f3ee51c73422331dfe4f7bf55b730a076678e570  src/main/java/it/comune/trieste/ouf/semantic/application/TableDiscovery.java
@@ -468,7 +468,7 @@ c7efe52e8dea678d938312f8b926e4aa5208bc3f054bf4d0458929cbdbb3878c  src/test/java/
 465464157222e3b74e94e6fcbfb1795de0c70cc597a93066c57e0f6055dd6848  src/test/java/it/comune/trieste/ouf/semantic/application/RowModelReplicaTest.java
 3efff874e8301da145f2eaf7ff92cdc25793f99ab37af8dd661b200cdf14c926  src/test/java/it/comune/trieste/ouf/semantic/application/RowModelSwitchRuntimeTest.java
 5451eee0c92c128681a78404715f5cc38d361a7c57a0ed5abd709a69f228148b  src/test/java/it/comune/trieste/ouf/semantic/application/RowModelUnattendedRecoveryTest.java
-f77cf085e216eb6751da38de7c5eb312d92cf94c8495ef07bd8d8d3ca7138257  src/test/java/it/comune/trieste/ouf/semantic/application/RowModelV2Test.java
+a7541b4c6c951d73d542ca62a3c5394ffda9eb3d507f90d4ae73701214f1ef60  src/test/java/it/comune/trieste/ouf/semantic/application/RowModelV2Test.java
 9ad24e1c208edee8b0f15ccadd6ccf99cfc3c09a0297fe960d220507ce4fdc13  src/test/java/it/comune/trieste/ouf/semantic/application/ValueMapReviewCardTest.java
 bfe373f7dfa95d708c1a95dbc928a9c956ed3e8c83ffc0655dd8a188a9f58d1f  src/test/java/it/comune/trieste/ouf/semantic/domain/RdfInterchangeCodecTest.java
 62814e7439c0ea39e3baa06af90287da9e86bb9d75534ac32d86268d21f51ee9  src/test/java/ouf/codelist/bounds/CellBoundsTest.java
