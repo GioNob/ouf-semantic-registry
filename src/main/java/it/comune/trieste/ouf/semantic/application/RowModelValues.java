@@ -42,6 +42,7 @@ final class RowModelValues {
   private final Map<String, Map<String, String>> mappings = new HashMap<>();
   private final Map<String, BitSet> badRows = new HashMap<>();
   private final Map<String, Set<String>> pointErrors = new HashMap<>();
+  private BitSet selected;
 
   RowModelValues(RowModelIndex index, RowModelProfile profile, JsonNode manifest) {
     this.index = index;
@@ -80,6 +81,9 @@ final class RowModelValues {
     }
     return codes;
   }
+
+  /** The rows that can enter. Without a choice every row counts. */
+  void select(BitSet rows) { selected = rows; }
 
   // Only key columns need to survive the validation pass. Empty cells have no key part.
   Object[] convertCsv(String field, BitSet rows, boolean key) {
@@ -200,8 +204,8 @@ final class RowModelValues {
         for (var owner : subjects) index.nativeConcept(property, owner);
         if (!profile.schema) {
           var lists = profile.values.get(leaf.at("/nativeList/listField").asText());
-          for (int i = 0; i < profile.rowCount; i++) if (present(profile.values.get(field).get(i), "CODE")
-              && (lists == null || !present(lists.get(i), "CODE"))) throw new Violation("LIST_MISSING", field);
+          for (int i = 0; i < profile.rowCount; i++) if ((selected == null || selected.get(i))
+              && present(profile.values.get(field).get(i), "CODE") && (lists == null || !present(lists.get(i), "CODE"))) throw new Violation("LIST_MISSING", field);
         }
       }
       return;

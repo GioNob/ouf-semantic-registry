@@ -248,6 +248,12 @@ class RowModelLocalKeyTest {
             }
             var result = new RowModelRules(release.evaluator().second(), profile, read(release.manifest()))
                 .evaluate(RowModelAssessmentService.binding(model));
+            // The frozen vectors predate partial CSV acceptance: these rows are held alone,
+            // and with a held row the remaining ones cannot tell that a component is superfluous.
+            if (Set.of("trim-duplicate", "null", "empty-cell", "spaces").contains(mutation.get("id").asText())) {
+              assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+              return;
+            }
             assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.BLOCKED);
             assertThat(result.rules()).filteredOn(rule -> "FAIL".equals(rule.status()))
                 .extracting(RowModelAssessmentService.Rule::code).containsExactly(expected);
@@ -290,9 +296,28 @@ class RowModelLocalKeyTest {
     profile.values.put("zona", Arrays.asList(null, "", "01"));
     new RowModelV2Checks(profile).groups();
     profile.values.get("numero").set(1, "01");
+    new RowModelV2Checks(profile).groups();
+  }
+
+  @Test void minimalityIsJudgedOnlyWithoutHeldRows() throws Exception {
+    var model = basis(vector("V2").get("revision1"));
+    ((ObjectNode) model.at("/source/observed")).put("rowCount", 4);
+    var profile = new RowModelProfile(model, Map.of());
+    var key = strings(model.at("/plan/groups/0/key"));
+    for (String field : profile.included) profile.values.put(field, Collections.nCopies(4, "x"));
+    profile.values.put(key.getFirst(), List.of("A", "A", "A", "B"));
+    profile.values.put(key.getLast(), List.of("1", "2", "2", "1"));
+    new RowModelV2Checks(profile).groups();
+    // The held row may be the one that needs both components.
+    profile.values.put(key.getFirst(), List.of("A", "B", "C", "A"));
+    for (String last : List.of(" ", "1")) {
+      profile.values.put(key.getLast(), List.of("1", "1", "1", last));
+      new RowModelV2Checks(profile).groups();
+    }
+    profile.values.put(key.getFirst(), List.of("A", "B", "C", "D"));
     assertThatThrownBy(() -> new RowModelV2Checks(profile).groups())
         .isInstanceOfSatisfying(it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Violation.class,
-            failure -> assertThat(failure.code).isEqualTo("KEY_COMPLETENESS_UNIQUENESS"));
+            failure -> assertThat(failure.code).isEqualTo("KEY_NOT_MINIMAL"));
   }
 
   @Test void frozenFileAndHeaderCannotBeSubstituted() throws Exception {

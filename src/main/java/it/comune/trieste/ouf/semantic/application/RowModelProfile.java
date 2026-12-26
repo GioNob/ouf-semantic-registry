@@ -31,6 +31,7 @@ final class RowModelProfile {
   final Map<String, Set<String>> arrays = new HashMap<>();
   final List<String> order = new ArrayList<>();
   final Set<String> keys = new HashSet<>();
+  final Map<String, List<String>> groupKeys = new HashMap<>();
   final Set<String> mandatory = new HashSet<>();
 
   RowModelProfile(JsonNode model, Map<String, List<String>> csvColumns) {
@@ -173,7 +174,8 @@ final class RowModelProfile {
       if (v2 && !include(group)) proposal(!group.path("reason").asText().isBlank(), "EXCLUSION_REASON", GROUP_REASON);
       var key = strings(group.path("key"));
       proposal(mandatory.containsAll(key) && included.containsAll(key), RECORD_KEY);
-      if (v2 && !localKey && include(group) && key.size() > 1)
+      if (include(group)) groupKeys.put(group.get("id").asText(), key);
+      if (v2 && schema && !localKey && include(group) && key.size() > 1)
         for (String field : key)
           proposal(columns.get(field).path("enum").size() != 1, "KEY_NOT_MINIMAL", KEY_UNIQUENESS_OR_MINIMALITY);
       if (schema && include(group) && !declared.isEmpty())
