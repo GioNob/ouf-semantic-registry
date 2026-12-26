@@ -102,6 +102,8 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
 
   long requireActiveFrame(){return frame.producer();}
 
+  public String frameReadinessFailure(){return frame.readinessFailure();}
+
   record ActiveRecovery(String digest,long generation,DiscoveryRecoveryPolicy policy) {}
 
   ActiveRecovery activeRecovery(){

@@ -26,6 +26,22 @@ class DiscoveryAvailabilityRuntimeTest extends DiscoveryInstallation {
   @Autowired ObjectMapper json;
   @Autowired SafeRdfParser parser;
   @Autowired MockMvc http;
+  @Autowired DiscoveryService installed;
+
+  @Test void sameDigestHandoffRequiresRestartOnlyAfterActivation() throws Exception {
+    installed.initializeFrame();
+    String readiness="/actuator/health/readiness";
+    assertThat(db.sql("select ouf_sem.begin_discovery_drain(0,30,'fixture')").query(Boolean.class).single()).isTrue();
+    http.perform(get(readiness)).andExpect(status().isOk());
+    assertThat(installed.executeOne()).isZero();
+    http.perform(get(readiness)).andExpect(status().isOk());
+    assertThat(db.sql("select ouf_sem.activate_discovery_frame(0,?,'fixture-next')")
+        .param(installed.configurationDigest()).query(Boolean.class).single()).isTrue();
+    http.perform(get(readiness)).andExpect(status().isServiceUnavailable())
+        .andExpect(jsonPath("$.components.discoveryFrame.details.reason").value("SEM_DISCOVERY_GENERATION_CHANGED_RESTART_REQUIRED"));
+    http.perform(get("/actuator/health/liveness")).andExpect(status().isOk());
+    assertThatThrownBy(installed::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
+  }
   private DiscoveryService service(SemanticDiscoveryProvider... providers){return new DiscoveryService(db,List.of(providers),parser,json,publicationTx);}
   private SemanticDiscoveryProvider provider(boolean enabled,AtomicInteger calls,boolean fail){
     return new SemanticDiscoveryProvider(){

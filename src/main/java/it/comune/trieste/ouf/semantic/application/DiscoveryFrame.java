@@ -23,6 +23,16 @@ final class DiscoveryFrame {
 
   String digest(){return digest;}
 
+  // Observation only. A probe must never bind a control-only successor or
+  // revive a replaced process, even when the new digest is identical.
+  String readinessFailure(){
+    Long bound=boundGeneration.get();
+    if(bound==null)return null;
+    var current=db.sql("select generation from ouf_sem.discovery_frame").query(Long.class).optional();
+    if(current.isEmpty())return "SEM_DISCOVERY_FRAME_MISSING";
+    return bound.equals(current.get()) ? null : "SEM_DISCOVERY_GENERATION_CHANGED_RESTART_REQUIRED";
+  }
+
   long producer(){
     Gate gate=start();
     if(gate.state()!=State.ACTIVE)throw new ArtifactService.Conflict(DENIED);
