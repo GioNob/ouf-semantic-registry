@@ -139,6 +139,64 @@ class RowModelFamiliesTest {
     check("Absent", "Absent", "Other", "Person");
   }
 
+  // What the release publishes about one term that the mirror does not have.
+  private void published(String name, String type, String turtle) {
+    String id = NS + name;
+    var row = new SemanticReadService.ReleaseTerm(id, "1", UUID.randomUUID(), set, type);
+    rows.put(id, row);
+    var model = org.apache.jena.rdf.model.ModelFactory.createDefaultModel();
+    org.apache.jena.riot.RDFParser.fromString("""
+        @prefix : <urn:test:> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        """ + turtle).lang(org.apache.jena.riot.Lang.TURTLE).parse(model);
+    var graph = new FamilyHierarchy();
+    graph.add(model.getResource(id), type);
+    model.close();
+    when(reads.familyDefinitions(set, List.of(row.revisionId()))).thenReturn(graph);
+  }
+
+  @Test void publishedReferenceToAnUnknownTermKeepsEveryRoot() throws Exception {
+    for (String link : List.of("rdfs:subPropertyOf", "owl:equivalentProperty", "owl:inverseOf")) {
+      published("local", "PROPERTY", ":local rdfs:domain :Place ; " + link + " :unknown .");
+      check("local", "Absent", "Other", "Person");
+      published("local", "PROPERTY", ":local rdfs:domain :Place ; " + link + " :holder .");
+      check("local", "Person");
+      published("local", "PROPERTY", ":local rdfs:domain :Place ; " + link + " :plain .");
+      check("local");
+    }
+    published("local", "PROPERTY", ":local rdfs:domain :Place ; rdfs:subPropertyOf owl:topObjectProperty .");
+    check("local");
+    // The member is known only as a member: that says nothing about its other families.
+    published("Local", "CLASS", ":Local rdfs:subClassOf :Place ; owl:equivalentClass [ owl:unionOf (:Place :Unknown) ] .");
+    check("Local", "Absent", "Other", "Person");
+  }
+
+  @Test void datatypesAreNotUnknownClasses() throws Exception {
+    for (String range : List.of("xsd:string", "xsd:date", "rdfs:Literal", "rdf:langString", ":Code",
+        "[ a rdfs:Datatype ; owl:unionOf (xsd:string :Code) ]")) {
+      String declared = " ; rdfs:range " + range + " . :Code a rdfs:Datatype .";
+      published("local", "PROPERTY", ":local rdfs:domain :Place" + declared);
+      check("local");
+      published("local", "PROPERTY", ":local rdfs:domain :Person" + declared);
+      check("local", "Person");
+      // The datatype alone does not say which things have the property.
+      published("local", "PROPERTY", ":local a owl:DatatypeProperty" + declared);
+      check("local", "Absent", "Other", "Person");
+    }
+    published("local", "PROPERTY", ":local rdfs:domain :Place ; rdfs:range :Undeclared .");
+    check("local", "Absent", "Other", "Person");
+    var definition = JSON.createObjectNode();
+    definition.putArray("domainRefs").add(NS + "Place");
+    definition.putArray("rangeRefs").add(org.apache.jena.vocabulary.XSD.xstring.getURI());
+    var graph = new FamilyHierarchy();
+    graph.addNative(NS + "local", "PROPERTY", definition);
+    when(reads.familyDefinitions(set, List.of(rows.get(NS + "local").revisionId()))).thenReturn(graph);
+    check("local");
+  }
+
   @Test void publishedDefinitionsOutsideMirrorReachTheirDeclaredFamilies() throws Exception {
     var db = mock(JdbcClient.class);
     var service = new SemanticReadService(db, JSON, 4096);

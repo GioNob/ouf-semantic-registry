@@ -11,14 +11,25 @@ import org.apache.jena.vocabulary.*;
 public final class FamilyHierarchy {
   private enum Side { CLASS, DOMAIN, RANGE }
   private record Node(String iri, Side side) {}
+  private static final Set<String> TOP_PROPERTIES =
+      Set.of(OWL2.topObjectProperty.getURI(), OWL2.topDataProperty.getURI());
   private final Map<Node, Set<Node>> edges = new HashMap<>();
+  // Terms with a declaration of their own. An edge derived from another term does not describe them.
+  private final Set<String> described = new HashSet<>();
+  private final Set<String> datatypes = new HashSet<>();
   private final Set<String> localClasses;
+  private final Set<String> localProperties;
 
-  public FamilyHierarchy() { localClasses = Set.of(); }
+  public FamilyHierarchy() {
+    localClasses = Set.of();
+    localProperties = Set.of();
+  }
 
   FamilyHierarchy(Map<String, OntopiaIndex.Entry> classes, Collection<OntopiaIndex.Entry> properties,
                   Map<String, TableOntology.Proof> proofs) {
     localClasses = Set.copyOf(classes.keySet());
+    localProperties = properties.stream().map(OntopiaIndex.Entry::uri)
+        .collect(java.util.stream.Collectors.toUnmodifiableSet());
     classes.values().forEach(entry -> read(entry, subject -> add(subject, "CLASS")));
     properties.forEach(entry -> {
       read(entry, subject -> add(subject, "PROPERTY"));
@@ -40,8 +51,13 @@ public final class FamilyHierarchy {
     edges.computeIfAbsent(from, ignored -> new HashSet<>()).add(to);
   }
 
+  private void declare(Node from, Node to) {
+    described.add(from.iri());
+    link(from, to);
+  }
+
   private void classes(String iri, Side side, Collection<String> names) {
-    for (String name : names) link(new Node(iri, side), new Node(name, Side.CLASS));
+    for (String name : names) declare(new Node(iri, side), new Node(name, Side.CLASS));
   }
 
   public void addNative(String iri, String type, JsonNode definition) {
@@ -56,11 +72,14 @@ public final class FamilyHierarchy {
   private void references(String iri, Side side, JsonNode refs) {
     if (!refs.isArray()) return;
     for (var ref : refs) if (ref.isTextual() && !ref.textValue().isBlank())
-      link(new Node(iri, side), new Node(ref.textValue(), Side.CLASS));
+      declare(new Node(iri, side), new Node(ref.textValue(), Side.CLASS));
   }
 
   public void add(Resource subject, String type) {
     String iri = subject.getURI();
+    subject.getModel().listSubjectsWithProperty(RDF.type, RDFS.Datatype).forEachRemaining(datatype -> {
+      if (datatype.isURIResource()) datatypes.add(datatype.getURI());
+    });
     if ("CLASS".equals(type)) {
       var names = new HashSet<String>();
       collect(subject, RDFS.subClassOf, names);
@@ -86,11 +105,23 @@ public final class FamilyHierarchy {
         subject.listProperties(predicate).forEachRemaining(statement -> {
           if (!statement.getObject().isURIResource()) return;
           var to = new Node(statement.getResource().getURI(), target);
-          link(from, to);
+          declare(from, to);
           if (!predicate.equals(RDFS.subPropertyOf)) link(to, from);
         });
       }
     }
+  }
+
+  private boolean datatype(Node node) {
+    return node.side() == Side.CLASS && (node.iri().startsWith(XSD.getURI())
+        || node.iri().equals(RDFS.Literal.getURI()) || node.iri().equals(RDF.langString.getURI())
+        || datatypes.contains(node.iri()));
+  }
+
+  private boolean known(Node node, FamilyHierarchy published) {
+    if (published.described.contains(node.iri())) return true;
+    return node.side() == Side.CLASS ? localClasses.contains(node.iri())
+        : localProperties.contains(node.iri()) || TOP_PROPERTIES.contains(node.iri());
   }
 
   List<String> reachable(String iri, String type, List<String> roots, FamilyHierarchy published, boolean local) {
@@ -111,9 +142,12 @@ public final class FamilyHierarchy {
       queue.addAll(edges.getOrDefault(node, Set.of()));
       if (published != null) {
         for (var next : published.edges.getOrDefault(node, Set.of())) {
-          // A published reference to an unresolved class cannot exclude any requested root.
-          if (next.side() == Side.CLASS && !localClasses.contains(next.iri())
-              && !roots.contains(next.iri()) && !published.edges.containsKey(next)) return roots;
+          if (!roots.contains(next.iri())) {
+            // A datatype holds values, never people. It is no evidence either way.
+            if (published.datatype(next)) continue;
+            // A published reference to an unknown term cannot exclude any requested root.
+            if (!known(next, published)) return roots;
+          }
           queue.addLast(next);
         }
       }
