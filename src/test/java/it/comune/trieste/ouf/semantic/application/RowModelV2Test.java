@@ -1511,6 +1511,17 @@ class RowModelV2Test {
     assertShared(population(List.of("1", "1", "bad", "2"), List.of("A", "B", "C", "D")), 0, 1, 2);
   }
 
+  @Test void aNumberedKeyThatNoRowReadsProvesNothing() throws Exception {
+    linked("INTEGER_V1", "peso");
+    numberRows();
+    var profile = population(List.of("bad", "n.d."), List.of("A", "B"));
+    var key = profile.leaves.get("peso");
+    profile.typed = Map.of("peso", new CsvReaderBinding.Selection(1, "integer", "peso", key.get("reader").asText(), true));
+    var rules = new RowModelRules(release.evaluator().second(), profile, manifest);
+    assertThat(rules.evaluate(RowModelAssessmentService.binding(basis)).rules())
+        .anyMatch(rule -> rule.code().equals("VALUE_EVIDENCE_MISSING"));
+  }
+
   @Test void unreadableNumberedPropertyComparesAsAbsent() throws Exception {
     linked("INTEGER_V1", "sigla");
     numberRows();

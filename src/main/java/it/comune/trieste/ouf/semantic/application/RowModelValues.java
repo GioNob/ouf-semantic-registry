@@ -112,11 +112,13 @@ final class RowModelValues {
       Object value = codes != null ? codes.get(trim(raw))
           : key ? keyPart(raw, reader) : scalar(transform(raw, leaf), type, reader);
       // An unreadable key cannot identify this row. An unreadable scalar publishes absence.
-      if (value == null && key && profile.numbered) held.set(row);
-      else if (value == null && (partial || nodeProperty)) continue;
-      else if (value == null) reject(field, row);
-      else if (key) parts[row] = value;
-      evidence = true;
+      if (value == null) {
+        if (key && profile.numbered) held.set(row);
+        else if (!partial && !nodeProperty) reject(field, row);
+        continue;
+      }
+      evidence = true; // only a cell that was read proves the format
+      if (key) parts[row] = value;
     }
     if (selection != null && !evidence) throw new Violation("VALUE_EVIDENCE_MISSING", field);
     return parts;
