@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.semantic.application;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
+import it.comune.trieste.ouf.semantic.adapters.discovery.FamilyHierarchy;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -269,6 +270,30 @@ public class SemanticReadService {
     for (var term : rows)
       if (terms.putIfAbsent(term.semanticId(), term) != null) throw new RowModelRemote.TermNotInRelease();
     return terms;
+  }
+
+  FamilyHierarchy familyDefinitions(UUID publicationSet, List<UUID> revisions) {
+    var graph = new FamilyHierarchy();
+    var snapshots = new PublishedRdfSnapshot();
+    db.sql("select a.semantic_id,a.artifact_type,r.definition_json definition " + PublishedReferences.FIELDS
+        + " " + PUBLICATION_JOINS + PublishedReferences.JOIN + """
+        where m.publication_set_id=:set and m.revision_id in (:revisions)
+          and a.semantic_id=m.semantic_id and s.status='PUBLISHED'
+        """).param("set", publicationSet).param("revisions", revisions)
+        .query((org.springframework.jdbc.core.RowCallbackHandler) row -> {
+          String iri = row.getString("semantic_id");
+          String type = row.getString("artifact_type");
+          String hash = row.getString("rdf_hash");
+          if (hash != null) {
+            var model = snapshots.verifiedModel(row.getBytes("rdf_bytes"), row.getString("rdf_media"), hash);
+            try { graph.add(model.getResource(iri), type); }
+            finally { model.close(); }
+          } else {
+            try { graph.addNative(iri, type, json.readTree(row.getString("definition"))); }
+            catch (JsonProcessingException invalid) { throw new IllegalStateException("SEM_READ_JSON_INVALID"); }
+          }
+        });
+    return graph;
   }
 
   public record ExactPublication(String semanticId, String semanticVersion, UUID revisionId,

@@ -218,6 +218,11 @@ public final class RowModelApi implements RowModelDatabaseErrors {
         authority, reads));
   }
 
+  @ExceptionHandler(RowModelRemote.InvalidRoots.class)
+  ResponseEntity<Map<String, String>> invalidRoots() {
+    return ResponseEntity.badRequest().body(Map.of("code", "ROW_ROOTS"));
+  }
+
   @ExceptionHandler(RowModelRemote.TermNotInRelease.class)
   ResponseEntity<Map<String, String>> missingTerm() {
     return ResponseEntity.status(422).body(Map.of("code", "SEM_TERM_NOT_IN_RELEASE"));

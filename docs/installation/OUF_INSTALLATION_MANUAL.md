@@ -730,10 +730,14 @@ vale `false` di serie. Con il servizio remoto v2 attivo, il POST privato
 `/api/internal/v1/semantic/row-model/families` restituisce 404 finché è spento.
 Se abilitato usa gli stessi controlli di `terms` e lo stesso limite di 2 MiB
 per richiesta e risposta. Onboarding invia `catalog`, `generation`, `terms`
-(da 1 a 512 IRI) e `roots` (fino a 32 IRI), con liste ordinate senza duplicati.
+(da 1 a 512 IRI) e `roots` (da 1 a 32 IRI), con liste ordinate senza duplicati.
+Una lista di radici vuota produce 400 con codice `ROW_ROOTS`.
 La risposta contiene `catalog`, `generation` e `families`, una voce `{iri, roots}`
-per termine. Le radici segnalano legami possibili nella copia locale, anche
-attraverso unioni e intersezioni. La decisione resta alla persona in THS.
+per termine. Le radici segnalano legami possibili anche attraverso unioni,
+intersezioni, proprietà superiori, equivalenti e inverse. Una radice nominata
+conta anche fuori dalla copia. Per classi e proprietà assenti dalla copia si
+legge la definizione pubblicata. Se insufficiente, si riportano tutte le radici.
+La decisione resta alla persona in THS.
 
 Con IAM e i tre interruttori row-model attivi, per CSV non configurare singoli file
 in `ouf.semantic.row-model.sources`. Il percorso storico SCHEMA usa ancora la lista

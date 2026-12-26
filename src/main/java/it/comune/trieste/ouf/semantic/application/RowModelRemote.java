@@ -136,6 +136,9 @@ public final class RowModelRemote {
   }
 
   public static final class TermNotInRelease extends RuntimeException {}
+  public static final class InvalidRoots extends IllegalArgumentException {
+    public InvalidRoots() { super("ROW_ROOTS"); }
+  }
 
   public ObjectNode terms(byte[] input, Authority authority, SemanticReadService reads) {
     return releaseLookup(input, authority, reads, false);
@@ -166,13 +169,18 @@ public final class RowModelRemote {
         && terms.isArray() && !terms.isEmpty() && terms.size() <= 512, "ROW_TERMS");
     var ids = orderedIris(terms);
     var roots = request.path("roots");
-    if (families) require(roots.isArray() && roots.size() <= 32, "ROW_ROOTS");
+    if (families && (!roots.isArray() || roots.isEmpty() || roots.size() > 32)) throw new InvalidRoots();
     List<String> requested = families ? orderedIris(roots) : List.of();
     var release = catalog.snapshot();
     var view = release.view();
     if (!JSON.valueToTree(view.catalog()).equals(request.get("catalog"))
         || !wireGeneration(view).equals(request.get("generation").textValue())) throw new Stale();
     var rows = reads.releaseTerms(view.catalog().publicationSetId(), ids);
+    var table = families ? release.evaluator().table() : null;
+    var missing = families ? ids.stream().map(rows::get).filter(Objects::nonNull)
+        .filter(row -> table.needsPublishedFamily(row.semanticId(), row.artifactType()))
+        .map(SemanticReadService.ReleaseTerm::revisionId).toList() : List.<UUID>of();
+    var published = missing.isEmpty() ? null : reads.familyDefinitions(view.catalog().publicationSetId(), missing);
     var result = JSON.<ObjectNode>valueToTree(view).put("generation",wireGeneration(view));
     var ordered = result.putArray(families ? "families" : "terms");
     for (String id : ids) {
@@ -182,7 +190,7 @@ public final class RowModelRemote {
         row = (secondCodes != null ? secondCodes : thirdCodes).vocabulary(view,id);
       if (row == null) throw new TermNotInRelease();
       if (families) {
-        var matches = release.evaluator().table().familyRoots(id, row.artifactType(), requested);
+        var matches = table.familyRoots(id, row.artifactType(), requested, published);
         ordered.addObject().put("iri", id).set("roots", JSON.valueToTree(matches));
       } else ordered.add(JSON.valueToTree(row));
     }

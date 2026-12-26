@@ -6,9 +6,12 @@ import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelMirror;
+import it.comune.trieste.ouf.semantic.adapters.discovery.FamilyHierarchy;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import java.util.*;
 import org.junit.jupiter.api.*;
+import org.springframework.jdbc.core.RowCallbackHandler;
+import org.springframework.jdbc.core.simple.JdbcClient;
 
 class RowModelFamiliesTest {
   private static final String NS = "urn:test:";
@@ -35,7 +38,28 @@ class RowModelFamiliesTest {
         :Alias a owl:Class .
         :Other a owl:Class .
         :Place a owl:Class .
-        :Mixed a owl:Class ; owl:equivalentClass [ owl:unionOf (:Place :Alias) ] .
+        :Person owl:equivalentClass [ owl:unionOf (:Member :Second) ] ;
+            owl:unionOf (:Direct :Second) ; owl:disjointUnionOf (:Disjoint :Second) ;
+            owl:equivalentClass [ owl:intersectionOf (:Part :Second) ] .
+        :Member a owl:Class .
+        :Second a owl:Class .
+        :Direct a owl:Class .
+        :Disjoint a owl:Class .
+        :Part a owl:Class .
+        :Outside a owl:Class ; rdfs:subClassOf :Absent .
+        :Child a owl:Class ; rdfs:subClassOf :Outside .
+        :external a owl:ObjectProperty ; rdfs:range :Absent .
+        :plain a owl:DatatypeProperty .
+        :holder a owl:ObjectProperty ; rdfs:range :Person ;
+            owl:inverseOf :reverse ; owl:equivalentProperty :similar .
+        :reverse a owl:ObjectProperty .
+        :similar a owl:ObjectProperty .
+        :inverse a owl:ObjectProperty ; owl:inverseOf :holder .
+        :equal a owl:ObjectProperty ; owl:equivalentProperty :holder .
+        :sub a owl:ObjectProperty ; rdfs:subPropertyOf :holder .
+        :both a owl:ObjectProperty ; rdfs:range :Other ; rdfs:subPropertyOf :sub, :cycle .
+        :cycle a owl:ObjectProperty ; owl:inverseOf :both .
+        :Mixed a owl:Class ; owl:equivalentClass [ owl:unionOf (:Member :Alias) ] .
         :domain a owl:ObjectProperty ; rdfs:domain :Person .
         :range a owl:ObjectProperty ; rdfs:range :A .
         :union a owl:ObjectProperty ; rdfs:domain [ owl:unionOf (:Place :Person) ] .
@@ -74,24 +98,110 @@ class RowModelFamiliesTest {
     assertThat(result).isEqualTo(expected);
   }
 
-  @Test void publishedClassOutsideTheMirrorOnlyMatchesItself() throws Exception {
-    String id = NS + "Absent";
-    rows.put(id, new SemanticReadService.ReleaseTerm(id, "1", UUID.randomUUID(), set, "CLASS"));
-    var ids = List.of(id, NS + "Place");
+  private void check(String name, String... expected) throws Exception {
+    String id = NS + name;
+    var ids = List.of(id);
+    rows.computeIfAbsent(id, key -> new SemanticReadService.ReleaseTerm(key, "1", UUID.randomUUID(), set,
+        Character.isUpperCase(name.charAt(0)) ? "CLASS" : "PROPERTY"));
     request.set("terms", JSON.valueToTree(ids));
     when(reads.releaseTerms(set, ids)).thenReturn(rows);
-    var result = lookup();
-    assertThat(result.at("/families/0/roots")).isEqualTo(JSON.createArrayNode().add(id));
-    assertThat(result.at("/families/1/roots")).isEqualTo(JSON.createArrayNode());
+    var roots = JSON.createArrayNode();
+    for (String root : expected) roots.add(NS + root);
+    assertThat(lookup().at("/families/0/roots")).as(name).isEqualTo(roots);
+  }
+
+  @Test void accumulatesPropertySidesAcrossCyclesAndBothDirections() throws Exception {
+    for (String name : List.of("sub", "inverse", "reverse", "equal", "similar", "holder"))
+      check(name, "Person");
+    check("both", "Other", "Person");
+    check("cycle", "Other", "Person");
+    check("plain");
+    check("Place");
+  }
+
+  @Test void onlyUnionMembersImplyMembership() throws Exception {
+    for (String name : List.of("Member", "Second", "Direct", "Disjoint")) check(name, "Person");
+    check("Part");
+  }
+
+  @Test void namedRootsNeedNoMirrorEntry() throws Exception {
+    for (String name : List.of("Child", "Outside", "external")) check(name, "Absent");
+  }
+
+  @Test void insufficientPublishedDefinitionKeepsEveryRoot() throws Exception {
+    check("Absent", "Absent", "Other", "Person");
+    check("missingProperty", "Absent", "Other", "Person");
+    var graph = new FamilyHierarchy();
+    var definition = JSON.createObjectNode();
+    definition.putArray("superClassRefs").add(NS + "Unresolved");
+    graph.addNative(NS + "Absent", "CLASS", definition);
+    when(reads.familyDefinitions(set, List.of(rows.get(NS + "Absent").revisionId()))).thenReturn(graph);
+    check("Absent", "Absent", "Other", "Person");
+  }
+
+  @Test void publishedDefinitionsOutsideMirrorReachTheirDeclaredFamilies() throws Exception {
+    var db = mock(JdbcClient.class);
+    var service = new SemanticReadService(db, JSON, 4096);
+    for (String name : List.of("Absent", "published")) {
+      String id = NS + name;
+      var row = new SemanticReadService.ReleaseTerm(id, "1", UUID.randomUUID(), set,
+          name.equals("Absent") ? "CLASS" : "PROPERTY");
+      rows.put(id, row);
+      var statement = mock(JdbcClient.StatementSpec.class, RETURNS_SELF);
+      when(db.sql(anyString())).thenReturn(statement);
+      var result = mock(java.sql.ResultSet.class);
+      when(result.getString("semantic_id")).thenReturn(id);
+      when(result.getString("artifact_type")).thenReturn(row.artifactType());
+      if (name.equals("Absent")) {
+        when(result.getString("definition")).thenReturn("{\"superClassRefs\":[\"urn:test:B\"]}");
+      } else {
+        var rdf = ("<" + id + "> <" + org.apache.jena.vocabulary.RDFS.range.getURI() + "> <urn:test:B> .")
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        when(result.getBytes("rdf_bytes")).thenReturn(rdf);
+        when(result.getString("rdf_media")).thenReturn("application/n-triples");
+        when(result.getString("rdf_hash")).thenReturn(HexFormat.of().formatHex(
+            java.security.MessageDigest.getInstance("SHA-256").digest(rdf)));
+      }
+      doAnswer(call -> {
+        call.getArgument(0, RowCallbackHandler.class).processRow(result);
+        return null;
+      }).when(statement).query(any(RowCallbackHandler.class));
+      var revisions = List.of(row.revisionId());
+      var published = service.familyDefinitions(set, revisions);
+      verify(statement).param("set", set);
+      verify(statement).param("revisions", revisions);
+      when(reads.familyDefinitions(set, revisions)).thenReturn(published);
+      if (name.equals("Absent")) check(name, "Absent", "Person");
+      else check(name, "Person");
+    }
+    check("Place");
+  }
+
+  @Test void firstGraphConstructionReportsElapsedTime() {
+    var table = release.evaluator().table();
+    long start = System.nanoTime();
+    var matches = table.familyRoots(NS + "A", "CLASS", List.of(NS + "Person"));
+    System.out.printf("Synthetic family graph, first lookup: %.3f ms%n", (System.nanoTime() - start) / 1e6);
+    assertThat(matches).containsExactly(NS + "Person");
+  }
+
+  @Test void emptyRootsRejectedBeforeLookup() {
+    request.putArray("roots");
+    assertThatIllegalArgumentException().isThrownBy(this::lookup).withMessage("ROW_ROOTS");
+    verifyNoInteractions(reads);
   }
 
   @Test void termsKeepsItsWireBytesAfterFamilyLookup() throws Exception {
+    var input = request.deepCopy();
+    input.remove("roots");
+    var before = JSON.writeValueAsBytes(remote.terms(JSON.writeValueAsBytes(input), ref -> {}, reads));
     lookup();
     request.remove("roots");
     var expected = JSON.<ObjectNode>valueToTree(view);
     expected.set("terms", JSON.valueToTree(rows.values()));
     var result = remote.terms(JSON.writeValueAsBytes(request), ref -> {}, reads);
     assertThat(JSON.writeValueAsBytes(result)).isEqualTo(JSON.writeValueAsBytes(expected));
+    assertThat(JSON.writeValueAsBytes(result)).isEqualTo(before);
   }
 
   @Test void staleBeforeOrDuringLookup() {

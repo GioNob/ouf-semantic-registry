@@ -459,6 +459,18 @@ class RowModelApiTest {
     assertThat(response.getContentAsString()).isEqualTo("{\"code\":\"SEM_TERM_NOT_IN_RELEASE\"}");
   }
 
+  @Test void emptyFamilyRootsHaveASpecificBadRequestCode() throws Exception {
+    org.springframework.test.util.ReflectionTestUtils.setField(api, "familiesEnabled", true);
+    when(remote.families(any(), any(), eq(reads))).thenThrow(new RowModelRemote.InvalidRoots());
+    var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(api).build();
+    var post = org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post("/api/internal/v1/semantic/row-model/families").contentType("application/json").content("{}");
+    var response = mvc.perform(post.with(req -> bind(req, client, "SERVICE", Set.of(READ))))
+        .andReturn().getResponse();
+    assertThat(response.getStatus()).isEqualTo(400);
+    assertThat(response.getContentAsString()).isEqualTo("{\"code\":\"ROW_ROOTS\"}");
+  }
+
   @Test void catalogRejectsIdempotencyHeaderInV2() throws Exception {
     var req = request(client, "SERVICE", Set.of(READ));
     req.addHeader("Idempotency-Key", UUID.randomUUID().toString());
