@@ -97,18 +97,27 @@ final class OntopiaSnapshot {
       throw new IOException("Snapshot digest mismatch", new DigestException());
     }
     var keys = new HashSet<Key>();
-    for (var definition : definitions) {
+    Definition previous = null;
+    for (int i = 0; i < definitions.length; i++) {
+      var definition = definitions[i];
       if (definition == null || !admits(definition.uri()) || !URI.create(definition.uri()).isAbsolute()
           || definition.type() == null || !keys.add(new Key(definition.uri(), definition.type()))
           || !digest(definition.fileSha256())
           || !definition.fileSha256().equals(manifest.files().get(definition.sourceFile()))
           || manifest.excludedFiles().containsKey(definition.sourceFile())
           || definition.rdf() == null || definition.rdf().isBlank()
-          || definition.ontologyRdf() != null
+          || definition.ontologyRdf() != null && (previous == null || !definition.ontologyRdf().equals(previous.ontologyRdf()))
               && definition.ontologyRdf().getBytes(StandardCharsets.UTF_8).length > MAX_ONTOLOGY_BYTES
           || !validText(definition.labels()) || !validText(definition.comments())) {
         throw new IOException("Invalid snapshot definition");
       }
+      // Adjacent terms often repeat the same source and its entire ontology header.
+      if (previous != null && definition.sourceFile().equals(previous.sourceFile())) {
+        definitions[i] = new Definition(definition.uri(), definition.type(), definition.labels(), definition.comments(),
+            shared(definition.ontology(), previous.ontology()), previous.sourceFile(), previous.fileSha256(),
+            definition.rdf(), shared(definition.ontologyRdf(), previous.ontologyRdf()));
+      }
+      previous = definitions[i];
     }
     var entries = List.of(definitions);
     if (!counts(entries).equals(manifest.counts())) throw new IOException("Snapshot counts mismatch");
@@ -174,8 +183,14 @@ final class OntopiaSnapshot {
     }
   }
 
+  private static String shared(String value, String previous) {
+    return java.util.Objects.equals(value, previous) ? previous : value;
+  }
+
+  private static final java.util.regex.Pattern DIGEST = java.util.regex.Pattern.compile("[0-9a-f]{64}");
+
   private static boolean digest(String value) {
-    return value != null && value.matches("[0-9a-f]{64}");
+    return value != null && DIGEST.matcher(value).matches();
   }
 
   static boolean validPin(String value) {

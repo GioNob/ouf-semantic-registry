@@ -54,8 +54,12 @@ final class DiscoveryLexicalRanking {
     static Corpus of(List<Term> terms) {
       var counts = new HashMap<String, Integer>();
       for (var term : terms) for (String token : term.vocabulary()) counts.merge(token, 1, Integer::sum);
+      return fromCounts(terms.size(), counts);
+    }
+
+    static Corpus fromCounts(int termCount, Map<String, Integer> counts) {
       var idf = new HashMap<String, Double>();
-      double size = terms.size() + 1.0;
+      double size = termCount + 1.0;
       counts.forEach((token, count) -> idf.put(token, 1 + Math.log(size / (1 + count))));
       return new Corpus(Map.copyOf(idf), 1 + Math.log(size));
     }

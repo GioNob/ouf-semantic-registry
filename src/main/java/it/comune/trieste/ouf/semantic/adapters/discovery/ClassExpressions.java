@@ -40,6 +40,7 @@ public record ClassExpressions(Set<String> named, boolean anonymous, List<Set<St
 
   // The new publication profile expands a flat intersection into separate obligations.
   static ClassExpressions read(Resource term, Property predicate, boolean intersections) {
+    if (!term.hasProperty(predicate)) return NONE;
     var named = new TreeSet<String>();
     var declarations = new TreeMap<String, Set<String>>();
     boolean anonymous = false;

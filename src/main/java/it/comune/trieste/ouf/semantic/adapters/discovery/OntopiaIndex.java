@@ -5,6 +5,8 @@ import static it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshot.
 import it.comune.trieste.ouf.semantic.domain.ItalianTermLabel;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ForkJoinPool;
+import org.apache.jena.graph.Triple;
 import org.apache.jena.rdf.model.*;
 import org.apache.jena.riot.Lang;
 import org.apache.jena.riot.RDFParser;
@@ -33,13 +35,15 @@ final class OntopiaIndex {
   record Corpus(List<Entry> terms, DiscoveryLexicalRanking.Corpus weights, Map<String, List<Entry>> postings) {
     static Corpus of(List<Entry> entries) {
       var index = new HashMap<String, List<Entry>>();
+      var counts = new HashMap<String, Integer>();
       for (var entry : entries) {
         var tokens = entry.term().vocabulary();
+        for (String token : tokens) counts.merge(token, 1, Integer::sum);
         entry.term().commentForms().forEach(tokens::addAll);
         for (String token : tokens) index.computeIfAbsent(token, ignored -> new ArrayList<>()).add(entry);
       }
       index.replaceAll((token, hits) -> List.copyOf(hits));
-      return new Corpus(List.copyOf(entries), DiscoveryLexicalRanking.Corpus.of(entries.stream().map(Entry::term).toList()),
+      return new Corpus(List.copyOf(entries), DiscoveryLexicalRanking.Corpus.fromCounts(entries.size(), counts),
           Map.copyOf(index));
     }
 
@@ -65,8 +69,14 @@ final class OntopiaIndex {
     var children = new TreeMap<String, Set<String>>();
     var classEntries = new TreeMap<String, Entry>();
     var rangeValues = new HashMap<String, Set<String>>();
-    for (var definition : snapshot.definitions()) {
-      var entry = project(definition, historical.get(new OntopiaSnapshot.Key(definition.uri(), definition.type())));
+    long start = System.nanoTime();
+    var definitions = snapshot.definitions();
+    var metadata = new Metadata();
+    for (int i = 0; i < definitions.size(); i++) {
+      var definition = definitions.get(i);
+      String next = i + 1 < definitions.size() ? definitions.get(i + 1).ontologyRdf() : null;
+      var key = new OntopiaSnapshot.Key(definition.uri(), definition.type());
+      var entry = project(definition, historical.get(key), metadata, next);
       kinds.computeIfAbsent(definition.type(), ignored -> new ArrayList<>()).add(entry);
       if (definition.type() == CLASS) {
         classEntries.put(entry.uri(), entry);
@@ -77,9 +87,8 @@ final class OntopiaIndex {
         for (String scheme : entry.schemes()) rangeValues.computeIfAbsent(scheme, ignored -> new HashSet<>()).addAll(entry.values());
       }
     }
-    var grouped = new HashMap<String, Corpus>();
-    kinds.forEach((kind, entries) -> grouped.put(kind.name(), Corpus.of(entries)));
-    corpora = Map.copyOf(grouped);
+    long projectedAt = System.nanoTime();
+    corpora = buildCorpora(kinds);
     classes = Map.copyOf(classEntries);
     subclasses = Map.copyOf(children);
     valuesByRange = Map.copyOf(rangeValues);
@@ -89,6 +98,8 @@ final class OntopiaIndex {
     // Class recall and display labels do not change the asserted RDF or catalog generation.
     sha256 = OntopiaSnapshot.sha256(("ontopia-index-v2\n" + snapshot.manifest().artifactSha256())
         .getBytes(StandardCharsets.UTF_8));
+    org.slf4j.LoggerFactory.getLogger(OntopiaIndex.class).debug("definitions={} rdfAndTermsMs={} indexesMs={}",
+        definitions.size(), (projectedAt-start)/1000000, (System.nanoTime()-projectedAt)/1000000);
   }
 
   Corpus corpus(String type) { return corpora.get(type); }
@@ -181,13 +192,58 @@ final class OntopiaIndex {
 
   private static String valueKey(String value) { return String.join(" ", ItalianDiscoveryText.tokens(value)); }
 
-  private static Entry project(OntopiaSnapshot.Definition definition, OntopiaHistoricalLabels.Assertion historical) {
+  // Concurrent RDF parsers increased peak memory. Only overlap independent posting lists,
+  // keeping each list in snapshot order and joining before the index can be published.
+  private static Map<String, Corpus> buildCorpora(Map<OntopiaSnapshot.Kind, List<Entry>> kinds) {
+    var result = new HashMap<String, Corpus>();
+    var large = kinds.entrySet().stream().filter(e -> e.getValue().size() >= 512).toList();
+    if (large.size() < 2 || Runtime.getRuntime().availableProcessors() == 1) {
+      kinds.forEach((kind, entries) -> result.put(kind.name(), Corpus.of(entries)));
+    } else try (var pool = new ForkJoinPool(1)) {
+      var largest = Collections.max(large, Comparator.comparingInt(e -> e.getValue().size()));
+      var task = pool.submit(() -> Corpus.of(largest.getValue()));
+      kinds.forEach((kind, entries) -> {
+        if (kind != largest.getKey()) result.put(kind.name(), Corpus.of(entries));
+      });
+      result.put(largest.getKey().name(), task.join());
+    }
+    return Map.copyOf(result);
+  }
+
+  // Only replay identical ground triples. Blank nodes must retain a fresh parser scope.
+  private static final class Metadata {
+    private String previous;
+    private List<Triple> triples;
+
+    void add(Model model, String text, String next) {
+      if (text == null) return;
+      if (!text.equals(previous)) {
+        if (!text.equals(next)) {
+          parse(model, text);
+          return;
+        }
+        var parsed = ModelFactory.createDefaultModel();
+        try {
+          parse(parsed, text);
+          triples = parsed.getGraph().find().toList();
+          previous = triples.stream().allMatch(t -> t.getSubject().isURI()
+              && (t.getObject().isURI() || t.getObject().isLiteral())) ? text : null;
+        } finally {
+          parsed.close();
+        }
+      }
+      triples.forEach(model.getGraph()::add);
+    }
+  }
+
+  private static Entry project(OntopiaSnapshot.Definition definition, OntopiaHistoricalLabels.Assertion historical,
+      Metadata metadata, String next) {
     var model = ModelFactory.createDefaultModel();
     try {
       parse(model, definition.rdf());
       var subject = model.getResource(definition.uri());
       String italian = ItalianTermLabel.select(subject, definition.type().name());
-      if (definition.ontologyRdf() != null) parse(model, definition.ontologyRdf());
+      metadata.add(model, definition.ontologyRdf(), next);
       var labels = new ArrayList<DiscoveryLexicalRanking.Label>();
       new TreeMap<>(definition.labels()).forEach((lang, texts) ->
           texts.forEach(text -> labels.add(new DiscoveryLexicalRanking.Label(text, lang))));
