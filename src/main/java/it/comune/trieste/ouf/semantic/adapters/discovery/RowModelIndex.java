@@ -268,11 +268,11 @@ public final class RowModelIndex {
   }
 
   private List<Member> select(Direct source, String range, String branch) {
-    boolean all = source.manifest().schemeIri().equals(branch);
+    var inBranch = CodelistHierarchy.inBranch(source,branch);
     var result = new ArrayList<Member>();
     var checked = new HashSet<List<String>>();
     for (var entry : source.members()) {
-      if (!matches(entry.types(),range) || !all && !CodelistHierarchy.branches(source,entry).contains(branch)) continue;
+      if (!matches(entry.types(),range) || !inBranch.test(entry.iri())) continue;
       if (checked.add(entry.types())) consistent(Set.copyOf(entry.types()));
       result.add(entry);
     }

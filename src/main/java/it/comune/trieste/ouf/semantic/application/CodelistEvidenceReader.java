@@ -74,7 +74,20 @@ final class CodelistEvidenceReader {
 
   static void verify(JsonNode request, RowModelPins.Pin pin, RowModelCatalog.View view) {
     var evidence = request.path(request.has("context") ? "context" : "evidence");
+    // Only v1 carries a separate input digest.
+    if ("table:0".equals(pin.source().unitRef()) && pin.fileHash() != null
+        && !pin.fileHash().equals(evidence.path("inputHash").textValue())) throw new SecurityException();
+    verifyPin(request, evidence, pin);
+    if (!strings(pin.evidenceHashes()).contains(attestation(request.path("proposal"),
+        request.has("context") ? request.get("evidenceHash").asText() : hash(evidence))))
+      throw new SecurityException();
+    if (!view.catalog().hash().equals(evidence.path("catalogHash").textValue())
+        || !generation(view).equals(evidence.path("generation").textValue())) throw new RowModelRemote.StaleEvidence();
+  }
+
+  static void verifyPin(JsonNode request, JsonNode evidence, RowModelPins.Pin pin) {
     var source = pin.source();
+    // RowModelCodelist hashes model.source separately from the catalog. A new profile is a new identity.
     // evidence.schemaHash belongs to the source document, pin.source().schemaHash() to the unit profile.
     // They always differ; profileHash already covers the whole source document.
     boolean csv = "table:0".equals(source.unitRef());
@@ -82,14 +95,12 @@ final class CodelistEvidenceReader {
         || !source.profileHash().equals(evidence.path("profileHash").textValue())
         || !pin.practice().toString().equals(evidence.path("practiceRef").textValue())
         || !(csv ? "CSV_FILE" : "FIRST_API_LOT").equals(evidence.path("basis").textValue())
-        || csv && pin.fileHash() != null && !pin.fileHash().equals(evidence.path("inputHash").textValue())
         || request.has("practiceRef") != (pin.proofs() != null)
         || pin.evidenceHashes() == null) throw new SecurityException();
-    if (!strings(pin.evidenceHashes()).contains(attestation(request.path("proposal"),
-        request.has("context") ? request.get("evidenceHash").asText() : hash(evidence))))
+    var version = evidence.path("pinVersion");
+    if (!version.isIntegralNumber() || !version.canConvertToLong() || version.longValue() <= 0
+        || version.longValue() > pin.version())
       throw new SecurityException();
-    if (pin.version() != evidence.path("pinVersion").asLong()
-        || !view.catalog().hash().equals(evidence.path("catalogHash").textValue())
-        || !generation(view).equals(evidence.path("generation").textValue())) throw new RowModelRemote.StaleEvidence();
+    if (version.longValue() < pin.version()) throw new RowModelRemote.StaleEvidence();
   }
 }

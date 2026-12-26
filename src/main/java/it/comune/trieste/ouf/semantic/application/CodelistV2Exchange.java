@@ -110,11 +110,9 @@ final class CodelistV2Exchange {
 
   static void verify(JsonNode request, RowModelPins.Pin pin, RowModelCatalog.View view) {
     var ctx = context(request);
-    if (!pin.practice().toString().equals(ctx.path("practiceRef").asText())
-        || request.has("practiceRef") != (pin.proofs() != null)
-        || !strings(pin.evidenceHashes()).contains(attestation(request))) throw new SecurityException();
-    if (pin.version() != ctx.get("pinVersion").longValue()
-        || !view.catalog().hash().equals(ctx.get("catalogHash").textValue())
+    CodelistEvidenceReader.verifyPin(request,ctx,pin);
+    if (!strings(pin.evidenceHashes()).contains(attestation(request))) throw new SecurityException();
+    if (!view.catalog().hash().equals(ctx.get("catalogHash").textValue())
         || !CodelistEvidenceReader.generation(view).equals(ctx.get("generation").textValue()))
       throw new RowModelRemote.Stale();
   }

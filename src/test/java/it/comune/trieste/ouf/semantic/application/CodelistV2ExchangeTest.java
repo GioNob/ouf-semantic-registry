@@ -190,6 +190,9 @@ class CodelistV2ExchangeTest {
     assertThrows(IllegalArgumentException.class, () -> CodelistV2Exchange.validate(page,tenant));
     owner.putArray("evidenceHashes");
     assertThrows(SecurityException.class, () -> remote.codelist(JSON.writeValueAsBytes(request),tenant,ref -> {}));
+    owner.put("version",2);
+    assertThrows(RowModelRemote.StaleEvidence.class, () -> remote.codelist(JSON.writeValueAsBytes(request),tenant,ref -> {}));
+    owner.put("version",1);
     owner.putArray("extensions").add(CODELIST);
     assertThrows(IllegalArgumentException.class, () -> remote.codelist(JSON.writeValueAsBytes(request),tenant,ref -> {}));
     verify(sessions,times(1)).complete(any(),any());

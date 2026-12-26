@@ -90,6 +90,26 @@ class CodelistVerificationTest {
       request.set("evidence", e);
       CodelistEvidenceReader.validateRequest(request, e.get("tenant").asText());
       CodelistEvidenceReader.verify(request, pin, view);
+      var file = e.path("inputHash").textValue();
+      var renewed = new RowModelPins.Pin(source,"new",pin.practice(),null,file,2,JSON.createArrayNode());
+      assertThrows(RowModelRemote.StaleEvidence.class, () -> CodelistEvidenceReader.verify(request, renewed, view));
+      var page = request.deepCopy();
+      page.set("context", page.remove("evidence"));
+      page.put("evidenceHash", hash(e));
+      assertThrows(RowModelRemote.StaleEvidence.class, () -> CodelistEvidenceReader.verify(page, renewed, view));
+      for (String field : List.of("sourceId","practiceRef","profileHash","basis","inputHash")) {
+        if (field.equals("inputHash") && n == 11) continue;
+        var changed = request.deepCopy();
+        ((ObjectNode) changed.get("evidence")).put(field,"different");
+        assertThrows(SecurityException.class, () -> CodelistEvidenceReader.verify(changed, renewed, view), field);
+      }
+      var missing = new RowModelPins.Pin(source,"same",pin.practice(),null,file,1,JSON.createArrayNode());
+      assertThrows(SecurityException.class, () -> CodelistEvidenceReader.verify(request, missing, view));
+      var future = request.deepCopy();
+      ((ObjectNode) future.get("evidence")).put("pinVersion",2);
+      var attested = new RowModelPins.Pin(source,"same",pin.practice(),null,file,1,
+          JSON.createArrayNode().add(CodelistEvidenceReader.attestation(future.get("proposal"),future.get("evidence"))));
+      assertThrows(SecurityException.class, () -> CodelistEvidenceReader.verify(future, attested, view));
       assertNotEquals(source.schemaHash(), e.get("schemaHash").asText());
       var otherSource = request.deepCopy();
       ((ObjectNode) otherSource.get("evidence")).put("profileHash", source.schemaHash());

@@ -71,6 +71,30 @@ final class CodelistHierarchy {
     });
   }
 
+  static java.util.function.Predicate<String> inBranch(Direct source, String branch) {
+    String scheme = source.manifest().schemeIri();
+    if (scheme.equals(branch)) return iri -> true;
+    var root = source.member(branch);
+    if (root == null || root.issues().contains("CONCEPT_CYCLE")) return iri -> false;
+    var children = new HashMap<String,List<Member>>();
+    for (var member : source.members())
+      for (String parent : member.broader())
+        children.computeIfAbsent(parent, key -> new ArrayList<>()).add(member);
+    var found = new HashSet<String>();
+    var pending = new ArrayDeque<String>();
+    found.add(branch);
+    pending.add(branch);
+    while (!pending.isEmpty()) {
+      for (var child : children.getOrDefault(pending.removeFirst(), List.of())) {
+        // A cyclic concept may reach this branch itself, but cannot prove membership for descendants.
+        // The upward walk also stops at the scheme, which is already in its visited set.
+        if (found.add(child.iri()) && !child.issues().contains("CONCEPT_CYCLE") && !scheme.equals(child.iri()))
+          pending.addLast(child.iri());
+      }
+    }
+    return found::contains;
+  }
+
   static SortedSet<String> branches(Direct source, Member root) {
     var result = new TreeSet<String>();
     result.add(source.manifest().schemeIri());

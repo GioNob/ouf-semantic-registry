@@ -297,7 +297,8 @@ public final class RowModelRemote {
     try {
       return executeVerification(request, authority, claim);
     } catch (StaleEvidence stale) {
-      if (!request.has("evidence")) throw stale;
+      // Only a complete v1 exchange has a STALE abstention. Pages and v2/v3 use the conflict response.
+      if (!request.has("evidence") || CodelistV2Exchange.selected(request)) throw stale;
       authorize.run();
       return CodelistVerification.abstain(request.get("evidence"), "STALE");
     }
