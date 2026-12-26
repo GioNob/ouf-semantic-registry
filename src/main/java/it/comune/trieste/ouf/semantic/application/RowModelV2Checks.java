@@ -259,7 +259,7 @@ final class RowModelV2Checks {
   private void csvGroups(Map<String, Map<String, Set<String>>> tests, String fallback, RowModelValues values) {
     if (!profile.values.keySet().containsAll(profile.included)) throw new Violation("VALUE_EVIDENCE_MISSING", "CSV");
     var includedRows = new BitSet();
-    owners = new int[Math.toIntExact(profile.rowCount)];
+    if (!profile.numbered) owners = new int[Math.toIntExact(profile.rowCount)];
     var populations = new LinkedHashMap<String, Population>();
     var byGroup = new HashMap<String, Population>();
     profile.groups.forEach((group, definition) -> {
@@ -294,9 +294,9 @@ final class RowModelV2Checks {
       var key = profile.groupKeys.get(group);
       if (key == null) continue; // An approved exclusion is not a held row.
       var population = byGroup.get(group);
-      owners[row] = row;
       String node = incompleteNode(row);
       if (!profile.numbered) {
+        owners[row] = row;
         if (key.stream().anyMatch(field -> blank(field, row))) {
           if (incompleteGroup == null) incompleteGroup = group;
           population.hasHeldRows = true;
@@ -417,6 +417,11 @@ final class RowModelV2Checks {
     if (!profile.values.keySet().containsAll(key)) throw new Violation("VALUE_EVIDENCE_MISSING", id);
     if (represented.isEmpty() || !converted.keySet().containsAll(key)) return;
     String target = step.path("recordGroup").textValue();
+    if (profile.numbered && target == null) {
+      var path = profile.nodes.get(id).get("path");
+      if (step == path.get(path.size() - 1)) contradictions(id, key);
+      return;
+    }
     if (target != null) {
       var names = profile.groupKeys.get(target);
       if (!converted.keySet().containsAll(names)) return;
@@ -443,6 +448,41 @@ final class RowModelV2Checks {
         }
       }
     }
+  }
+
+  // Every node sees the original complete rows, including conflicts found for other nodes.
+  private void contradictions(String id, List<String> key) {
+    var leaves = profile.leaves.values().stream()
+        .filter(leaf -> include(leaf) && id.equals(leaf.at("/target/node").asText())).toList();
+    if (leaves.isEmpty()) return;
+    var first = new HashMap<Tuple, Integer>();
+    var conflicts = new HashSet<Tuple>();
+    for (int row = represented.nextSetBit(0); row >= 0; row = represented.nextSetBit(row + 1)) {
+      var identity = tuple(key, row);
+      if (identity == null || conflicts.contains(identity)) continue;
+      var previous = first.putIfAbsent(identity, row);
+      if (previous != null && !content(leaves, previous).equals(content(leaves, row))) conflicts.add(identity);
+    }
+    if (conflicts.isEmpty()) return;
+    // Include earlier matching copies too, without retaining a list of rows per key.
+    for (int row = represented.nextSetBit(0); row >= 0; row = represented.nextSetBit(row + 1))
+      if (conflicts.contains(tuple(key, row))) held.set(row);
+  }
+
+  private List<Object> content(List<JsonNode> leaves, int row) {
+    var values = new ArrayList<Object>(leaves.size());
+    for (var leaf : leaves) {
+      String raw = profile.values.get(leaf.get("field").asText()).get(row);
+      if (leaf.has("constructor")) {
+        for (var input : leaf.at("/constructor/inputs"))
+          values.add(RowModelValues.published(profile.values.get(input.get("fieldName").asText()).get(row), input));
+      } else if (leaf.has("codelist") || leaf.has("valueMapRef") || leaf.has("nativeList")
+          || leaf.path("reader").asText().startsWith("VALUE_MAP_")) {
+        values.add(raw);
+        for (var dep : leaf.path("dependsOn")) values.add(profile.values.get(dep.asText()).get(row));
+      } else values.add(RowModelValues.published(raw, leaf));
+    }
+    return values;
   }
 
   // Remove the same field from every composite that uses it. Single keys stay intact.
