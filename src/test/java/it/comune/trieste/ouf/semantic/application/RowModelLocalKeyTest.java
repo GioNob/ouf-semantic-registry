@@ -231,7 +231,9 @@ class RowModelLocalKeyTest {
           else ((ObjectNode) parent).set(key, op.get("value"));
         }
         var model = (ObjectNode) vector.at("/revision1/model");
-        String expected = mutation.get("expectedCode").asText();
+        // D-210 supersedes the shared CSV-130 refusal for an empty local key.
+        String expected = "empty".equals(mutation.path("id").asText())
+            ? "CSV_ROW_NUMBER_USAGE" : mutation.get("expectedCode").asText();
         switch (stage) {
           case "row-schema", "binding" ->
               assertThatIllegalArgumentException().isThrownBy(() -> validate(model, true)).withMessage(expected);

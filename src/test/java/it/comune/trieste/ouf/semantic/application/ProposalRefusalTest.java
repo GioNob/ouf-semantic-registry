@@ -254,6 +254,7 @@ public class ProposalRefusalTest {
 
   @Test void aWrongLocalKeyIsRefusedBeforeAnyReservation() throws Exception {
     Map<String,Consumer<ObjectNode>> changes = Map.of(
+        "CSV_ROW_NUMBER_USAGE",b -> group(b,0).putArray("key"),
         "CSV_LOCAL_KEY_INVALID",b -> key(b).put("reason"," "),
         "CSV_LOCAL_KEY_USAGE",b -> group(b,0).put("scope","SOURCE"),
         "CSV_RECORD_PROPERTY_REQUIRED",b -> {

@@ -8,7 +8,7 @@ import java.util.*;
 
 /** Cross-field invariants. A malformed document is distinct from a well-formed rejected plan. */
 final class RowModelProfile {
-  final boolean schema, v2, localKey;
+  final boolean schema, v2, localKey, numbered;
   boolean knownDataset;
   Map<String,CsvReaderBinding.Selection> typed = Map.of();
 
@@ -71,6 +71,8 @@ final class RowModelProfile {
       if (leaf.has("valueMapRef")) used.add(leaf.get("valueMapRef").asText());
     });
     require(used.equals(maps.keySet()), "MAP_REFERENCE");
+    numbered = numberedCsv(model);
+    if (numbered) checkNumberedRows();
     if (v2 && !schema && !localKey && RowModelLocalKey.governed(model))
       for (var group : groups.values()) if (include(group))
         proposal(included.containsAll(strings(group.path("key"))), CSV_LOCAL_KEY_USAGE);
@@ -165,6 +167,31 @@ final class RowModelProfile {
   }
 
   static boolean include(JsonNode row) { return row.path("action").asText().equals("INCLUDE"); }
+
+  static boolean numberedCsv(JsonNode model) {
+    if (!V2.equals(model.path("contract").textValue()) || !"CSV".equals(model.at("/source/mode").textValue()))
+      return false;
+    boolean keyed = false, unkeyed = false;
+    for (var group : model.at("/plan/groups")) if (include(group)) {
+      var key = group.path("key");
+      if (key.isArray() && key.isEmpty()) unkeyed = true;
+      else keyed = true;
+    }
+    proposal(!keyed || !unkeyed, CSV_ROW_NUMBER_MIXED);
+    return unkeyed;
+  }
+
+  private void checkNumberedRows() {
+    for (var group : groups.values()) if (include(group))
+      proposal("LOT".equals(group.path("scope").textValue()), CSV_ROW_NUMBER_USAGE);
+    for (var leaf : leaves.values()) if (include(leaf) && "record".equals(leaf.at("/target/node").textValue()))
+      proposal(!RowModelLocalKey.technical(leaf) && !"IDENTITY".equals(leaf.at("/target/role").textValue()),
+          CSV_ROW_NUMBER_USAGE);
+    for (var node : nodes.values()) for (var step : node.path("path"))
+      proposal(!step.has("recordGroup"), CSV_ROW_NUMBER_USAGE);
+    proposal(leaves.values().stream().anyMatch(RowModelLocalKey::recordProperty), CSV_RECORD_PROPERTY_REQUIRED);
+  }
+
   String kind(String id) { return evidence.get(id).get("kind").asText(); }
 
   private void proofs(JsonNode row) {
@@ -180,7 +207,7 @@ final class RowModelProfile {
     for (var group : groups.values()) {
       if (v2 && !include(group)) proposal(!group.path("reason").asText().isBlank(), "EXCLUSION_REASON", GROUP_REASON);
       var key = strings(group.path("key"));
-      if (!schema && include(group)) proposal(!key.isEmpty(), RECORD_KEY);
+      if (!schema && !numbered && include(group)) proposal(!key.isEmpty(), RECORD_KEY);
       proposal(mandatory.containsAll(key) && included.containsAll(key), RECORD_KEY);
       if (include(group)) groupKeys.put(group.get("id").asText(), key);
       if (v2 && schema && !localKey && include(group) && key.size() > 1)

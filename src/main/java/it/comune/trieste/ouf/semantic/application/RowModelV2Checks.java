@@ -296,7 +296,7 @@ final class RowModelV2Checks {
       var population = byGroup.get(group);
       owners[row] = row;
       String node = incompleteNode(row);
-      if (!key.isEmpty()) {
+      if (!profile.numbered) {
         if (key.stream().anyMatch(field -> blank(field, row))) {
           if (incompleteGroup == null) incompleteGroup = group;
           population.hasHeldRows = true;

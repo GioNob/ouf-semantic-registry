@@ -46,6 +46,12 @@ final class RowModelLocalKey {
         && DATASET.equals(model.at("/plan/roots/dataset").textValue());
   }
 
+  static boolean recordProperty(JsonNode leaf) {
+    return include(leaf) && "record".equals(leaf.at("/target/node").textValue())
+        && leaf.at("/target/propertyIri").isTextual() && !"LIST".equals(leaf.at("/nativeList/kind").textValue())
+        && Set.of("IDENTITY", "PROPERTY", "CONCEPT").contains(leaf.at("/target/role").asText());
+  }
+
   static void check(JsonNode model) {
     require(knownDataset(model, true), "ROW_EXECUTION_PINS");
     var plan = model.path("plan");
@@ -71,12 +77,12 @@ final class RowModelLocalKey {
           identities.add(field);
         }
         proposal(target.path("propertyIri").isTextual(), INVALID);
-        if (record && !"LIST".equals(leaf.at("/nativeList/kind").textValue())
-            && Set.of("IDENTITY", "PROPERTY", "CONCEPT").contains(target.path("role").asText()))
+        if (recordProperty(leaf))
           proposal(properties.add(target.get("propertyIri").textValue()), INVALID);
       }
     }
 
+    proposal(!RowModelProfile.numberedCsv(model), CSV_ROW_NUMBER_USAGE);
     usage(plan, leaves.values(), local, identities);
     proposal(!properties.isEmpty(), CSV_RECORD_PROPERTY_REQUIRED);
     var file = index(model.path("evidence"), "id").get("file");

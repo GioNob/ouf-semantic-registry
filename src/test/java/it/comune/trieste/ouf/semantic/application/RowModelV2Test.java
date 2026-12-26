@@ -1418,11 +1418,74 @@ class RowModelV2Test {
     assertThat(rules.heldPositions()).containsExactly(0, 1);
   }
 
-  @Test void includedCsvNeedsAKey() throws Exception {
-    prepare("casi-riferimento/csv");
+  private void numberRows() {
     ((ObjectNode) basis.at("/plan/groups/0")).putArray("key");
+    ((ObjectNode) basis.at("/plan/leaves/0/target")).put("role", "PROPERTY");
+  }
+
+  @Test void numberedCsvKeepsIdenticalRows() throws Exception {
+    prepare("casi-riferimento/decimali");
+    numberRows();
+    RowModelJson.validate(basis);
+    var profile = population(List.of("1", "1", "2"), List.of("A", "A", "B"));
+    profile.values.put(profile.header.getFirst(), List.of("M0", "M0", "M1"));
+    var rules = new RowModelRules(release.evaluator().second(), profile, manifest);
+    var result = rules.evaluate(RowModelAssessmentService.binding(basis));
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(result.rules()).noneMatch(rule -> rule.code().contains("REPEATED"));
+    assertThat(rules.heldPositions()).isEmpty();
+  }
+
+  @Test void twoNumberedGroupsPass() throws Exception {
+    prepare("casi-riferimento/decimali");
+    numberRows();
+    splitOn(stepField(), "B");
+    assertThat(evaluate(population(List.of("1", "2"), List.of("A", "B"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  private void refusedProfile(String reason) {
     assertThatThrownBy(() -> new RowModelProfile(basis, Map.of()))
-        .isInstanceOfSatisfying(ProposalRefusal.class, e -> assertThat(e.reason).isEqualTo(ProposalRefusal.Reason.RECORD_KEY));
+        .isInstanceOfSatisfying(ProposalRefusal.class, e -> assertThat(e.reason.name()).isEqualTo(reason));
+  }
+
+  @Test void onlyIncludedGroupsDetermineNumbering() throws Exception {
+    prepare("casi-riferimento/decimali");
+    var other = splitOn(stepField(), "B");
+    other.putArray("key");
+    refusedProfile("CSV_ROW_NUMBER_MIXED");
+    other.put("action", "EXCLUDE").remove(List.of("key", "scope", "classIri"));
+    assertThat(evaluate(population(List.of("1", "2"), List.of("A", "B"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @Test void numberedRowsCannotHaveAnIdentityOrLocalScope() throws Exception {
+    prepare("casi-riferimento/decimali");
+    var group = (ObjectNode) basis.at("/plan/groups/0");
+    group.putArray("key");
+    refusedProfile("CSV_ROW_NUMBER_USAGE");
+    numberRows();
+    group.put("scope", "LOCAL_KEY");
+    refusedProfile("CSV_ROW_NUMBER_USAGE");
+  }
+
+  @Test void numberedRowsNeedARecordProperty() throws Exception {
+    prepare("casi-riferimento/decimali");
+    numberRows();
+    for (var leaf : basis.at("/plan/leaves")) ((ObjectNode) leaf).put("action", "EXCLUDE");
+    refusedProfile("CSV_RECORD_PROPERTY_REQUIRED");
+  }
+
+  @Test void numberedRowsAllowIndependentNodeKeysButNoRecordReferences() throws Exception {
+    var step = linked("INTEGER_V1");
+    step.putArray("key").add(basis.at("/plan/leaves/1/field").asText());
+    numberRows();
+    assertThat(evaluate(population(List.of("1", "2"), List.of("A", "B"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+    step.put("recordGroup", basis.at("/plan/groups/0/id").asText());
+    refusedProfile("CSV_ROW_NUMBER_USAGE");
+    step.putArray("key");
+    refusedProfile("CSV_ROW_NUMBER_USAGE");
   }
 
   @Test void aRepeatedRecordKeyDoesNotRepeatItsLinkedNode() throws Exception {
