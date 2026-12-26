@@ -1206,7 +1206,7 @@ class RowModelV2Test {
     assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
     profile.values.put(code, List.of("1", "2", "3", "4"));
     assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("KEY_NOT_MINIMAL");
-    // A held row still suspends the minimality check across the entire file.
+    // A held row still suspends the minimality check across this population.
     profile.values.put(code, List.of("1", "2", "3", " "));
     assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
     // No continuity evidence: a single remaining group still has to justify both components.
@@ -1264,12 +1264,17 @@ class RowModelV2Test {
     var values = List.of("1", "1", "1", "2");
     var profile = population(groups, values);
     profile.values.put(code, List.of("a", "b", "a", "b"));
-    heldRows(profile, 0);
+    // The two leading fields are different columns. Either can be dropped on its own.
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("KEY_NOT_MINIMAL");
     other.putArray("key").add(code).add(stepField());
-    // The positions, including their readers, now distinguish the projections.
     var reordered = population(groups, values);
     reordered.values.put(code, List.of("a", "b", "a", "b"));
     assertThat(evaluate(reordered).rules()).extracting(RowModelAssessmentService.Rule::code).contains("KEY_NOT_MINIMAL");
+    // Dropping either field now leaves the same single text key as the third group.
+    splitOn(number, "3").put("id", "single").putArray("key").add(code);
+    var required = population(List.of("1", "1", "2", "2", "3"), List.of("1", "1", "1", "2", "3"));
+    required.values.put(code, List.of("a", "b", "a", "b", "a"));
+    heldRows(required, 0);
   }
 
   @Test void shorteningACompositeMustNotCollideWithAnExistingSingleKey() throws Exception {
@@ -1459,6 +1464,109 @@ class RowModelV2Test {
     assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
     Collections.fill(labels, "B");
     assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("GROUP_GAP");
+  }
+
+  @ParameterizedTest
+  @CsvSource({"0,1,2", "0,2,1", "1,0,2", "1,2,0", "2,0,1", "2,1,0"})
+  void linkedOwnersIgnoreOnlyIdenticalPairs(int a, int b, int c) throws Exception {
+    var step = linked("INTEGER_V1");
+    step.putArray("key").add(basis.at("/plan/leaves/1/field"));
+    var code = splitOn(stepField(), "B").at("/key/0").asText();
+    var order = List.of(a, b, c);
+    var profile = population(order.stream().map(List.of("1", "2", "2")::get).toList(),
+        order.stream().map(List.of("A", "B", "A")::get).toList());
+    profile.values.put(code, order.stream().map(List.of("x", "x", "y")::get).toList());
+    assertThat(evaluate(profile).rules()).filteredOn(r -> r.status().equals("FAIL"))
+        .extracting(RowModelAssessmentService.Rule::code).containsExactly("NODE_KEY_REPEATED");
+    profile = population(List.of("1", "1"), List.of("A", "B"));
+    profile.values.put(code, List.of("x", "x"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"true", "false"})
+  void minimalityFollowsColumnsAcrossPermutations(boolean reverse) throws Exception {
+    linked("INTEGER_V1");
+    var groups = (ArrayNode) basis.at("/plan/groups");
+    var first = (ObjectNode) groups.get(0);
+    var code = first.at("/key/0").asText();
+    var second = splitOn(basis.at("/plan/leaves/1/field").asText(), "2");
+    ((ObjectNode) basis.at("/plan/leaves/2/target")).put("node", "record").put("role", "IDENTITY");
+    first.putArray("key").add(code).add(stepField());
+    second.putArray("key").add(stepField()).add(code);
+    if (reverse) groups.add(groups.remove(0));
+    var profile = population(List.of("1", "1", "2", "2"), Collections.nCopies(4, "a"));
+    profile.values.put(code, List.of("1", "2", "3", "4"));
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("KEY_NOT_MINIMAL");
+  }
+
+  @Test void minimalityPausesOnlyInTheAffectedScope() throws Exception {
+    linked("INTEGER_V1");
+    var field = basis.at("/plan/leaves/1/field").asText();
+    var code = splitOn(field, "2").at("/key/0").asText();
+    var third = splitOn(field, "3").put("id", "third").put("scope", "T");
+    third.putArray("key").add(code).add(stepField());
+    ((ObjectNode) basis.at("/plan/leaves/2/target")).put("node", "record").put("role", "IDENTITY");
+    var profile = population(List.of("1", "2", "3", "3", "3"), Collections.nCopies(5, "a"));
+    profile.values.put(code, List.of("7", "7", "1", "2", " "));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile = population(List.of("1", "2", "3", "3"), Collections.nCopies(4, "a"));
+    profile.values.put(code, List.of("7", "7", "1", "2"));
+    assertThat(evaluate(profile).rules()).filteredOn(r -> r.code().equals("KEY_NOT_MINIMAL"))
+        .extracting(RowModelAssessmentService.Rule::counterexample).containsExactly("third");
+  }
+
+  @Test void implicitAndExplicitDestinationHaveTheSameParentRole() throws Exception {
+    var step = linked("INTEGER_V1");
+    var child = step.deepCopy();
+    var group = basis.at("/plan/groups/0");
+    step.put("recordGroup", group.get("id").asText()).put("identityScope", group.get("scope").asText())
+        .putArray("key").add(group.at("/key/0"));
+    ((ArrayNode) basis.get("evidence")).addObject().put("id", "proof").put("kind", "ATTESTED")
+        .put("ref", "test").put("detail", "test");
+    var nodes = (ArrayNode) basis.at("/plan/nodes");
+    ((ArrayNode) nodes.at("/0/evidenceRefs")).add("proof");
+    ((ArrayNode) nodes.at("/0/path")).add(child);
+    var other = ((ObjectNode) nodes.get(0)).deepCopy().put("id", "other");
+    ((ObjectNode) other.at("/path/0")).remove("identityScope");
+    nodes.add(other);
+    assertThatThrownBy(() -> new RowModelProfile(basis, Map.of())).isInstanceOf(ProposalRefusal.class)
+        .hasMessage("NODE_SCOPE");
+    ((ObjectNode) other.at("/path/1")).put("direction", "INVERSE");
+    assertThat(evaluate(population(List.of("1", "2"), List.of("a", "b"))).status())
+        .isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @Test void collisionScalingAcrossOneHundredGroups() throws Exception {
+    linked("INTEGER_V1");
+    var first = (ObjectNode) basis.at("/plan/groups/0");
+    var code = first.at("/key/0").asText();
+    ((ObjectNode) basis.at("/plan/leaves/0")).put("reader", "INTEGER_V1");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("role", "IDENTITY");
+    first.putArray("key").add(code).add(basis.at("/plan/leaves/1/field"));
+    for (int i = 1; i < 100; i++) splitOn(stepField(), Integer.toString(i)).put("id", "g" + i);
+    var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+    java.util.function.LongSupplier allocatedBytes = bean instanceof com.sun.management.ThreadMXBean metrics
+        && metrics.isThreadAllocatedMemorySupported() && metrics.isThreadAllocatedMemoryEnabled()
+        ? metrics::getCurrentThreadAllocatedBytes : () -> -1;
+    for (int size : List.of(6250, 12500, 25000, 50000, 100000)) {
+      var rows = java.util.stream.IntStream.range(0, size).boxed().toList();
+      var groups = rows.stream().map(i -> Integer.toString(i * 100 / size)).toList();
+      var ids = rows.stream().map(i -> i < size - 500 ? i : i - size + 500).toList();
+      long ordinary = 0;
+      for (int factor : List.of(1, 31)) {
+        var profile = population(ids.stream().map(i -> Integer.toString(factor * (rows.size() - i))).toList(), groups);
+        profile.values.put(code, ids.stream().map(Object::toString).toList());
+        long bytes = allocatedBytes.getAsLong();
+        long start = System.nanoTime();
+        heldRows(profile, 1000);
+        long ms = (System.nanoTime() - start) / 1_000_000;
+        long allocated = bytes < 0 ? -1 : allocatedBytes.getAsLong() - bytes;
+        System.out.printf("rows=%d factor=%d ms=%d allocatedBytes=%d%n", size, factor, ms, allocated);
+        if (factor == 1) ordinary = ms;
+        else assertThat(ms).isLessThan(8 * ordinary + 1000);
+      }
+    }
   }
 
   @Test void fiveHundredCrossGroupPairsHoldExactlyOneThousandRows() throws Exception {

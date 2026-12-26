@@ -204,9 +204,9 @@ final class RowModelProfile {
   private static final class Roles {
     private final Map<LinkRole, Roles> children = new HashMap<>();
 
-    Roles child(JsonNode step, List<String> key) {
+    Roles child(JsonNode step, List<String> key, String scope) {
       var role = new LinkRole(step.path("direction").asText(), step.path("propertyIri").asText(), key,
-          step.path("identityScope").textValue(), step.path("recordGroup").textValue());
+          scope, step.path("recordGroup").textValue());
       proposal(!key.isEmpty() || !children.containsKey(role), NODE_SCOPE);
       return children.computeIfAbsent(role, ignored -> new Roles());
     }
@@ -247,6 +247,7 @@ final class RowModelProfile {
                   && !component.has("valueMapRef") && !component.has("nativeList"), "IDENTITY_INPUT", NODE_KEY);
             }
           }
+          String scope = step.path("identityScope").textValue();
           if (step.has("recordGroup")) {
             var target = groups.get(step.get("recordGroup").asText());
             if (v2) proposal(target != null && target.path("classIri").equals(step.get("classIri"))
@@ -255,8 +256,9 @@ final class RowModelProfile {
                     || key.equals(strings(target.path("key")))), "RECORD_GROUP_IDENTITY", RECORD_GROUP_REF);
             proposal(target != null && include(target) && signature(key).equals(signature(strings(target.get("key")))),
                 RECORD_GROUP_REF);
+            scope = target.path("scope").textValue();
           }
-          if (role != null) role = role.child(step, key);
+          if (role != null) role = role.child(step, key, scope);
         }
         if (role != null) roles.put(id, role);
         order.add(id);
