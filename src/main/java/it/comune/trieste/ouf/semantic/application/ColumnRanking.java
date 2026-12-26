@@ -46,6 +46,9 @@ final class ColumnRanking {
   private final Map<Term,Match> matches = new IdentityHashMap<>(), own = new IdentityHashMap<>();
   // Texts and vocabularies are ranked apart. Neither may push the other kind out of the proposals.
   private final List<Hit> texts = new ArrayList<>(), vocabularies = new ArrayList<>();
+  /** For a title that asks for a code or a name, the best one of the row itself that is read as it is written. The key
+   * of a row can be nothing else, so objects further away, however well they fit, never push it out of the proposals. */
+  private Hit rowText;
   /** The code or the name that comes after the other one of the same object. */
   private final Map<List<String>,List<String>> follows = new HashMap<>();
   private int evaluations;
@@ -116,11 +119,15 @@ final class ColumnRanking {
     // A vocabulary slightly above the texts of its own link must not shorten their window.
     var all = shaped(java.util.stream.Stream.concat(vocabularies.stream().filter(h -> h.score() >= first-WINDOW),
         texts.stream().filter(h -> h.score() >= texts.getFirst().score()-WINDOW)).sorted(ORDER).toList());
-    var chosen = new ArrayList<>(all.subList(0,Math.min(limit,all.size())));
+    if (rowText!=null && !all.contains(rowText)) all.add(rowText);
     // The values decide between the two kinds, so the best of each stays among the proposals.
-    if (limit > 1) for (var kind : List.of(vocabularies,texts))
-      all.stream().filter(kind::contains).findFirst().filter(h -> !chosen.contains(h))
-          .ifPresent(h -> chosen.set(limit-1,h));
+    var kept = new LinkedHashSet<Hit>();
+    all.stream().limit(1).forEach(kept::add);
+    for (var kind : List.of(vocabularies,texts)) all.stream().filter(kind::contains).findFirst().ifPresent(kept::add);
+    if (rowText!=null) kept.add(rowText);
+    kept.addAll(all);
+    var shown = new HashSet<>(kept.stream().limit(limit).toList());
+    var chosen = new ArrayList<>(all.stream().filter(shown::contains).toList());
     // The published order is that of the scores: one point apart is enough.
     for (int i=1; i<chosen.size(); i++) {
       Hit before = chosen.get(i-1), hit = chosen.get(i);
@@ -133,7 +140,7 @@ final class ColumnRanking {
     return new Result(intent.id(),state,all.size()>limit,complete,List.copyOf(chosen));
   }
 
-  private List<Hit> shaped(List<Hit> hits) {
+  private ArrayList<Hit> shaped(List<Hit> hits) {
     var shaped = new ArrayList<>(hits);
     for (var hit : hits) {
       var before = follows.get(hit.path());
@@ -378,10 +385,14 @@ final class ColumnRanking {
       if (!candidate.offered(named)) continue;
       var worth = worth(candidate,named,row,fraction,cost);
       double raised = candidate==first ? level : 0;
-      if (!competitive(texts,Math.max(raised,worth.bound()))) continue;
+      boolean key = row && title.asks(candidate.role) && candidate.fit.reader.equals("IDENTITY");
+      double least = rowText==null ? THRESHOLD : rowText.score()/10000d;
+      double bound = Math.max(raised,worth.bound());
+      if (!competitive(texts,bound) && !(key && bound>=least)) continue;
       if (++evaluations > MAX_EVALUATIONS) { truncated=true; return; }
       double score = Math.max(raised,worth.score(coverage(candidate,used)));
-      if (!competitive(texts,score)) continue;
+      boolean wins = competitive(texts,score);
+      if (!wins && !(key && score>=least)) continue;
       var reasons = new ArrayList<String>();
       if (candidate.match.touched()) reasons.add("PROPERTY_LABEL");
       if (link) reasons.add("LINK_LABEL");
@@ -391,7 +402,9 @@ final class ColumnRanking {
       if (intent.shape()==Shape.CODE) reasons.add("CODE_SHAPE");
       if (candidate.fit.address && reasons.size()<6) reasons.add("TEXT_SHAPE");
       if (candidate.fit.compatible && reasons.size()<6) reasons.add("TYPE_COMPATIBLE");
-      keep(texts,hit(path,p,true,score,reasons,candidate.fit.reader));
+      var hit = hit(path,p,true,score,reasons,candidate.fit.reader);
+      if (wins) keep(texts,hit);
+      if (key && (rowText==null || ORDER.compare(hit,rowText)<0)) rowText = hit;
     }
   }
 

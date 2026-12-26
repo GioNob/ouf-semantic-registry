@@ -55,22 +55,25 @@ final class ColumnLexicon {
     return .7;
   }
 
-  record Forms(List<List<String>> labels, Set<String> words, Set<String> heads, String localHead) {
+  record Forms(List<List<String>> labels, Set<String> words, Set<String> heads, Set<String> labelHeads, String localHead) {
     static Forms of(Map<String,List<String>> names, String local) {
       var labels = new LinkedHashSet<List<String>>();
       var heads = new TreeSet<String>();
+      var labelHeads = new TreeSet<String>();
       var all = new TreeSet<String>();
       var localWords = ColumnLexicon.words(local);
       for (String language : List.of("it", "en", "")) {
         for (String label : language.isEmpty() ? List.of(local) : names.getOrDefault(language, List.of())) {
           var tokens = ColumnLexicon.words(label);
           if (tokens.isEmpty()) continue;
-          heads.add(language.equals("it") ? tokens.getFirst() : tokens.getLast());
+          String head = language.equals("it") ? tokens.getFirst() : tokens.getLast();
+          heads.add(head);
+          if (!language.isEmpty()) labelHeads.add(head);
           all.addAll(tokens);
           labels.add(tokens.stream().distinct().toList());
         }
       }
-      return new Forms(List.copyOf(labels), Set.copyOf(all), Set.copyOf(heads),
+      return new Forms(List.copyOf(labels), Set.copyOf(all), Set.copyOf(heads), Set.copyOf(labelHeads),
           localWords.isEmpty() ? "" : localWords.getLast());
     }
   }
@@ -78,7 +81,8 @@ final class ColumnLexicon {
   record Signal(Role role, double confidence) {}
   private final Map<String,Double> weights;
   private final Map<String,String> stems;
-  private final Map<String,Signal> signals;
+  /** The words that mean a role in this release. */
+  final Map<String,Signal> signals;
   private final Map<String,Role> roles, declared;
   final Generics generics;
 
@@ -106,9 +110,9 @@ final class ColumnLexicon {
     votes.namesBesideCodes(terms, families.keySet(), assigned, generics);
     var learned = votes.signals(generics);
     for (var term : terms.values()) {
-      var head = learned.get(term.forms().localHead());
-      if (!families.containsKey(term.iri()) && term.kind() == ColumnIndex.Kind.LITERAL
-          && head != null && head.confidence() >= .75) assigned.put(term.iri(), head.role());
+      if (families.containsKey(term.iri()) || term.kind() != ColumnIndex.Kind.LITERAL) continue;
+      Role role = learned(term.forms(), learned);
+      if (role != null) assigned.put(term.iri(), role);
     }
     var idf = new HashMap<String,Double>();
     var roots = new TreeMap<String,String>();
@@ -121,6 +125,19 @@ final class ColumnLexicon {
     stems = Collections.unmodifiableMap(roots);
     signals = Map.copyOf(learned);
     roles = Map.copyOf(assigned);
+  }
+
+  /** The local name decides. When its last word means nothing here, as in a name made of initials, the labels
+   * decide, provided that every language says the same. */
+  private static Role learned(Forms forms, Map<String,Signal> signals) {
+    boolean known = signals.containsKey(forms.localHead()) || forms.labelHeads().isEmpty();
+    Role role = null;
+    for (String head : known ? Set.of(forms.localHead()) : forms.labelHeads()) {
+      var signal = signals.get(head);
+      if (signal == null || signal.confidence() < .75 || role != null && role != signal.role()) return null;
+      role = signal.role();
+    }
+    return role;
   }
 
   /** Families seen for each head word, and the independent sources that prove them. */
@@ -222,6 +239,9 @@ final class ColumnLexicon {
             .put(i, best * Math.min(1, chosen.confidence()+.2));
       }
     }
+
+    /** A word of the title means this role in the release. */
+    boolean asks(Role role) { return implied.containsKey(role); }
 
     double coverage(Map<Integer,Double> used, Role role) {
       var extra = role == null ? Map.<Integer,Double>of() : implied.getOrDefault(role, Map.of());

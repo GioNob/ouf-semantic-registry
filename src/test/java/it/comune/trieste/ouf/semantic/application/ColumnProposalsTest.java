@@ -168,6 +168,69 @@ class ColumnProposalsTest {
     assertThat(search.hits(B+"Borgo","gemello",Shape.TEXT)).extracting(Hit::path).containsExactly(List.of(B+"haGemello"));
   }
 
+  /** Every object around the row has a code of its own that fits the title better than the generic one of the row. */
+  @ParameterizedTest @EnumSource(value = Shape.class, names = "DATE", mode = EnumSource.Mode.EXCLUDE)
+  void theRowKeepsItsOwnCode(Shape shape, @TempDir Path temp) throws Exception {
+    var around = new StringBuilder(text("rifugioNota","rdfs:range xsd:string"));
+    for (int i=0;i<7;i++) around.append("""
+        b:Cosa%1$d a owl:Class ; rdfs:label "Cosa%1$d"@it ; rdfs:isDefinedBy b: .
+        b:haCosa%1$d a owl:ObjectProperty ; rdfs:label "ha cosa%1$d"@it ; rdfs:isDefinedBy b: ; rdfs:domain b:Rifugio ; rdfs:range b:Cosa%1$d .
+        %2$s:cosa%1$dCodice a owl:DatatypeProperty ; rdfs:label "codice"@it ; rdfs:isDefinedBy %2$s: ; rdfs:subPropertyOf l:identifier ;
+          rdfs:domain b:Cosa%1$d ; rdfs:range xsd:string .
+        """.formatted(i,i<4 ? "b" : "l"));
+    var search = search(temp.resolve("m"),around.toString());
+    for (String title : List.of("codice","CODICE","Codici","cod.","cod"))
+      assertThat(search.paths(title,shape)).as(title).contains(List.of(CODE)).hasSizeLessThanOrEqualTo(5);
+    // The other objects still come first, and a title that names one of them gets that one.
+    assertThat(search.paths("codice",shape).getFirst()).hasSize(2);
+    assertThat(search.paths("codice cosa3",shape).getFirst()).containsExactly(B+"haCosa3",B+"cosa3Codice");
+    // A title that does not ask for a code gets none added, even when it names the row.
+    assertThat(search.paths("cosa3",shape)).doesNotContain(List.of(CODE));
+    var named = search(temp.resolve("n"),around+"b:Cosa7 a owl:Class ; rdfs:label \"Cosa7 rifugio\"@it ; rdfs:isDefinedBy b: .\n"
+        + "b:haCosa7 a owl:ObjectProperty ; rdfs:label \"rifugio\"@it ; rdfs:isDefinedBy b: ; rdfs:domain b:Rifugio ; rdfs:range b:Cosa7 .\n"
+        + "b:rifugio a owl:DatatypeProperty ; rdfs:label \"rifugio\"@it ; rdfs:isDefinedBy b: ; rdfs:domain b:Rifugio ; rdfs:range xsd:string .\n");
+    assertThat(named.paths("rifugio",shape).getFirst()).containsExactly(B+"rifugio");
+    assertThat(named.paths("rifugio",shape)).doesNotContain(List.of(CODE));
+  }
+
+  /** Three words mean "code" elsewhere. The code of the row says so only in its labels, not in its local name. */
+  @ParameterizedTest @CsvSource(delimiter = '|', value = {
+      "RIFID    | \"identificativo rifugio\"@it , \"shelter identifier\"@en | true",
+      "RIFID    | \"identificativo rifugio\"@it                           | true",
+      "RIFID    | \"identificativo rifugio\"@it , \"shelter altitude\"@en   | false",
+      "rifQuota | \"quota rifugio\"@it , \"shelter altitude\"@en            | false"})
+  void aCodeIsKnownByItsLabels(String local, String labels, boolean code, @TempDir Path temp) throws Exception {
+    var more = new StringBuilder("b:"+local+" a owl:DatatypeProperty ; rdfs:label "+labels
+        +" ; rdfs:isDefinedBy b: ; rdfs:domain b:Rifugio ; rdfs:range xsd:string .\n");
+    int n = 0;
+    for (String word : List.of("codice|code","identificativo|identifier","matricola|serial")) for (String space : List.of("b","l","b"))
+      more.append("%s:parte%d a owl:DatatypeProperty ; rdfs:label \"%s parte%d\"@it , \"part%d %s\"@en ; rdfs:isDefinedBy %s: ; "
+          .formatted(space,++n,word.split("\\|")[0],n,n,word.split("\\|")[1],space)
+          +"rdfs:subPropertyOf l:identifier ; rdfs:domain b:Casella ; rdfs:range xsd:string .\n");
+    var search = search(temp.resolve("m"),more.toString());
+    for (String title : List.of("codice","matricola","code")) {
+      var paths = search.paths(title,Shape.TEXT);
+      // The generic code is only for a row whose class has none of its own.
+      if (code) assertThat(paths.getFirst()).as(title).containsExactly(B+local);
+      else assertThat(paths).as(title).contains(List.of(CODE)).doesNotContain(List.of(B+local));
+    }
+  }
+
+  /** Whatever the row is, each word that means "code" in this release finds a code of the row. No word is listed here. */
+  @Test @EnabledIfSystemProperty(named = "column.mirror.dir", matches = ".+")
+  void everyRowOffersItsCode() throws Exception {
+    var search = search(new OntopiaMirrorProvider(RowModelMirror.settings(Path.of(System.getProperty("column.mirror.dir"))),true));
+    var words = search.index.lexicon.signals.entrySet().stream()
+        .filter(e -> e.getValue().role()==ColumnLexicon.Role.IDENTIFIER).map(Map.Entry::getKey).sorted().toList();
+    assertThat(words).isNotEmpty();
+    for (var row : search.index.nodes.keySet()) if (row.size()==1) for (String word : words) {
+      var intent = new Intent("i",word,List.of("it"),TableDiscovery.DataType.STRING,Shape.TEXT,false,null);
+      var hits = search.index.search(new Request(SET,row.iterator().next(),3,5,List.of(intent))).results().getFirst().hits();
+      assertThat(hits).as(word+" "+row).anyMatch(h -> h.path().size()==1 && h.reader().equals("IDENTITY")
+          && search.index.lexicon.role(h.semanticId())==ColumnLexicon.Role.IDENTIFIER);
+    }
+  }
+
   @Test @EnabledIfSystemProperty(named = "column.mirror.dir", matches = ".+")
   void theColumnsSeenInPractice() throws Exception {
     var search = search(new OntopiaMirrorProvider(RowModelMirror.settings(Path.of(System.getProperty("column.mirror.dir"))),true));
