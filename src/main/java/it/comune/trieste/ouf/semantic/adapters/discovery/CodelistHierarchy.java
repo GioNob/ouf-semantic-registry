@@ -86,10 +86,11 @@ final class CodelistHierarchy {
     pending.add(branch);
     while (!pending.isEmpty()) {
       for (var child : children.getOrDefault(pending.removeFirst(), List.of())) {
+        boolean cyclic = child.issues().contains("CONCEPT_CYCLE");
+        // The upward walk stops at the scheme, which is already in its visited set.
+        if (!cyclic && scheme.equals(child.iri())) continue;
         // A cyclic concept may reach this branch itself, but cannot prove membership for descendants.
-        // The upward walk also stops at the scheme, which is already in its visited set.
-        if (found.add(child.iri()) && !child.issues().contains("CONCEPT_CYCLE") && !scheme.equals(child.iri()))
-          pending.addLast(child.iri());
+        if (found.add(child.iri()) && !cyclic) pending.addLast(child.iri());
       }
     }
     return found::contains;
