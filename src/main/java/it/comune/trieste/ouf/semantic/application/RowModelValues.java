@@ -395,7 +395,7 @@ final class RowModelValues {
   static Object published(String raw, JsonNode column) {
     if (raw == null || trim(raw).isEmpty()) return null;
     String reader = column.get("reader").asText();
-    if (column.has("transformations")) raw = transform(raw, column);
+    if (column.has("transformations")) raw = transform(trim(raw), column); // as UDP does: the edges go first
     return scalar(raw, output(reader), reader);
   }
 

@@ -1552,12 +1552,12 @@ class RowModelV2Test {
     assertThat(step.conversions).isEqualTo(2 * size);
   }
 
-  @Test void caseOnlyTransformationKeepsIdentitySpaces() throws Exception {
+  @Test void aTransformationTrimsTheEdgesFirst() throws Exception {
     linked("INTEGER_V1", "peso");
     numberRows();
     var profile = population(List.of("1", "1", "2", "2"), List.of("a ", "A", " b", "B"));
     ((ObjectNode) profile.leaves.get("titolo")).putArray("transformations").add("UPPER_ASCII_V1");
-    assertShared(profile, 0, 1, 2, 3);
+    assertShared(profile);
   }
 
   @ParameterizedTest
