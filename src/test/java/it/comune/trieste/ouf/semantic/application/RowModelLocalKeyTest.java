@@ -320,6 +320,29 @@ class RowModelLocalKeyTest {
             failure -> assertThat(failure.code).isEqualTo("KEY_NOT_MINIMAL"));
   }
 
+  @Test void theConditionCanUseOnlyTheNonTechnicalPartOfAMixedKey() throws Exception {
+    var model = basis(vector("V2").get("revision1"));
+    var groups = (ArrayNode) model.at("/plan/groups");
+    var other = ((ObjectNode) groups.get(0)).deepCopy().put("id", "other");
+    groups.add(other);
+    var key = strings(other.get("key"));
+    var discriminator = (ObjectNode) model.at("/plan/leaves/0");
+    var field = discriminator.get("field").asText();
+    var condition = other.putArray("when").addObject().put("field", field);
+    condition.putArray("in").add("A");
+    assertThatIllegalArgumentException().isThrownBy(() -> validate(model, true)).withMessage("CSV_LOCAL_KEY_USAGE");
+    assertThatIllegalArgumentException().isThrownBy(() -> new RowModelProfile(model, Map.of()))
+        .withMessage("GROUP_CONDITION");
+    var target = (ObjectNode) discriminator.get("target");
+    target.put("propertyIri", model.at("/plan/leaves/2/target/propertyIri").asText());
+    assertThatIllegalArgumentException().isThrownBy(() -> validate(model, true)).withMessage("CSV_LOCAL_KEY_INVALID");
+    target.put("role", "IDENTITY").put("propertyIri", "urn:test:identity");
+    validate(model, true);
+    new RowModelProfile(model, Map.of());
+    condition.put("field", key.stream().filter(k -> !k.equals(field)).findFirst().orElseThrow());
+    assertThatIllegalArgumentException().isThrownBy(() -> validate(model, true)).withMessage("CSV_LOCAL_KEY_USAGE");
+  }
+
   @Test void frozenFileAndHeaderCannotBeSubstituted() throws Exception {
     var v = vector("V2");
     var basis = basis(v.get("revision1"));

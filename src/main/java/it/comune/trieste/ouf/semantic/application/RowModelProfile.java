@@ -186,16 +186,36 @@ final class RowModelProfile {
     proposal(defaults <= 1, DUPLICATE_DEFAULT);
     for (var group : groups.values()) for (var condition : group.get("when")) {
       String field = condition.get("field").asText();
-      proposal(columns.containsKey(field) && !keys.contains(field) && arrays.get(field).isEmpty(), GROUP_CONDITION);
+      proposal(columns.containsKey(field) && arrays.get(field).isEmpty(), GROUP_CONDITION);
+      if (keys.contains(field)) {
+        var target = leaves.get(field).path("target");
+        proposal(v2 && !schema && "record".equals(target.path("node").textValue())
+            && "IDENTITY".equals(target.path("role").textValue()), GROUP_CONDITION);
+      }
       var enumeration = columns.get(field).path("enum");
       if (!enumeration.isEmpty())
         proposal(strings(enumeration).containsAll(strings(condition.get("in"))), "GROUP_ENUM", GROUP_CONDITION);
     }
   }
 
+  // Resolve structural parents in path order, including intermediates without a node name.
+  private record LinkRole(String direction, String property, List<String> key, String scope, String target) {}
+
+  private static final class Roles {
+    private final Map<LinkRole, Roles> children = new HashMap<>();
+
+    Roles child(JsonNode step, List<String> key) {
+      var role = new LinkRole(step.path("direction").asText(), step.path("propertyIri").asText(), key,
+          step.path("identityScope").textValue(), step.path("recordGroup").textValue());
+      proposal(!key.isEmpty() || !children.containsKey(role), NODE_SCOPE);
+      return children.computeIfAbsent(role, ignored -> new Roles());
+    }
+  }
+
   private void nodes(Set<String> included) {
     var roots = plan.get("roots");
     var resolved = new HashSet<String>();
+    var roles = new HashMap<String, Roles>();
     for (String name : nodes.keySet()) {
       proposal(!roots.has(name), ROOT_SHADOW);
       var chain = new LinkedHashSet<String>();
@@ -215,6 +235,7 @@ final class RowModelProfile {
           String base = ancestor.get("portion").asText();
           proposal(base.equals(portion) || portion.startsWith(base + "/"), NODE_SCOPE);
         }
+        var role = v2 && !schema ? roles.computeIfAbsent(node.get("parent").asText(), ignored -> new Roles()) : null;
         for (var step : node.get("path")) {
           var key = strings(step.get("key"));
           proposal(included.containsAll(key), NODE_KEY);
@@ -235,7 +256,9 @@ final class RowModelProfile {
             proposal(target != null && include(target) && signature(key).equals(signature(strings(target.get("key")))),
                 RECORD_GROUP_REF);
           }
+          if (role != null) role = role.child(step, key);
         }
+        if (role != null) roles.put(id, role);
         order.add(id);
         resolved.add(id);
       }

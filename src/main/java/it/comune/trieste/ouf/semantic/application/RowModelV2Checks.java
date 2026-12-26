@@ -68,6 +68,8 @@ final class RowModelV2Checks {
   private final Map<String, Set<List<Object>>> destinations = new HashMap<>();
   RowModelV2Checks(RowModelProfile profile) { this.profile = profile; }
 
+  int heldRows() { return held.cardinality(); }
+
   private boolean text(String field) { return profile.columns.get(field).path("type").asText().equals("string"); }
 
   private void dependency(String field, String input, List<String> deps) {
@@ -218,10 +220,29 @@ final class RowModelV2Checks {
     return result;
   }
 
+  // One assessment covers one publication. Only records participate here, never linked nodes.
+  private record Part(String reader, Object value) {}
+
+  private static final class Population {
+    final Map<List<Part>, Integer> firstRows = new HashMap<>();
+    final Set<String> fields = new HashSet<>();
+    // A group with data to cite in a minimality failure for each composite width.
+    final Map<Integer, String> composite = new LinkedHashMap<>();
+  }
+
   private void csvGroups(Map<String, Map<String, Set<String>>> tests, String fallback, RowModelValues values) {
     if (!profile.values.keySet().containsAll(profile.included)) throw new Violation("VALUE_EVIDENCE_MISSING", "CSV");
     var includedRows = new BitSet();
-    var identities = new HashMap<String, Map<List<Object>, Integer>>();
+    var populations = new LinkedHashMap<String, Population>();
+    var byGroup = new HashMap<String, Population>();
+    profile.groups.forEach((group, definition) -> {
+      var key = profile.groupKeys.get(group);
+      if (key == null || key.isEmpty()) return;
+      var population = populations.computeIfAbsent(definition.get("scope").asText(), ignored -> new Population());
+      population.fields.addAll(key);
+      byGroup.put(group, population);
+    });
+    var columns = keyColumns();
     String incompleteGroup = null, incompleteNode = null;
     boolean gap = false;
     for (int i = 0; i < profile.rowCount; i++) {
@@ -250,17 +271,7 @@ final class RowModelV2Checks {
           held.set(row);
           continue;
         }
-        // Two spellings with the same reading are the same record, as in LotGraph.parts of UDP.
-        var identity = new ArrayList<Object>(key.size());
-        for (String field : key) identity.add(keyPart(field, row));
-        var firstRows = identities.computeIfAbsent(group, ignored -> new HashMap<>());
-        var first = firstRows.putIfAbsent(identity, row);
-        if (first != null) {
-          held.set(first);
-          held.set(row);
-          if (includedRows.get(first)) repeatedRows.set(row);
-          else firstRows.put(identity, row);
-        }
+        recordKey(byGroup.get(group), group, key, row, node == null, includedRows);
       } else if (empty) continue;
       if (node != null) {
         if (incompleteNode == null) incompleteNode = node;
@@ -275,18 +286,12 @@ final class RowModelV2Checks {
       if (incompleteNode != null) throw new Violation("NODE_KEY_INCOMPLETE", incompleteNode);
       if (profile.localKey) throw new Violation("GROUP_PARTITION", "CSV");
     }
-    var targets = values == null ? Set.<String>of() : prepare(values, includedRows);
-    identities.forEach((group, firstRows) -> {
-      var key = profile.groupKeys.get(group);
-      if (values != null && key.stream().anyMatch(values::invalid)) return;
-      // The held row may be the one that needs every component.
-      if (held.isEmpty()) minimal(group, firstRows.keySet());
-      if (targets.contains(group) && converted.keySet().containsAll(key)) {
-        var index = new HashSet<List<Object>>();
-        for (int row : firstRows.values()) if (includedRows.get(row)) index.add(tuple(key, row));
-        destinations.put(group, index);
-      }
-    });
+    if (values != null) prepare(values, includedRows, columns);
+    // The held row may be the one that needs every component.
+    if (held.isEmpty()) for (var population : populations.values()) {
+      if (values != null && population.fields.stream().anyMatch(values::invalid)) continue;
+      population.composite.forEach((width, group) -> minimal(group, width, population.firstRows.keySet()));
+    }
     represented = includedRows;
   }
 
@@ -295,12 +300,29 @@ final class RowModelV2Checks {
     return cell == null || RowModelValues.trim(cell).isEmpty();
   }
 
-  // An unreadable cell keeps its spelling here: the conversion reports it.
-  private Object keyPart(String field, int row) {
-    String cell = profile.values.get(field).get(row);
-    var leaf = profile.leaves.get(field);
-    var part = leaf.has("valueMapRef") ? null : RowModelValues.keyPart(cell, leaf.get("reader").asText());
-    return part == null ? RowModelValues.trim(cell) : part;
+  private void recordKey(Population population, String group, List<String> key, int row,
+                         boolean completeNode, BitSet includedRows) {
+    var identity = new ArrayList<Part>(key.size());
+    for (String field : key) {
+      var cell = profile.values.get(field).get(row);
+      var leaf = profile.leaves.get(field);
+      var reader = leaf.get("reader").asText();
+      var value = leaf.has("valueMapRef") ? RowModelValues.trim(cell) : RowModelValues.keyPart(cell, reader);
+      // Conversion still checks the row. A failed reading cannot identify an object by its spelling.
+      if (value == null) return;
+      identity.add(new Part(reader, value));
+    }
+    // References still select a group and check the reader tags against that group separately.
+    var index = destinations.get(group);
+    if (completeNode && index != null) index.add(identity.stream().map(Part::value).toList());
+    if (key.size() > 1) population.composite.putIfAbsent(key.size(), group);
+    var first = population.firstRows.putIfAbsent(identity, row);
+    if (first != null) {
+      held.set(first);
+      held.set(row);
+      if (includedRows.get(first)) repeatedRows.set(row);
+      else population.firstRows.put(identity, row);
+    }
   }
 
   // The first linked node this row cannot identify. An absent optional node is not a defect.
@@ -317,24 +339,26 @@ final class RowModelV2Checks {
 
   // The CSV partition uses the source spelling, the keys their reading.
   // Only referenced groups need an index of their destinations.
-  private Set<String> prepare(RowModelValues values, BitSet rows) {
-    var targets = new HashSet<String>();
+  private Set<String> keyColumns() {
     var columns = new HashSet<String>();
     for (var node : profile.nodes.values()) for (var step : node.get("path")) {
       columns.addAll(strings(step.get("key")));
       if (step.has("recordGroup")) {
         String target = step.get("recordGroup").asText();
-        targets.add(target);
+        destinations.computeIfAbsent(target, ignored -> new HashSet<>());
         columns.addAll(profile.groupKeys.get(target));
       }
     }
+    return columns;
+  }
+
+  private void prepare(RowModelValues values, BitSet rows, Set<String> columns) {
     values.select(rows);
     for (String field : profile.included) {
       var parts = values.convertCsv(field, rows, columns.contains(field));
       if (parts != null) converted.put(field, parts);
     }
     converted.keySet().removeIf(values::invalid);
-    return targets;
   }
 
   private List<Object> tuple(List<String> key, int row) {
@@ -358,13 +382,13 @@ final class RowModelV2Checks {
     }
     var seen = HashSet.<List<Object>>newHashSet(target == null ? represented.cardinality() : 0);
     boolean repeated = false;
-    int heldRows = held.cardinality();
+    int allowance = heldRows();
     for (int row = represented.nextSetBit(0); row >= 0; row = represented.nextSetBit(row + 1)) {
       var tuple = tuple(key, row);
       if (target != null) {
         // A held row is one record: it explains one missing destination of the whole file.
         if (!destinations.getOrDefault(target, Set.of()).contains(tuple)
-            && missingDestinations.add(List.of(target, tuple)) && missingDestinations.size() > heldRows)
+            && missingDestinations.add(List.of(target, tuple)) && missingDestinations.size() > allowance)
           throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
       } else if (!repeated && !repeatedRows.get(row) && !tuple.contains(null) && !seen.add(tuple)) {
         onRepeated.run();
@@ -373,18 +397,22 @@ final class RowModelV2Checks {
     }
   }
 
-  // A proper subset can be unique only if some single-component deletion is unique.
-  private static void minimal(String group, Set<List<Object>> tuples) {
-    int width = tuples.iterator().next().size();
-    if (width < 2) return;
+  // Remove one position at a time from every key of this width in the scope.
+  private static void minimal(String group, int width, Set<List<Part>> tuples) {
     for (int omitted = 0; omitted < width; omitted++) {
-      var reduced = new HashSet<List<Object>>();
+      var reduced = new HashSet<List<Part>>();
+      boolean needed = false;
       for (var tuple : tuples) {
+        if (tuple.size() != width) continue;
         var projection = new ArrayList<>(tuple);
         projection.remove(omitted);
-        if (!reduced.add(projection)) break;
+        // A shorter key already in use in this scope also prevents the deletion.
+        if (tuples.contains(projection) || !reduced.add(projection)) {
+          needed = true;
+          break;
+        }
       }
-      if (reduced.size() == tuples.size()) throw new Violation("KEY_NOT_MINIMAL", group);
+      if (!needed) throw new Violation("KEY_NOT_MINIMAL", group);
     }
   }
 }

@@ -186,8 +186,12 @@ public class ProposalRefusalTest {
     all.put("excluded without a reason",Map.entry("GROUP_REASON",b -> excluded(b).put("reason"," ")));
     all.put("two residual groups",Map.entry("DUPLICATE_DEFAULT",ProposalRefusalTest::excluded));
     all.put("key outside the columns",Map.entry("RECORD_KEY",b -> group(b,0).putArray("key").add("absent")));
-    all.put("condition on the key",Map.entry("GROUP_CONDITION",
-        b -> when(excluded(b),group(b,0).at("/key/0").asText(),"x")));
+    all.put("condition on an unknown column",Map.entry("GROUP_CONDITION",
+        b -> when(excluded(b),"absent","x")));
+    all.put("condition on a key without the identity role",Map.entry("GROUP_CONDITION",b -> {
+      ((ObjectNode)leaf(b,0).get("target")).put("role","PROPERTY");
+      when(excluded(b),group(b,0).at("/key/0").asText(),"x");
+    }));
     all.put("condition without a value",Map.entry("GROUP_CONDITION",b -> {
       String field = leaf(b,1).get("field").asText();
       var group = excluded(b);

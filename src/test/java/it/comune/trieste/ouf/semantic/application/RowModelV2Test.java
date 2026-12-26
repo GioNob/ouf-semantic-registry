@@ -1169,6 +1169,199 @@ class RowModelV2Test {
 
   private String stepField() { return basis.at("/plan/leaves/2/field").asText(); }
 
+  private ObjectNode splitOn(String field, String value) {
+    var groups = (ArrayNode) basis.at("/plan/groups");
+    var specific = ((ObjectNode) groups.get(0)).deepCopy().put("id", "other");
+    specific.putArray("when").addObject().put("field", field).putArray("in").add(value);
+    groups.add(specific);
+    return specific;
+  }
+
+  private static void heldRows(RowModelProfile profile, int expected) {
+    var checks = new RowModelV2Checks(profile);
+    checks.groups();
+    assertThat(checks.heldRows()).isEqualTo(expected);
+  }
+
+  @Test void theDiscriminatorIsNecessaryAcrossGroupsOnly() throws Exception {
+    linked("INTEGER_V1");
+    var first = (ObjectNode) basis.at("/plan/groups/0");
+    var code = first.at("/key/0").asText();
+    var discriminator = (ObjectNode) basis.at("/plan/leaves/1");
+    var field = discriminator.get("field").asText();
+    var second = splitOn(field, "2");
+    var groups = List.of("1", "1", "2", "2");
+    var codes = List.of("1", "2", "1", "2");
+    var profile = population(groups, codes);
+    profile.values.put(code, codes);
+    heldRows(profile, 4);
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+
+    ((ObjectNode) discriminator.get("target")).put("role", "IDENTITY");
+    for (var group : List.of(first, second)) group.putArray("key").add(field).add(code);
+    validate(basis);
+    profile = population(groups, codes);
+    profile.values.put(code, codes);
+    heldRows(profile, 0);
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put(code, List.of("1", "2", "3", "4"));
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("KEY_NOT_MINIMAL");
+    // A held row still suspends the minimality check across the entire file.
+    profile.values.put(code, List.of("1", "2", "3", " "));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    // No continuity evidence: a single remaining group still has to justify both components.
+    profile.values.put(field, Collections.nCopies(4, "1"));
+    profile.values.put(code, List.of("1", "2", "3", "4"));
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("KEY_NOT_MINIMAL");
+  }
+
+  @Test void classificationUsesRawCellsAndRecordKeysUseTheirReadings() throws Exception {
+    linked("INTEGER_V1");
+    var first = (ObjectNode) basis.at("/plan/groups/0");
+    var code = first.at("/key/0").asText();
+    var field = basis.at("/plan/leaves/1/field").asText();
+    var other = splitOn(field, "07");
+    var cells = List.of("7", "07");
+    var profile = population(cells, cells);
+    profile.values.put(code, cells);
+    heldRows(profile, 0);
+    ((ObjectNode) basis.at("/plan/leaves/0/target")).put("role", "PROPERTY");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("role", "IDENTITY");
+    for (var group : List.of(first, other)) group.putArray("key").add(field);
+    profile = population(cells, cells);
+    heldRows(profile, 2);
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.values.put(field, List.of("bad", "bad"));
+    heldRows(profile, 0);
+    invalidCells(evaluate(profile), field, "[1, 2]");
+    other.put("classIri", "urn:test:other");
+    heldRows(population(cells, cells), 2);
+    other.put("scope", "other");
+    heldRows(population(cells, cells), 0);
+  }
+
+  @Test void differentColumnsCanIdentifyTheSameRecordInTheSameScope() throws Exception {
+    linked("INTEGER_V1");
+    ((ObjectNode) basis.at("/plan/leaves/2/target")).put("node", "record").put("role", "IDENTITY");
+    var other = splitOn(basis.at("/plan/leaves/1/field").asText(), "2");
+    other.putArray("key").add(stepField());
+    var groups = List.of("1", "2");
+    heldRows(population(groups, List.of("x", "M0")), 2);
+    ((ObjectNode) basis.at("/plan/leaves/2")).put("reader", "TEXT_NFC_TRIM_V1");
+    heldRows(population(groups, List.of("x", "M0")), 0);
+  }
+
+  @Test void removingAComponentAlsoRemovesItsReaderTag() throws Exception {
+    linked("INTEGER_V1");
+    var code = basis.at("/plan/groups/0/key/0").asText();
+    var number = basis.at("/plan/leaves/1/field").asText();
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("role", "IDENTITY");
+    ((ObjectNode) basis.at("/plan/leaves/2/target")).put("node", "record").put("role", "IDENTITY");
+    var other = splitOn(number, "2");
+    ((ObjectNode) basis.at("/plan/groups/0")).putArray("key").add(number).add(code);
+    other.putArray("key").add(stepField()).add(code);
+    var groups = List.of("1", "1", "2", "2");
+    var values = List.of("1", "1", "1", "2");
+    var profile = population(groups, values);
+    profile.values.put(code, List.of("a", "b", "a", "b"));
+    heldRows(profile, 0);
+    other.putArray("key").add(code).add(stepField());
+    // The positions, including their readers, now distinguish the projections.
+    var reordered = population(groups, values);
+    reordered.values.put(code, List.of("a", "b", "a", "b"));
+    assertThat(evaluate(reordered).rules()).extracting(RowModelAssessmentService.Rule::code).contains("KEY_NOT_MINIMAL");
+  }
+
+  @Test void shorteningACompositeMustNotCollideWithAnExistingSingleKey() throws Exception {
+    linked("INTEGER_V1");
+    var code = basis.at("/plan/groups/0/key/0").asText();
+    ((ObjectNode) basis.at("/plan/leaves/2/target")).put("node", "record").put("role", "IDENTITY");
+    var other = splitOn(basis.at("/plan/leaves/1/field").asText(), "2");
+    other.putArray("key").add(code).add(stepField());
+    var profile = population(List.of("1", "1", "2"), List.of("x", "x", "b"));
+    profile.values.put(code, List.of("a", "b", "a"));
+    heldRows(profile, 0);
+    profile.values.put(code, List.of("a", "c", "a"));
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("KEY_NOT_MINIMAL");
+  }
+
+  @Test void repeatsAcrossGroupsCheckEveryValueAndCountLinkedKeysOnce() throws Exception {
+    var step = linked("INTEGER_V1");
+    step.putArray("key").add(basis.at("/plan/leaves/1/field").asText());
+    var other = splitOn(stepField(), "B");
+    var profile = population(List.of("1", "1"), List.of("A", "B"));
+    profile.values.put(other.at("/key/0").asText(), List.of("x", "x"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    var field = step.at("/key/0").asText();
+    profile.values.put(field, List.of("1", "bad"));
+    invalidCells(evaluate(profile), field, "[2]");
+  }
+
+  @Test void recordGroupStillSelectsOneDestinationEvenWhenScopesAreShared() throws Exception {
+    var step = linked("INTEGER_V1");
+    var target = splitOn(basis.at("/plan/leaves/1/field").asText(), "2");
+    step.put("recordGroup", target.get("id").asText()).put("identityScope", target.get("scope").asText())
+        .putArray("key").add(stepField());
+    ((ArrayNode) basis.get("evidence")).addObject().put("id", "proof").put("kind", "ATTESTED")
+        .put("ref", "test").put("detail", "test");
+    ((ArrayNode) basis.at("/plan/nodes/0/evidenceRefs")).add("proof");
+    var groups = List.of("1", "2");
+    assertThat(evaluate(population(groups, List.of("M1", "M1"))).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(evaluate(population(groups, List.of("M0", "M0"))).rules())
+        .extracting(RowModelAssessmentService.Rule::code).contains("RECORD_REFERENCE_UNRESOLVED");
+    // The later occurrence is still a destination in the declared group. The pair explains two gaps.
+    var repeated = population(List.of("1", "2", "1", "1"), List.of("x", "y", "z", "x"));
+    repeated.values.put(target.at("/key/0").asText(), List.of("x", "x", "a", "b"));
+    assertThat(evaluate(repeated).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    repeated.values.put(stepField(), List.of("x", "y", "z", "w"));
+    assertThat(evaluate(repeated).rules()).extracting(RowModelAssessmentService.Rule::code)
+        .contains("RECORD_REFERENCE_UNRESOLVED");
+    step.put("identityScope", "other");
+    assertThatIllegalArgumentException().isThrownBy(() -> population(groups, groups)).withMessage("RECORD_GROUP_IDENTITY");
+    step.remove("recordGroup");
+    step.put("identityScope", target.get("scope").asText()).putArray("key").add(target.at("/key/0"));
+    assertThat(evaluate(population(groups, groups)).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+  }
+
+  @Test void keylessSiblingsNeedDistinctRolesIncludingIntermediateSteps() throws Exception {
+    linked("INTEGER_V1");
+    var nodes = (ArrayNode) basis.at("/plan/nodes");
+    var sibling = ((ObjectNode) nodes.get(0)).deepCopy().put("id", "other");
+    nodes.add(sibling);
+    var path = (ArrayNode) sibling.get("path");
+    path.add(path.get(0).<ObjectNode>deepCopy());
+    ((ObjectNode) path.get(0)).put("classIri", "urn:test:other");
+    assertThatThrownBy(() -> new RowModelProfile(basis, Map.of())).isInstanceOf(ProposalRefusal.class)
+        .hasMessage("NODE_SCOPE");
+    ((ObjectNode) path.get(0)).put("direction", "INVERSE");
+    new RowModelProfile(basis, Map.of());
+    ((ObjectNode) path.get(0)).put("direction", "FORWARD");
+    sibling.put("parent", nodes.get(0).get("id").asText());
+    new RowModelProfile(basis, Map.of());
+  }
+
+  @Test void anApiConditionStillCannotUseTheDeclaredKey() throws Exception {
+    prepare("casi-riferimento/prima");
+    var group = (ObjectNode) basis.at("/plan/groups/0");
+    group.putArray("when").addObject().put("field", group.at("/key/0").asText()).putArray("in").add("A");
+    assertThatIllegalArgumentException().isThrownBy(() -> new RowModelProfile(basis, Map.of())).withMessage("GROUP_CONDITION");
+  }
+
+  @Test void identicalKeyedPathsCannotHideAmbiguousKeylessChildren() throws Exception {
+    var step = linked("INTEGER_V1");
+    var nodes = (ArrayNode) basis.at("/plan/nodes");
+    var node = (ObjectNode) nodes.get(0);
+    var child = step.deepCopy();
+    step.putArray("key").add(basis.at("/plan/groups/0/key/0"));
+    ((ArrayNode) node.get("path")).add(child);
+    var other = node.deepCopy().put("id", "other");
+    nodes.add(other);
+    assertThatThrownBy(() -> new RowModelProfile(basis, Map.of())).isInstanceOf(ProposalRefusal.class)
+        .hasMessage("NODE_SCOPE");
+    ((ObjectNode) other.at("/path/1")).put("direction", "INVERSE");
+    new RowModelProfile(basis, Map.of());
+  }
+
   @Test void onlyHeldRowsAllowMissingDestinations() throws Exception {
     var step = linked("INTEGER_V1");
     var field = stepField();
@@ -1266,6 +1459,21 @@ class RowModelV2Test {
     assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
     Collections.fill(labels, "B");
     assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("GROUP_GAP");
+  }
+
+  @Test void fiveHundredCrossGroupPairsHoldExactlyOneThousandRows() throws Exception {
+    linked("INTEGER_V1");
+    var second = splitOn(stepField(), "B");
+    var groups = new ArrayList<>(Collections.nCopies(100_000, "A"));
+    Collections.fill(groups.subList(50_000, groups.size()), "B");
+    var codes = java.util.stream.IntStream.range(0, groups.size()).mapToObj(Integer::toString).toList();
+    var profile = population(codes, groups);
+    var field = second.at("/key/0").asText();
+    var keys = new ArrayList<>(profile.values.get(field));
+    for (int i = 0; i < 500; i++) keys.set(99_999 - i, keys.get(i));
+    profile.values.put(field, keys);
+    heldRows(profile, 1_000);
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
   }
 
   @Test void compareLargeCsvWithAndWithoutHeldRows() throws Exception {

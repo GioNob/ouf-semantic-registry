@@ -111,17 +111,23 @@ final class RowModelRules {
     var key = step.get("key");
     if (proofs.stream().noneMatch(id -> profile.kind(id).equals("ATTESTED")))
       throw new Violation("IDENTITY_UNATTESTED", scope);
-    var signature = new Identity(step.get("classIri").asText(), profile.signature(strings(key)));
-    var previous = identities.putIfAbsent(scope, signature);
-    if (previous != null && !previous.equals(signature)) throw new Violation("IDENTITY_SCOPE", scope);
-    if (profile.v2) for (var group : profile.groups.values()) {
+    // CSV record references have already been checked against their declared group in the profile.
+    // Linked identities can share the scope name with records without sharing their role.
+    boolean csv = profile.v2 && !profile.schema;
+    if (!csv || !step.has("recordGroup")) {
+      var signature = new Identity(step.get("classIri").asText(), profile.signature(strings(key)));
+      var previous = identities.putIfAbsent(scope, signature);
+      if (previous != null && !previous.equals(signature)) throw new Violation("IDENTITY_SCOPE", scope);
+    }
+    if (profile.v2 && profile.schema) for (var group : profile.groups.values()) {
       if (!scope.equals(group.path("scope").textValue())) continue;
       if (!group.path("id").equals(step.get("recordGroup"))) throw new Violation("IDENTITY_SCOPE", scope);
     }
     while (node != null) {
       for (var prior : node.get("path")) {
         if (prior == step) break;
-        if (scope.equals(prior.path("identityScope").asText()) && key.equals(prior.get("key")))
+        if ((!csv || prior.has("recordGroup") == step.has("recordGroup"))
+            && scope.equals(prior.path("identityScope").asText()) && key.equals(prior.get("key")))
           throw new Violation("IDENTITY_CYCLE", scope);
       }
       node = profile.nodes.get(node.get("parent").asText());
