@@ -55,6 +55,9 @@ final class ColumnLexicon {
     return .7;
   }
 
+  // Only Italian and English have a head rule. Other translations are display-only.
+  private static final List<String> ROLE_LANGUAGES = List.of("it", "en");
+
   record Forms(List<List<String>> labels, Set<String> words, Set<String> heads, Set<String> labelHeads, String localHead) {
     static Forms of(Map<String,List<String>> names, String local) {
       var labels = new LinkedHashSet<List<String>>();
@@ -62,16 +65,25 @@ final class ColumnLexicon {
       var labelHeads = new TreeSet<String>();
       var all = new TreeSet<String>();
       var localWords = ColumnLexicon.words(local);
-      for (String language : List.of("it", "en", "")) {
-        for (String label : language.isEmpty() ? List.of(local) : names.getOrDefault(language, List.of())) {
+      for (String language : ROLE_LANGUAGES) {
+        var variants = new TreeSet<String>();
+        names.forEach((tag, values) -> {
+          if (language.equalsIgnoreCase(tag.split("-", 2)[0])) variants.addAll(values);
+        });
+        for (String label : variants) {
           var tokens = ColumnLexicon.words(label);
           if (tokens.isEmpty()) continue;
           String head = language.equals("it") ? tokens.getFirst() : tokens.getLast();
           heads.add(head);
-          if (!language.isEmpty()) labelHeads.add(head);
+          labelHeads.add(head);
           all.addAll(tokens);
           labels.add(tokens.stream().distinct().toList());
         }
+      }
+      if (!localWords.isEmpty()) {
+        heads.add(localWords.getLast());
+        all.addAll(localWords);
+        labels.add(localWords.stream().distinct().toList());
       }
       return new Forms(List.copyOf(labels), Set.copyOf(all), Set.copyOf(heads), Set.copyOf(labelHeads),
           localWords.isEmpty() ? "" : localWords.getLast());
@@ -128,7 +140,7 @@ final class ColumnLexicon {
   }
 
   /** The local name decides. When its last word means nothing here, as in a name made of initials, the labels
-   * decide, provided that every language says the same. */
+   * decide, provided that all participating labels agree. */
   private static Role learned(Forms forms, Map<String,Signal> signals) {
     boolean known = signals.containsKey(forms.localHead()) || forms.labelHeads().isEmpty();
     Role role = null;
@@ -240,8 +252,14 @@ final class ColumnLexicon {
       }
     }
 
-    /** A word of the title means this role in the release. */
-    boolean asks(Role role) { return implied.containsKey(role); }
+    /** Reserve a slot only when the role and the row class explain the entire title. */
+    boolean asks(Role role, Map<Integer,Double> rowWords) {
+      var roleWords = implied.get(role);
+      if (roleWords == null) return false;
+      for (int i = 0; i < importance.length; i++)
+        if (!roleWords.containsKey(i) && rowWords.getOrDefault(i, 0.) < .95) return false;
+      return true;
+    }
 
     double coverage(Map<Integer,Double> used, Role role) {
       var extra = role == null ? Map.<Integer,Double>of() : implied.getOrDefault(role, Map.of());

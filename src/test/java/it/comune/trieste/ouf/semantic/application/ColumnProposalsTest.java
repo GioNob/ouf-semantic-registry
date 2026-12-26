@@ -168,6 +168,33 @@ class ColumnProposalsTest {
     assertThat(search.hits(B+"Borgo","gemello",Shape.TEXT)).extracting(Hit::path).containsExactly(List.of(B+"haGemello"));
   }
 
+  @ParameterizedTest @ValueSource(strings = {"numero civico", "codice postale", "codice fiscale", "nome botanico"})
+  void aQualifiedTitleKeepsItsFifthMatch(String title, @TempDir Path temp) throws Exception {
+    var more = new StringBuilder();
+    String head = title.split(" ")[0];
+    String parent = head.equals("nome") ? "name" : "identifier";
+    for (int i=0;i<6;i++) {
+      String space = i<3 ? "b" : "l";
+      more.append("""
+          %1$s:sigla%2$d a owl:DatatypeProperty ; rdfs:label "%3$s parte%2$d"@it ; rdfs:isDefinedBy %1$s: ;
+            rdfs:subPropertyOf l:%4$s ; rdfs:domain b:Casella ; rdfs:range xsd:string .
+          b:campo%2$d a owl:DatatypeProperty ; rdfs:label "%5$s"@it ; rdfs:comment "Definizione %2$d"@it ;
+            rdfs:isDefinedBy b: ; rdfs:domain b:Rifugio ; rdfs:range xsd:string .
+          """.formatted(space,i,head,parent,title.split(" ")[1]+" "+head));
+    }
+    // The qualifier is common in this catalogue, the role word carries most of the weight.
+    for (int i=0;i<60;i++) more.append("b:tipo"+i+" a owl:DatatypeProperty ; rdfs:domain b:Borgo ; rdfs:range xsd:string ; rdfs:label \""+title.split(" ")[1]
+        +"\"@it ; rdfs:isDefinedBy b: .\n");
+    var search = search(temp.resolve("m"),more.toString());
+    var lexicon = search.index.lexicon;
+    var role = head.equals("nome") ? ColumnLexicon.Role.NAME : ColumnLexicon.Role.IDENTIFIER;
+    assertThat(lexicon.new Title(head).asks(role, Map.of())).isTrue();
+    var paths = search.paths(title,Shape.TEXT);
+    assertThat(paths).containsExactly(List.of(B+"campo0"),List.of(B+"campo1"),List.of(B+"campo2"),
+        List.of(B+"campo3"),List.of(B+"campo4"));
+    assertThat(lexicon.new Title(title).asks(role, Map.of())).isFalse();
+  }
+
   /** Every object around the row has a code of its own that fits the title better than the generic one of the row. */
   @ParameterizedTest @EnumSource(value = Shape.class, names = "DATE", mode = EnumSource.Mode.EXCLUDE)
   void theRowKeepsItsOwnCode(Shape shape, @TempDir Path temp) throws Exception {
@@ -181,6 +208,7 @@ class ColumnProposalsTest {
     var search = search(temp.resolve("m"),around.toString());
     for (String title : List.of("codice","CODICE","Codici","cod.","cod"))
       assertThat(search.paths(title,shape)).as(title).contains(List.of(CODE)).hasSizeLessThanOrEqualTo(5);
+    assertThat(search.paths("codice cosa3",shape)).doesNotContain(List.of(CODE));
     // The other objects still come first, and a title that names one of them gets that one.
     assertThat(search.paths("codice",shape).getFirst()).hasSize(2);
     assertThat(search.paths("codice cosa3",shape).getFirst()).containsExactly(B+"haCosa3",B+"cosa3Codice");
@@ -195,6 +223,10 @@ class ColumnProposalsTest {
 
   /** Three words mean "code" elsewhere. The code of the row says so only in its labels, not in its local name. */
   @ParameterizedTest @CsvSource(delimiter = '|', value = {
+      "RIFID    | \"identificativo rifugio\"@it , \"altitude du refuge\"@fr | true",
+      "RIFID    | \"identificativo rifugio\"@it , \"quota rifugio\"@it-IT | false",
+      "RIFID    | \"identificativo rifugio\"@it-IT | true",
+      "RIFID    | \"identificativo rifugio\"@it , \"shelter altitude\"@en-GB | false",
       "RIFID    | \"identificativo rifugio\"@it , \"shelter identifier\"@en | true",
       "RIFID    | \"identificativo rifugio\"@it                           | true",
       "RIFID    | \"identificativo rifugio\"@it , \"shelter altitude\"@en   | false",
@@ -220,6 +252,19 @@ class ColumnProposalsTest {
   @Test @EnabledIfSystemProperty(named = "column.mirror.dir", matches = ".+")
   void everyRowOffersItsCode() throws Exception {
     var search = search(new OntopiaMirrorProvider(RowModelMirror.settings(Path.of(System.getProperty("column.mirror.dir"))),true));
+    allCategories(search);
+  }
+
+  @Test void allFixtureCategoriesOfferTheirCode(@TempDir Path temp) throws Exception {
+    allCategories(search(temp.resolve("m"), """
+        b:uno a owl:DatatypeProperty ; rdfs:label "codice uno"@it ; rdfs:isDefinedBy b: ;
+          rdfs:subPropertyOf l:identifier ; rdfs:domain b:Borgo ; rdfs:range xsd:string .
+        l:due a owl:DatatypeProperty ; rdfs:label "codice due"@it ; rdfs:isDefinedBy l: ;
+          rdfs:subPropertyOf l:identifier ; rdfs:domain b:Casella ; rdfs:range xsd:string .
+        """));
+  }
+
+  private void allCategories(Search search) {
     var words = search.index.lexicon.signals.entrySet().stream()
         .filter(e -> e.getValue().role()==ColumnLexicon.Role.IDENTIFIER).map(Map.Entry::getKey).sorted().toList();
     assertThat(words).isNotEmpty();

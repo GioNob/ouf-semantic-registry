@@ -180,6 +180,7 @@ final class RowModelProfile {
     for (var group : groups.values()) {
       if (v2 && !include(group)) proposal(!group.path("reason").asText().isBlank(), "EXCLUSION_REASON", GROUP_REASON);
       var key = strings(group.path("key"));
+      if (!schema && include(group)) proposal(!key.isEmpty(), RECORD_KEY);
       proposal(mandatory.containsAll(key) && included.containsAll(key), RECORD_KEY);
       if (include(group)) groupKeys.put(group.get("id").asText(), key);
       if (v2 && schema && !localKey && include(group) && key.size() > 1)

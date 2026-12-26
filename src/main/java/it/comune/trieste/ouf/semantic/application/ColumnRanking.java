@@ -385,7 +385,7 @@ final class ColumnRanking {
       if (!candidate.offered(named)) continue;
       var worth = worth(candidate,named,row,fraction,cost);
       double raised = candidate==first ? level : 0;
-      boolean key = row && title.asks(candidate.role) && candidate.fit.reader.equals("IDENTITY");
+      boolean key = row && title.asks(candidate.role, used) && candidate.fit.reader.equals("IDENTITY");
       double least = rowText==null ? THRESHOLD : rowText.score()/10000d;
       double bound = Math.max(raised,worth.bound());
       if (!competitive(texts,bound) && !(key && bound>=least)) continue;

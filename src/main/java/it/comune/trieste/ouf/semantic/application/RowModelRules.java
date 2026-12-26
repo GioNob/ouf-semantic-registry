@@ -38,6 +38,9 @@ final class RowModelRules {
     });
   }
 
+  // A semantic PASS concerns the model. Onboarding decides which rows may enter.
+  List<Integer> heldPositions() { return checks.heldPositions(); }
+
   Result evaluate(Binding binding) {
     var proofs = profile.leaves.values().stream().flatMap(leaf -> strings(leaf.get("evidenceRefs")).stream())
         .distinct().filter(id -> profile.kind(id).equals(profile.schema ? "DECLARED" : "OBSERVED")).toList();

@@ -1398,6 +1398,33 @@ class RowModelV2Test {
         .extracting(RowModelAssessmentService.Rule::code).contains("RECORD_REFERENCE_UNRESOLVED");
   }
 
+  @Test void excludingTheSecondRowBreaksAReciprocalReference() throws Exception {
+    var step = linked("INTEGER_V1");
+    step.put("recordGroup", basis.at("/plan/groups/0/id").asText()).putArray("key").add(stepField());
+    var profile = population(List.of("1", "2"), List.of("M1", "M0"));
+    assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    profile.notRecords.set(1);
+    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code)
+        .contains("RECORD_REFERENCE_UNRESOLVED");
+  }
+
+  @Test void bothEqualKeysAreHeldByTheFullEvaluation() throws Exception {
+    linked("INTEGER_V1", "peso");
+    var profile = population(List.of("1", "1"), List.of("A", "A"));
+    profile.values.put("sigla", List.of("M0", "M0"));
+    var rules = new RowModelRules(release.evaluator().second(), profile, manifest);
+    var result = rules.evaluate(RowModelAssessmentService.binding(basis));
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(rules.heldPositions()).containsExactly(0, 1);
+  }
+
+  @Test void includedCsvNeedsAKey() throws Exception {
+    prepare("casi-riferimento/csv");
+    ((ObjectNode) basis.at("/plan/groups/0")).putArray("key");
+    assertThatThrownBy(() -> new RowModelProfile(basis, Map.of()))
+        .isInstanceOfSatisfying(ProposalRefusal.class, e -> assertThat(e.reason).isEqualTo(ProposalRefusal.Reason.RECORD_KEY));
+  }
+
   @Test void aRepeatedRecordKeyDoesNotRepeatItsLinkedNode() throws Exception {
     linked("INTEGER_V1", "peso");
     var profile = population(List.of("1", "1", "2"), List.of("A", "A", "B"));
