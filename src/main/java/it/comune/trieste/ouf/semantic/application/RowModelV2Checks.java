@@ -69,6 +69,8 @@ final class RowModelV2Checks {
   private final Map<String, Set<Tuple>> destinations = new HashMap<>();
   RowModelV2Checks(RowModelProfile profile) { this.profile = profile; }
 
+  List<Integer> heldPositions() { return held.stream().boxed().toList(); }
+
   int heldRows() { return held.cardinality(); }
 
   private boolean text(String field) { return profile.columns.get(field).path("type").asText().equals("string"); }
@@ -270,6 +272,7 @@ final class RowModelV2Checks {
     String incompleteGroup = null, incompleteNode = null;
     boolean gap = false, unattributed = false;
     for (int i = 0; i < profile.rowCount; i++) {
+      if (profile.notRecords.get(i)) continue;
       int row = i;
       String group = null;
       for (var entry : tests.entrySet()) if (matches(entry.getValue(), row)) {

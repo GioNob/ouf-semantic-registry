@@ -103,6 +103,7 @@ class RowModelLoadTest {
     ((ObjectNode) source.get("observed")).put("fileHash", "sha256:" + SemanticReadService.definitionSha256(csv));
     for (int i = 0; i < 2; i++) {
       var page = JSON.createObjectNode().put("profileHash", hash(source)).put("offset", i);
+      page.putArray("notRecords");
       if (i == 0) page.put("nextOffset", 1);
       else page.putNull("nextOffset");
       var data = page.putObject("columns");

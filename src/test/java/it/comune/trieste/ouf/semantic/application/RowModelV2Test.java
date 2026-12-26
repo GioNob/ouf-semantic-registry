@@ -503,6 +503,7 @@ class RowModelV2Test {
 
   private ObjectNode csvPage() {
     var page = JSON.createObjectNode().put("offset",0).putNull("nextOffset");
+    page.putArray("notRecords");
     var columns = page.putObject("columns");
     for (String field : strings(basis.at("/source/projection/header"))) {
       var values = columns.putArray(field);
@@ -721,6 +722,7 @@ class RowModelV2Test {
       String value = row.get(field);
       columns.putArray(field).add(value.isEmpty() ? null : value);
     }
+    page.putArray("notRecords");
     if (offset + 1 == records.size()) page.putNull("nextOffset");
     else page.put("nextOffset", offset + 1);
     return page;
@@ -1817,6 +1819,7 @@ class RowModelV2Test {
       int offset = asked.get("offset").asInt(), end = Math.min(offset + asked.get("limit").asInt(), rows);
       pages++;
       var page = JSON.createObjectNode().put("profileHash", profileHash).put("offset", offset);
+      page.putArray("notRecords");
       if (end == rows) page.putNull("nextOffset");
       else page.put("nextOffset", end);
       page.set("columns", JSON.valueToTree(columns.entrySet().stream()
@@ -1923,9 +1926,24 @@ class RowModelV2Test {
     assertThatThrownBy(this::assess).isInstanceOf(RowModelRemote.Stale.class);
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"missing", "null", "false", "[null]", "[\"0\"]", "[-1]", "[2]", "[1,0]", "[0,0]", "[4294967296]"})
+  void malformedExclusionsNeverAttest(String raw) throws Exception {
+    prepare("casi-riferimento/csv");
+    var page = JSON.createObjectNode().put("profileHash", hash(basis.get("source"))).put("offset", 0).putNull("nextOffset");
+    var columns = page.putObject("columns");
+    columns.putArray("sigla").add("M01").add("M02");
+    columns.putArray("titolo").add("Luce").add("Ombra");
+    if (!raw.equals("missing")) page.set("notRecords", JSON.readTree(raw));
+    doReturn(bytes(page)).when(owner).csvEvidence(any());
+    assertThatIllegalArgumentException().isThrownBy(this::assess).withMessage("CSV_PAGE");
+    verify(owner, never()).attest(any());
+  }
+
   @Test void wrongCsvOffsetOrFrequenciesNeverAttest() throws Exception {
     prepare("casi-riferimento/csv");
     var page = JSON.createObjectNode().put("profileHash", hash(basis.get("source"))).put("offset", 1).putNull("nextOffset");
+    page.putArray("notRecords").add(1);
     var cols = page.putObject("columns");
     cols.putArray("sigla").add("M01").add("M02");
     cols.putArray("titolo").add("Luce").add("changed");
@@ -2150,6 +2168,7 @@ class RowModelV2Test {
     ((ArrayNode) basis.at("/plan/valueMaps")).add(candidate.get("valueMap"));
     expected.set("binding", JSON.valueToTree(RowModelAssessmentService.binding(basis)));
     var page = JSON.createObjectNode().put("profileHash", profileHash).put("offset", 0).putNull("nextOffset");
+    page.putArray("notRecords");
     var columns = page.putObject("columns");
     columns.putArray("sigla").add("M01").add("M02");
     columns.putArray("titolo").add("B").add("R");
@@ -2540,10 +2559,12 @@ class RowModelV2Test {
     var command = command();
     String pin = hash(basis.get("source"));
     var first = JSON.createObjectNode().put("offset", 0).put("profileHash", pin).put("nextOffset", 1);
+    first.putArray("notRecords").add(0);
     var columns = first.putObject("columns");
     columns.putArray("sigla").add("M01");
     columns.putArray("titolo").add("Luce");
     var second = JSON.createObjectNode().put("offset", 1).put("profileHash", pin).putNull("nextOffset");
+    second.putArray("notRecords");
     columns = second.putObject("columns");
     columns.putArray("sigla").add("M02");
     columns.putArray("titolo").add("Ombra");
@@ -2577,6 +2598,7 @@ class RowModelV2Test {
     assertThatThrownBy(this::assess).isInstanceOf(RowModelRemote.TooLarge.class);
     verify(owner, never()).attest(any());
     var page = JSON.createObjectNode().put("profileHash", hash(basis.get("source"))).put("offset", 0).putNull("nextOffset");
+    page.putArray("notRecords");
     var columns = page.putObject("columns");
     columns.putArray("sigla").add("M01");
     columns.putArray("titolo").add("Luce");

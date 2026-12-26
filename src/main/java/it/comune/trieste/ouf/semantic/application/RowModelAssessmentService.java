@@ -97,6 +97,10 @@ public final class RowModelAssessmentService {
   }
 
   Receipt assess(byte[] document, byte[] catalog, Map<String, List<String>> csvColumns, RowModelCodelist codes) {
+    return assess(document, catalog, new RowModelCsv.Evidence(csvColumns, new BitSet()), codes);
+  }
+
+  Receipt assess(byte[] document, byte[] catalog, RowModelCsv.Evidence csvColumns, RowModelCodelist codes) {
     var model = read(document);
     require(V2.equals(model.path("contract").asText()) == (codes != null), "ROW_MODEL_NEGOTIATION");
     validate(model, false, codes != null && codes.negotiated());

@@ -54,6 +54,7 @@ class RowModelLocalKeyTest {
     assertThat(request.size()).isEqualTo(6);
     int offset = request.get("offset").intValue();
     var page = JSON.createObjectNode().put("offset", offset).put("profileHash", request.get("profileHash").asText());
+    page.putArray("notRecords");
     if (offset + 1 == rows.size()) page.putNull("nextOffset");
     else page.put("nextOffset", offset + 1);
     var columns = page.putObject("columns");

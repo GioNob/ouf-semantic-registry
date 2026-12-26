@@ -36,6 +36,7 @@ public class RowModelCandidate {
     var key = generator.generateKey();
     var store = new RowModelCsvStore(db, tx, key, clock);
     var page = JSON.createObjectNode().put("profileHash", binding.profileHash()).put("offset", 0).put("nextOffset", 1);
+    page.putArray("notRecords");
     var columns = page.putObject("columns");
     var cells = vector.at("/input/csv").asText().lines().skip(1).findFirst().orElseThrow().split(";");
     columns.putArray("sigla").add(cells[0]);

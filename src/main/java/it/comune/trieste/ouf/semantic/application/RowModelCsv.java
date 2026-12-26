@@ -9,14 +9,18 @@ import java.util.function.Function;
 
 /** One bounded, read-only snapshot. Never attest a prefix or mix offsets from different profiles. */
 final class RowModelCsv {
+  record Evidence(Map<String, List<String>> columns, BitSet notRecords) {
+    static Evidence empty() { return new Evidence(Map.of(), new BitSet()); }
+  }
+
   /** Only called on a negotiated, owner-pinned basis, after collecting the entire CSV. */
   static RowModelAssessmentService.Receipt assessLocal(ObjectNode basis, RowModelCatalog.Release release,
-      Map<String, List<String>> columns, RowModelCodelist codes) {
+      Evidence columns, RowModelCodelist codes) {
     return assessPinned(basis, release, columns, codes, null, Map.of());
   }
 
   static RowModelAssessmentService.Receipt assessPinned(ObjectNode basis, RowModelCatalog.Release release,
-      Map<String,List<String>> columns, RowModelCodelist codes, CsvReaderProofs proofs,
+      Evidence columns, RowModelCodelist codes, CsvReaderProofs proofs,
       Map<String,CsvReaderBinding.Selection> selections) {
     require(!basis.has("result") && V2.equals(basis.path("contract").textValue())
         && (proofs != null || RowModelLocalKey.present(basis.path("plan"))), "ROW_MODEL_NEGOTIATION");
@@ -40,9 +44,9 @@ final class RowModelCsv {
 
   static RowModelAssessmentService.Receipt assess(RowModelGateway gateway, ObjectNode command, String profileHash,
       RowModelProfile profile, Runnable fence, RowModelCsvStore store, String generation, String sourceHash,
-      Function<Map<String, List<String>>, RowModelAssessmentService.Receipt> evaluate) {
+      Function<Evidence, RowModelAssessmentService.Receipt> evaluate) {
     require(!profile.schema, "SCHEMA_INSTANCES");
-    if (profile.rowCount == 0 || profile.included.isEmpty()) return evaluate.apply(Map.of());
+    if (profile.rowCount == 0 || profile.included.isEmpty()) return evaluate.apply(Evidence.empty());
     var request = command.deepCopy();
     var basis = request.remove("basis");
     var scope = request.deepCopy().put("tenant", basis.path("tenant").asText());
@@ -64,19 +68,20 @@ final class RowModelCsv {
     });
   }
 
-  static Map<String, List<String>> evidence(RowModelGateway gateway, ObjectNode command, String profileHash,
+  static Evidence evidence(RowModelGateway gateway, ObjectNode command, String profileHash,
       RowModelProfile profile, Runnable fence, RowModelCsvStore store, RowModelCsvStore.Claim claim, int pageSize) {
-    if (profile.rowCount == 0 || profile.included.isEmpty()) return Map.of();
+    if (profile.rowCount == 0 || profile.included.isEmpty()) return Evidence.empty();
     var request = command.deepCopy();
     request.remove("basis");
     request.put("profileHash", profileHash).put("limit", pageSize);
     return collect(body -> gateway.csvEvidence(body, fence), request, profileHash, profile, fence, store, claim);
   }
 
-  private static Map<String, List<String>> collect(Function<byte[], byte[]> fetch, ObjectNode request, String profileHash,
+  private static Evidence collect(Function<byte[], byte[]> fetch, ObjectNode request, String profileHash,
       RowModelProfile profile, Runnable fence, RowModelCsvStore store, RowModelCsvStore.Claim claim) {
     var result = new LinkedHashMap<String, List<String>>();
     for (String field : profile.included) result.put(field, new ArrayList<>());
+    var notRecords = new BitSet();
     long offset = 0;
     int bytes = 0;
     for (int page = 0; page < 4096; page++) {
@@ -94,7 +99,7 @@ final class RowModelCsv {
       boolean joint = !cached && CodelistV2Exchange.selected(request);
       if (raw == null || raw.length == 0) {
         if (joint) throw new RowModelGateway.Unavailable(java.time.Duration.ZERO,"MALFORMED_RESPONSE");
-        return Map.of();
+        return Evidence.empty();
       }
       if (raw.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
       bytes += raw.length;
@@ -106,15 +111,22 @@ final class RowModelCsv {
         throw malformed;
       }
       var columns = response.path("columns");
-      require(response.size() == 4 && response.has("nextOffset") && columns.isObject()
+      require(response.size() == 5 && response.path("notRecords").isArray() && response.has("nextOffset") && columns.isObject()
           && response.path("offset").isIntegralNumber() && response.get("offset").asLong() == offset
           && profileHash.equals(response.path("profileHash").textValue()), "CSV_PAGE");
       for (var entry : columns.properties()) require(result.containsKey(entry.getKey()), "CSV_COLUMNS");
       if (columns.size() != result.size()) {
         if (joint) throw new RowModelGateway.Unavailable(java.time.Duration.ZERO,"MALFORMED_RESPONSE");
-        return Map.of();
+        return Evidence.empty();
       }
       int size = columns.elements().next().size();
+      long previous = offset - 1;
+      for (var index : response.get("notRecords")) {
+        require(index.isIntegralNumber() && index.canConvertToInt() && index.intValue() > previous
+            && index.intValue() < offset + size, "CSV_PAGE");
+        notRecords.set(index.intValue());
+        previous = index.intValue();
+      }
       // A page already verified may be longer than the pages asked for now.
       require((cached || size <= request.get("limit").intValue()) && offset + size <= profile.rowCount, "CSV_PAGE_SIZE");
       for (var entry : result.entrySet()) {
@@ -136,7 +148,7 @@ final class RowModelCsv {
           else require(page+1 == claim.cursor().pages() && offset == claim.cursor().offset()
               && bytes == claim.cursor().bytes(), "CSV_CURSOR");
         } else require(!cached, "CSV_CURSOR");
-        return offset == profile.rowCount ? result : Map.of();
+        return offset == profile.rowCount ? new Evidence(result, notRecords) : Evidence.empty();
       }
       require(size > 0 && offset < profile.rowCount && next.isIntegralNumber() && next.asLong() == offset, "CSV_OFFSET");
       if (!cached) {

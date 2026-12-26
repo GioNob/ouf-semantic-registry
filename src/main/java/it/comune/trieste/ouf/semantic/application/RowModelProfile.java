@@ -21,6 +21,7 @@ final class RowModelProfile {
     typed = selections;
   }
   final long rowCount;
+  final BitSet notRecords;
   final List<String> header;
   final Set<String> included = new HashSet<>();
   final JsonNode plan;
@@ -35,6 +36,12 @@ final class RowModelProfile {
   final Set<String> mandatory = new HashSet<>();
 
   RowModelProfile(JsonNode model, Map<String, List<String>> csvColumns) {
+    this(model, new RowModelCsv.Evidence(csvColumns, new BitSet()));
+  }
+
+  RowModelProfile(JsonNode model, RowModelCsv.Evidence csv) {
+    var csvColumns = csv.columns();
+    notRecords = csv.notRecords();
     var source = model.get("source");
     v2 = V2.equals(model.path("contract").asText());
     rowCount = source.at("/observed/rowCount").asLong();

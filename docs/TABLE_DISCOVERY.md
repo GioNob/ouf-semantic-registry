@@ -119,7 +119,10 @@ Le nuove voci restano da sottoporre a THS. Nessuna adozione automatica.
 
 Solo CSV v2 usa `ouf.onboarding.row-model.evidence.read` su `/csv-evidence`.
 La richiesta riporta `practiceRef,analysisId,expectedVersion,profileHash,offset,limit`.
-Ogni pagina restituisce `profileHash,offset,columns,nextOffset`. Controllare che il
+Ogni pagina restituisce `profileHash,offset,columns,notRecords,nextOffset`. Il campo obbligatorio
+`notRecords` elenca in ordine strettamente crescente gli indici assoluti della pagina
+segnati come non dati. Le prove coprono tutte le celle. Solo dopo la verifica si
+saltano queste righe, senza rinumerare le altre. Controllare che il
 profilo autorizzi tutte e sole le colonne INCLUDE. Il client richiede 512 righe per
 pagina, fino a 4096 pagine, 2 MiB per pagina e `csv.max-bytes` complessivi (128 MiB) in memoria sul filo.
 Una pagina corta avanza del numero effettivo di righe. Semantic salva insieme

@@ -287,6 +287,7 @@ class RowModelCsvStoreRuntimeTest {
     org.mockito.Mockito.doAnswer(call -> {
       int offset = RowModelJson.read(call.<byte[]>getArgument(0)).get("offset").intValue();
       var answer = RowModelJson.JSON.createObjectNode().put("profileHash", profile).put("offset", offset);
+      answer.putArray("notRecords");
       if (offset + 1 < rows) answer.put("nextOffset", offset + 1);
       else answer.putNull("nextOffset");
       var columns = answer.putObject("columns");
@@ -303,12 +304,14 @@ class RowModelCsvStoreRuntimeTest {
     var claim = store.open(scope, "intent");
     assertThat(claim.cursor().pages()).isPositive();
     var columns = RowModelCsv.evidence(gateway, command, profile, draft, () -> {}, store, claim, 512);
-    assertThat(columns.get("titolo")).hasSize(rows);
+    assertThat(columns.columns().get("titolo")).hasSize(rows);
     assertThat(db.queryForObject("select byte_count from ouf_sem.row_model_csv_checkpoint where scope_hash=?",
         Integer.class, scope)).isGreaterThan(32 << 20);
   }
 
-  @Test void localCompositeKeyIsRecheckedAcrossEncryptedPagesAfterRestart() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void localCompositeKeyIsRecheckedAcrossEncryptedPagesAfterRestart(boolean excludeFirst) throws Exception {
     var vector = RowModelLocalKeyTest.vector("V2");
     var basis = RowModelLocalKeyTest.basis(vector.get("revision2"));
     var command = RowModelJson.read(RowModelLocalKeyTest.command(basis, 3));
@@ -320,7 +323,11 @@ class RowModelCsvStoreRuntimeTest {
       byte[] request = call.getArgument(0);
       offsets.add(RowModelJson.read(request).get("offset").intValue());
       if (offsets.size() == 2) throw new RowModelGateway.Unavailable(Duration.ofHours(2));
-      return RowModelLocalKeyTest.page(vector.get("rawRows"), request);
+      var raw = RowModelLocalKeyTest.page(vector.get("rawRows"), request);
+      if (!excludeFirst || offsets.getLast() != 0) return raw;
+      var response = RowModelJson.read(raw);
+      response.putArray("notRecords").add(0);
+      return RowModelJson.canonical(response).getBytes(UTF_8);
     });
     var first = restart(0);
     var review = new RowModelCsvStore.Review(scope, 3, 2, binding.basisHash(), scope, "pin", binding.profileHash());
@@ -335,8 +342,15 @@ class RowModelCsvStoreRuntimeTest {
     assertThat(next.attempt()).isEqualTo(2);
     var columns = RowModelCsv.evidence(gateway, command, binding.profileHash(), draft, () -> {}, resumed, next, 1);
     assertThat(offsets).containsExactly(0, 1, 1, 2);
-    assertThat(columns.get("numero")).containsExactly(" 01 ", "02", "01");
+    assertThat(columns.columns().get("numero")).containsExactly(" 01 ", "02", "01");
     var profile = new RowModelProfile(basis, columns);
+    assertThat(profile.notRecords.stream().toArray()).isEqualTo(excludeFirst ? new int[]{0} : new int[0]);
+    if (excludeFirst) {
+      assertThatThrownBy(() -> new RowModelV2Checks(profile).groups())
+          .isInstanceOfSatisfying(it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Violation.class,
+              failure -> assertThat(failure.code).isEqualTo("KEY_NOT_MINIMAL"));
+      return;
+    }
     new RowModelV2Checks(profile).groups();
     profile.values.get("numero").set(2, "03");
     assertThatThrownBy(() -> new RowModelV2Checks(profile).groups())
