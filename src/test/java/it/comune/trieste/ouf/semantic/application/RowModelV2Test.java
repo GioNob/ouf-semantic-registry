@@ -1488,6 +1488,92 @@ class RowModelV2Test {
     refusedProfile("CSV_ROW_NUMBER_USAGE");
   }
 
+  @Test void sharedNumberedNodeKeepsIdenticalRows() throws Exception {
+    linked("INTEGER_V1", "peso");
+    numberRows();
+    var profile = population(List.of("1", "1"), List.of("A", "A"));
+    profile.values.put("sigla", List.of("M", "M"));
+    assertShared(profile);
+  }
+
+  private void assertShared(RowModelProfile profile, Integer... held) {
+    var rules = new RowModelRules(release.evaluator().second(), profile, manifest);
+    var result = rules.evaluate(RowModelAssessmentService.binding(basis));
+    assertThat(result.rules()).noneMatch(rule -> rule.code().equals("NODE_KEY_REPEATED"));
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(rules.heldPositions()).containsExactly(held);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"A,B", ",B", "A,'A '"})
+  void sharedNumberedNodeHoldsEveryCopyOfOnlyTheConflict(String first, String other) throws Exception {
+    linked("INTEGER_V1", "peso");
+    numberRows();
+    assertShared(population(List.of("1", "2", "01", "1"), Arrays.asList(first, "X", first, other)), 0, 2, 3);
+  }
+
+  @Test void sharedNumberedNodeIgnoresIncompleteRowsAndIntermediateKeys() throws Exception {
+    var step = linked("INTEGER_V1", "peso");
+    numberRows();
+    var last = step.deepCopy();
+    last.putArray("key").add("sigla");
+    ((ArrayNode) basis.at("/plan/nodes/0/path")).add(last);
+    var profile = population(List.of("1", "1", ""), List.of("A", "B", "C"));
+    profile.values.put("sigla", List.of("X", "Y", "X"));
+    assertShared(profile, 2);
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "DATE_DMY_V1|01/01/2026|' 01/01/2026 '",
+      "DECIMAL_COMMA_V1|01,20|1,2",
+      "DATE_DMY_V1|bad|",
+      "IDENTITY|' a   b '|A B"
+  })
+  void sharedNumberedNodeReadsPublishedValues(String reader, String a, String b) throws Exception {
+    linked("INTEGER_V1", "peso");
+    numberRows();
+    var profile = population(List.of("1", "1"), Arrays.asList(a, b));
+    var leaf = (ObjectNode) profile.leaves.get("titolo");
+    leaf.put("reader", reader);
+    if (reader.equals("IDENTITY")) leaf.putArray("transformations").add("SPACES_V1").add("UPPER_ASCII_V1");
+    assertSharedPositions(profile);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"codelist", "nativeList", "valueMapRef"})
+  void sharedNumberedNodeReadsExactListCellsAndDependencies(String kind) throws Exception {
+    linked("INTEGER_V1", "peso");
+    numberRows();
+    var profile = population(List.of("1", "1", "2", "2", "3", "3"), List.of("A", "A ", "B", "B", "C", "C"));
+    profile.values.put("sigla", List.of("a", "a", "b", "b ", "c", "c"));
+    var leaf = (ObjectNode) profile.leaves.get("titolo");
+    leaf.put("reader", "TEXT_NFC_TRIM_V1").putArray("dependsOn").add("sigla");
+    if (kind.equals("valueMapRef")) leaf.put(kind, "map");
+    else leaf.putObject(kind);
+    assertSharedPositions(profile, 0, 1, 2, 3);
+  }
+
+  @Test void sharedNumberedNodeReadsEachConstructorInput() throws Exception {
+    linked("INTEGER_V1", "peso");
+    numberRows();
+    var profile = population(List.of("1", "1", "2", "2"), List.of("1,0", "01", "2", "2"));
+    profile.values.put("sigla", List.of("1", "01", "3", "4"));
+    var leaf = (ObjectNode) profile.leaves.get("titolo");
+    var inputs = leaf.putObject("constructor").put("constructorId", "POINT_FROM_LAT_LON_V1").putArray("inputs");
+    inputs.addObject().put("role", "lat").put("fieldName", "titolo").put("reader", "DECIMAL_COMMA_V1");
+    inputs.addObject().put("role", "lon").put("fieldName", "sigla").put("reader", "DECIMAL_DOT_V1");
+    assertSharedPositions(profile, 2, 3);
+  }
+
+  private void assertSharedPositions(RowModelProfile profile, Integer... held) {
+    var checks = new RowModelV2Checks(profile);
+    checks.groups(new RowModelValues(null, profile, manifest));
+    var step = profile.nodes.get("linked").at("/path/0");
+    checks.checkKey("linked", step, strings(step.get("key")), () -> fail("NODE_KEY_REPEATED"));
+    assertThat(checks.heldPositions()).containsExactly(held);
+  }
+
   @Test void aRepeatedRecordKeyDoesNotRepeatItsLinkedNode() throws Exception {
     linked("INTEGER_V1", "peso");
     var profile = population(List.of("1", "1", "2"), List.of("A", "A", "B"));

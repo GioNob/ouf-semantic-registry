@@ -386,6 +386,14 @@ final class RowModelValues {
     }
   }
 
+  // A plain IDENTITY property preserves its spelling, unlike a key component.
+  static Object published(String raw, JsonNode column) {
+    if (raw == null || trim(raw).isEmpty()) return null;
+    String reader = column.get("reader").asText();
+    if (column.has("transformations")) raw = transform(trim(raw), column);
+    return scalar(raw, output(reader), reader);
+  }
+
   static Object keyPart(String value, String reader) {
     // LotGraph.parts trims the original even for IDENTITY.
     return scalar(trim(value), output(reader), reader);
