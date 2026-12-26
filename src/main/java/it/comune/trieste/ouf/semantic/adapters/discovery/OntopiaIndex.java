@@ -194,7 +194,7 @@ final class OntopiaIndex {
 
   // Concurrent RDF parsers increased peak memory. Only overlap independent posting lists,
   // keeping each list in snapshot order and joining before the index can be published.
-  private static Map<String, Corpus> buildCorpora(Map<OntopiaSnapshot.Kind, List<Entry>> kinds) {
+  static Map<String, Corpus> buildCorpora(Map<OntopiaSnapshot.Kind, List<Entry>> kinds) {
     var result = new HashMap<String, Corpus>();
     var large = kinds.entrySet().stream().filter(e -> e.getValue().size() >= 512).toList();
     if (large.size() < 2 || Runtime.getRuntime().availableProcessors() == 1) {
@@ -202,9 +202,18 @@ final class OntopiaIndex {
     } else try (var pool = new ForkJoinPool(1)) {
       var largest = Collections.max(large, Comparator.comparingInt(e -> e.getValue().size()));
       var task = pool.submit(() -> Corpus.of(largest.getValue()));
-      kinds.forEach((kind, entries) -> {
-        if (kind != largest.getKey()) result.put(kind.name(), Corpus.of(entries));
-      });
+      try {
+        kinds.forEach((kind, entries) -> {
+          if (kind != largest.getKey()) result.put(kind.name(), Corpus.of(entries));
+        });
+      } catch (RuntimeException | Error primary) {
+        try {
+          task.join();
+        } catch (RuntimeException | Error secondary) {
+          if (secondary != primary) primary.addSuppressed(secondary);
+        }
+        throw primary;
+      }
       result.put(largest.getKey().name(), task.join());
     }
     return Map.copyOf(result);

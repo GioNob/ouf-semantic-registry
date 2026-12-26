@@ -396,10 +396,11 @@ final class RowModelV2Checks {
   private void prepare(RowModelValues values, BitSet rows, Set<String> columns) {
     values.select(rows);
     for (String field : profile.included) {
-      var parts = values.convertCsv(field, rows, columns.contains(field));
+      var parts = values.convertCsv(field, rows, columns.contains(field), held);
       if (parts != null) converted.put(field, parts);
     }
-    converted.keySet().removeIf(values::invalid);
+    if (profile.numbered) rows.andNot(held);
+    else converted.keySet().removeIf(values::invalid);
   }
 
   private Tuple tuple(List<String> key, int row) {
@@ -456,12 +457,19 @@ final class RowModelV2Checks {
         .filter(leaf -> include(leaf) && id.equals(leaf.at("/target/node").asText())).toList();
     if (leaves.isEmpty()) return;
     var first = new HashMap<Tuple, Integer>();
+    // Keep only the position for unique keys. Materialize the first copy on its first repeat.
+    var originals = new HashMap<Tuple, List<Object>>();
     var conflicts = new HashSet<Tuple>();
     for (int row = represented.nextSetBit(0); row >= 0; row = represented.nextSetBit(row + 1)) {
       var identity = tuple(key, row);
       if (identity == null || conflicts.contains(identity)) continue;
       var previous = first.putIfAbsent(identity, row);
-      if (previous != null && !content(leaves, previous).equals(content(leaves, row))) conflicts.add(identity);
+      if (previous == null) continue;
+      var original = originals.computeIfAbsent(identity, ignored -> content(leaves, previous));
+      if (!original.equals(content(leaves, row))) {
+        conflicts.add(identity);
+        originals.remove(identity);
+      }
     }
     if (conflicts.isEmpty()) return;
     // Include earlier matching copies too, without retaining a list of rows per key.

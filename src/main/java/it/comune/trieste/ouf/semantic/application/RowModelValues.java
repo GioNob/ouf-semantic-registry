@@ -86,7 +86,7 @@ final class RowModelValues {
   void select(BitSet rows) { selected = rows; }
 
   // Only key columns need to survive the validation pass. Empty cells have no key part.
-  Object[] convertCsv(String field, BitSet rows, boolean key) {
+  Object[] convertCsv(String field, BitSet rows, boolean key, BitSet held) {
     var leaf = profile.leaves.get(field);
     String reader = leaf.get("reader").asText();
     if (indexed(leaf)) {
@@ -104,16 +104,19 @@ final class RowModelValues {
     var selection = profile.typed.get(field);
     boolean partial = selection != null && selection.partial(), evidence = false;
     var parts = key ? new Object[cells.size()] : null;
+    boolean nodeProperty = profile.numbered && !key && profile.nodes.containsKey(leaf.at("/target/node").asText())
+        && codes == null && !leaf.has("nativeList") && !leaf.has("valueMapRef");
     for (int row = rows.nextSetBit(0); row >= 0; row = rows.nextSetBit(row + 1)) {
       String raw = cells.get(row);
       if (raw == null || trim(raw).isEmpty()) continue;
       Object value = codes != null ? codes.get(trim(raw))
           : key ? keyPart(raw, reader) : scalar(transform(raw, leaf), type, reader);
-      // The proof has recounted these cells: none of them says anything in another format.
-      if (value == null && partial) continue;
-      evidence = true;
-      if (value == null) reject(field, row);
+      // An unreadable key cannot identify this row. An unreadable scalar publishes absence.
+      if (value == null && key && profile.numbered) held.set(row);
+      else if (value == null && (partial || nodeProperty)) continue;
+      else if (value == null) reject(field, row);
       else if (key) parts[row] = value;
+      evidence = true;
     }
     if (selection != null && !evidence) throw new Violation("VALUE_EVIDENCE_MISSING", field);
     return parts;
@@ -390,7 +393,7 @@ final class RowModelValues {
   static Object published(String raw, JsonNode column) {
     if (raw == null || trim(raw).isEmpty()) return null;
     String reader = column.get("reader").asText();
-    if (column.has("transformations")) raw = transform(trim(raw), column);
+    if (column.has("transformations")) raw = transform(raw, column);
     return scalar(raw, output(reader), reader);
   }
 

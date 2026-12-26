@@ -1500,8 +1500,53 @@ class RowModelV2Test {
     var rules = new RowModelRules(release.evaluator().second(), profile, manifest);
     var result = rules.evaluate(RowModelAssessmentService.binding(basis));
     assertThat(result.rules()).noneMatch(rule -> rule.code().equals("NODE_KEY_REPEATED"));
-    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.PASS);
-    assertThat(rules.heldPositions()).containsExactly(held);
+    Assertions.assertAll(
+        () -> assertThat(result.status()).as("%s", result.rules()).isEqualTo(RowModelAssessmentService.Status.PASS),
+        () -> assertThat(rules.heldPositions()).containsExactly(held));
+  }
+
+  @Test void unreadableNumberedKeyKeepsOtherContradictions() throws Exception {
+    linked("INTEGER_V1", "peso");
+    numberRows();
+    assertShared(population(List.of("1", "1", "bad", "2"), List.of("A", "B", "C", "D")), 0, 1, 2);
+  }
+
+  @Test void unreadableNumberedPropertyComparesAsAbsent() throws Exception {
+    linked("INTEGER_V1", "sigla");
+    numberRows();
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("node", "linked");
+    var profile = population(List.of("bad", "", "bad", "1"), Collections.nCopies(4, "A"));
+    profile.values.put("sigla", List.of("M", "M", "N", "N"));
+    assertShared(profile, 2, 3);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, 99999})
+  void numberedCopiesConvertEachPropertyOncePerPass(int longRow) throws Exception {
+    linked("INTEGER_V1", "peso");
+    numberRows();
+    int size = 100_000;
+    var titles = new ArrayList<>(Collections.nCopies(size, "a b"));
+    titles.set(longRow, "a" + " ".repeat(size) + "b");
+    var profile = population(Collections.nCopies(size, "1"), titles);
+    var step = new TextNode("SPACES_V1") {
+      int conversions;
+      @Override public String asText() {
+        conversions++;
+        return super.asText();
+      }
+    };
+    ((ObjectNode) profile.leaves.get("titolo")).putArray("transformations").add(step);
+    Assertions.assertTimeout(java.time.Duration.ofSeconds(30), () -> assertShared(profile));
+    assertThat(step.conversions).isEqualTo(2 * size);
+  }
+
+  @Test void caseOnlyTransformationKeepsIdentitySpaces() throws Exception {
+    linked("INTEGER_V1", "peso");
+    numberRows();
+    var profile = population(List.of("1", "1", "2", "2"), List.of("a ", "A", " b", "B"));
+    ((ObjectNode) profile.leaves.get("titolo")).putArray("transformations").add("UPPER_ASCII_V1");
+    assertShared(profile, 0, 1, 2, 3);
   }
 
   @ParameterizedTest
