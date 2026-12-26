@@ -442,7 +442,7 @@ class CodelistRetentionRuntimeTest {
   public static class Citer {
     public static void main(String[] a) throws Exception {
       var source = new org.springframework.jdbc.datasource.SingleConnectionDataSource(
-          System.getenv("OUF_SEM_DB_URL"),"ouf","ouf",true);
+          System.getenv("OUF_SEM_DB_URL"),System.getenv("OUF_SEM_DB_USER"),System.getenv("OUF_SEM_DB_PASSWORD"),true);
       var proofs = new RowModelProofs(new JdbcTemplate(source));
       var in = new BufferedReader(new InputStreamReader(System.in));
       System.out.println("READY");
