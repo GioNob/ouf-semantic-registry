@@ -144,6 +144,12 @@ ouf:
       slot-max-seconds: ${OUF_DISCOVERY_SLOT_MAX_SECONDS:60}
       slot-wait-max-seconds: ${OUF_DISCOVERY_SLOT_WAIT_MAX_SECONDS:30}
       reconciliation-timeout-seconds: ${OUF_DISCOVERY_RECONCILIATION_TIMEOUT_SECONDS:300}
+    discovery:
+      selfcheck:
+        kind: ${OUF_SEM_DISCOVERY_SELFCHECK_KIND:}
+        intent: ${OUF_SEM_DISCOVERY_SELFCHECK_INTENT:}
+        iri: ${OUF_SEM_DISCOVERY_SELFCHECK_IRI:}
+        tenant: ${OUF_SEM_DISCOVERY_SELFCHECK_TENANT:}
     discovery-worker:
       frame-id: ${OUF_DISCOVERY_WORKER_FRAME_ID:}
       enabled: ${OUF_DISCOVERY_WORKER_ENABLED:true}

@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 final class DiscoveryFrameHealthIndicator implements HealthIndicator {
   private final DiscoveryService discovery;
   private final StartupDatabase database;
+  @org.springframework.beans.factory.annotation.Autowired private DiscoverySelfcheck selfcheck;
   private final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
 
   DiscoveryFrameHealthIndicator(DiscoveryService discovery, StartupDatabase database){
@@ -17,6 +18,14 @@ final class DiscoveryFrameHealthIndicator implements HealthIndicator {
   }
 
   @Override public Health health(){
+    var status=frameHealth();
+    if(selfcheck==null)return status;
+    var check=selfcheck.result();
+    return Health.status(status.getStatus()).withDetails(status.getDetails())
+        .withDetail("selfcheck",check.state()).withDetail("selfcheckCause",check.cause()).build();
+  }
+
+  private Health frameHealth(){
     if (!database.started()) return Health.outOfService().build();
     try{
       String reason=discovery.frameReadinessFailure();

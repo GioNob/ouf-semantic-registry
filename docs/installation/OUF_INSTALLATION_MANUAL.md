@@ -577,6 +577,24 @@ diventa `MIRROR_THEN_NATIONAL`. L'alias storico `NATIONAL_THEN_MIRROR` è ancora
 `Arguments.description` conserva fino a 500 caratteri come evidenza secondaria. Il
 checkpoint locale usa `provider_policy.mirrorResidual` nel JSONB esistente.
 
+**Prova interna del worker D-213** (`ouf.discovery-selfcheck.v1`). In una nuova banca
+PostgreSQL separata usare `MIRROR_ONLY`, mirror abilitato con manifesto verificato e worker
+pianificato. Non importare dati dalle banche precedenti. Configurare lo stesso vettore su
+tutte le istanze del frame. Non occorrono grant, token, file di segnale o rotte aggiuntive.
+
+| Proprietà sotto `ouf.semantic.discovery.selfcheck` | Variabile | Origine |
+|---|---|---|
+| `kind` | `OUF_SEM_DISCOVERY_SELFCHECK_KIND` | `policy.search.kind` |
+| `intent` | `OUF_SEM_DISCOVERY_SELFCHECK_INTENT` | `policy.search.intent`, testo di ricerca pubblico senza URL o dati personali |
+| `iri` | `OUF_SEM_DISCOVERY_SELFCHECK_IRI` | `policy.search.iri`, identificativo OntoPiA confrontato localmente |
+| `tenant` | `OUF_SEM_DISCOVERY_SELFCHECK_TENANT` | Identificativo dell'ente dell'installazione |
+
+Con tutti e quattro i valori assenti o vuoti la funzione resta `OFF`. Una configurazione
+parziale o invalida produce `FAILING` con causa `CONFIG_INVALID`. In
+`/actuator/health/readiness` leggere `components.discoveryFrame.details.selfcheck` e
+`selfcheckCause`. La prova non cambia la prontezza. Per il piano di apertura verificare
+le [evidenze nella banca corrente](../DISCOVERY_RECOVERY.md#prova-interna-del-worker).
+
 La soglia nazionale resta governata da `h-lazy.accept-threshold`. Il rango normalizzato
 del profilo accetta valori a partire da 0.5. I default di `h-lazy.scoring.range-evidence`
 e `class-value-coverage` sono rispettivamente 4.5 e 6.0. Il sostegno della codelist

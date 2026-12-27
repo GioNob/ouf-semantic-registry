@@ -317,3 +317,50 @@ conservano anche tentativi di sessione, limiti e cooldown. Dopo sola contesa sen
 scadenza di dipendenza la prima lettura del nuovo episodio parte da uno. Un tentativo reale
 scaduto senza esito resta a carico del budget. L'astensione locale è un passo di instradamento
 e non consuma il giro nazionale. Il giro prosegue attraverso i checkpoint e le sole attese.
+
+## Prova interna del worker
+
+Per D-217 Semantic avvia la prova prima della decisione di apertura. Dopo la
+[configurazione](installation/OUF_INSTALLATION_MANUAL.md), il produttore controlla ogni
+due secondi prontezza, disponibilità della banca e frame locale attivo. Registra tramite
+`DiscoveryJobService.request` una ricerca con lingue `["it","en"]`, senza contesto,
+solo su `ONTOPIA_MIRROR`. Solo il normale `DiscoveryWorker` la esegue. A worker spento
+la richiesta resta pendente. La prova riguarda lo snapshot locale e non attesta la rete.
+
+**Contratto `ouf.discovery-selfcheck.v1` per il lettore 773.** Nella banca di destinazione
+leggere il frame attivo e verificare la corrispondenza di `generation` e
+`configuration_digest` con `provider_policy.frameGeneration` e `frameDigest`.
+Calcolare `digest` come SHA-256 esadecimale minuscolo dei byte UTF-8 dell'array JSON
+compatto `[generation,configuration_digest,manifestSha256,kind,intent,iri]`. Il primo
+elemento è numerico, gli altri sono stringhe senza escape ASCII aggiuntivi.
+Il manifesto è quello verificato dal mirror. In `provider_policy.selfcheck` sono
+registrati `tenant`, `digest` e `attempt` intero da 1. Verificare
+`created_by_subject = 'ouf-discovery-selfcheck'` e `idempotency_key_hash` uguale allo
+SHA-256 della stringa UTF-8 `selfcheck:v1:<digest>:<attempt>`, con numero decimale.
+Per `request_fingerprint` l'array è `[kind,intent,["it","en"],[]]`, per
+`provider_policy.requestFingerprint.sha256` versione 2 è `[kind,intent,["it","en"]]`.
+
+Vettore di confronto con generazione 7, frame di 64 lettere `a`, manifesto di 64
+lettere `b`, `CLASS`, `Indirizzo`, `https://w3id.org/italia/onto/CLV/Address`.
+Il digest è `2fede7334551972710263cc5cb9b3584ec32f16e87a6be445310522edc097e1f`.
+Al primo tentativo la colonna della chiave vale
+`4f8f195a370ff18988fd90323f62d83dfddced3e92b35e67ebf0646e021dc0de`.
+
+L'ultimo tentativo supera la prova solo con `SUCCEEDED`, `worker_generation > 0`,
+evento `DISCOVERY_COMPLETED` dello stesso soggetto e richiesta, e un candidato di
+quella richiesta con provider, tipo e URI esatti, `content_bytes` non vuoto e SHA-256
+uguale a `content_hash`. La scadenza per l'adozione non invalida questa evidenza
+storica. Non adottare o ripulire i candidati della prova corrente. Il soggetto
+riservato è escluso dalle operazioni delle persone. L'inventario privato di
+drenaggio continua a comprendere tutta la coda.
+
+In salute `WAITING` indica anche attesa della banca, del frame o di un tentativo
+ancora vivo. `PASSED` richiede le evidenze sopra. `FAILING` identifica una prova
+negativa o una configurazione incoerente. Correggere una deriva di vettore o tenant
+con un nuovo frame. Per errore, annullamento, esaurimento o successo senza prova,
+Semantic conserva la richiesta e crea il tentativo successivo dopo 5, 15, 60, 300,
+poi 900 secondi con jitter deterministico fino al 20% e tetto di 900 secondi.
+Ogni ricerca locale ha il normale budget finito del worker. La serie diagnostica
+continua autonomamente. `RETRY_WAIT` conserva la richiesta. Un blocco transazionale
+serializza lettura e inserimento, senza coprire l'attesa o la ricerca. Dopo un riavvio
+o un commit incerto si rilegge la banca prima di decidere.

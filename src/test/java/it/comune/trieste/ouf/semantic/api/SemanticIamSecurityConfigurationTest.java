@@ -8,6 +8,15 @@ import org.junit.jupiter.api.Test;
 import org.springframework.security.oauth2.jwt.Jwt;
 
 class SemanticIamSecurityConfigurationTest {
+  @Test void diagnosticSubjectCannotComeFromEitherClaim() {
+    var converter=new SemanticIamSecurityConfiguration().trustedJwtAuthenticationConverter("gateway","ouf_actor_type");
+    for(String claim:List.of("sub","ouf_subject")){
+      var token=Jwt.withTokenValue("fixture").header("alg","none").issuer("https://issuer.example")
+          .subject("person").claim(claim,"ouf-discovery-selfcheck").claim("tenant_id","tenant-a")
+          .claim("ouf_actor_type","HUMAN").claim("acr","1").claim("scope","ouf.semantic.discovery").build();
+      assertThatIllegalArgumentException().isThrownBy(()->converter.convert(token));
+    }
+  }
   @Test
   void serviceJwtBecomesTrustedOufPrincipal() {
     var cfg=new SemanticIamSecurityConfiguration();

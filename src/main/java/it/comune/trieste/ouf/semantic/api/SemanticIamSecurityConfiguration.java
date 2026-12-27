@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic.api;
 
+import static it.comune.trieste.ouf.semantic.application.DiscoveryJobService.SELFCHECK_SUBJECT;
+
 import it.comune.trieste.ouf.authorization.PrincipalContext;
 import it.comune.trieste.ouf.authorization.ServletAuthorization;
 import it.comune.trieste.ouf.authorization.TrustedPrincipal;
@@ -58,6 +60,8 @@ public class SemanticIamSecurityConfiguration {
     return jwt->{
       String subject=text(jwt.getClaim("ouf_subject"));
       if(subject==null)subject=jwt.getSubject();
+      if(SELFCHECK_SUBJECT.equals(subject))
+        throw new IllegalArgumentException("SEM_RESERVED_SUBJECT");
       String tenant=text(jwt.getClaim("tenant_id"));
       String actorText=text(jwt.getClaim(actorTypeClaim));
       String acr=text(jwt.getClaim("acr"));

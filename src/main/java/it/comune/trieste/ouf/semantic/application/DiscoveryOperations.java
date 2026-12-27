@@ -44,11 +44,13 @@ public class DiscoveryOperations {
             and coalesce(greatest(d.retry_not_before,d.next_attempt_at)<=statement_timestamp(),true) as recoverable
         from ouf_sem.discovery_dependency d
         left join ouf_sem.discovery_incident i on i.incident_id=d.incident_id and i.state='OPEN'
+        where d.scope_subject<>:reserved
         order by case when d.state='BLOCKED' then 0 when d.state='PAUSED_EXHAUSTED' then 1
                       when i.incident_id is not null then 2 else 3 end,
           i.last_seen_at desc nulls last,d.dependency_id
         limit :fetch
         """.formatted(DiscoveryRecovery.PROBE_AT)).param("fetch",limit+1)
+        .param("reserved",DiscoveryJobService.SELFCHECK_SUBJECT)
         .param("cap",service.recoveryPolicy().backoffCap().getSeconds()).query((rs, row) -> {
           UUID incidentId=rs.getObject("incident_id",UUID.class);
           Incident incident=incidentId==null?null:new Incident(incidentId,rs.getString("code"),
@@ -69,7 +71,10 @@ public class DiscoveryOperations {
     UUID session=db.sql("""
         select ouf_sem.resume_discovery_dependency(:incident,:generation,:actor,:tenant,:issuer,:decision,:reason,
           :budget,:limit,:frameDigest,:frameGeneration)
+        where not exists(select from ouf_sem.discovery_incident
+          where incident_id=:incident and scope_subject=:reserved)
         """).param("incident",incident).param("generation",expectedGeneration).param("actor",actor)
+        .param("reserved",DiscoveryJobService.SELFCHECK_SUBJECT)
         .param("tenant",tenant).param("issuer",issuer).param("decision",decisionRef).param("reason",reason)
         .param("budget",frame.policy().budget().getSeconds()).param("limit",frame.policy().maxAttempts())
         .param("frameDigest",frame.digest()).param("frameGeneration",frame.generation()).query(UUID.class).optional()

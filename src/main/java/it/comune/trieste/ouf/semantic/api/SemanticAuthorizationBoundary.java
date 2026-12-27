@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic.api;
 
+import static it.comune.trieste.ouf.semantic.application.DiscoveryJobService.SELFCHECK_SUBJECT;
+
 import it.comune.trieste.ouf.authorization.*;
 import it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden;
 import jakarta.servlet.http.*;
@@ -26,6 +28,8 @@ public class SemanticAuthorizationBoundary implements WebMvcConfigurer {
    }
    try{
     var owner=OwnerAuthorization.bind(request);String id=null;
+    if(SELFCHECK_SUBJECT.equals(owner.principal().subjectId()))
+      throw new Forbidden("SEM_RESERVED_SUBJECT");
     Object raw=request.getAttribute(HandlerMapping.URI_TEMPLATE_VARIABLES_ATTRIBUTE);
     if(raw instanceof Map<?,?> vars){Object value=vars.get("id");if(value==null)value=vars.get("artifactId");if(value==null)value=vars.get("candidateId");if(value!=null)id=value.toString();}
     if(request.getAttribute(SemanticProposalReceiptFilter.VERIFIED) instanceof SemanticProposalReceiptVerifier.Verified receipt

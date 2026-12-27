@@ -15,6 +15,8 @@ import static it.comune.trieste.ouf.semantic.application.WorkflowAction.*;
 /** Native job access. MCP delegation and HUMAN governance are separate boundaries. */
 @Service
 public class DiscoveryJobService {
+  public static final String SELFCHECK_SUBJECT="ouf-discovery-selfcheck";
+  static final Set<String> TYPES=Set.of("CLASS","PROPERTY","RELATIONSHIP","VOCABULARY","CONCEPT","ONTOLOGY");
   private static final long MIN_POLL_SECONDS=5;
   public enum State { PENDING, RUNNING, SUCCEEDED, FAILED, CANCELLED }
   public enum RecoveryState { ACTIVE, RETRY_WAIT, PAUSED_EXHAUSTED, BLOCKED, CANCELLED }
@@ -32,7 +34,14 @@ public class DiscoveryJobService {
   @Transactional
   public Map<String,Object> request(String type,String intent,List<String> languages,String actor,String key,
       SemanticDiscoveryProvider.Context context){
-    if(type==null || !Set.of("CLASS","PROPERTY","RELATIONSHIP","VOCABULARY","CONCEPT","ONTOLOGY").contains(type)
+    return request(type,intent,languages,actor,key,context,null);
+  }
+  // The selfcheck producer holds the frame and admission locks in the same transaction.
+  @Transactional
+  Map<String,Object> request(String type,String intent,List<String> languages,String actor,String key,
+      SemanticDiscoveryProvider.Context context,Map<String,Object> selfcheck){
+    if(SELFCHECK_SUBJECT.equals(actor)!=(selfcheck!=null))throw new IllegalArgumentException("SEM_RESERVED_SUBJECT");
+    if(type==null || !TYPES.contains(type)
         || intent==null || intent.isBlank() || intent.length()>2000 || languages==null || languages.size()>5
         || languages.stream().anyMatch(x->x==null || !x.matches("[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8}){0,3}")))
       throw new IllegalArgumentException("SEM_DISCOVERY_REQUEST_INVALID");
@@ -49,6 +58,7 @@ public class DiscoveryJobService {
     var previous=existing(actor,keyHash);
     if(!previous.isEmpty())return replay(previous.getFirst(),request,actor);
     var policy=discovery.requestPolicy(context);
+    if(selfcheck!=null)policy.put("selfcheck",selfcheck);
     var legacyIds=discovery.rollbackProviderIds();
     policy.put("legacyProviderIds",legacyIds);
     policy.put("requestFingerprint",fingerprintV2(request));

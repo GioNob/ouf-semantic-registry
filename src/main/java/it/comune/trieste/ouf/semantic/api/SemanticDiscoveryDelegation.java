@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic.api;
 
+import static it.comune.trieste.ouf.semantic.application.DiscoveryJobService.SELFCHECK_SUBJECT;
+
 import com.fasterxml.jackson.databind.*;
 import it.comune.trieste.ouf.authorization.PrincipalContext;
 import java.nio.charset.StandardCharsets;
@@ -67,6 +69,8 @@ public class SemanticDiscoveryDelegation {
       if(!MessageDigest.isEqual(mac.doFinal(("ouf-semantic-discovery-owner-v1."+parts[0]).getBytes(StandardCharsets.US_ASCII)),
           Base64.getUrlDecoder().decode(parts[1])))throw new SecurityException();
       Receipt r=json.readValue(Base64.getUrlDecoder().decode(parts[0]),Receipt.class);
+      if(SELFCHECK_SUBJECT.equals(r.subject()))
+        throw new SecurityException();
       long now=Instant.now().getEpochSecond();
       if(r.v()!=1||!"semantic-discovery-owner".equals(r.purpose())||!"POST".equals(r.method())
           ||!path.equals(r.path())||!capability.equals(r.capability())||r.iat()>now||r.exp()<=now
