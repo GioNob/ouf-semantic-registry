@@ -75,13 +75,16 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
       Address, en, CLV/Address, Address, a42d7320bae8297e2f38766f09f4de77f0750041dd607a88351af52b15ec2861
       """)
   void predecessorConfigurationUsesTheGovernedNationalProvider(
-      String intent, String language, String localUri, String label, String expectedQuerySha256) {
+      String intent, String language, String localUri, String label, String expectedQuerySha256) throws Exception {
+    // The context checks its local credential before serving.
+    var credential=java.nio.file.Files.createTempFile(mirrorFixture,"provider","");
+    java.nio.file.Files.writeString(credential,"synthetic-fixture-credential");
     new ApplicationContextRunner().withInitializer(new ConfigDataApplicationContextInitializer())
         .withPropertyValues("spring.config.location=classpath:/application.yml","spring.profiles.active=",
             "OUF_SCHEMA_GOV_ENABLED=true","OUF_SCHEMA_GOV_GATEWAY_BASE_URL="+BASE,
             "OUF_SCHEMA_GOV_SEARCH_PATH=/search","OUF_SCHEMA_GOV_FETCH_PATH=/fetch",
             "OUF_SCHEMA_GOV_GATEWAY_AUTH_ENABLED=true","OUF_SCHEMA_GOV_TOKEN_ENDPOINT="+BASE.resolve("/token"),
-            "OUF_SCHEMA_GOV_CLIENT_ID=fixture","OUF_SCHEMA_GOV_CLIENT_SECRET_FILE=/fixture/provider",
+            "OUF_SCHEMA_GOV_CLIENT_ID=fixture","OUF_SCHEMA_GOV_CLIENT_SECRET_FILE="+credential,
             "OUF_SCHEMA_GOV_WORKLOAD_SCOPE=fixture.invoke")
         .withBean(ObjectMapper.class,ObjectMapper::new)
         .withUserConfiguration(OntopiaMirrorProvider.class,SchemaGovProvider.class)
