@@ -89,6 +89,8 @@ final class ColumnRanking {
           : path.node.edges();
       for (var edge : edges) {
         if (!Collections.disjoint(edge.targets(),path.left)) continue;
+        // Nor does it take the same link twice: a receipt that repeats a term cannot be read either.
+        if (path.steps.stream().anyMatch(s -> s.link().iri().equals(edge.link().iri()))) continue;
         // From an object to another of its class only the vocabulary is an answer: its receipt ends at the link.
         boolean closed = !Collections.disjoint(edge.targets(),here);
         if (closed && !edge.link().vocabulary()) continue;
