@@ -34,8 +34,10 @@ class GatewayAvailabilityTest {
       client.validateLocalCredentials();
       http.verifyNoInteractions();
       http.when(() -> BoundedResponseBody.send(any(),any(),eq(8192))).thenReturn(response)
-          .thenThrow(new java.io.IOException()).thenReturn(response);
-      for (String code : List.of("PROVIDER_HTTP_599","PROVIDER_UNAVAILABLE"))
+          .thenThrow(new java.io.IOException())
+          .thenThrow(new java.util.concurrent.ExecutionException(new javax.net.ssl.SSLHandshakeException("fixture")))
+          .thenReturn(response);
+      for (String code : List.of("PROVIDER_HTTP_599","PROVIDER_UNAVAILABLE","PROVIDER_TLS_UNPROVEN"))
         assertThatThrownBy(() -> client.postForm(base,base.resolve("/search"),"fixture",Duration.ofSeconds(5),
             1024,Set.of("application/json"))).hasMessage(code)
             .satisfies(e -> assertThat(ProviderFailurePolicy.exception(e).kind()).isEqualTo(ProviderFailurePolicy.Kind.TRANSIENT));

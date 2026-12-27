@@ -232,7 +232,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
     } catch (IllegalArgumentException | com.fasterxml.jackson.core.JsonProcessingException e) {
       throw new Rejected();
     } catch (Exception e) {
-      var decision = ProviderFailurePolicy.exception(e);
+      var decision = ProviderFailurePolicy.nonDiscoveryException(e);
       if (e instanceof BoundedGatewayClient.ProviderFailure) {
         switch (decision.code()) {
           case "GATEWAY_CREDENTIAL_FILE_INVALID", "GATEWAY_TOKEN_INVALID", "GATEWAY_TOKEN_REJECTED",

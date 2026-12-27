@@ -178,12 +178,17 @@ public class DiscoveryJobService {
              "SEM_DISCOVERY_DEPENDENCY_PAUSED","SEM_DISCOVERY_PROVIDER_SLOT_BUSY",
              "DISCOVERY_CAPACITY_CONFIG_DRIFT","SEM_DISCOVERY_FRAME_NOT_DRAINED",
              "ONTOPIA_INDEX_CHANGED","SEM_DISCOVERY_STATE_INVALID" -> code;
+        case "PROVIDER_TLS_UNPROVEN","PROVIDER_UNAVAILABLE" -> "RETRY_WAIT".equals(row.get("recovery_state"))
+            ?"SEM_DISCOVERY_DEPENDENCY_PAUSED":"SEM_DISCOVERY_PROVIDER_FAILED";
         case "PROVIDER_HTTP_400","PROVIDER_REQUEST_REJECTED","SCHEMA_GOV_SPARQL_RESULT_INVALID",
              "GATEWAY_AUTH_CONFIGURATION_INVALID" -> "SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED";
         case "PROVIDER_HTTP_429","PROVIDER_HTTP_429_RETRY_AFTER_INVALID" -> "SEM_DISCOVERY_RATE_LIMITED";
         default -> "SEM_DISCOVERY_PROVIDER_FAILED";
       };
       out.put("errorCode",publicCode);
+      if("RETRY_WAIT".equals(row.get("recovery_state")) &&
+          ("SEM_DISCOVERY_DEPENDENCY_PAUSED".equals(publicCode) || "PROVIDER_TIMEOUT".equals(code)))
+        out.put("errorMessage","Ricerca in attesa. OUF riproverà automaticamente.");
       if("SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED".equals(publicCode))
         out.put("errorMessage","Ricerca respinta dal provider di OUF per un errore di configurazione. Serve l’intervento dell’operatore.");
     }

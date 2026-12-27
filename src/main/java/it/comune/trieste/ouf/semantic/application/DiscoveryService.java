@@ -490,7 +490,10 @@ public class DiscoveryService {
       var initial=transactions.execute(tx->{
         var gate=frame.start();
         frame.retireExecutions();
-        if(gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && !mirrorRejected)machine.resolveMirrorRejections();
+        if(gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE){
+          if(!mirrorRejected)machine.resolveMirrorRejections();
+          machine.resumeTls(frame.digest(),gate.generation());
+        }
         if(gate.runnable())db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
         return gate;
       });

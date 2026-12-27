@@ -60,7 +60,7 @@ public class BoundedGatewayClient {
           var failure=ProviderFailurePolicy.http(headers.statusCode(),
               headers.headers().firstValue("Retry-After").orElse(null),java.time.Clock.systemUTC());
           if(headers.statusCode()==429 && exchangeId!=null)limited.set(origin(req,exchangeId,headers));
-          if(failure.kind()==ProviderFailurePolicy.Kind.TRANSIENT){
+          if(headers.statusCode()>=400){
             rejected.set(failure);
             throw new ProviderFailure(failure);
           }
@@ -75,14 +75,14 @@ public class BoundedGatewayClient {
       outcome=DiscoveryTraffic.Outcome.SUCCESS;
       return new Response(res.body(),type);
     }catch(Exception e){
-      var decision=ProviderFailurePolicy.exception(e);
-      boolean lost=ProviderFailurePolicy.issuerNetworkFailure(e);
+      var decision=rejected.get()!=null?rejected.get():ProviderFailurePolicy.exception(e);
+      boolean lost=rejected.get()==null && ProviderFailurePolicy.issuerNetworkFailure(e);
       if (lost) decision=ProviderFailurePolicy.code("PROVIDER_UNAVAILABLE");
       if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)retryAfter=decision.retryAfter();
       if(rejected.get()!=null || decision.code().equals("PROVIDER_UNAVAILABLE") && !lost)
         outcome=DiscoveryTraffic.Outcome.KNOWN_ERROR;
       if(decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED)Thread.currentThread().interrupt();
-      if(e instanceof RuntimeException runtime)throw runtime;
+      if(rejected.get()==null && e instanceof RuntimeException runtime)throw runtime;
       throw new ProviderFailure(decision,e);
     }finally{
       outstanding.set(null);
@@ -116,7 +116,7 @@ public class BoundedGatewayClient {
     var builder=HttpRequest.newBuilder(URI.create(target.toASCIIString()));
     long deadline=System.nanoTime()+timeout.toNanos();
     if(tokenSource!=null){
-      String token=tokenSource instanceof ClientCredentialsTokenSource oauth?oauth.get(deadline,true):tokenSource.get();
+      String token=tokenSource instanceof ClientCredentialsTokenSource oauth?oauth.discoveryToken(deadline):tokenSource.get();
       builder.header("Authorization","Bearer "+token);
     }
     return builder.header(EXCHANGE_ID,UUID.randomUUID().toString()).timeout(remaining(deadline));

@@ -102,11 +102,12 @@ final class OntologyProvenance {
     catch(BoundedGatewayClient.ProviderFailure failure){
       if(failure.decision().kind()==ProviderFailurePolicy.Kind.INTERRUPTED || Thread.currentThread().isInterrupted())throw failure;
       String code=failure.decision().code();
+      if(Set.of("PROVIDER_TLS_UNPROVEN","PROVIDER_CERTIFICATE_REVOKED","PROVIDER_UNAVAILABLE","PROVIDER_TIMEOUT").contains(code))throw failure;
       if(failure.decision().kind()==ProviderFailurePolicy.Kind.TRANSIENT)
         traffic.optionalBackoff(code,failure.decision().retryAfter());
       if(code.equals("PROVIDER_HTTP_429_RETRY_AFTER_INVALID"))throw failure;
       gatewayUnavailable=failure.decision().kind()==ProviderFailurePolicy.Kind.TRANSIENT || code.startsWith("GATEWAY_")
-          || code.equals("PROVIDER_TLS_UNPROVEN") || code.equals("PROVIDER_HTTP_401") || code.equals("PROVIDER_HTTP_403");
+          || code.equals("PROVIDER_HTTP_401") || code.equals("PROVIDER_HTTP_403");
       return Optional.empty();
     }
   }

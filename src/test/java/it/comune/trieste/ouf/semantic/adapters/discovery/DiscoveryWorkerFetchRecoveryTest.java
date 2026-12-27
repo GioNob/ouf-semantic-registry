@@ -1271,6 +1271,79 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     gateway.verifyFetches(VALID,2);
   }
 
+  @ParameterizedTest @ValueSource(strings={"search","fetch","ontology","blocked"})
+  void tlsRecoverySurvivesRestartAndKeepsBudget(String phase){
+    var gateway=new SchemaGovFetchFixture(1,VALID);
+    String ontology=NAMESPACE;
+    String rdf="<"+VALID+"> <http://www.w3.org/2000/01/rdf-schema#isDefinedBy> <"+ontology+"> .";
+    var expired=new javax.net.ssl.SSLHandshakeException("fixture");
+    expired.initCause(new java.security.cert.CertificateExpiredException());
+    var failure=ProviderFailurePolicy.exception(expired);
+    switch(phase){
+      case "search" -> gateway.failFirstSearch(failure);
+      case "fetch" -> gateway.reject(VALID,failure.code());
+      case "ontology" -> {
+        gateway.describe(VALID,rdf);
+        gateway.reject(ontology,failure.code());
+      }
+      case "blocked" -> gateway.failFirstSearch(new ProviderFailurePolicy.Decision(
+          ProviderFailurePolicy.Kind.BLOCKED,"PROVIDER_TLS_UNPROVEN",Duration.ZERO));
+    }
+    java.util.function.Function<SchemaGovFetchFixture,DiscoveryService> worker=g->
+        new DiscoveryService(db,List.of(g.provider),parser,json,publicationTx);
+    var first=worker.apply(gateway);
+    var jobs=new DiscoveryJobService(db,first,List.of(gateway.provider),json);
+    UUID id=queueProperty(first);
+    assertThat(first.executeOne()).isOne();
+    var deadline=jobs.status(id,actor).get("budgetDeadline");
+    if(phase.equals("blocked"))assertThat(jobs.status(id,actor)).containsEntry("recoveryState","BLOCKED");
+    var interrupted=new SchemaGovFetchFixture(1,VALID);
+    interrupted.failFirstSearch(ProviderFailurePolicy.exception(new javax.net.ssl.SSLHandshakeException("fixture")));
+    var restarted=worker.apply(interrupted);
+    assertThat(restarted.executeOne()).isZero();
+    interrupted.verifySearches(0);
+    for(int attempt=1;attempt<=2;attempt++){
+      var waiting=jobs.status(id,actor);
+      assertThat(waiting).containsEntry("state","PENDING").containsEntry("recoveryState","RETRY_WAIT")
+          .containsEntry("errorCode","SEM_DISCOVERY_DEPENDENCY_PAUSED")
+          .containsEntry("attemptCount",attempt).containsEntry("budgetDeadline",deadline)
+          .containsEntry("allowedActions",List.of(it.comune.trieste.ouf.semantic.application.WorkflowAction.POLL_DISCOVERY))
+          .containsKeys("pollAfterSeconds","nextAttemptAt");
+      assertThat(waiting.get("errorMessage").toString()).contains("in attesa");
+      assertThat(db.sql("""
+          select r.next_attempt_at>=a.started_at+make_interval(secs=>?)
+          from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+          where r.request_id=? order by a.generation desc limit 1
+          """).param(attempt==1?5:15).param(id).query(Boolean.class).single()).isTrue();
+      db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now(),retry_not_before=now() where scope_subject=?")
+          .param(actor).update();
+      db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
+      if(attempt==1)assertThat(restarted.executeOne()).isOne();
+    }
+    var renewed=new SchemaGovFetchFixture(1,VALID);
+    renewed.describe(VALID,rdf);
+    renewed.describe(ontology,"<"+ontology+"> <http://www.w3.org/2000/01/rdf-schema#label> \"CLV\" .");
+    assertThat(worker.apply(renewed).executeOne()).isOne();
+    assertThat(jobs.status(id,actor)).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",3);
+    renewed.verifyFetches(ontology,1);
+  }
+
+  @ParameterizedTest @ValueSource(strings={"PROVIDER_HTTP_400","PROVIDER_HTTP_403","PROVIDER_CERTIFICATE_REVOKED"})
+  void refusalIsNeverRequeuedByTlsRecovery(String code){
+    var gateway=new SchemaGovFetchFixture(1,VALID);
+    gateway.rejectSearch(code);
+    var first=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
+    UUID id=queueProperty(first);
+    assertThat(first.executeOne()).isOne();
+    var fresh=new SchemaGovFetchFixture(1,VALID);
+    var restarted=new DiscoveryService(db,List.of(fresh.provider),parser,json,publicationTx);
+    assertThat(restarted.executeOne()).isZero();
+    fresh.verifySearches(0);
+    assertThat(new DiscoveryJobService(db,restarted,List.of(fresh.provider),json).status(id,actor))
+        .containsEntry("state","FAILED").containsEntry("recoveryState","BLOCKED")
+        .containsEntry("nextAttemptAt",null).doesNotContainKey("pollAfterSeconds");
+  }
+
   @Test void retryAfterBeyondBudgetPausesWithoutSchedulingAnotherAttempt(){
     var calls=new AtomicInteger();
     var provider=new SemanticDiscoveryProvider(){

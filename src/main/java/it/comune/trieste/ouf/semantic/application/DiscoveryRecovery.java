@@ -474,6 +474,47 @@ final class DiscoveryRecovery {
       throw new IllegalStateException(INVALID);
   }
 
+  void resumeTls(String digest,long generation){
+    db.sql("""
+        with candidate as (
+          select d.dependency_id,i.blocked_budget_deadline as deadline,
+            greatest(d.retry_not_before,i.last_seen_at+make_interval(
+              secs=>ouf_sem.discovery_backoff(d.attempts,:steps,:cap,:jitter))) as due
+          from ouf_sem.discovery_dependency d join ouf_sem.discovery_incident i using(incident_id)
+          where d.provider_id=:provider and d.state='BLOCKED' and d.active_request is null
+            and d.busy_until is null and i.state='OPEN' and i.code='PROVIDER_TLS_UNPROVEN'
+          order by i.last_seen_at,d.dependency_id limit 1 for update of d skip locked
+        )
+        update ouf_sem.discovery_dependency d set generation=generation+1,
+          budget_deadline=c.deadline,
+          state=case when d.attempts<d.recovery_attempt_limit and greatest(c.due,statement_timestamp())<c.deadline
+            then 'RETRY_WAIT' else 'PAUSED_EXHAUSTED' end,
+          next_attempt_at=case when d.attempts<d.recovery_attempt_limit and greatest(c.due,statement_timestamp())<c.deadline then c.due end
+        from candidate c where d.dependency_id=c.dependency_id
+        """).param("provider",it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider.ID)
+        .param("steps",policy.backoffSeconds()).param("cap",policy.backoffCap().getSeconds())
+        .param("jitter",policy.jitter()).update();
+
+    db.sql("""
+        with candidate as (
+          select r.request_id,greatest(r.next_attempt_at,d.next_attempt_at,d.retry_not_before) as due,
+            d.state='PAUSED_EXHAUSTED' as exhausted
+          from ouf_sem.discovery_request r
+          join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id=?
+          where r.state='FAILED' and r.recovery_state='BLOCKED' and r.last_error_code='PROVIDER_TLS_UNPROVEN'
+            and r.lease_until is null and d.state<>'BLOCKED'
+            and r.provider_policy->>'frameDigest'=? and r.provider_policy->>'frameGeneration'=?
+          order by r.completed_at,r.request_id limit 1 for update of r skip locked
+        )
+        update ouf_sem.discovery_request r set state='PENDING',completed_at=null,
+          worker_generation=worker_generation+1,next_attempt_at=c.due,
+          recovery_state=case when c.exhausted is not true and r.attempt_count<r.recovery_attempt_limit
+            and greatest(c.due,clock_timestamp())<r.budget_deadline then 'RETRY_WAIT' else 'PAUSED_EXHAUSTED' end
+        from candidate c where r.request_id=c.request_id
+        """).param(it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider.ID)
+        .param(digest).param(Long.toString(generation)).update();
+  }
+
   void resolveMirrorRejections(){
     db.sql("""
         with reopened as (
@@ -500,7 +541,7 @@ final class DiscoveryRecovery {
         where d.scope_subject=:actor and d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
           and d.active_request is null and (d.busy_until is null or d.busy_until<=clock_timestamp())
           and i.incident_id=d.incident_id and i.state='OPEN'
-          and i.code not in ('VETO','REVOKED','CONTENT_CHANGED','CONSENT_EXPIRED','ONTOPIA_SNAPSHOT_REJECTED')
+          and i.code not in ('PROVIDER_TLS_UNPROVEN','PROVIDER_CERTIFICATE_REVOKED','VETO','REVOKED','CONTENT_CHANGED','CONSENT_EXPIRED','ONTOPIA_SNAPSHOT_REJECTED')
           and %s<=clock_timestamp()
         """.formatted(PROBE_AT)).param("actor",job.actor()).param("provider",provider)
         .param("cap",policy.backoffCap().getSeconds()).update();

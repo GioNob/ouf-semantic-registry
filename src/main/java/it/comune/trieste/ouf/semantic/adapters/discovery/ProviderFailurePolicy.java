@@ -32,7 +32,7 @@ public final class ProviderFailurePolicy {
       "GATEWAY_HTTPS_REQUIRED", "GATEWAY_AUTH_REQUIRED", "GATEWAY_TOKEN_REJECTED",
       "GATEWAY_TOKEN_INVALID", "GATEWAY_TOKEN_UNAVAILABLE", "GATEWAY_AUTH_CONFIGURATION_INVALID",
       "GATEWAY_CREDENTIAL_FILE_INVALID", "SCHEMA_GOV_CIRCUIT_OPEN",
-      "SCHEMA_GOV_SPARQL_RESULT_INVALID", "PROVIDER_TLS_UNPROVEN",
+      "SCHEMA_GOV_SPARQL_RESULT_INVALID", "PROVIDER_CERTIFICATE_REVOKED",
       "PROVIDER_RETRY_AFTER_INVALID", "PROVIDER_HTTP_429_RETRY_AFTER_INVALID", "ONTOPIA_SNAPSHOT_REJECTED",
       OntopiaSnapshot.REBUILD_REQUIRED, "PROVIDER_REQUEST_REJECTED", "PROVIDER_UNKNOWN");
 
@@ -85,7 +85,7 @@ public final class ProviderFailurePolicy {
   // Called only around the issuer HTTP send. Credential files and JSON parsing are outside this boundary.
   static boolean issuerNetworkFailure(Throwable failure) {
     var cause = failure instanceof ExecutionException ? failure.getCause() : failure;
-    return cause instanceof java.io.IOException && "PROVIDER_UNKNOWN".equals(exception(failure).code());
+    return cause instanceof java.io.IOException && "PROVIDER_UNKNOWN".equals(nonDiscoveryException(failure).code());
   }
 
   // Only for the HTTP exchange with a durable budget, never file or JSON decoding.
@@ -102,12 +102,30 @@ public final class ProviderFailurePolicy {
   }
 
   public static Decision exception(Throwable error) {
-    // Security failures and interruption cannot become retryable merely because a transport wrapper hides it.
+    return classify(error,true);
+  }
+
+  static Decision nonDiscoveryException(Throwable error) {
+    return classify(error,false);
+  }
+
+  private static Decision classify(Throwable error,boolean discovery) {
+    boolean tls=false, unavailable=false;
     Throwable nested=error;
     for(int depth=0;depth<8 && nested!=null;depth++,nested=nested.getCause()) {
-      if(nested instanceof SSLException)return blocked("PROVIDER_TLS_UNPROVEN");
+      if(nested instanceof BoundedGatewayClient.ProviderFailure failure)return failure.decision();
+      if(nested instanceof java.security.cert.CertificateRevokedException ||
+          nested instanceof java.security.cert.CertPathValidatorException invalid &&
+          invalid.getReason()==java.security.cert.CertPathValidatorException.BasicReason.REVOKED)
+        return blocked("PROVIDER_CERTIFICATE_REVOKED");
+      tls |= nested instanceof SSLException || nested instanceof java.security.cert.CertificateException
+          || nested instanceof java.security.cert.CertPathBuilderException
+          || nested instanceof java.security.cert.CertPathValidatorException;
+      unavailable |= nested instanceof UnknownHostException || nested instanceof ConnectException;
       if(nested instanceof InterruptedException)return new Decision(Kind.INTERRUPTED,"PROVIDER_INTERRUPTED",Duration.ZERO);
     }
+    if(tls)return discovery?code("PROVIDER_TLS_UNPROVEN"):blocked("PROVIDER_TLS_UNPROVEN");
+    if(discovery && (unavailable || transportLost(error)))return code("PROVIDER_UNAVAILABLE");
     Throwable cause=error;
     for(int depth=0;depth<8 && cause.getCause()!=null && (cause instanceof ExecutionException
         || cause instanceof java.util.concurrent.CompletionException
@@ -115,7 +133,7 @@ public final class ProviderFailurePolicy {
       cause=cause.getCause();
     if(cause instanceof BoundedGatewayClient.ProviderFailure failure)return failure.decision();
     if(cause instanceof InterruptedException)return new Decision(Kind.INTERRUPTED,"PROVIDER_INTERRUPTED",Duration.ZERO);
-    if(cause instanceof SSLException)return blocked("PROVIDER_TLS_UNPROVEN");
+    if(cause instanceof SSLException)return discovery?code("PROVIDER_TLS_UNPROVEN"):blocked("PROVIDER_TLS_UNPROVEN");
     if(cause instanceof HttpTimeoutException || cause instanceof TimeoutException)
       return new Decision(Kind.TRANSIENT,"PROVIDER_TIMEOUT",Duration.ZERO);
     if(cause instanceof ConnectException || cause instanceof UnknownHostException)
@@ -124,7 +142,7 @@ public final class ProviderFailurePolicy {
   }
 
   public static Decision code(String code) {
-    if("PROVIDER_UNAVAILABLE".equals(code) || "PROVIDER_TIMEOUT".equals(code))
+    if("PROVIDER_TLS_UNPROVEN".equals(code) || "PROVIDER_UNAVAILABLE".equals(code) || "PROVIDER_TIMEOUT".equals(code))
       return new Decision(Kind.TRANSIENT,code,Duration.ZERO);
     if("PROVIDER_INTERRUPTED".equals(code))return new Decision(Kind.INTERRUPTED,code,Duration.ZERO);
     if(code!=null && code.matches("PROVIDER_HTTP_[1-5][0-9]{2}"))

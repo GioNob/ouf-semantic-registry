@@ -9,6 +9,31 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class ProviderFailurePolicyTest {
+  @Test void discoveryWaitsForTlsAndTransport(){
+    for(var cause:java.util.List.of(new javax.net.ssl.SSLHandshakeException("fixture"),
+        new java.security.cert.CertificateExpiredException(),new java.security.cert.CertPathBuilderException(),
+        new java.net.SocketException(),new java.io.EOFException(),new java.net.UnknownHostException())){
+      var decision=ProviderFailurePolicy.exception(new java.util.concurrent.ExecutionException(cause));
+      assertThat(decision.kind()).isEqualTo(ProviderFailurePolicy.Kind.TRANSIENT);
+      assertThat(ProviderFailurePolicy.code(decision.code())).isEqualTo(decision);
+    }
+    assertThat(ProviderFailurePolicy.code("PROVIDER_TLS_UNPROVEN").kind()).isEqualTo(ProviderFailurePolicy.Kind.TRANSIENT);
+  }
+  @Test void refusalAndInterruptionAreNotTransportRetries(){
+    for(int status:new int[]{400,401,403,404}){
+      var refusal=ProviderFailurePolicy.http(status,null,Clock.systemUTC());
+      assertThat(refusal.kind()).isEqualTo(ProviderFailurePolicy.Kind.BLOCKED);
+      assertThat(ProviderFailurePolicy.exception(new BoundedGatewayClient.ProviderFailure(
+          refusal,new javax.net.ssl.SSLException("fixture")))).isEqualTo(refusal);
+    }
+    assertThat(ProviderFailurePolicy.exception(new javax.net.ssl.SSLException(new InterruptedException())).kind())
+        .isEqualTo(ProviderFailurePolicy.Kind.INTERRUPTED);
+    var revoked=new java.security.cert.CertPathValidatorException("fixture",null,null,-1,
+        java.security.cert.CertPathValidatorException.BasicReason.REVOKED);
+    assertThat(ProviderFailurePolicy.exception(new javax.net.ssl.SSLException(revoked)).kind())
+        .isEqualTo(ProviderFailurePolicy.Kind.BLOCKED);
+  }
+
   @Test void temporaryEvenWithBrokenHint() {
     var clock = Clock.fixed(java.time.Instant.EPOCH, java.time.ZoneOffset.UTC);
     for (int status=400; status<600; status++) {

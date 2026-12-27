@@ -70,6 +70,15 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
 
   String get(long deadline, boolean classifyIssuerFailures, String selector, boolean durable, boolean verification,
       boolean joint) {
+    return get(deadline,classifyIssuerFailures,selector,durable,verification,joint,false);
+  }
+
+  String discoveryToken(long deadline) {
+    return get(deadline,true,"",true,false,false,true);
+  }
+
+  private String get(long deadline,boolean classifyIssuerFailures,String selector,boolean durable,
+      boolean verification,boolean joint,boolean discovery) {
     try {
       if(!refreshLock.tryLock(BoundedGatewayClient.remaining(deadline).toNanos(),java.util.concurrent.TimeUnit.NANOSECONDS))
         throw new ProviderFailure("PROVIDER_TIMEOUT");
@@ -78,7 +87,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     }
     try {
       if (!selector.equals(cachedSelector)) clear();
-      var token = refresh(deadline, classifyIssuerFailures, durable, verification, joint);
+      var token = refresh(deadline, classifyIssuerFailures, durable, verification, joint, discovery);
       cachedSelector = selector;
       return token;
     } finally { refreshLock.unlock(); }
@@ -88,7 +97,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     refreshLock.lock();
     try { clear(); } finally { refreshLock.unlock(); }
   }
-  private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable,boolean verification,boolean joint){
+  private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable,boolean verification,boolean joint,boolean discovery){
     validate();
     try {
       // Custody changes and local rotation must also invalidate a cached token.
@@ -148,7 +157,9 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     catch(Exception e){
       clear();
       if(classifyIssuerFailures){
-        var decision=ProviderFailurePolicy.exception(e);
+        var decision=discovery?ProviderFailurePolicy.exception(e):ProviderFailurePolicy.nonDiscoveryException(e);
+        if(discovery && (decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED ||
+            "PROVIDER_CERTIFICATE_REVOKED".equals(decision.code())))throw new ProviderFailure(decision);
         if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)throw new ProviderFailure(decision);
       }
       throw new ProviderFailure("GATEWAY_TOKEN_UNAVAILABLE");
