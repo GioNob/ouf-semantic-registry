@@ -13,6 +13,7 @@ public class DiscoveryWorker {
   private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(DiscoveryWorker.class);
   // Only the poller holding running may update this flag.
   private boolean frameDenied;
+  @Autowired private StartupDatabase database;
   private final DiscoveryService service;
   private final int batchSize;
   private final AtomicBoolean running=new AtomicBoolean();
@@ -25,6 +26,7 @@ public class DiscoveryWorker {
   }
   @Scheduled(fixedDelayString="${ouf.semantic.discovery-worker.fixed-delay:2s}")
   public void poll(){
+    if(database!=null && !database.started())return;
     if(!running.compareAndSet(false,true))return;
     try{
       for(int claimed=0;claimed<batchSize && !Thread.currentThread().isInterrupted();claimed++){

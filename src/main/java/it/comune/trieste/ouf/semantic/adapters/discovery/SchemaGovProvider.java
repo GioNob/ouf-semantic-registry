@@ -88,6 +88,11 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider,
         gatewayIdentity(auth,verifier.orElse(RateLimitOriginVerifier.UNATTESTED)));
   }
 
+  @jakarta.annotation.PostConstruct
+  void validateLocalCredentials() {
+    if (cfg.enabled()) client.validateLocalCredentials();
+  }
+
   private static String gatewayIdentity(GatewayOAuthProperties auth,RateLimitOriginVerifier verifier){
     // Hash only configuration references. Never open the credential or acquire a token here.
     var fields=com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode()

@@ -1092,7 +1092,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
   }
 
   @ParameterizedTest
-  @CsvSource({"400", "403", "506", "511"})
+  @CsvSource({"400", "403"})
   void blockedNationalDoesNotFallBackAndExplicitMirrorOnlyDoesNotCallNational(int status) throws Exception {
     var directory=mirrorFixture.resolve("snapshot");
     OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
@@ -1157,6 +1157,9 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
       "429,'Mon, 23 Nov 2026 12:00:35 GMT',SEM_DISCOVERY_RATE_LIMITED,35",
       "429,1,SEM_DISCOVERY_RATE_LIMITED,5",
       "429,,SEM_DISCOVERY_RATE_LIMITED,5",
+      "425,,SEM_DISCOVERY_PROVIDER_FAILED,5",
+      "506,35,SEM_DISCOVERY_PROVIDER_FAILED,35",
+      "511,35,SEM_DISCOVERY_PROVIDER_FAILED,35",
       "503,,SEM_DISCOVERY_PROVIDER_FAILED,5",
       "timeout,,SEM_DISCOVERY_PROVIDER_FAILED,5"
   })
@@ -1289,17 +1292,30 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     assertThat(calls).hasValue(1);
   }
 
-  @Test void malformedRetryAfterKeepsThe429VisibleAndBlocksAutomaticRetry(){
-    var decision=ProviderFailurePolicy.http(429,"invalid",Clock.systemUTC());
-    assertThat(decision.kind()).isEqualTo(ProviderFailurePolicy.Kind.BLOCKED);
+  @Test void exhaustedTemporaryStatusesRemainEligibleForGovernedRecovery() {
+    upgrade();
+    assertThat(db.sql("""
+        select bool_and(ouf_sem.discovery_operator_recoverable('PAUSED_EXHAUSTED','PROVIDER_HTTP_' || n))
+        from generate_series(400,599) n where n in (408,425,429) or n>=500
+        """).query(Boolean.class).single()).isTrue();
+  }
+
+  @Test void malformedRetryAfterKeepsThe429VisibleAndResumes(){
+    var decision=ProviderFailurePolicy.http(429,"invalid",Clock.fixed(Instant.EPOCH,ZoneOffset.UTC));
+    assertThat(decision.kind()).isEqualTo(ProviderFailurePolicy.Kind.TRANSIENT);
     var gateway=new SchemaGovFetchFixture(1,VALID);
-    gateway.rejectSearch(decision.code());
+    gateway.failFirstSearch(decision);
+    gateway.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
     var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx);
     UUID request=queueProperty(worker);
     assertThat(worker.executeOne()).isOne();
     var jobs=new DiscoveryJobService(db,worker,List.of(gateway.provider),json);
-    assertThat(jobs.status(request,actor)).containsEntry("recoveryState","BLOCKED")
-        .containsEntry("errorCode","SEM_DISCOVERY_RATE_LIMITED").doesNotContainKey("pollAfterSeconds");
+    assertThat(jobs.status(request,actor)).containsEntry("recoveryState","RETRY_WAIT")
+        .containsEntry("errorCode","SEM_DISCOVERY_RATE_LIMITED").containsKey("pollAfterSeconds");
+    retryDue(request);
+    assertThat(worker.executeOne()).isOne();
+    assertThat(jobs.status(request,actor)).containsEntry("state","SUCCEEDED");
+    gateway.verifySearches(2);
   }
 
   @Test void governedRecoveryResolvesConfigurationIncidentAndPropertyDiscoverySucceeds() throws Exception {

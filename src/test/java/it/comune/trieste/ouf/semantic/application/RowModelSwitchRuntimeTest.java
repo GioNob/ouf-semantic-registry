@@ -82,6 +82,9 @@ class RowModelSwitchRuntimeTest {
     var key = Files.write(temp.resolve("fixture.key"), generator.generateKey().getEncoded());
     csvBasis = (ObjectNode) RowModelV2Test.vector("casi-riferimento/esclusione").get("model");
     csvBasis.remove("result");
+    var credential = Files.writeString(temp.resolve("client-secret"),"fixture");
+    if (credential.getFileSystem().supportedFileAttributeViews().contains("posix"))
+      Files.setPosixFilePermissions(credential,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
     runner = new WebApplicationContextRunner()
         .withPropertyValues("spring.config.location=classpath:/application.yml",
             "spring.datasource.url=" + database.create(),
@@ -92,7 +95,7 @@ class RowModelSwitchRuntimeTest {
             "OUF_SEM_ROW_MODEL_TENANT=" + TENANT, "OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT=" + CLIENT,
             "OUF_SEM_ROW_MODEL_CLIENT_ID=semantic-fixture",
             "OUF_SEM_ROW_MODEL_RELEASE_FILE=" + pins, "OUF_SEM_ROW_MODEL_CATALOG_FILE=" + catalog,
-            "OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE=" + temp.resolve("unused"),
+            "OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE=" + credential,
             "OUF_SEM_ROW_MODEL_TOKEN_ENDPOINT=https://fixture.invalid/token",
             "OUF_SEM_ROW_MODEL_ATTEST_URI=https://fixture.invalid/api/internal/v2/onboarding/row-model/attest",
             "OUF_SEM_ROW_MODEL_INVALIDATE_URI=https://fixture.invalid/api/internal/v2/onboarding/row-model/catalog-changed",
@@ -166,6 +169,8 @@ class RowModelSwitchRuntimeTest {
           });
         })).run(context -> {
           assertThat(context).hasNotFailed();
+          // WebApplicationContextRunner does not invoke Boot application runners.
+          context.getBean("startupHealthIndicator",org.springframework.boot.ApplicationRunner.class).run(null);
           if (enabled) {
             assertThat(context).hasSingleBean(RowModelApi.class).hasSingleBean(RowModelRecoveryApi.class).hasSingleBean(RowModelPins.class);
             assertThat(context.getBean(RowModelNegotiation.class).v2Enabled()).isTrue();

@@ -113,7 +113,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
           throw new ProviderFailure("GATEWAY_TOKEN_INVALID");
         throw failure;
       } catch (java.io.IOException | java.util.concurrent.ExecutionException failure) {
-        if (verification && ProviderFailurePolicy.issuerNetworkFailure(failure)
+        if ((verification || durable) && ProviderFailurePolicy.issuerNetworkFailure(failure)
             || failure instanceof java.util.concurrent.ExecutionException && durable && ProviderFailurePolicy.transportLost(failure))
           throw new ProviderFailure("PROVIDER_UNAVAILABLE");
         throw failure;
@@ -155,6 +155,12 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     }
   }
   private void clear(){cachedSelector=null;cached=null;refreshAt=null;credentialDigest=null;}
+  void validateLocal() {
+    validate();
+    try { secret(); }
+    catch (Exception invalid) { throw new ProviderFailure("GATEWAY_CREDENTIAL_FILE_INVALID"); }
+  }
+
   private void validate() {
     if(cfg==null || !cfg.enabled())throw new ProviderFailure("GATEWAY_AUTH_REQUIRED");
     URI u=cfg.tokenEndpoint();

@@ -101,6 +101,7 @@ class MirrorUpgradeRuntimeTest extends IsolatedDiscoveryContext {
     for (int boot = 0; boot < 2; boot++) {
       startup.run(context -> {
         assertThat(context).hasSingleBean(MirrorDomainProjection.class);
+        context.getBean(MirrorDomainProjection.class).rebuild();
         assertThat(projectedDomains(revision)).containsExactly(NS+"Strumento");
       });
     }
@@ -118,6 +119,7 @@ class MirrorUpgradeRuntimeTest extends IsolatedDiscoveryContext {
     db.update("delete from ouf_sem.mirror_domain_projection");
     assertThat(projectedDomains(revision)).isEmpty();
     startup.run(context -> {
+      context.getBean(MirrorDomainProjection.class).rebuild();
       assertThat(projectedDomains(revision)).containsExactly(NS+"Strumento");
       assertThat(evidence(revision)).isEqualTo(published);
       checkSearch(context.getBean(PublishedBatchSearch.class), revision, set);

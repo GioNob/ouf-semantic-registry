@@ -26,6 +26,9 @@ import org.springframework.transaction.support.TransactionTemplate;
     "ouf.iam.enabled"}, havingValue = "true")
 @EnableConfigurationProperties({RowModelRemoteProperties.class, RowModelNegotiation.class})
 public class RowModelRemoteConfiguration {
+  @org.springframework.beans.factory.annotation.Autowired private StartupDatabase database;
+  private boolean initializing() { return database != null && !database.started(); }
+
   @Bean RowModelGateway rowModelGateway(RowModelRemoteProperties properties, ObjectMapper json,
       RowModelNegotiation negotiation) {
     if (negotiation.codelistV1Enabled() && properties.pinUri() == null)
@@ -149,6 +152,7 @@ public class RowModelRemoteConfiguration {
     var failures = metrics.counter("ouf.semantic.row.model.codelist.recovery.errors");
     var open = metrics.gauge("ouf.semantic.row.model.codelist.open", new AtomicInteger());
     worker.scheduleWithFixedDelay(() -> {
+      if (initializing()) return;
       try {
         open.set(db.queryForObject("select count(*) from ouf_sem.codelist_session where tenant_id=? and state='OPEN'",
             Integer.class, settings.tenant()));
@@ -175,6 +179,7 @@ public class RowModelRemoteConfiguration {
     metrics.gauge("ouf.semantic.row.model.codelist.store.limit", archive, CodelistArchive::bytes);
     var worker = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("codelist-retention").factory());
     worker.scheduleWithFixedDelay(() -> {
+      if (initializing()) return;
       try {
         var report = retention.run();
         released.increment(report.released());
@@ -194,6 +199,7 @@ public class RowModelRemoteConfiguration {
     var worker = Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name("row-model-delivery").factory());
     var failures = metrics.counter("ouf.semantic.row.model.csv.delivery.errors");
     worker.scheduleWithFixedDelay(() -> {
+      if (initializing()) return;
       try {
         remote.deliverPending(actor -> it.comune.trieste.ouf.semantic.api.RowModelApi.deliveryAuthority(runtime, settings, actor));
       } catch (RuntimeException | Error unavailable) { // The executor would drop the schedule.
@@ -227,6 +233,7 @@ public class RowModelRemoteConfiguration {
       private java.time.Instant next = java.time.Instant.EPOCH;
 
       @Override public void run() {
+        if (initializing()) return;
         if (java.time.Instant.now().isBefore(next)) return;
         try {
           builder.advance(catalog.admittedForIndex());
@@ -263,6 +270,7 @@ public class RowModelRemoteConfiguration {
     var csvStopped = metrics.gauge("ouf.semantic.row.model.csv.stopped", new AtomicInteger());
     var failures = metrics.counter("ouf.semantic.row.model.notifications.errors");
     worker.scheduleWithFixedDelay(() -> {
+      if (initializing()) return;
       RowModelCatalog.Revision validated = null;
       try {
         validated = catalog.poll().revision();

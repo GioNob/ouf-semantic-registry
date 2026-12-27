@@ -27,7 +27,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 @org.springframework.boot.context.properties.EnableConfigurationProperties(ProviderCapacityProfile.class)
-public class DiscoveryService implements org.springframework.beans.factory.SmartInitializingSingleton {
+public class DiscoveryService {
   private static final Logger log=LoggerFactory.getLogger(DiscoveryService.class);
   private static final int COMPACT_TEXT_BYTES=160;
   private static final String NO_CANDIDATE="NO_CREDIBLE_CANDIDATE";
@@ -93,8 +93,6 @@ public class DiscoveryService implements org.springframework.beans.factory.Smart
     frame=new DiscoveryFrame(db,DiscoveryJobService.hash(write(List.of("discovery-frame-v1",
         authority,Objects.toString(workerVersion,""),sourcePolicy.name(),capacity.toString(),recovery.toString(),inventory))));
   }
-
-  @Override public void afterSingletonsInstantiated(){initializeFrame();}
 
   public void initializeFrame(){
     transactions.executeWithoutResult(tx->frame.initialize());

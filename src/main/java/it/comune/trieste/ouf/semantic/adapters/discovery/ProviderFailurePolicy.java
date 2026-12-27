@@ -38,7 +38,7 @@ public final class ProviderFailurePolicy {
 
   // D-174 applies to both legs of a verification PIN, including token renewal.
   static Decision verification(int status, java.net.http.HttpHeaders headers) {
-    if (status != 408 && status != 429 && (status < 500 || status >= 600))
+    if (status != 408 && status != 425 && status != 429 && (status < 500 || status >= 600))
       return blocked("PROVIDER_HTTP_" + status);
     var hints = headers.allValues("Retry-After");
     Duration delay = Duration.ZERO;
@@ -61,7 +61,7 @@ public final class ProviderFailurePolicy {
 
   public static Decision http(int status, String retryAfter, Clock clock) {
     if(status<100 || status>599)return blocked("PROVIDER_UNKNOWN");
-    boolean transientStatus=status==408 || status==429 || status==500 || status==502 || status==503 || status==504;
+    boolean transientStatus=status==408 || status==425 || status==429 || status>=500;
     Duration delay=Duration.ZERO;
     if(transientStatus && retryAfter!=null) {
       try {
@@ -75,7 +75,7 @@ public final class ProviderFailurePolicy {
             ZonedDateTime.parse(value,DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
         if(delay.isNegative())delay=Duration.ZERO;
       }catch(RuntimeException invalid){
-        return blocked(status==429?"PROVIDER_HTTP_429_RETRY_AFTER_INVALID":"PROVIDER_RETRY_AFTER_INVALID");
+        delay=Duration.ZERO; // A malformed hint cannot turn an outage into a refusal.
       }
     }
     // The persistent scheduler decides exhaustion against its original budget.

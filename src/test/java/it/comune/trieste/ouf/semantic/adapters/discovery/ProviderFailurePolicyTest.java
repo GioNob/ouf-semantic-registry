@@ -9,6 +9,16 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class ProviderFailurePolicyTest {
+  @Test void temporaryEvenWithBrokenHint() {
+    var clock = Clock.fixed(java.time.Instant.EPOCH, java.time.ZoneOffset.UTC);
+    for (int status=400; status<600; status++) {
+      if (status<500 && status!=408 && status!=425 && status!=429) continue;
+      var decision = ProviderFailurePolicy.http(status,"bad",clock);
+      assertThat(decision.kind()).as("HTTP %s",status).isEqualTo(ProviderFailurePolicy.Kind.TRANSIENT);
+      assertThat(decision.retryAfter()).isZero();
+      assertThat(ProviderFailurePolicy.code(decision.code())).isEqualTo(decision);
+    }
+  }
   @Test void nationalProviderStillHonorsHttpDates() {
     var clock = Clock.fixed(java.time.Instant.parse("2099-12-31T23:59:00Z"),java.time.ZoneOffset.UTC);
     assertThat(ProviderFailurePolicy.http(503,"Fri, 01 Jan 2100 00:00:00 GMT",clock).retryAfter())

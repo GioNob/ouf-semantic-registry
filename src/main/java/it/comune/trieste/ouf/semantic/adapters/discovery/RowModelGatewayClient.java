@@ -38,6 +38,9 @@ public final class RowModelGatewayClient implements RowModelGateway {
     invalidate = tokens("ouf.onboarding.row-model.invalidate", json);
   }
 
+  @jakarta.annotation.PostConstruct
+  void validateLocalCredentials() { attest.validateLocal(); }
+
   private ClientCredentialsTokenSource tokens(String scope, ObjectMapper json) {
     return new ClientCredentialsTokenSource(new GatewayOAuthProperties(true, config.tokenEndpoint(),
         config.clientId(), config.clientSecretFile(), scope, Duration.ofSeconds(5), Duration.ofSeconds(10), 32768), json, v2);

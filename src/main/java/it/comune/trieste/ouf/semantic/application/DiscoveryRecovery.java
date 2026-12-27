@@ -432,9 +432,9 @@ final class DiscoveryRecovery {
           where d.provider_id=:provider and (d.state in ('BLOCKED','PAUSED_EXHAUSTED')
             or (d.state='RETRY_WAIT' and d.next_attempt_at is null))
             and d.active_request is null and d.busy_until is null and i.state='OPEN'
-            and i.code in ('PROVIDER_HTTP_408','PROVIDER_HTTP_429','PROVIDER_HTTP_500','PROVIDER_HTTP_502',
-              'PROVIDER_HTTP_503','PROVIDER_HTTP_504','PROVIDER_TIMEOUT','PROVIDER_UNAVAILABLE',
-              'PROVIDER_HTTP_401','PROVIDER_HTTP_403','GATEWAY_TOKEN_INVALID')
+            and (i.code ~ '^PROVIDER_HTTP_5[0-9]{2}$' or i.code in ('PROVIDER_HTTP_408','PROVIDER_HTTP_425',
+              'PROVIDER_HTTP_429','PROVIDER_TIMEOUT','PROVIDER_UNAVAILABLE',
+              'PROVIDER_HTTP_401','PROVIDER_HTTP_403','GATEWAY_TOKEN_INVALID'))
             and %s<=clock_timestamp()
           order by i.last_seen_at,d.dependency_id limit 1 for update of d skip locked
         )

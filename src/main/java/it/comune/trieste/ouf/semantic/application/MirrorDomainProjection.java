@@ -2,7 +2,6 @@ package it.comune.trieste.ouf.semantic.application;
 
 import java.util.UUID;
 import org.apache.jena.vocabulary.RDFS;
-import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -10,12 +9,10 @@ import org.springframework.stereotype.Component;
 /** Historical adoptions have no live attestation. Their asserted domains are search evidence only. */
 @Component
 @ConditionalOnProperty(name = "ouf.semantic.row-model.live-catalog", havingValue = "true")
-final class MirrorDomainProjection implements SmartInitializingSingleton {
+final class MirrorDomainProjection {
   private final JdbcTemplate db;
 
   MirrorDomainProjection(JdbcTemplate db) { this.db = db; }
-
-  @Override public void afterSingletonsInstantiated() { rebuild(); }
 
   void rebuild() {
     // Immutable inputs, one bounded model at a time. Concurrent replicas derive identical rows.

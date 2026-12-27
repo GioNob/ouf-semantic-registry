@@ -161,17 +161,23 @@ class RowModelRecoveryTest {
   }
 
   static org.springframework.boot.test.context.runner.WebApplicationContextRunner remoteContext(
-      java.nio.file.Path temp, java.nio.file.Path file, RowModelRemote remote) {
+      java.nio.file.Path temp, java.nio.file.Path file, RowModelRemote remote) throws java.io.IOException {
+    var credential = java.nio.file.Files.writeString(temp.resolve("client-secret"),"fixture");
+    if (credential.getFileSystem().supportedFileAttributeViews().contains("posix"))
+      java.nio.file.Files.setPosixFilePermissions(credential,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    var database = mock(StartupDatabase.class);
+    when(database.started()).thenReturn(true);
     String prefix = "ouf.semantic.row-model.remote.";
     String endpoint = "https://gateway.invalid/api/internal/v2/onboarding/row-model/";
     return new org.springframework.boot.test.context.runner.WebApplicationContextRunner()
         .withPropertyValues("ouf.semantic.row-model.enabled=true", "ouf.semantic.row-model.remote-enabled=true",
             "ouf.iam.enabled=true", "ouf.semantic.row-model.csv-key-file=" + file, prefix + "tenant=test",
             prefix + "onboarding-client=owner", prefix + "client-id=semantic", prefix + "release-file=" + temp.resolve("release"),
-            prefix + "catalog-file=" + temp.resolve("catalog"), prefix + "client-secret-file=" + temp.resolve("unused"),
+            prefix + "catalog-file=" + temp.resolve("catalog"), prefix + "client-secret-file=" + credential,
             prefix + "attest-uri=" + endpoint + "attest", prefix + "invalidate-uri=" + endpoint + "catalog-changed",
             prefix + "token-endpoint=https://issuer.invalid/token")
         .withBean(com.fasterxml.jackson.databind.ObjectMapper.class, com.fasterxml.jackson.databind.ObjectMapper::new)
+        .withBean(StartupDatabase.class, () -> database)
         .withBean(JdbcTemplate.class, () -> mock(JdbcTemplate.class))
         .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
         .withBean(it.comune.trieste.ouf.authorization.LocalAuthorization.class,
