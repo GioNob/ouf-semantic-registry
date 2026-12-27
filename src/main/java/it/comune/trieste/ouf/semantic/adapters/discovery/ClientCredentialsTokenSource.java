@@ -158,8 +158,8 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
       clear();
       if(classifyIssuerFailures){
         var decision=discovery?ProviderFailurePolicy.exception(e):ProviderFailurePolicy.nonDiscoveryException(e);
-        if(discovery && (decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED ||
-            "PROVIDER_CERTIFICATE_REVOKED".equals(decision.code())))throw new ProviderFailure(decision);
+        if((discovery && decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED) ||
+            "PROVIDER_CERTIFICATE_REVOKED".equals(decision.code()))throw new ProviderFailure(decision);
         if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)throw new ProviderFailure(decision);
       }
       throw new ProviderFailure("GATEWAY_TOKEN_UNAVAILABLE");

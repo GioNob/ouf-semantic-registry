@@ -124,7 +124,7 @@ public final class ProviderFailurePolicy {
       unavailable |= nested instanceof UnknownHostException || nested instanceof ConnectException;
       if(nested instanceof InterruptedException)return new Decision(Kind.INTERRUPTED,"PROVIDER_INTERRUPTED",Duration.ZERO);
     }
-    if(tls)return discovery?code("PROVIDER_TLS_UNPROVEN"):blocked("PROVIDER_TLS_UNPROVEN");
+    if(tls)return code("PROVIDER_TLS_UNPROVEN");
     if(discovery && (unavailable || transportLost(error)))return code("PROVIDER_UNAVAILABLE");
     Throwable cause=error;
     for(int depth=0;depth<8 && cause.getCause()!=null && (cause instanceof ExecutionException
@@ -133,7 +133,7 @@ public final class ProviderFailurePolicy {
       cause=cause.getCause();
     if(cause instanceof BoundedGatewayClient.ProviderFailure failure)return failure.decision();
     if(cause instanceof InterruptedException)return new Decision(Kind.INTERRUPTED,"PROVIDER_INTERRUPTED",Duration.ZERO);
-    if(cause instanceof SSLException)return discovery?code("PROVIDER_TLS_UNPROVEN"):blocked("PROVIDER_TLS_UNPROVEN");
+    if(cause instanceof SSLException)return code("PROVIDER_TLS_UNPROVEN");
     if(cause instanceof HttpTimeoutException || cause instanceof TimeoutException)
       return new Decision(Kind.TRANSIENT,"PROVIDER_TIMEOUT",Duration.ZERO);
     if(cause instanceof ConnectException || cause instanceof UnknownHostException)

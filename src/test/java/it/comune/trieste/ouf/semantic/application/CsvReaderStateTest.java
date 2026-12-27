@@ -37,7 +37,7 @@ class CsvReaderStateTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"PROVIDER_HTTP_503", "PROVIDER_HTTP_429", "PROVIDER_INTERRUPTED",
-      "PROVIDER_UNKNOWN", "NEW_TRANSPORT_FAILURE"})
+      "CLIENT_CERTIFICATE_INVALID", "PROVIDER_TLS_UNPROVEN", "PROVIDER_UNKNOWN", "NEW_TRANSPORT_FAILURE"})
   void providerFailurePausesOnTheAffectedRoute(String code) {
     var claim = store.open("scope", CsvReaderRecovery.PREFIX + "intent");
     var wait = Duration.ofHours(2);
@@ -50,7 +50,7 @@ class CsvReaderStateTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"CLIENT_CERTIFICATE_INVALID", "PROVIDER_TLS_UNPROVEN", "GATEWAY_AUTH_CONFIGURATION_INVALID"})
+  @ValueSource(strings = {"PROVIDER_CERTIFICATE_REVOKED", "GATEWAY_AUTH_CONFIGURATION_INVALID"})
   void identityAndConfigurationFailuresStop(String code) {
     assertThat(RowModelFailure.readerRetry(new RowModelGateway.Unavailable(Duration.ZERO, code))).isNull();
   }

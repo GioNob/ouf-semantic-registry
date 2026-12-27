@@ -86,11 +86,16 @@ class CodelistPinClientTest {
             "Content-Type",List.of("application/json")), (k,v) -> true));
         when(response.body()).thenReturn(json.writeValueAsBytes(vector.at("/response/body")));
         var captured = new java.util.concurrent.atomic.AtomicReference<HttpRequest>();
-        http.when(() -> BoundedResponseBody.send(any(),any(),eq(2097152))).thenAnswer(call -> {
-          captured.set(call.getArgument(1)); return response;
-        });
-        var bytes = gateway.verificationPin(UUID.fromString(verify.get("profileId").asText()),
-            verify.get("profileVersion").intValue(), () -> {},group);
+        var profile = UUID.fromString(verify.get("profileId").asText());
+        var version = verify.get("profileVersion").intValue();
+        http.when(() -> BoundedResponseBody.send(any(),any(),eq(2097152)))
+            .thenThrow(new java.util.concurrent.ExecutionException(new javax.net.ssl.SSLHandshakeException("rotation")))
+            .thenAnswer(call -> { captured.set(call.getArgument(1)); return response; });
+        var paused = assertThrows(RowModelGateway.Unavailable.class,
+            () -> gateway.verificationPin(profile, version, () -> {}, group));
+        assertEquals("PIN", paused.route);
+        assertEquals("PROVIDER_TLS_UNPROVEN", paused.getMessage());
+        var bytes = gateway.verificationPin(profile, version, () -> {}, group);
         assertEquals(vector.at("/response/body"),json.readTree(bytes));
         var request = captured.get();
         assertEquals("GET",request.method());

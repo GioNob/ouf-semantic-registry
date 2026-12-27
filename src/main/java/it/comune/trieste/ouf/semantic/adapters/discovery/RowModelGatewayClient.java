@@ -194,8 +194,8 @@ public final class RowModelGatewayClient implements RowModelGateway {
       var response = BoundedResponseBody.send(http, builder.build(), joint || tokens == evidence || tokens == pin
           ? RowModelRemote.LIMIT : 65536);
       if (v2) requireCertificate(response);
+      if (response.statusCode() == 401) tokens.discard();
       if (joint) {
-        if (response.statusCode()==401) tokens.discard();
         return acceptJoint(response,route(tokens));
       }
       if (verification) return acceptPin(response);
@@ -210,7 +210,6 @@ public final class RowModelGatewayClient implements RowModelGateway {
         }
       }
       if (response.statusCode() == 401) {
-        tokens.discard();
         throw new CredentialFailure("GATEWAY_TOKEN_REJECTED", route(tokens));
       }
       if (v2 && tokens == invalidate && response.statusCode() == 200) throw new Rejected();
@@ -219,8 +218,9 @@ public final class RowModelGatewayClient implements RowModelGateway {
       // The final fence ran before dispatch. The checkpoint owner classifies its database failure.
       throw local;
     } catch (Unavailable failure) {
-      if (!joint && verification && failure.getMessage() != null && failure.getMessage().startsWith("CLIENT_CERTIFICATE"))
-        throw new Rejected();
+      if (!joint && verification && "CLIENT_CERTIFICATE_MISSING".equals(failure.getMessage())) throw new Rejected();
+      if ("CLIENT_CERTIFICATE_INVALID".equals(failure.getMessage()))
+        throw new Unavailable(failure.retryAfter, failure.getMessage(), route(tokens));
       throw failure;
     } catch (CredentialFailure | Rejected | SecurityException | RowModelRemote.Stale
         | RowModelCatalog.Unavailable e) {
@@ -233,6 +233,9 @@ public final class RowModelGatewayClient implements RowModelGateway {
       throw new Rejected();
     } catch (Exception e) {
       var decision = ProviderFailurePolicy.nonDiscoveryException(e);
+      if ("PROVIDER_CERTIFICATE_REVOKED".equals(decision.code())) throw new Rejected();
+      if ("PROVIDER_TLS_UNPROVEN".equals(decision.code()))
+        throw new Unavailable(decision.retryAfter(), decision.code(), route(tokens));
       if (e instanceof BoundedGatewayClient.ProviderFailure) {
         switch (decision.code()) {
           case "GATEWAY_CREDENTIAL_FILE_INVALID", "GATEWAY_TOKEN_INVALID", "GATEWAY_TOKEN_REJECTED",

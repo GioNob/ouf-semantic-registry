@@ -9,6 +9,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class ProviderFailurePolicyTest {
+  @Test void verificationAndIssuerWaitForHandshake() {
+    var failure = new java.util.concurrent.ExecutionException(new javax.net.ssl.SSLHandshakeException("fixture"));
+    assertThat(ProviderFailurePolicy.nonDiscoveryException(failure))
+        .isEqualTo(ProviderFailurePolicy.code("PROVIDER_TLS_UNPROVEN"));
+  }
   @Test void discoveryWaitsForTlsAndTransport(){
     for(var cause:java.util.List.of(new javax.net.ssl.SSLHandshakeException("fixture"),
         new java.security.cert.CertificateExpiredException(),new java.security.cert.CertPathBuilderException(),

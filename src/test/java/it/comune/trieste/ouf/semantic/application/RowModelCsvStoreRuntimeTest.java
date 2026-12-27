@@ -257,6 +257,28 @@ class RowModelCsvStoreRuntimeTest {
     assertThat(state()).isEqualTo("EXHAUSTED/128/0");
   }
 
+  @Test void tlsRotationResumesReservedPagesWithoutResettingTheBudget() throws Exception {
+    var intent = CsvReaderRecovery.PREFIX + TlsIdentityTest.identity(TlsIdentityTest.verified("primo"));
+    var store = restart(0);
+    var first = store.open(scope, intent);
+    store.append(first, first.cursor(), 1, page);
+    assertThatThrownBy(() -> store.attempt(first, () -> {
+      throw new RowModelGateway.Unavailable(Duration.ZERO, "PROVIDER_TLS_UNPROVEN", "PIN");
+    })).isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThat(state()).isEqualTo("PAUSED/1/1");
+    assertThatThrownBy(() -> restart(1).open(scope, intent)).isInstanceOf(RowModelGateway.Unavailable.class);
+    var resumed = restart(7200);
+    for (String other : java.util.List.of("altro-ruolo", "altra-installazione")) {
+      var different = CsvReaderRecovery.PREFIX + TlsIdentityTest.identity(TlsIdentityTest.verified(other));
+      assertThatThrownBy(() -> resumed.open(scope, different)).isInstanceOf(RowModelRemote.Stale.class);
+    }
+    var next = resumed.open(scope, CsvReaderRecovery.PREFIX + TlsIdentityTest.identity(TlsIdentityTest.verified("rinnovato")));
+    assertThat(next.session()).isEqualTo(first.session());
+    assertThat(next.deadline()).isEqualTo(first.deadline());
+    assertThat(next.attempt()).isEqualTo(2);
+    assertThat(resumed.load(next, 0)).isEqualTo(page);
+  }
+
   @Test void postgresStatementTimeoutResumesTheSameSessionAfterRollback() {
     var store = restart(0);
     var first = store.open(scope, "intent");

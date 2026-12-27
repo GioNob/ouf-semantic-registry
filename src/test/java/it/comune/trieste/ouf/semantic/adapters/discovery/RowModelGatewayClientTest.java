@@ -168,7 +168,7 @@ class RowModelGatewayClientTest {
         assertThatThrownBy(renew::get).hasMessage("PROVIDER_UNAVAILABLE")
             .satisfies(e -> assertThat(ProviderFailurePolicy.exception(e).kind()).isEqualTo(ProviderFailurePolicy.Kind.TRANSIENT));
       assertThatThrownBy(tokens::get).hasMessage("GATEWAY_TOKEN_UNAVAILABLE");
-      assertThatThrownBy(renew::get).hasMessage("GATEWAY_TOKEN_UNAVAILABLE");
+      assertThatThrownBy(renew::get).hasMessage("PROVIDER_TLS_UNPROVEN");
       when(ok.statusCode()).thenReturn(403, 200);
       when(ok.body()).thenReturn(new byte[]{'{'});
       assertThatThrownBy(renew::get).hasMessage("GATEWAY_TOKEN_REJECTED");
@@ -189,7 +189,9 @@ class RowModelGatewayClientTest {
           .isInstanceOf(RowModelGatewayClient.CredentialFailure.class).hasMessage("GATEWAY_TOKEN_UNAVAILABLE");
       assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, true)).isInstanceOf(RowModelGateway.Unavailable.class);
       assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, true)).isInstanceOf(RowModelGateway.Unavailable.class);
-      for (String code : java.util.List.of("GATEWAY_TOKEN_UNAVAILABLE", "GATEWAY_TOKEN_REJECTED", "GATEWAY_TOKEN_UNAVAILABLE"))
+      assertThatThrownBy(() -> gateway.verificationPin(profile, 1, noDispatch, null))
+          .isInstanceOf(RowModelGateway.Unavailable.class).hasMessage("PROVIDER_TLS_UNPROVEN");
+      for (String code : java.util.List.of("GATEWAY_TOKEN_REJECTED", "GATEWAY_TOKEN_UNAVAILABLE"))
         assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, true))
             .isInstanceOf(RowModelGatewayClient.CredentialFailure.class).hasMessage(code);
       assertThatThrownBy(() -> gateway.csvEvidence(request, noDispatch)).isInstanceOf(RowModelGateway.Unavailable.class);
@@ -293,7 +295,8 @@ class RowModelGatewayClientTest {
         "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
         endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", file);
     var session = mock(SSLSession.class);
-    when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{mock(X509Certificate.class)});
+    var original = it.comune.trieste.ouf.semantic.application.TlsIdentityTest.verified("primo");
+    when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{original});
     java.util.function.Function<String,HttpResponse<byte[]>> token = suffix -> {
       HttpResponse<byte[]> issued = mock(HttpResponse.class);
       when(issued.statusCode()).thenReturn(200);
@@ -338,6 +341,14 @@ class RowModelGatewayClientTest {
       script.add(() -> answer.apply(204));
       gateway.catalogChanged(body);
       assertThat(called).containsExactly("token", "catalog-changed", "token", "catalog-changed", "catalog-changed", "catalog-changed");
+      // A JVM restart replaces both the default JSSE context and the in-memory token cache.
+      called.clear();
+      var renewed = it.comune.trieste.ouf.semantic.application.TlsIdentityTest.verified("rinnovato");
+      when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{renewed});
+      script.add(() -> token.apply(""));
+      script.add(() -> answer.apply(204));
+      new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true).catalogChanged(body);
+      assertThat(called).containsExactly("token", "catalog-changed");
       assertThat(script).isEmpty();
     }
   }
