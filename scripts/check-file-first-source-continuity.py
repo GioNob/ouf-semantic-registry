@@ -67,6 +67,7 @@ expected.add('src/main/resources/db/migration/V51__codelist_v2_rebuild.sql')
 expected.add('src/main/resources/db/migration/V52__codelist_v3.sql')
 expected.add('src/main/resources/db/migration/V53__ontopia_admission_rules.sql')
 expected.add('src/main/resources/db/migration/V54__codelist_retention.sql')
+expected.add('src/main/resources/db/migration/V55__discovery_transient_http.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
 versions = sorted(int(Path(p).name[1:].split('__', 1)[0]) for p in actual)
 if actual != expected or versions != list(range(1, 55)):
