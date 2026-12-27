@@ -241,7 +241,7 @@ b0c4a634138e8f1ed5ca5dfd05d3bba167e74a22cd5735ae6997410351e1b730  src/main/java/
 3ad35f8d62c96154352b1e1eee91f15f7edca7a3e0286b82a811d4cc19f691d3  src/main/java/it/comune/trieste/ouf/semantic/application/ColumnIndex.java
 f9238b4aeb5010f4a1af84f820e2a4b49b44312fd1d1d805770ee3080cb58d1b  src/main/java/it/comune/trieste/ouf/semantic/application/ColumnLexicon.java
 34e725ae3907cfb2e8842ae2fd03077b60aa251ced3d843f49428e1a7d81e7df  src/main/java/it/comune/trieste/ouf/semantic/application/ColumnMeaning.java
-0defb7c16b46cc7923f2f8e361ec5da300bbe5bde499c813b47b2fbe2eb9c424  src/main/java/it/comune/trieste/ouf/semantic/application/ColumnRanking.java
+41339dec2f3cfbdaa3f8034432fe728140bfd3b3a06b3b36536e57e30d00d1f9  src/main/java/it/comune/trieste/ouf/semantic/application/ColumnRanking.java
 9b30da62b6c01e4c913d78ee34920eba0933ea4b808ae19d91c40dca53c890ac  src/main/java/it/comune/trieste/ouf/semantic/application/ColumnSearch.java
 8ff89ef0f01dc33769a3a07ec7e30a91c9475d1783a658d49ab1aa775b2bb69a  src/main/java/it/comune/trieste/ouf/semantic/application/CsvReaderBinding.java
 86983c09168bf4803590db4713827b4f6475c03ad1b0cb91cb39275c49e2436d  src/main/java/it/comune/trieste/ouf/semantic/application/CsvReaderProofs.java
@@ -440,7 +440,7 @@ a017ed8adfe8accb77c87156ad43abe89a0d1f92d2141f96bbfab1056c995223  src/test/java/
 bb875a385cb4b6a693829b2a7e1744623d3e25b2114e8ab7458bd3f4d33d20b3  src/test/java/it/comune/trieste/ouf/semantic/application/ColumnMeaningTest.java
 0c4a39466af7e913f265878f70f264360298c34847118351c74ed94ab022944d  src/test/java/it/comune/trieste/ouf/semantic/application/ColumnMeasureTest.java
 57466c8d037d5229034cbfb4c9396cd6f039cbdcd1017c4babea2c00c0c029e2  src/test/java/it/comune/trieste/ouf/semantic/application/ColumnPublicationRuntimeTest.java
-6df9b77038695696f5b3cbe52176c550f27b1d9e0e202deba0fb7f8cc996141a  src/test/java/it/comune/trieste/ouf/semantic/application/ColumnVocabularyTest.java
+dd765b2bdd05667304e6a705ea519d46de4b0ca7991f82e1a451b4a0ca96a82b  src/test/java/it/comune/trieste/ouf/semantic/application/ColumnVocabularyTest.java
 2db8c88f287aba151ff72f4caf7e17ad20f3da745f8712b05fd07c78e8f8af58  src/test/java/it/comune/trieste/ouf/semantic/application/CsvReaderStateTest.java
 1f338910cae89069245f06c89aade2380c8f2aa90892e0bde34d363c234a5b29  src/test/java/it/comune/trieste/ouf/semantic/application/DiscoveryCandidatePageRuntimeTest.java
 bb5697cdca21753aa97f7bb8d0db02920911c4dc349dd5f27212e271dd2c000b  src/test/java/it/comune/trieste/ouf/semantic/application/DiscoveryFixtures.java

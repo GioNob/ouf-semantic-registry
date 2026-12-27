@@ -289,4 +289,58 @@ class ColumnProposalsTest {
           for (var h : hits) System.out.println("PROPOSTE   "+h.score()+" "+h.label()+" "+h.reasons());
         }
   }
+
+  /** The rules the Gateway applies to every answer: one broken proposal makes it refuse all the columns. */
+  static List<String> broken(Result result, int limit) {
+    var wrong = new ArrayList<String>();
+    var hits = result.hits();
+    if (hits.size()>limit || result.hasMore() && hits.size()<limit) wrong.add("SIZE");
+    var seen = new HashSet<List<Object>>();
+    for (int i=0; i<hits.size(); i++) {
+      var h = hits.get(i);
+      if (h.path().isEmpty() || h.path().size()>4 || new HashSet<>(h.path()).size()!=h.path().size()) wrong.add("PATH "+h.path());
+      if (!h.path().getLast().equals(h.semanticId())) wrong.add("LAST "+h.path());
+      for (String iri : h.path()) if (!iri.matches("[A-Za-z][A-Za-z0-9+.-]*:[^\\s<>\"{}|\\\\^`\\x00-\\x1f]+")) wrong.add("IRI "+iri);
+      int label = h.label().codePointCount(0,h.label().length());
+      if (label<1 || label>90) wrong.add("LABEL "+label);
+      if (h.semanticVersion()==null || h.semanticVersion().isEmpty() || h.semanticVersion().length()>128) wrong.add("VERSION "+h.semanticId());
+      if (h.score()<0 || h.score()>13000) wrong.add("SCORE "+h.score());
+      if (h.reasons().isEmpty() || h.reasons().size()>6 || new HashSet<>(h.reasons()).size()!=h.reasons().size())
+        wrong.add("REASONS "+h.reasons()+" "+h.path());
+      if (!seen.add(List.of(h.path(),h.revisionId()))) wrong.add("TWICE "+h.path());
+    }
+    var order = Comparator.comparingInt(Hit::score).reversed().thenComparingInt(h -> h.path().size())
+        .thenComparing(h -> String.join("\0",h.path()));
+    for (int i=1; i<hits.size(); i++) if (order.compare(hits.get(i-1),hits.get(i))>0) wrong.add("ORDER");
+    return wrong;
+  }
+
+  @Test @EnabledIfSystemProperty(named = "column.mirror.dir", matches = ".+")
+  void everyAnswerOfTheWholeCatalogueIsReadable() throws Exception {
+    var search = search(new OntopiaMirrorProvider(RowModelMirror.settings(Path.of(System.getProperty("column.mirror.dir"))),true));
+    var titles = List.of("codice impianto","nome","comune","indirizzo","disciplina","posti spettatori","coperto","data apertura",
+        "tipo","descrizione","stato","numero","sede","gestore","orario","telefono","parte di","relazione","zona","ente");
+    var count = new TreeMap<String,Integer>();
+    var example = new TreeMap<String,String>();
+    int asked = 0;
+    var rows = search.index.nodes.keySet().stream().filter(r -> r.size()==1).sorted(Comparator.comparing(Object::toString))
+        .filter(r -> r.iterator().next().matches(System.getProperty("column.rows",".*"))).toList();
+    for (var row : rows) for (var shape : Shape.values()) for (int at=0; at<titles.size(); at+=5) {
+      var intents = new ArrayList<Intent>();
+      for (String title : titles.subList(at,at+5)) intents.add(new Intent("i"+intents.size(),title,List.of("it"),
+          TableDiscovery.DataType.STRING,shape,false,shape==Shape.INTEGER ? "INTEGER_V1" : shape==Shape.DATE ? "DATE_ISO_V1" : null));
+      var results = search.index.search(new Request(SET,row.iterator().next(),3,5,intents)).results();
+      for (int i=0; i<results.size(); i++) {
+        asked++;
+        for (String wrong : broken(results.get(i),5)) {
+          count.merge(wrong.split(" ")[0],1,Integer::sum);
+          example.putIfAbsent(wrong.split(" ")[0]+(row.iterator().next().endsWith("PointOfInterest") ? " POI" : ""),
+              row+" «"+intents.get(i).title()+"» "+shape+" "+wrong);
+        }
+      }
+    }
+    System.out.println("CONTRATTO chieste="+asked+" rotte="+count);
+    example.forEach((k,v) -> System.out.println("CONTRATTO "+k+": "+v));
+    assertThat(count).isEmpty();
+  }
 }

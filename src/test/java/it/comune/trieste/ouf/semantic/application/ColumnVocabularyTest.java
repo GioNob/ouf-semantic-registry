@@ -34,6 +34,11 @@ class ColumnVocabularyTest {
       f:Ottica a owl:Class ; rdfs:label "Ottica"@it ; rdfs:isDefinedBy f: .
       f:Guardiano a owl:Class ; rdfs:label "Guardiano"@it ; rdfs:isDefinedBy f: .
       f:Cosa a owl:Class ; rdfs:label "Cosa"@it ; rdfs:isDefinedBy f: .
+      f:Bacino a owl:Class ; rdfs:label "Bacino"@it ; rdfs:isDefinedBy f: .
+      f:haBacino a owl:ObjectProperty ; rdfs:label "ha bacino"@it ; rdfs:isDefinedBy f: ;
+        rdfs:domain [ owl:unionOf (f:Faro f:Bacino) ] ; rdfs:range f:Bacino .
+      v:bacini a skos:ConceptScheme ; rdfs:label "Bacini"@it .
+      v:b1 a skos:Concept, f:Bacino ; skos:inScheme v:bacini ; skos:prefLabel "Cinque"@it ; skos:notation "5" .
       f:haMolo a owl:ObjectProperty ; rdfs:label "ha molo"@it ; rdfs:isDefinedBy f: ; rdfs:domain f:Faro ; rdfs:range f:Molo .
       f:haApprodo a owl:ObjectProperty ; rdfs:label "ha approdo"@it ; rdfs:isDefinedBy f: ;
         rdfs:domain [ owl:unionOf (f:Faro f:Molo) ] ; rdfs:range f:Approdo .
@@ -85,7 +90,7 @@ class ColumnVocabularyTest {
 
   @Test void onlyActiveSelectiveVocabulariesMakeADestination() {
     assertThat(terms.values()).filteredOn(ColumnIndex.Term::vocabulary).extracting(ColumnIndex.Term::iri)
-        .containsExactlyInAnyOrder(F+"haPorto",F+"haLampada",F+"hasPattern");
+        .containsExactlyInAnyOrder(F+"haPorto",F+"haLampada",F+"hasPattern",F+"haBacino");
   }
 
   @Test void aCategoryIsProposedBeforeItsTexts() {
@@ -110,6 +115,11 @@ class ColumnVocabularyTest {
     assertThat(paths("molo porto").getFirst()).containsExactly(F+"haMolo",F+"haApprodo",F+"haPorto");
     for (String title : List.of("codice porto","nome porto"))
       assertThat(paths(title).getFirst()).containsExactly(F+"haApprodo",F+"haPorto");
+  }
+
+  /** A link that also leaves its own destination would name itself twice, and one such path makes the whole answer unreadable. */
+  @Test void aLinkIsNeverTakenTwice() {
+    assertThat(paths("bacino")).startsWith(List.of(F+"haBacino")).allSatisfy(path -> assertThat(path).doesNotHaveDuplicates());
   }
 
   @Test void aRealTextRemainsText() {
