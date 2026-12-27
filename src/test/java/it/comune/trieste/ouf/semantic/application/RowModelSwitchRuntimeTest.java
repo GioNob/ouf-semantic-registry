@@ -170,7 +170,7 @@ class RowModelSwitchRuntimeTest {
         })).run(context -> {
           assertThat(context).hasNotFailed();
           // WebApplicationContextRunner does not invoke Boot application runners.
-          context.getBean("startupHealthIndicator",org.springframework.boot.ApplicationRunner.class).run(null);
+          context.getBean("dbHealthIndicator",org.springframework.boot.ApplicationRunner.class).run(null);
           if (enabled) {
             assertThat(context).hasSingleBean(RowModelApi.class).hasSingleBean(RowModelRecoveryApi.class).hasSingleBean(RowModelPins.class);
             assertThat(context.getBean(RowModelNegotiation.class).v2Enabled()).isTrue();

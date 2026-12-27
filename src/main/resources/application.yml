@@ -14,10 +14,9 @@ spring:
     schemas: ouf_sem
     default-schema: ouf_sem
 management:
-  health.db.enabled: false # The startup indicator owns database sampling and tolerates one miss.
   endpoints.web.exposure.include: health,info,prometheus,metrics
   endpoint.health.probes.enabled: true
-  endpoint.health.group.readiness.include: readinessState,discoveryFrame,startup
+  endpoint.health.group.readiness.include: readinessState,discoveryFrame,db
   endpoint.health.group.readiness.show-details: always
   metrics:
     tags:

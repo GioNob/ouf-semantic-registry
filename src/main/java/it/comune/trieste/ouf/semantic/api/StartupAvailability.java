@@ -14,7 +14,8 @@ import org.springframework.context.annotation.*;
 import org.springframework.core.Ordered;
 import org.springframework.scheduling.annotation.Scheduled;
 
-@Configuration(value="startupHealthIndicator", proxyBeanMethods=false)
+// The usual name: health groups chosen by an installation refer to "db".
+@Configuration(value="dbHealthIndicator", proxyBeanMethods=false)
 class StartupAvailability implements HealthIndicator, ApplicationRunner {
   final StartupCheck database;
   private final IamKeys iam;
