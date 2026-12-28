@@ -93,7 +93,11 @@ class ProposalCommandRuntimeTest {
     var first=commands.create("tenant-a","agent","AI_AGENT",key(),property.apply("kg"),"test");
     var other=commands.create("tenant-a","agent","AI_AGENT",key(),property.apply("g"),"test");
     assertThat(other.get("possibleDuplicates")).isEqualTo(List.of());
-    var draft=property.apply("kg");
+    var original=property.apply("kg");
+    var definition=new java.util.HashMap<String,Object>(original.definition());
+    definition.put("description",Map.of("it","\tMassa  misurata\n"));
+    var draft=new CreateArtifact(original.semanticId(),"PROPERTY",original.namespace(),original.localName(),
+        original.ownerRef(),original.authorityRef(),original.semanticVersion(),original.labels(),definition);
     var k=key();
     var next=commands.create("tenant-a","agent","AI_AGENT",k,draft,"test");
     assertThat(next).containsEntry("status","DRAFT").containsEntry("possibleDuplicates",List.of(

@@ -53,6 +53,35 @@ class ReviewBatchAdmissionTest {
     verify(query, times(2)).update();
     verify(query, times(2)).param("ctx", context);
   }
+  @Test void submitCannotSeparateAnEnumFromItsLastConcept() {
+    var db = mock(JdbcClient.class);
+    var locks = mock(ReviewBatchLocks.class);
+    var cards = mock(ReviewBatchCard.class);
+    var service = new ReviewBatchService(db,locks,
+        new ReviewBatchProperties(true,3,java.time.Duration.ofMinutes(15),100),cards);
+    var id = UUID.randomUUID();
+    var context = "f".repeat(64);
+    when(locks.lockMembers(id)).thenReturn(4);
+    when(cards.prepare(id,3)).thenReturn(new ReviewBatchCard.Prepared(3,"[]"));
+    var query = mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    var result = mock(JdbcClient.ResultQuerySpec.class);
+    when(db.sql(anyString())).thenReturn(query);
+    when(query.query()).thenReturn(result);
+    var members = java.util.stream.IntStream.range(0,4)
+        .mapToObj(i -> java.util.Map.<String,Object>of("scheme","urn:ouf:palette","revision_id",UUID.randomUUID())).toList();
+    when(result.listOfRows()).thenReturn(java.util.List.of(java.util.Map.of("state","COLLECTING","context_ref",context)),
+        java.util.List.of());
+    var groups = mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    var enums = mock(JdbcClient.ResultQuerySpec.class);
+    when(db.sql(contains("vocabularyRef"))).thenReturn(groups);
+    when(groups.query()).thenReturn(enums);
+    when(enums.listOfRows()).thenReturn(members);
+    var submit = new Review(null,null,null,"SUBMIT",context,id,null);
+    assertThatThrownBy(() -> service.command("tenant","mapper",submit,"test"))
+        .hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+    verify(db,never()).sql(contains("submit_review_batch("));
+  }
+
   @Test void defaultConfigurationRejectsHumanAddBeforeWritingBatchOrReceipt() {
     new ApplicationContextRunner()
         .withPropertyValues("spring.config.location=classpath:/application.yml", "spring.profiles.active=")

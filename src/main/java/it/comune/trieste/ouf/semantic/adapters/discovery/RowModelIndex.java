@@ -17,7 +17,7 @@ public final class RowModelIndex {
   private final String generation;
   private final RowModelOntology ontology;
 
-  /** N-Triples for a published term, or the canonical definition digest for a VALUE_MAP. */
+  /** N-Triples for a published term, or the canonical definition for a VALUE_MAP. */
   public record Published(String iri, String kind, UUID revision, String version, String content) {}
   private final Map<String,Published> publication;
   private final Map<String,OntopiaIndex.Entry> local;
@@ -29,12 +29,6 @@ public final class RowModelIndex {
   public UUID revision(String iri) {
     var term = publication.get(iri);
     return term == null ? null : term.revision();
-  }
-
-  public boolean valueMap(String iri, String revision, String digest) {
-    var term = publication.get(iri);
-    return term != null && "VALUE_MAP".equals(term.kind()) && term.revision().toString().equals(revision)
-        && term.content().equals(digest);
   }
 
   public boolean enumeration(String property) {
@@ -70,7 +64,7 @@ public final class RowModelIndex {
     var schemes = new HashMap<String,OntopiaIndex.Entry>();
     var concepts = new HashMap<String,OntopiaIndex.Entry>();
     for (var row : rows) {
-      if ("PROPERTY".equals(row.kind()) && terms.get("PROPERTY").containsKey(row.iri()))
+      if (("PROPERTY".equals(row.kind()) || "CLASS".equals(row.kind())) && terms.get(row.kind()).containsKey(row.iri()))
         throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
       if (publication.put(row.iri(),row)!=null) throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
       if ("VALUE_MAP".equals(row.kind())) continue;
@@ -152,10 +146,15 @@ public final class RowModelIndex {
     return active(kind,iri,false);
   }
 
-  private OntopiaIndex.Entry active(String kind, String iri, boolean publishedOnly) {
+  private OntopiaIndex.Entry entry(String kind, String iri, boolean publishedOnly) {
     var entry = publishedOnly ? null : terms.get(kind).get(iri);
-    if (entry == null && (publishedOnly || "PROPERTY".equals(kind)) && local.containsKey(iri)
-        && publication.get(iri).kind().equals(kind)) entry = local.get(iri);
+    if (entry == null && (publishedOnly || "PROPERTY".equals(kind) || "CLASS".equals(kind))
+        && local.containsKey(iri) && publication.get(iri).kind().equals(kind)) return local.get(iri);
+    return entry;
+  }
+
+  private OntopiaIndex.Entry active(String kind, String iri, boolean publishedOnly) {
+    var entry = entry(kind,iri,publishedOnly);
     if (entry == null) throw new Violation(kind + "_UNRESOLVED", iri);
     if (deprecated.computeIfAbsent(entry, RowModelIndex::deprecated)) throw new Violation("IRI_DEPRECATED", iri);
     return entry;
@@ -171,7 +170,7 @@ public final class RowModelIndex {
     var classes = new HashSet<String>();
     while (!queue.isEmpty()) {
       var type = queue.removeFirst();
-      if (!terms.get("CLASS").containsKey(type) || !classes.add(type)) continue;
+      if (entry("CLASS",type,false) == null || !classes.add(type)) continue;
       queue.addAll(active("CLASS", type).parents());
     }
     for (var type : classes)
@@ -208,7 +207,7 @@ public final class RowModelIndex {
     queue.add(child);
     while (!queue.isEmpty()) {
       String current = queue.removeFirst();
-      var entry = terms.get("CLASS").get(current);
+      var entry = entry("CLASS",current,false);
       if (entry == null || !seen.add(current) || deprecated.computeIfAbsent(entry, RowModelIndex::deprecated)) continue;
       if (entry.parents().contains(parent)) return true;
       queue.addAll(entry.parents());

@@ -17,7 +17,11 @@ public final class ColumnMeaning {
   record Intent(String id, String title, List<String> languages, DataType type, Shape shape, boolean outsideInt,
                 String reader) {}
   public record Request(UUID publicationSetId, String rowClassRef, int maxDepth, int limitPerIntent,
-                        List<Intent> intents) {}
+                        List<Intent> intents, boolean includeTermDetails) {
+    public Request(UUID publicationSetId, String rowClassRef, int maxDepth, int limitPerIntent, List<Intent> intents) {
+      this(publicationSetId,rowClassRef,maxDepth,limitPerIntent,intents,false);
+    }
+  }
   public record Response(String contract, String ruleVersion, UUID publicationSetId, List<Result> results) {}
   public record Result(String intentId, String state, boolean hasMore, boolean complete, List<Hit> hits) {}
   public record Hit(String semanticId, String semanticVersion, UUID revisionId, List<String> path, String label,
@@ -58,7 +62,9 @@ public final class ColumnMeaning {
   }
 
   public static Request parse(JsonNode args) {
-    object(args, 7);
+    var details = args.path("includeTermDetails");
+    if (!details.isMissingNode() && !details.isBoolean()) throw invalid();
+    object(args, details.isMissingNode() ? 7 : 8);
     if (!CONTRACT.equals(args.path("contract").textValue())) throw invalid();
     String pin = text(args, "publicationSetId", 36);
     UUID set;
@@ -128,6 +134,6 @@ public final class ColumnMeaning {
       }
       intents.add(new Intent(id, text(item, "intent", 256), List.copyOf(selected), type, shape, outside, reader));
     }
-    return new Request(set, root, depth, limit, List.copyOf(intents));
+    return new Request(set, root, depth, limit, List.copyOf(intents), details.booleanValue());
   }
 }

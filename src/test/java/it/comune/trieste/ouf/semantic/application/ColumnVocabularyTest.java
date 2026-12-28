@@ -88,7 +88,7 @@ class ColumnVocabularyTest {
 
   private static boolean link(List<String> path) { return terms.get(path.getLast()).kind()==ColumnIndex.Kind.LINK; }
 
-  @Test void nativeEnumAndUnitSurviveColumnRanking() {
+  @Test void nativeEnumAndUnitSurviveColumnRanking() throws Exception {
     var all=new HashMap<>(terms);
     String category="urn:ouf:structure", unit="urn:ouf:unit";
     var codec=new it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec(
@@ -107,9 +107,23 @@ class ColumnVocabularyTest {
       } finally { model.close(); }
     }
     var catalog=new ColumnIndex(all,GENERICS);
-    assertThat(find(catalog,intent("materiale")).hits().getFirst().vocabularyRef()).isEqualTo("urn:ouf:materials");
     var number=new Intent("n","Quantità",List.of("it"),TableDiscovery.DataType.INTEGER,Shape.INTEGER,false,null);
-    assertThat(find(catalog,number).hits().getFirst().unit()).containsEntry("label","pezzi");
+    var json=RowModelJson.JSON;
+    var legacy=json.valueToTree(catalog.search(new Request(SET,F+"Faro",3,5,List.of(intent("materiale"),number))));
+    assertThat(legacy.findValues("semanticId")).hasSizeGreaterThanOrEqualTo(2);
+    assertThat(legacy.findValues("unit")).isEmpty();
+    assertThat(legacy.findValues("vocabularyRef")).isEmpty();
+    var args=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(getClass().getResourceAsStream("/column-request.json"));
+    args.put("rowClassRef",F+"Faro").put("includeTermDetails",true);
+    ((com.fasterxml.jackson.databind.node.ObjectNode)args.at("/intents/0")).put("intent","materiale");
+    assertThat(catalog.search(parse(args)).results().getFirst().hits().getFirst().vocabularyRef())
+        .isEqualTo("urn:ouf:materials");
+    var details=catalog.search(new Request(SET,F+"Faro",3,5,List.of(number),true));
+    assertThat(details.results().getFirst().hits().getFirst().unit()).containsEntry("label","pezzi");
+    args.put("includeTermDetails",false);
+    assertThat(json.valueToTree(catalog.search(parse(args))).findValues("vocabularyRef")).isEmpty();
+    args.put("includeTermDetails","true");
+    assertThatThrownBy(() -> parse(args)).isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test void onlyActiveSelectiveVocabulariesMakeADestination() {

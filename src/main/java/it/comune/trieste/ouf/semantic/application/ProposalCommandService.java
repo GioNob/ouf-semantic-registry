@@ -232,9 +232,9 @@ public class ProposalCommandService {
                or (q.d->>'vocabularyRef')=(r.definition_json->>'vocabularyRef'))
           and coalesce(q.d#>>'{unit,iri}',lower(btrim(q.d#>>'{unit,label}'))) is not distinct from
               coalesce(r.definition_json#>>'{unit,iri}',lower(btrim(r.definition_json#>>'{unit,label}')))
-          and lower(regexp_replace(btrim(coalesce(q.d#>>'{description,it}',nullif(q.d->>'description',''),q.label)),'[[:space:]]+',' ','g')) =
-              lower(regexp_replace(btrim(coalesce(r.definition_json#>>'{description,it}',nullif(r.definition_json->>'description',''),
-                nullif(r.description_json->>'it',''),r.label_json->>'it')),'[[:space:]]+',' ','g'))
+          and lower(btrim(regexp_replace(coalesce(q.d#>>'{description,it}',nullif(q.d->>'description',''),q.label),'[[:space:]]+',' ','g'))) =
+              lower(btrim(regexp_replace(coalesce(r.definition_json#>>'{description,it}',nullif(r.definition_json->>'description',''),
+                nullif(r.description_json->>'it',''),r.label_json->>'it'),'[[:space:]]+',' ','g')))
         order by (r.lifecycle_status='ACTIVE') desc, a.semantic_id,r.revision_id
         """).param("id",revision).param("tenant",tenant).query(rs -> {
           var matches = new ArrayList<Map<String,Object>>();

@@ -58,11 +58,7 @@ final class RowModelValues {
       }
       var codes = codes(map);
       total += canonical(map.get("definition")).getBytes(StandardCharsets.UTF_8).length;
-      String ref = entry.getKey();
-      String suffix = "@" + manifest.path("publicationSetId").asText();
-      require(map.equals(published.get(ref)) || ref.endsWith(suffix)
-          && index.valueMap(ref.substring(0,ref.length()-suffix.length()),map.path("revisionId").asText(),
-              map.path("definitionSha256").asText()), "MAP_PIN");
+      require(map.equals(published.get(entry.getKey())), "MAP_PIN");
       mappings.put(entry.getKey(), codes);
     }
     require(total <= 1048576, "MAP_BUNDLE");
@@ -314,6 +310,8 @@ final class RowModelValues {
     var entries = mappings.get(pin);
     for (String concept : new LinkedHashSet<>(entries.values()))
       for (var owner : subjects) index.concept(property, owner, inverse, scheme, concept);
+    // convertCsv already held the individual rows with unknown OUF codes.
+    if (profile.v2 && !profile.schema && index.enumeration(property)) return;
     for (var value : profile.columns.get(field).path("enum"))
       if (!value.isNull() && !entries.containsKey(profile.leaves.get(field).has("codelist") ? trim(value.asText()) : value.asText())) throw new Violation("ENUM_COVERAGE", field);
     if (!profile.schema && !profile.v2) for (String cell : profile.values.get(field))

@@ -1016,7 +1016,7 @@ class RowModelV2Test {
     body.putArray("entries").addObject().put("code","A").put("concept",concept);
     var digest = SemanticReadService.definitionSha256(canonical(body));
     map.put("definitionSha256",digest);
-    var codes = new RowModelIndex.Published("urn:ouf:codes","VALUE_MAP",UUID.fromString(map.get("revisionId").asText()),"1.0.0",digest);
+    var codes = new RowModelIndex.Published("urn:ouf:codes","VALUE_MAP",UUID.fromString(map.get("revisionId").asText()),"1.0.0",canonical(body));
     var evaluator = new RowModelAssessmentService(release.evaluator(),Map.of(),List.of(category,member,field,codes));
     var index = evaluator.second();
     assertThat(index.schemes(property)).extracting(RowModelIndex.Scheme::schemeIri).containsExactly(scheme);
@@ -1029,15 +1029,38 @@ class RowModelV2Test {
     var leaf = (ObjectNode)basis.at("/plan/leaves/2");
     leaf.put("reader","VALUE_MAP_V1").put("valueMapRef",ref);
     ((ObjectNode)leaf.get("target")).put("role","CONCEPT").put("propertyIri",property);
+    var admitted = manifest.deepCopy();
+    admitted.set("valueMaps",LiveCatalog.maps(UUID.fromString(set),List.of(codes)));
     var profile = population(List.of("1","2"),List.of("A","X"));
-    var rules = new RowModelRules(index,profile,manifest);
+    ((ObjectNode)profile.columns.get("titolo")).putArray("enum").add("A").add("X");
+    var src = (ObjectNode)basis.get("source");
+    var schema = JSON.createObjectNode();
+    schema.set("schemaVersion",src.get("schemaVersion"));
+    schema.set("projection",src.get("projection"));
+    src.put("schemaHash",hash(schema));
+    var rules = new RowModelRules(index,profile,admitted);
     assertThat(rules.evaluate(RowModelAssessmentService.binding(basis)).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
     assertThat(rules.heldPositions()).containsExactly(1);
-    map.put("revisionId",UUID.randomUUID().toString());
     assertThatThrownBy(() -> new RowModelRules(index,profile,manifest)).hasMessage("MAP_PIN");
+    map.put("revisionId",UUID.randomUUID().toString());
+    assertThatThrownBy(() -> new RowModelRules(index,profile,admitted)).hasMessage("MAP_PIN");
     assertThat(index.published(List.of(category,field)).forV2().schemes(property)).isEmpty();
     assertThatThrownBy(() -> index.concept(property,new RowModelIndex.Subject("urn:fixture:prisma:Modulo",false),
         false,"urn:fixture:toni:toni","urn:fixture:toni:blu")).isInstanceOf(RowModelIndex.Violation.class);
+  }
+
+  @Test void localClassIsUsableAsTheDomainOfItsNumericProperty() {
+    String owner = "urn:ouf:object", property = "urn:ouf:count";
+    var definition = JSON.createObjectNode().put("datatype",CsvReaderProofs.XSD+"integer");
+    definition.putArray("domainRefs").add(owner);
+    var index = release.evaluator().second().published(List.of(
+        published(owner,"CLASS","Oggetto",JSON.createObjectNode()),
+        published(property,"PROPERTY","Numero",definition))).forV2();
+    index.checkClass(owner);
+    assertThat(index.literal(property,new RowModelIndex.Subject(owner,false),false))
+        .containsExactly(CsvReaderProofs.XSD+"integer");
+    assertThatThrownBy(() -> index.published(List.of()).forV2().checkClass(owner))
+        .isInstanceOf(RowModelIndex.Violation.class);
   }
 
   @Test void unitRequiresNumericProperty() {

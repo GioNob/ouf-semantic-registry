@@ -96,18 +96,20 @@ class ReviewBatchRuntimeTest {
   private Map<String,Object> decide(UUID batch,ReviewBatchGovernance.Decision decision){
     return ths.decide(batch,decision,"reviewer","HUMAN","fixture","test");
   }
-  @Test void nativeEnumAndNumberArePublishedTogetherAndReusable() {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void nativeEnumAndNumberArePublishedTogetherAndReusable(boolean overflow) {
     var ctx=context();
     var root="https://example.org/"+key()+"/";
     var domain=List.of(root+"Object");
     var vocabulary=Map.<String,Object>of("vocabularyRef",root+"Palette");
     var number=Map.<String,Object>of("domainRefs",domain,"datatype","http://www.w3.org/2001/XMLSchema#integer",
         "unit",Map.of("label","pezzi"),"description",Map.of("it","Numero di elementi"));
-    var kinds=List.of("CLASS","VOCABULARY","CONCEPT","PROPERTY","PROPERTY");
-    var names=List.of("Object","Palette","Amber","Shade","Count");
+    var kinds=List.of("CLASS","VOCABULARY","CONCEPT","PROPERTY","CONCEPT","PROPERTY");
+    var names=List.of("Object","Palette","Amber","Shade","Blue","Count");
     var definitions=List.of(Map.<String,Object>of(),Map.<String,Object>of(),vocabulary,
-        Map.<String,Object>of("domainRefs",domain,"vocabularyRef",root+"Palette"),number);
-    UUID batch=null;
+        Map.<String,Object>of("domainRefs",domain,"vocabularyRef",root+"Palette"),vocabulary,number);
+    UUID batch=overflow?seedCollection(ctx,96):null;
     for (int i=0;i<names.size();i++) {
       var name=names.get(i);
       var command=new CreateArtifact(root+name,kinds.get(i),root,name,"owner","authority","1.0.0",
@@ -117,8 +119,18 @@ class ReviewBatchRuntimeTest {
       if (batch==null) batch=collected;
       assertThat(collected).isEqualTo(batch);
     }
+    var submitted=batch;
+    if(overflow) {
+      assertThatThrownBy(() -> submit(ctx,submitted)).hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+      assertThat(read(batch)).containsEntry("state","COLLECTING").containsEntry("itemCount",102)
+          .doesNotContainKeys("currentChallenge","remainingBatchId");
+      return;
+    }
     submit(ctx,batch);
-    assertThat(json.valueToTree(decide(batch,decision(batch,"APPROVED"))).at("/counts/published").asInt()).isEqualTo(5);
+    var partial=decision(batch,"APPROVED","APPROVED","APPROVED","APPROVED","REJECTED","APPROVED");
+    assertThatThrownBy(() -> decide(submitted,partial)).hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+    assertThat(read(batch)).containsEntry("state","UNDER_REVIEW");
+    assertThat(json.valueToTree(decide(batch,decision(batch,"APPROVED"))).at("/counts/published").asInt()).isEqualTo(6);
     var other=new CreateArtifact(root+"Total","PROPERTY",root,"Total","owner","authority","1.0.0",
         Map.of("it","Totale"),number);
     var created=commands.create(tenant,actor,"HUMAN",key(),other,"test");

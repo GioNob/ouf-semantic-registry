@@ -140,6 +140,10 @@ public class ReviewBatchGovernance {
       if(!"OPEN".equals(entry.get("status")) || !"UNDER_REVIEW".equals(entry.get("lifecycle_status")) ||
           !Boolean.TRUE.equals(entry.get("bound"))) throw new GovernanceService.Conflict("APPROVAL_CHALLENGE_NOT_OPEN");
     }
+    var approved=decision.items().stream().filter(choice -> "APPROVED".equals(choice.decision()))
+        .map(Choice::revisionId).toList();
+    if(!approved.isEmpty() && approved.size()<entries.size())
+      ReviewBatchService.requireWholeEnums(db,id,(i,revision)->approved.contains(revision));
     var incompatible=db.sql("""
         with choices as (select * from jsonb_to_recordset(cast(:payload as jsonb)) as x(position int,decision text))
         select distinct i.position,other.position as "dependsOnPosition" from ouf_sem.review_batch_item i
@@ -150,8 +154,7 @@ public class ReviewBatchGovernance {
         and other.decision<>'APPROVED' order by 1,2
         """).param("id",id).param("payload",payload).query().listOfRows();
     if(!incompatible.isEmpty()) throw new ReviewBatchProblem("DEPENDENCY_NOT_APPROVED",Map.of("reviewBatchId",id,"items",incompatible));
-    termRules.requirePublishable(decision.items().stream().filter(choice -> "APPROVED".equals(choice.decision()))
-        .map(Choice::revisionId).toList());
+    termRules.requirePublishable(approved);
     boolean applied=db.sql("select ouf_sem.decide_review_batch(:id,cast(:payload as jsonb),:hash,:actor,:auth,:cor)")
         .param("id",id).param("payload",payload).param("hash",digest).param("actor",actor).param("auth",auth)
         .param("cor",correlation).query(Boolean.class).single();
