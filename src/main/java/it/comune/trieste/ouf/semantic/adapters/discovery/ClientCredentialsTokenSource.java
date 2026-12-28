@@ -87,7 +87,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     }
     try {
       if (!selector.equals(cachedSelector)) clear();
-      var token = refresh(deadline, classifyIssuerFailures, durable, verification, joint, discovery);
+      var token = refresh(deadline, classifyIssuerFailures, durable, verification, joint, discovery, null);
       cachedSelector = selector;
       return token;
     } finally { refreshLock.unlock(); }
@@ -97,15 +97,23 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     refreshLock.lock();
     try { clear(); } finally { refreshLock.unlock(); }
   }
-  private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable,boolean verification,boolean joint,boolean discovery){
+  // No cache reads or writes on this path, even on failure. Use the same issuer client and validation.
+  java.security.cert.X509Certificate probePeer(long deadline) {
+    var peer = new java.security.cert.X509Certificate[1];
+    refresh(deadline,true,true,false,false,false,peer);
+    return peer[0];
+  }
+
+  private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable,boolean verification,boolean joint,
+      boolean discovery,java.security.cert.X509Certificate[] probe){
     validate();
     try {
       // Custody changes and local rotation must also invalidate a cached token.
       String credential=secret();
       byte[] currentDigest=MessageDigest.getInstance("SHA-256").digest(credential.getBytes(StandardCharsets.UTF_8));
-      if(cached!=null && MessageDigest.isEqual(currentDigest,credentialDigest)
+      if(probe==null && cached!=null && MessageDigest.isEqual(currentDigest,credentialDigest)
           && clock.instant().isBefore(refreshAt))return cached;
-      clear();
+      if(probe==null) clear();
       String form="grant_type=client_credentials&client_id="+enc(cfg.clientId())
           +"&client_secret="+enc(credential)+"&scope="+enc(cfg.scope());
       Instant started=clock.instant();
@@ -149,13 +157,18 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
           || exactScope && !granted.equals(Set.of(cfg.scope()))
           || !granted.containsAll(Arrays.asList(cfg.scope().split(" +"))))
         throw new ProviderFailure("GATEWAY_TOKEN_INVALID");
-      refreshAt=started.plusSeconds(expires.intValue()).minus(cfg.refreshSkew());
-      if(!clock.instant().isBefore(refreshAt))throw new ProviderFailure("GATEWAY_TOKEN_INVALID");
+      var expiry=started.plusSeconds(expires.intValue()).minus(cfg.refreshSkew());
+      if(!clock.instant().isBefore(expiry))throw new ProviderFailure("GATEWAY_TOKEN_INVALID");
+      if(probe!=null) {
+        probe[0]=TlsPeers.peer(response);
+        return token;
+      }
+      refreshAt=expiry;
       credentialDigest=currentDigest;cached=token;return cached;
-    }catch(ProviderFailure e){clear();throw e;}
-    catch(InterruptedException e){clear();Thread.currentThread().interrupt();throw new ProviderFailure("PROVIDER_INTERRUPTED",e);}
+    }catch(ProviderFailure e){if(probe==null) clear();throw e;}
+    catch(InterruptedException e){if(probe==null) clear();Thread.currentThread().interrupt();throw new ProviderFailure("PROVIDER_INTERRUPTED",e);}
     catch(Exception e){
-      clear();
+      if(probe==null) clear();
       if(classifyIssuerFailures){
         var decision=discovery?ProviderFailurePolicy.exception(e):ProviderFailurePolicy.nonDiscoveryException(e);
         if((discovery && decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED) ||

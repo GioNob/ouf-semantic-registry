@@ -27,6 +27,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
   private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
       .followRedirects(HttpClient.Redirect.NEVER).build();
   private final ClientCredentialsTokenSource attest, invalidate, evidence, pin;
+  private final java.security.cert.X509Certificate[] anchors = TlsPeers.anchors();
 
   public RowModelGatewayClient(RowModelRemoteProperties config, ObjectMapper json, boolean v2) {
     this.v2 = v2;
@@ -122,6 +123,30 @@ public final class RowModelGatewayClient implements RowModelGateway {
     }
   }
 
+  @Override public TlsProof tlsProbe() {
+    try {
+      // Same origin as csv-evidence. A scoped CSV HEAD requires a live practice and mandate.
+      var response = readerProbe(config.attestUri().resolve("/"), evidence, null, null);
+      if (response.gateway().statusCode() != 200 && response.gateway().statusCode() != 204) throw new Rejected();
+      return TlsPeers.proof(response.iam(), TlsPeers.peer(response.gateway()), anchors);
+    } catch (InterruptedException stopped) {
+      Thread.currentThread().interrupt();
+      throw new Rejected();
+    } catch (Exception unavailable) { throw new Rejected(); }
+  }
+
+  private record Probe(java.security.cert.X509Certificate iam, HttpResponse<byte[]> gateway) {}
+
+  private Probe readerProbe(URI uri, ClientCredentialsTokenSource tokens, String scope, String cause) throws Exception {
+    var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5))
+        .header("Cache-Control", "no-cache").method("HEAD", HttpRequest.BodyPublishers.noBody());
+    if (cause != null) request.header("OUF-Ready-Scope", scope).header("OUF-Ready-Cause", cause);
+    var iam = tokens.probePeer(System.nanoTime() + Duration.ofSeconds(5).toNanos());
+    var response = BoundedResponseBody.send(http, request.build(), 1024);
+    requireCertificate(response);
+    return new Probe(iam, response);
+  }
+
   @Override public boolean readerProbe(String scope, String cause) {
     record Route(URI uri, ClientCredentialsTokenSource tokens) {}
     var route = switch (cause) {
@@ -130,16 +155,8 @@ public final class RowModelGatewayClient implements RowModelGateway {
       case "PIN" -> new Route(config.pinEndpoint(), pin);
       default -> throw new Rejected();
     };
-    var request = HttpRequest.newBuilder(route.uri()).timeout(Duration.ofSeconds(5))
-        .header("OUF-Ready-Scope", scope).header("OUF-Ready-Cause", cause)
-        .header("Cache-Control", "no-cache").method("HEAD", HttpRequest.BodyPublishers.noBody()).build();
     try {
-      // The mTLS HEAD alone cannot demonstrate recovery of the OAuth issuer.
-      // Isolate this check from the token cache of every business operation.
-      route.tokens().get(System.nanoTime() + Duration.ofSeconds(5).toNanos(), true,
-          "probe:" + java.util.UUID.randomUUID(), true);
-      var response = BoundedResponseBody.send(http, request, 1024);
-      requireCertificate(response);
+      var response = readerProbe(route.uri(), route.tokens(), scope, cause).gateway();
       var headers = response.headers();
       return response.statusCode() == 204
           && headers.allValues("OUF-Ready-Scope").equals(java.util.List.of(scope))

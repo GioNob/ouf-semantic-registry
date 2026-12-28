@@ -10,6 +10,69 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 
 class StartupAvailabilityTest {
+  @Test void onlyOneBoundedProofPerWindowAndNoPartialHeaders() throws Exception {
+    var startup = new StartupAvailability(mock(ObjectProvider.class), mock(ObjectProvider.class), Clock.systemUTC());
+    var gateway = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    startup.gateway = mock(ObjectProvider.class);
+    when(startup.gateway.getObject()).thenReturn(gateway);
+    var filter = startup.startupBarrier().getFilter();
+    var request = new MockHttpServletRequest("GET", "/actuator/health/readiness");
+    request.setSecure(true);
+    var cert = TlsIdentityTest.verified("primo");
+    request.setAttribute("jakarta.servlet.request.X509Certificate", new java.security.cert.X509Certificate[]{cert});
+    String header = "OUF-TLS-Challenge", nonce = "1a".repeat(16);
+    var plain = new MockHttpServletResponse();
+    filter.doFilter(request, plain, new MockFilterChain());
+    assertThat(plain.getHeaderNames()).isEmpty();
+    request.addHeader(header, nonce);
+    startup.renewer = "0".repeat(64);
+    var denied = new MockHttpServletResponse();
+    filter.doFilter(request, denied, new MockFilterChain());
+    assertThat(denied.getStatus()).isEqualTo(403);
+    startup.renewer = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(cert.getEncoded()));
+    request.addHeader(header, nonce);
+    var duplicate = new MockHttpServletResponse();
+    filter.doFilter(request, duplicate, new MockFilterChain());
+    assertThat(duplicate.getStatus()).isEqualTo(400);
+    request.removeHeader(header);
+    request.addHeader(header, nonce);
+    verifyNoInteractions(gateway);
+    var proof = new it.comune.trieste.ouf.semantic.ports.RowModelGateway.TlsProof("a".repeat(64),"b".repeat(64),"c".repeat(64));
+    when(gateway.tlsProbe()).thenReturn(proof);
+    var ok = new MockHttpServletResponse();
+    var chain = new MockFilterChain();
+    filter.doFilter(request, ok, chain);
+    assertThat(chain.getRequest()).isSameAs(request);
+    assertThat(ok.getHeaders(header)).containsExactly(nonce);
+    assertThat(ok.getHeaders("OUF-TLS-iam")).containsExactly(proof.iam());
+    assertThat(ok.getHeaders("OUF-TLS-gateway")).containsExactly(proof.gateway());
+    assertThat(ok.getHeaders("OUF-TLS-ca")).containsExactly(proof.authority());
+    assertThat(ok.getHeader("Cache-Control")).isEqualTo("no-store");
+    var busy = new MockHttpServletResponse();
+    filter.doFilter(request, busy, new MockFilterChain());
+    assertThat(busy.getStatus()).isEqualTo(429);
+    verify(gateway).tlsProbe();
+    var restarted = new StartupAvailability(mock(ObjectProvider.class), mock(ObjectProvider.class), Clock.systemUTC());
+    restarted.renewer = startup.renewer;
+    restarted.gateway = startup.gateway;
+    when(gateway.tlsProbe()).thenThrow(new IllegalStateException("sensitive"));
+    var failed = new MockHttpServletResponse();
+    restarted.startupBarrier().getFilter().doFilter(request, failed, new MockFilterChain());
+    assertThat(failed.getStatus()).isEqualTo(503);
+    assertThat(failed.getHeaderNames()).containsOnly("Cache-Control");
+    assertThat(failed.getContentAsString()).isEmpty();
+  }
+
+  @Test void challengeRequiresAuthenticatedRenewer() throws Exception {
+    var startup = new StartupAvailability(mock(ObjectProvider.class), mock(ObjectProvider.class), Clock.systemUTC());
+    var request = new MockHttpServletRequest("GET", "/actuator/health/readiness");
+    request.addHeader("OUF-TLS-Challenge", "a".repeat(32));
+    var response = new MockHttpServletResponse();
+    startup.startupBarrier().getFilter().doFilter(request, response, new MockFilterChain());
+    assertThat(response.getStatus()).isEqualTo(403);
+    assertThat(response.getHeader("OUF-TLS-Challenge")).isNull();
+  }
+
   @Test void oneMissKeepsReadinessAndTrafficAndRepeatedFailuresRecover() throws Exception {
     var clock = mock(Clock.class);
     var storage = mock(StartupDatabase.class);
