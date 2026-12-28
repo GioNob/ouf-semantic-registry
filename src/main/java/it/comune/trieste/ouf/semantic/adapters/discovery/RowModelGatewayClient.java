@@ -24,8 +24,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
   private final RowModelRemoteProperties config;
   private final boolean v2;
   private final ObjectMapper json;
-  private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
-      .followRedirects(HttpClient.Redirect.NEVER).build();
+  private volatile HttpClient http = client(null);
   private final ClientCredentialsTokenSource attest, invalidate, evidence, pin;
 
   public RowModelGatewayClient(RowModelRemoteProperties config, ObjectMapper json, boolean v2) {
@@ -36,6 +35,19 @@ public final class RowModelGatewayClient implements RowModelGateway {
     attest = tokens("ouf.onboarding.row-model.attest", json);
     evidence = tokens("ouf.onboarding.row-model.evidence.read", json);
     invalidate = tokens("ouf.onboarding.row-model.invalidate", json);
+  }
+
+  private static HttpClient client(javax.net.ssl.SSLContext context) {
+    var builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
+        .followRedirects(HttpClient.Redirect.NEVER);
+    if (context != null) builder.sslContext(context);
+    return builder.build();
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  void configureTls(org.springframework.boot.ssl.SslBundles bundles) {
+    // Let in-flight sends finish on their original client.
+    BoundedGatewayClient.gatewayTls(bundles, context -> http = client(context));
   }
 
   @jakarta.annotation.PostConstruct

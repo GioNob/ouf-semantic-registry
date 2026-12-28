@@ -88,6 +88,11 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider,
         gatewayIdentity(auth,verifier.orElse(RateLimitOriginVerifier.UNATTESTED)));
   }
 
+  @Autowired(required = false)
+  void configureTls(org.springframework.boot.ssl.SslBundles bundles) {
+    client.configureTls(bundles);
+  }
+
   @jakarta.annotation.PostConstruct
   void validateLocalCredentials() {
     if (cfg.enabled()) client.validateLocalCredentials();

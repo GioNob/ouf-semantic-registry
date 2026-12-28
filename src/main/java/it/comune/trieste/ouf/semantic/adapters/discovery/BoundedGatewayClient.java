@@ -6,6 +6,9 @@ import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import javax.net.ssl.SSLContext;
+import org.springframework.boot.ssl.SslBundles;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Route;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Origin;
@@ -13,6 +16,7 @@ import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Origin;
 public class BoundedGatewayClient {
   private static final String EXCHANGE_ID = "X-OUF-Exchange-Id";
   private final Duration connectTimeout;
+  private volatile SSLContext context;
   private final java.util.function.Supplier<String> tokenSource;
   private final RateLimitOriginVerifier originVerifier;
   public BoundedGatewayClient(Duration connectTimeout){this(connectTimeout,null);}
@@ -22,6 +26,19 @@ public class BoundedGatewayClient {
   BoundedGatewayClient(Duration connectTimeout,java.util.function.Supplier<String> tokenSource,RateLimitOriginVerifier originVerifier){
     this.tokenSource=tokenSource;this.originVerifier=originVerifier;
     this.connectTimeout=connectTimeout;
+  }
+  static void gatewayTls(SslBundles bundles, Consumer<SSLContext> install) {
+    if (!bundles.getBundleNames().contains("ingresso")) return;
+    // Serialize the initial snapshot with a renewal during registration.
+    synchronized (install) {
+      bundles.addBundleUpdateHandler("ingresso", updated -> {
+        synchronized (install) { install.accept(updated.createSslContext()); }
+      });
+      install.accept(bundles.getBundle("ingresso").createSslContext());
+    }
+  }
+  void configureTls(SslBundles bundles) {
+    gatewayTls(bundles, updated -> context = updated);
   }
   void validateLocalCredentials() {
     if (tokenSource instanceof ClientCredentialsTokenSource oauth) oauth.validateLocal();
@@ -95,8 +112,11 @@ public class BoundedGatewayClient {
   private HttpResponse<byte[]> dispatchOnce(HttpRequest request,HttpResponse.BodyHandler<byte[]> handler,
       Runnable dispatched,DiscoveryTraffic.Reservation reservation) throws Exception {
     // Isolate this HTTP/1.1 send from stale pooled connections and HTTP/2 stream retries.
-    var http=HttpClient.newBuilder().connectTimeout(connectTimeout).version(HttpClient.Version.HTTP_1_1)
-        .followRedirects(HttpClient.Redirect.NEVER).build();
+    var builder=HttpClient.newBuilder().connectTimeout(connectTimeout).version(HttpClient.Version.HTTP_1_1)
+        .followRedirects(HttpClient.Redirect.NEVER);
+    var current=context;
+    if(current!=null)builder.sslContext(current);
+    var http=builder.build();
     try{return BoundedResponseBody.send(http,request,handler,dispatched,reservation);}
     finally{http.shutdownNow();}
   }
