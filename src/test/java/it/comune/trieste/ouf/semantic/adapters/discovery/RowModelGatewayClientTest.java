@@ -1,0 +1,356 @@
+package it.comune.trieste.ouf.semantic.adapters.discovery;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
+import java.net.http.HttpResponse;
+import java.security.cert.CertificateExpiredException;
+import java.security.cert.X509Certificate;
+import java.util.Optional;
+import javax.net.ssl.SSLSession;
+import org.junit.jupiter.api.Test;
+
+class RowModelGatewayClientTest {
+  @Test void componentScanStartsWithRemoteModuleOff() {
+    try (var context = new org.springframework.context.annotation.AnnotationConfigApplicationContext()) {
+      context.register(it.comune.trieste.ouf.semantic.application.RowModelRemoteConfiguration.class);
+      var scanner = new org.springframework.context.annotation.ClassPathBeanDefinitionScanner(context, false);
+      scanner.addIncludeFilter(new org.springframework.core.type.filter.AnnotationTypeFilter(
+          org.springframework.web.bind.annotation.RestController.class));
+      scanner.scan(getClass().getPackageName());
+      context.refresh();
+      assertThat(context.getBeansOfType(RowModelGateway.class)).isEmpty();
+    }
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"GATEWAY_CREDENTIAL_FILE_INVALID", "GATEWAY_TOKEN_INVALID",
+      "GATEWAY_TOKEN_REJECTED", "GATEWAY_TOKEN_UNAVAILABLE", "OVERSIZED_ISSUER_BODY"})
+  void invalidCredentialsGiveOnlyTheSafeCode(String scenario, @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp)
+      throws Exception {
+    boolean oversized = scenario.equals("OVERSIZED_ISSUER_BODY");
+    String code = oversized ? "GATEWAY_TOKEN_INVALID" : scenario;
+    var file = temp.resolve("fixture");
+    if (oversized) {
+      java.nio.file.Files.writeString(file, "synthetic");
+      if (java.nio.file.Files.getFileStore(file).supportsFileAttributeView("posix"))
+        java.nio.file.Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    }
+    var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", file);
+    var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(
+        it.comune.trieste.ouf.semantic.api.ProblemHandler.class);
+    var logs = new ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();
+    logs.start();
+    logger.addAppender(logs);
+    var failure = oversized ? oversizedResponse() : null;
+    try (var tokens = oversized || code.equals("GATEWAY_CREDENTIAL_FILE_INVALID") ? null :
+        mockConstruction(ClientCredentialsTokenSource.class, (source, context) ->
+            when(source.get(anyLong(), anyBoolean(), anyString(), anyBoolean()))
+                .thenThrow(new BoundedGatewayClient.ProviderFailure(code, new Exception("sensitive"))));
+         var issuer = oversized ? mockStatic(BoundedResponseBody.class) : null) {
+      if (oversized) issuer.when(() -> BoundedResponseBody.send(any(), any(), eq(32768))).thenThrow(failure);
+      var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+      @org.springframework.web.bind.annotation.RestController
+      class PinController {
+        @org.springframework.web.bind.annotation.GetMapping("/pin")
+        byte[] read() { return gateway.pin(java.util.UUID.randomUUID(), 1); }
+      }
+      var http = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new PinController())
+          .setControllerAdvice(new it.comune.trieste.ouf.semantic.api.ProblemHandler())
+          .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter()).build();
+      var response = http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/pin"))
+          .andReturn().getResponse();
+      assertThat(response.getStatus()).isEqualTo(503);
+      if (oversized)
+        assertThatThrownBy(() -> gateway.csvEvidence("{\"practiceRef\":\"fixture\"}".getBytes(),
+            () -> fail("no dispatch without bearer")))
+            .isInstanceOf(RowModelGatewayClient.CredentialFailure.class).hasMessage(code);
+      assertThat(response.getHeader("Retry-After")).isNull();
+      assertThat(new com.fasterxml.jackson.databind.ObjectMapper().readTree(response.getContentAsByteArray())
+          .path("code").asText()).isEqualTo(code);
+      assertThat(logs.list).singleElement().satisfies(event -> {
+        assertThat(event.getFormattedMessage()).isEqualTo(code);
+        assertThat(event.getThrowableProxy()).isNull();
+      });
+    } finally {
+      logger.detachAppender(logs);
+    }
+  }
+
+  @Test void issuerOutagePreservesRouteAndDelayAndCannotPassTheProbe(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
+    var file = java.nio.file.Files.writeString(temp.resolve("fixture"), "synthetic");
+    if (java.nio.file.Files.getFileStore(file).supportsFileAttributeView("posix"))
+      java.nio.file.Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", file);
+    HttpResponse<byte[]> down = mock(HttpResponse.class);
+    when(down.statusCode()).thenReturn(503);
+    when(down.headers()).thenReturn(java.net.http.HttpHeaders.of(
+        java.util.Map.of("Retry-After", java.util.List.of("120")), (k,v) -> true));
+    try (var http = mockStatic(BoundedResponseBody.class)) {
+      http.when(() -> BoundedResponseBody.send(any(), any(), eq(32768))).thenReturn(down);
+      var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+      assertThatThrownBy(() -> gateway.attest("{\"practiceRef\":\"fixture\"}".getBytes(),
+          () -> fail("dispatch while issuer unavailable")))
+          .isInstanceOfSatisfying(RowModelGateway.Unavailable.class, failure -> {
+            assertThat(failure.getMessage()).isEqualTo("PROVIDER_HTTP_503");
+            assertThat(failure.route).isEqualTo("ATTEST");
+            assertThat(failure.retryAfter).isEqualTo(java.time.Duration.ofSeconds(120));
+          });
+      assertThat(gateway.readerProbe("scope", "ATTEST")).isFalse();
+      http.verify(() -> BoundedResponseBody.send(any(), any(), eq(32768)), times(2));
+      http.verifyNoMoreInteractions();
+    }
+  }
+
+  private static Throwable oversizedResponse() {
+    var body = BoundedResponseBody.handler(32768).apply(null);
+    var subscription = mock(java.util.concurrent.Flow.Subscription.class);
+    body.onSubscribe(subscription);
+    var json = "{\"token_type\":\"Bearer\",\"access_token\":\"" + "a".repeat(33000) + "\"}";
+    body.onNext(java.util.List.of(java.nio.ByteBuffer.wrap(json.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+    verify(subscription).cancel();
+    var failure = catchThrowable(() -> body.getBody().toCompletableFuture().join()).getCause();
+    assertThat(failure).hasMessage("PROVIDER_RESPONSE_TOO_LARGE");
+    return failure;
+  }
+
+  @Test void oversizedApplicationResponseStillMeansEvidenceTooLarge(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) {
+    var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", temp.resolve("unused"));
+    var failure = oversizedResponse();
+    try (var tokens = mockConstruction(ClientCredentialsTokenSource.class, (source, context) ->
+            when(source.get(anyLong(), anyBoolean(), anyString(), anyBoolean())).thenReturn("synthetic"));
+         var http = mockStatic(BoundedResponseBody.class)) {
+      http.when(() -> BoundedResponseBody.send(any(), any(), anyInt())).thenThrow(failure);
+      var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+      assertThatThrownBy(() -> gateway.csvEvidence("{\"practiceRef\":\"fixture\"}".getBytes()))
+          .isInstanceOf(it.comune.trieste.ouf.semantic.application.RowModelRemote.TooLarge.class);
+    }
+  }
+
+  @Test void renewalAfterExpiryClassifiesOnlyProvenBudgetedTransportLoss(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
+    var file = java.nio.file.Files.writeString(temp.resolve("fixture"), "synthetic");
+    if (java.nio.file.Files.getFileStore(file).supportsFileAttributeView("posix"))
+      java.nio.file.Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    var config = new GatewayOAuthProperties(true, java.net.URI.create("https://issuer.invalid/token"),
+        "fixture", file, "assess", java.time.Duration.ofSeconds(5), java.time.Duration.ofSeconds(10), 32768);
+    var clock = mock(java.time.Clock.class);
+    when(clock.instant()).thenReturn(java.time.Instant.EPOCH);
+    var tokens = new ClientCredentialsTokenSource(config, new com.fasterxml.jackson.databind.ObjectMapper(), clock, false);
+    HttpResponse<byte[]> ok = mock(HttpResponse.class);
+    when(ok.statusCode()).thenReturn(200);
+    when(ok.headers()).thenReturn(java.net.http.HttpHeaders.of(
+        java.util.Map.of("Content-Type", java.util.List.of("application/json")), (k,v) -> true));
+    when(ok.body()).thenReturn("""
+        {"token_type":"Bearer","access_token":"synthetic","expires_in":60,"scope":"assess"}
+        """.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    try (var http = mockStatic(BoundedResponseBody.class)) {
+      var reset = new java.util.concurrent.ExecutionException(new java.net.SocketException("reset"));
+      var eof = new java.util.concurrent.ExecutionException(new java.io.EOFException());
+      var tls = new java.util.concurrent.ExecutionException(new javax.net.ssl.SSLException(new java.io.EOFException()));
+      http.when(() -> BoundedResponseBody.send(any(), any(), anyInt())).thenReturn(ok)
+          .thenThrow(reset, eof, reset, tls).thenReturn(ok, ok);
+      assertThat(tokens.get()).isEqualTo("synthetic");
+      when(clock.instant()).thenReturn(java.time.Instant.EPOCH.plusSeconds(51));
+      java.util.function.Supplier<String> renew = () -> tokens.get(System.nanoTime() + 5_000_000_000L, true);
+      for (int i = 0; i < 2; i++)
+        assertThatThrownBy(renew::get).hasMessage("PROVIDER_UNAVAILABLE")
+            .satisfies(e -> assertThat(ProviderFailurePolicy.exception(e).kind()).isEqualTo(ProviderFailurePolicy.Kind.TRANSIENT));
+      assertThatThrownBy(tokens::get).hasMessage("GATEWAY_TOKEN_UNAVAILABLE");
+      assertThatThrownBy(renew::get).hasMessage("PROVIDER_TLS_UNPROVEN");
+      when(ok.statusCode()).thenReturn(403, 200);
+      when(ok.body()).thenReturn(new byte[]{'{'});
+      assertThatThrownBy(renew::get).hasMessage("GATEWAY_TOKEN_REJECTED");
+      assertThatThrownBy(renew::get).hasMessage("GATEWAY_TOKEN_UNAVAILABLE");
+
+      var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+      var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+          "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+          endpoint.resolve("catalog-changed"), config.tokenEndpoint(), "fixture", file);
+      var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+      http.when(() -> BoundedResponseBody.send(any(), any(), anyInt())).thenThrow(reset, reset, eof, tls)
+          .thenReturn(ok, ok).thenThrow(reset);
+      when(ok.statusCode()).thenReturn(403, 200);
+      var profile = java.util.UUID.randomUUID();
+      var request = "{\"practiceRef\":\"fixture\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      Runnable noDispatch = () -> fail("no dispatch without bearer");
+      assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, false))
+          .isInstanceOf(RowModelGatewayClient.CredentialFailure.class).hasMessage("GATEWAY_TOKEN_UNAVAILABLE");
+      assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, true)).isInstanceOf(RowModelGateway.Unavailable.class);
+      assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, true)).isInstanceOf(RowModelGateway.Unavailable.class);
+      assertThatThrownBy(() -> gateway.verificationPin(profile, 1, noDispatch, null))
+          .isInstanceOf(RowModelGateway.Unavailable.class).hasMessage("PROVIDER_TLS_UNPROVEN");
+      for (String code : java.util.List.of("GATEWAY_TOKEN_REJECTED", "GATEWAY_TOKEN_UNAVAILABLE"))
+        assertThatThrownBy(() -> gateway.pin(profile, 1, noDispatch, true))
+            .isInstanceOf(RowModelGatewayClient.CredentialFailure.class).hasMessage(code);
+      assertThatThrownBy(() -> gateway.csvEvidence(request, noDispatch)).isInstanceOf(RowModelGateway.Unavailable.class);
+      assertThatThrownBy(() -> gateway.attest(request, noDispatch)).isInstanceOf(RowModelGateway.Unavailable.class);
+      assertThatThrownBy(() -> gateway.attest(request)).isInstanceOf(RowModelGatewayClient.CredentialFailure.class)
+          .hasMessage("GATEWAY_TOKEN_UNAVAILABLE");
+    }
+  }
+
+  @Test void databaseFailureDuringTheFinalFenceReachesTheCheckpointBeforeDispatch(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) {
+    var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", temp.resolve("unused"));
+    try (var tokens = mockConstruction(ClientCredentialsTokenSource.class, (source, context) ->
+             when(source.get(anyLong(), anyBoolean(), anyString(), anyBoolean())).thenReturn("synthetic"));
+         var http = mockStatic(BoundedResponseBody.class)) {
+      var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+      var body = "{\"practiceRef\":\"fixture\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+      for (var failure : java.util.List.of(
+          new org.springframework.jdbc.CannotGetJdbcConnectionException("acquire", new java.sql.SQLTransientConnectionException()),
+          new org.springframework.transaction.CannotCreateTransactionException("tx", new java.sql.SQLTransientConnectionException()),
+          new org.springframework.dao.DataIntegrityViolationException("integrity"))) {
+        assertThatThrownBy(() -> gateway.attest(body, () -> { throw failure; })).isSameAs(failure);
+      }
+      http.verifyNoInteractions();
+    }
+  }
+
+  @Test void onlyProvenTransportLossMayReplayTheV2Callback() {
+    var lost = new java.util.concurrent.ExecutionException(new java.io.IOException(new java.io.EOFException()));
+    assertThat(ProviderFailurePolicy.transportLost(lost)).isTrue();
+    assertThat(ProviderFailurePolicy.transportLost(new java.net.SocketTimeoutException())).isTrue();
+    assertThat(ProviderFailurePolicy.transportLost(new java.io.IOException())).isFalse();
+    assertThat(ProviderFailurePolicy.transportLost(new javax.net.ssl.SSLException(new java.io.EOFException()))).isFalse();
+  }
+
+  @Test void catalogAcknowledgementIsFinalOnlyFor200Or204() {
+    HttpResponse<byte[]> response = mock(HttpResponse.class);
+    when(response.headers()).thenReturn(java.net.http.HttpHeaders.of(java.util.Map.of(), (k,v) -> true));
+    for (int status : new int[]{200, 204}) {
+      when(response.statusCode()).thenReturn(status);
+      RowModelGatewayClient.accept(response, false, false);
+      assertThatThrownBy(() -> RowModelGatewayClient.accept(response, true, false))
+          .isInstanceOf(RowModelGateway.Rejected.class);
+    }
+    when(response.statusCode()).thenReturn(202);
+    assertThatThrownBy(() -> RowModelGatewayClient.accept(response, false, false))
+        .isInstanceOf(RowModelGateway.Rejected.class);
+    when(response.statusCode()).thenReturn(429);
+    assertThatThrownBy(() -> RowModelGatewayClient.accept(response, false, false))
+        .isInstanceOf(RowModelGateway.Unavailable.class);
+  }
+
+  @Test void requireTheActualLocalCertificateOfTheCallbackSession() throws Exception {
+    HttpResponse<?> response = mock(HttpResponse.class);
+    when(response.sslSession()).thenReturn(Optional.empty());
+    assertThatThrownBy(() -> RowModelGatewayClient.requireCertificate(response))
+        .isInstanceOf(RowModelGateway.Unavailable.class);
+    var session = mock(SSLSession.class);
+    when(response.sslSession()).thenReturn(Optional.of(session));
+    assertThatThrownBy(() -> RowModelGatewayClient.requireCertificate(response))
+        .isInstanceOf(RowModelGateway.Unavailable.class);
+    var certificate = mock(X509Certificate.class);
+    when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{certificate});
+    RowModelGatewayClient.requireCertificate(response);
+    verify(certificate).checkValidity();
+    doThrow(new CertificateExpiredException()).when(certificate).checkValidity();
+    assertThatThrownBy(() -> RowModelGatewayClient.requireCertificate(response))
+        .isInstanceOf(RowModelGateway.Unavailable.class);
+  }
+
+  @Test void onlyAnAnswerAboutTheContentIsARefusal() {
+    HttpResponse<byte[]> response = mock(HttpResponse.class);
+    when(response.headers()).thenReturn(java.net.http.HttpHeaders.of(java.util.Map.of(), (k,v) -> true));
+    for (int status : new int[]{401, 403, 404, 408, 409, 425, 429, 500, 501, 502, 503, 504, 507}) {
+      when(response.statusCode()).thenReturn(status);
+      assertThatThrownBy(() -> RowModelGatewayClient.accept(response, false, false)).as("%s", status)
+          .isInstanceOf(RowModelGateway.Unavailable.class);
+    }
+    for (int status : new int[]{302, 400, 410, 413, 415, 422}) {
+      when(response.statusCode()).thenReturn(status);
+      assertThatThrownBy(() -> RowModelGatewayClient.accept(response, false, false)).as("%s", status)
+          .isInstanceOf(RowModelGateway.Rejected.class);
+    }
+    // On a receipt the conflict is the owner's answer about this very version.
+    when(response.statusCode()).thenReturn(409);
+    assertThatThrownBy(() -> RowModelGatewayClient.accept(response, true, false))
+        .isInstanceOf(RowModelGateway.Rejected.class);
+  }
+
+  /** CSV activation requirement 24: scopes granted by mistake are never used, and need no restart once removed. */
+  @Test void announcementWaitsForTheRightTokenAndForTheTransport(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp)
+      throws Exception {
+    var file = java.nio.file.Files.writeString(temp.resolve("fixture"), "synthetic");
+    if (java.nio.file.Files.getFileStore(file).supportsFileAttributeView("posix"))
+      java.nio.file.Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    var endpoint = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), endpoint.resolve("attest"),
+        endpoint.resolve("catalog-changed"), endpoint.resolve("token"), "fixture", file);
+    var session = mock(SSLSession.class);
+    var original = it.comune.trieste.ouf.semantic.application.TlsIdentityTest.verified("primo");
+    when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{original});
+    java.util.function.Function<String,HttpResponse<byte[]>> token = suffix -> {
+      HttpResponse<byte[]> issued = mock(HttpResponse.class);
+      when(issued.statusCode()).thenReturn(200);
+      when(issued.headers()).thenReturn(java.net.http.HttpHeaders.of(
+          java.util.Map.of("Content-Type", java.util.List.of("application/json")), (k,v) -> true));
+      when(issued.body()).thenReturn(("{\"token_type\":\"Bearer\",\"access_token\":\"synthetic\",\"expires_in\":60,\"scope\":\""
+          + "ouf.onboarding.row-model.invalidate" + suffix + "\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      return issued;
+    };
+    java.util.function.IntFunction<HttpResponse<byte[]>> answer = status -> {
+      HttpResponse<byte[]> reply = mock(HttpResponse.class);
+      when(reply.statusCode()).thenReturn(status);
+      when(reply.sslSession()).thenReturn(Optional.of(session));
+      when(reply.headers()).thenReturn(java.net.http.HttpHeaders.of(java.util.Map.of(), (k,v) -> true));
+      return reply;
+    };
+    var body = "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var script = new java.util.ArrayDeque<java.util.concurrent.Callable<HttpResponse<byte[]>>>();
+    var called = new java.util.ArrayList<String>();
+    try (var http = mockStatic(BoundedResponseBody.class)) {
+      http.when(() -> BoundedResponseBody.send(any(), any(), anyInt())).thenAnswer(call -> {
+        var request = call.getArgument(1, java.net.http.HttpRequest.class);
+        called.add(request.uri().getPath().replaceAll(".*/", ""));
+        return script.remove().call();
+      });
+      var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
+      script.add(() -> token.apply(" ouf.other.read"));
+      assertThatThrownBy(() -> gateway.catalogChanged(body))
+          .isInstanceOf(RowModelGatewayClient.CredentialFailure.class).hasMessage("GATEWAY_TOKEN_INVALID");
+      assertThat(called).containsExactly("token");
+      called.clear();
+      // The grant is corrected: same process, next attempt. A token refused by the recipient is not replayed.
+      script.add(() -> token.apply(""));
+      script.add(() -> answer.apply(401));
+      assertThatThrownBy(() -> gateway.catalogChanged(body)).isInstanceOf(RowModelGatewayClient.CredentialFailure.class);
+      script.add(() -> token.apply(""));
+      script.add(() -> { throw new java.util.concurrent.ExecutionException(new javax.net.ssl.SSLHandshakeException("fixture")); });
+      assertThatThrownBy(() -> gateway.catalogChanged(body)).isInstanceOf(RowModelGateway.Unavailable.class);
+      script.add(() -> { throw new InterruptedException(); });
+      assertThatThrownBy(() -> gateway.catalogChanged(body)).isInstanceOf(RowModelGateway.Unavailable.class);
+      assertThat(Thread.interrupted()).isTrue();
+      script.add(() -> answer.apply(204));
+      gateway.catalogChanged(body);
+      assertThat(called).containsExactly("token", "catalog-changed", "token", "catalog-changed", "catalog-changed", "catalog-changed");
+      // A JVM restart replaces both the default JSSE context and the in-memory token cache.
+      called.clear();
+      var renewed = it.comune.trieste.ouf.semantic.application.TlsIdentityTest.verified("rinnovato");
+      when(session.getLocalCertificates()).thenReturn(new X509Certificate[]{renewed});
+      script.add(() -> token.apply(""));
+      script.add(() -> answer.apply(204));
+      new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true).catalogChanged(body);
+      assertThat(called).containsExactly("token", "catalog-changed");
+      assertThat(script).isEmpty();
+    }
+  }
+
+}

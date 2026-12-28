@@ -13,10 +13,14 @@ final class OntopiaKeywords {
   private static final Pattern WORD = Pattern.compile("[\\p{L}\\p{Nd}]+");
 
   static List<String> words(String text) {
+    return words(text, false);
+  }
+
+  static List<String> words(String text, boolean keepAccents) {
     String split = CAMEL_CASE.matcher(ONTOPIA.matcher(text).replaceAll("ontopia")).replaceAll(" ");
-    String normalized = ACCENTS.matcher(Normalizer.normalize(split, Normalizer.Form.NFKD))
-        .replaceAll("").toLowerCase(Locale.ROOT);
-    return WORD.matcher(normalized).results().map(MatchResult::group).toList();
+    String normalized = keepAccents ? Normalizer.normalize(split, Normalizer.Form.NFKC)
+        : ACCENTS.matcher(Normalizer.normalize(split, Normalizer.Form.NFKD)).replaceAll("");
+    return WORD.matcher(normalized.toLowerCase(Locale.ROOT)).results().map(MatchResult::group).toList();
   }
 
   private OntopiaKeywords() {}

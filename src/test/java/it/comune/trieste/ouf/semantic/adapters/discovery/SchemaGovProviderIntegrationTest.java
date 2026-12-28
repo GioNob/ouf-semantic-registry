@@ -5,6 +5,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static it.comune.trieste.ouf.semantic.adapters.discovery.JenaSparqlFixture.reply;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
 import java.net.*;
@@ -31,6 +32,29 @@ class SchemaGovProviderIntegrationTest {
     base=URI.create("http://127.0.0.1:"+gateway.getAddress().getPort());gateway.start();
   }
   @AfterEach void stop(){gateway.stop(0);}
+
+  @Test void probeReservesAndReleasesEachExchange(){
+    gateway.createContext("/search",x->{
+      try(x){reply(x,200,"application/json","{\"results\":{\"bindings\":[{\"ok\":{\"value\":\"1\"}}]}}".getBytes(UTF_8));}
+    });
+    gateway.createContext("/fetch",x->{
+      try(x){reply(x,200,"text/turtle","<https://w3id.org/italia/onto/CLV/lat> a <urn:fixture> .".getBytes(UTF_8));}
+    });
+    var cfg=new SchemaGovProperties(true,base,"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(3),
+        8192,1,1,Duration.ofMillis(100),3,Duration.ofSeconds(30),List.of("https://w3id.org/italia/onto/"));
+    var events=new CopyOnWriteArrayList<String>();
+    var traffic=new DiscoveryTraffic(){
+      public Reservation acquire(){
+        events.add("reserved");
+        return new Reservation(){
+          public void finish(Outcome outcome,Duration delay){events.add(outcome.name());}
+        };
+      }
+      public void sent(Route route,String resource){events.add(route.name());}
+    };
+    new SchemaGovProvider(cfg,new ObjectMapper()).probe(java.time.Instant.now().plusSeconds(10),null,traffic);
+    assertThat(events).containsExactly("reserved","search","SUCCESS","reserved","fetch","SUCCESS");
+  }
 
   @Test void scopedSearchFallsBackToPortableRecallAfterVirtuosoSparqlError400(){
     var queries=new CopyOnWriteArrayList<String>();

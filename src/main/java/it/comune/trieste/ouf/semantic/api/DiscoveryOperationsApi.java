@@ -36,6 +36,14 @@ public class DiscoveryOperationsApi {
 
   public record Resume(@NotNull @PositiveOrZero Long expectedGeneration, @NotBlank @Size(max=512) String reason) {}
 
+  @GetMapping("/drain")
+  @SemanticCapability("ouf.semantic.discovery.operations.read")
+  org.springframework.http.ResponseEntity<DiscoveryOperations.Drain> drain(HttpServletRequest request) {
+    operationsContext(request);
+    return org.springframework.http.ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
+        .body(operations.drain());
+  }
+
   @GetMapping
   @SemanticCapability("ouf.semantic.discovery.operations.read")
   DiscoveryOperations.Snapshot snapshot(@RequestParam(required=false) Integer limit,HttpServletRequest request) {

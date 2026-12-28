@@ -1,0 +1,294 @@
+package it.comune.trieste.ouf.semantic.application;
+
+import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import it.comune.trieste.ouf.semantic.adapters.discovery.*;
+import java.nio.file.*;
+import java.util.*;
+import org.springframework.boot.availability.*;
+import org.springframework.boot.health.actuate.endpoint.HttpCodeStatusMapper;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.io.TempDir;
+
+class OntopiaReleaseTest {
+  static final String A = "https://w3id.org/italia/onto/Orbite/";
+  static final String B = A.replace("Orbite", "Museo");
+  static final String TTL = LiveCatalogTest.TURTLE + """
+      @prefix m: <https://w3id.org/italia/onto/Museo/> .
+      @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+      m: a owl:Ontology ; dct:publisher <https://example.test/museo> .
+      m:Opera a owl:Class ; rdfs:isDefinedBy m: .
+      m:elemento a skos:Concept .
+      m:elenco a skos:ConceptScheme .
+      m:strumento a owl:ObjectProperty ; rdfs:isDefinedBy m: ;
+        rdfs:domain owl:Thing ; rdfs:range x:Strumento .
+      m:inversa a owl:ObjectProperty ; owl:inverseOf m:strumento ; rdfs:isDefinedBy m: .
+      m:specifica a owl:ObjectProperty ; rdfs:subPropertyOf m:strumento ; rdfs:isDefinedBy m: .
+      m:alternativa a owl:ObjectProperty ; rdfs:isDefinedBy m: ;
+        rdfs:domain [ owl:unionOf (x:Occultazione m:Opera) ] ; rdfs:range owl:Thing .
+      m:orfana a owl:ObjectProperty ; rdfs:isDefinedBy m: ; rdfs:range owl:Thing .
+      m:ciclo a owl:ObjectProperty ; rdfs:isDefinedBy m: ; rdfs:subPropertyOf m:ciclo .
+      m:incompleta a owl:ObjectProperty ; rdfs:isDefinedBy m: ; rdfs:domain owl:Thing .
+      """;
+  @TempDir Path temp;
+
+  @Test void unrestrictedPublishedLiteralHasDistinctReceiptAndRowModelProof() throws Exception {
+    var provider = RowModelMirror.load(temp.resolve("literal"), TTL + """
+        m:segno a owl:DatatypeProperty ; rdfs:isDefinedBy m: ; rdfs:range rdfs:Literal .
+        """);
+    String iri = B+"segno";
+    var revision = UUID.randomUUID();
+    var proof = new TableOntology.Proof(revision, ClassExpressions.NONE, ClassExpressions.named(Set.of(
+        org.apache.jena.vocabulary.RDFS.Literal.getURI())), Map.of("domain", List.of("DOMAIN_UNRESTRICTED")));
+    var proofs = Map.of(iri, proof);
+    var ontology = new TableOntology(provider, true, proofs);
+    var target = new Target(0, "row", List.of(iri), new Transform("IDENTITY", 1, RowModelJson.JSON.createObjectNode()));
+    var request = new AssessRequest("a".repeat(64), 1L, new CandidateRef(null, null, revision), target);
+    var profile = new TargetProfile(0, "row", DataType.STRING, 3L, 0L, null);
+    var source = new Profile(UUID.randomUUID().toString(), 1, "table:0", "b".repeat(64), "d".repeat(64));
+    var context = new AssessContext(source, "a".repeat(64), B+"Opera", "b".repeat(64), profile, null, null);
+    var term = ontology.property(iri);
+    var historical = new TableOntology(provider,true,Map.of());
+    assertThat(AssessmentRules.evaluate(historical, request, context, historical.property(iri),true).gaps())
+        .contains("DOMAIN_EVIDENCE_MISSING");
+    assertThat(AssessmentRules.version(historical,target,historical.property(iri)))
+        .isNotEqualTo(AssessmentRules.COLUMN_VERSION);
+    var unrelated = new TableOntology.Term(iri,term.type(),term.rdfTypes(),ClassExpressions.NONE,proof.range(),
+        new TableOntology.Release("other",UUID.randomUUID().toString(),"x",null));
+    assertThat(AssessmentRules.evaluate(ontology,request,context,unrelated,true).gaps())
+        .contains("DOMAIN_EVIDENCE_MISSING");
+    var result = AssessmentRules.evaluate(ontology, request, context, term, true);
+    assertThat(result.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(result.evidence()).extracting(Evidence::code).contains("DOMAIN_UNRESTRICTED");
+    assertThat(AssessmentRules.version(ontology, target, term)).isEqualTo("d129-assess-v6");
+    var base = new RowModelIndex(provider);
+    var owner = new RowModelIndex.Subject(B+"Opera", false);
+    assertThat(base.forV2(proofs).literalGroups(iri, owner, false)).containsExactlyElementsOf(proof.range().declarations());
+    assertThatThrownBy(() -> base.forV2(Map.of()).literalGroups(iri, owner, false))
+        .isInstanceOf(RowModelIndex.Violation.class);
+  }
+
+  @Test void originalAndProvenDomainsOnly() throws Exception {
+    var provider = RowModelMirror.load(temp.resolve("first"), TTL);
+    var plan = OntopiaRelease.prepare(provider);
+    assertThat(plan).hasSize(12).doesNotContainKeys(B+"elemento", B+"elenco");
+    assertThat(plan.get(B+"orfana").reason()).isEqualTo("DOMAIN_MISSING");
+    assertThat(plan.get(B+"ciclo").reason()).isEqualTo("DOMAIN_MISSING");
+    assertThat(plan.get(B+"incompleta").reason()).isEqualTo("RANGE_MISSING");
+    assertThat(plan.get(B+"alternativa").domain().union()).isTrue();
+    assertThat(plan.get(B+"specifica").derivation().toString()).contains("subPropertyOf");
+    var inverse = plan.get(B+"inversa");
+    assertThat(inverse.domain().named()).containsExactly(A+"Strumento");
+    assertThat(inverse.derivation().toString()).contains("inverseOf");
+    assertThat(new String(inverse.candidate().content(), java.nio.charset.StandardCharsets.UTF_8))
+        .doesNotContain("#domain");
+    assertThat(plan.get(B+"strumento").candidate().artifactType()).isEqualTo("PROPERTY");
+    var t = new TableOntology(provider, true);
+    assertThat(t.property(B+"orfana")).isNotNull();
+    var path = List.of(B+"strumento", A+"focale");
+    var request = new AssessRequest("a".repeat(64), 1L, new CandidateRef(null, null, UUID.randomUUID()), new Target(0, "row", path,
+        new Transform("IDENTITY", 1, RowModelJson.JSON.createObjectNode())));
+    var profile = new TargetProfile(0, "row", DataType.INTEGER, 3L, 0L, null);
+    var source = new Profile(UUID.randomUUID().toString(), 1, "table:0", "b".repeat(64), "d".repeat(64));
+    var context = new AssessContext(source, "a".repeat(64), B+"Opera", "b".repeat(64), profile, null, null);
+    assertThat(AssessmentRules.evaluate(t, request, context, t.property(A+"focale"), true).verdict())
+        .isEqualTo(Verdict.FIT);
+    assertThat(t.csvTerms(B+"Opera", path, null)).hasSize(4);
+  }
+
+  @Test void everyPublishedTermHasAReadableNameAndItsOwnLabel() throws Exception {
+    var plan = OntopiaRelease.prepare(RowModelMirror.load(temp.resolve("labels"), TTL + """
+        m:Address a owl:Class ; rdfs:isDefinedBy m: ; rdfs:label "Accesso Esterno"@it, "Indirizzo"@it .
+        m:hasHTMLPage2Note a owl:ObjectProperty ; rdfs:isDefinedBy m: ; rdfs:domain owl:Thing ; rdfs:range owl:Thing .
+        m:Boat a owl:Class ; rdfs:isDefinedBy m: ; rdfs:label "Vessel"@en .
+        m:callSign a owl:DatatypeProperty ; rdfs:isDefinedBy m: ; rdfs:domain owl:Thing ; rdfs:range rdfs:Literal ;
+          <http://www.w3.org/2004/02/skos/core#prefLabel> "call sign"@en, "nominativo"@it .
+        """));
+    var rows = new HashMap<String, com.fasterxml.jackson.databind.JsonNode>();
+    RowModelJson.JSON.readTree(OntopiaPublication.payload(plan)).forEach(row -> rows.put(row.path("iri").asText(), row));
+    assertThat(rows.get(B+"Address").at("/labels/it").asText()).isEqualTo("Indirizzo");
+    assertThat(rows.get(B+"Address").at("/definition/adoptionProvenance").has("italianLabelSource")).isFalse();
+    assertThat(rows.get(B+"hasHTMLPage2Note").at("/labels/it").asText()).isEqualTo("has HTML Page2 Note");
+    assertThat(rows.get(B+"hasHTMLPage2Note").at("/definition/adoptionProvenance/italianLabelSource").asText())
+        .isEqualTo("LOCAL_NAME");
+    assertThat(rows.get(B+"Boat").at("/labels/it").asText()).isEqualTo("Vessel");
+    assertThat(rows.get(B+"Boat").at("/definition/adoptionProvenance/italianLabelSource").asText()).isEqualTo("ENGLISH_LABEL");
+    assertThat(rows.get(B+"callSign").at("/labels/it").asText()).isEqualTo("nominativo");
+    assertThat(rows.get(B+"callSign").at("/definition/adoptionProvenance/italianLabelSource").asText()).isEqualTo("ONTOPIA_COPY");
+    assertThat(rows.values()).filteredOn(row -> row.path("reason").isNull())
+        .allMatch(row -> !row.at("/labels/it").asText().isBlank());
+  }
+
+  @Test void scopeAndEffectiveProofStayBoundToThePublishedRevision() throws Exception {
+    var dir = temp.resolve("scoped");
+    var provider = RowModelMirror.load(dir, TTL);
+    var config = RowModelMirror.settings(dir);
+    var restricted = new OntopiaMirrorProperties(true,dir,config.manifestSha256(),null,List.of(B),10);
+    assertThat(OntopiaRelease.prepare(new OntopiaMirrorProvider(restricted, true)).keySet())
+        .allMatch(iri -> iri.startsWith(B));
+    assertThatThrownBy(() -> new OntopiaPublication(null,null,config,""))
+        .isInstanceOf(IllegalArgumentException.class);
+    var items = OntopiaRelease.prepare(provider);
+    var payload = RowModelJson.JSON.readTree(OntopiaPublication.payload(items));
+    var revision = UUID.randomUUID();
+    var node = java.util.stream.StreamSupport.stream(payload.spliterator(), false)
+        .filter(row -> row.path("iri").asText().equals(B+"specifica")).findFirst().orElseThrow();
+    var proof = (com.fasterxml.jackson.databind.node.ObjectNode)node.get("proof");
+    proof.put("revision",revision.toString());
+    var proofs = Map.of(B+"specifica", RowModelJson.JSON.treeToValue(proof,TableOntology.Proof.class));
+    var table = new TableOntology(provider,true,proofs);
+    var term = table.property(B+"specifica");
+    assertThat(AssessmentRules.match(table,term,B+"Opera",A+"Strumento")).isNotNull();
+    var local = new TableOntology.Term(term.iri(),term.type(),term.rdfTypes(),ClassExpressions.NONE,
+        ClassExpressions.NONE,new TableOntology.Release("other",UUID.randomUUID().toString(),"x",null));
+    assertThat(table.effective(local)).isSameAs(local);
+    var index = new RowModelIndex(provider).forV2(proofs);
+    index.step(term.iri(),B+"Opera",A+"Strumento",false);
+    assertThatThrownBy(() -> new RowModelIndex(provider).forV2().step(term.iri(), B+"Opera",A+"Strumento",false))
+        .isInstanceOfSatisfying(RowModelIndex.Violation.class, v -> assertThat(v.code).isEqualTo("DOMAIN_UNRESOLVED"));
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings={"prepare","fence","publish","outbox","catalog","verify",
+      "ONTOPIA_SCOPE_CHANGED","ONTOPIA_SUPERSEDED","ONTOPIA_EMPTY_SCOPE","exhausted","revoked","slow"})
+  void interruptedStagesNeverInstallAPartialView(String interruption) throws Exception {
+    var dir = temp.resolve("mirror");
+    RowModelMirror.load(dir, TTL);
+    var config = RowModelMirror.settings(dir);
+    var provider = new OntopiaMirrorProvider(config,true);
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var discovery = mock(DiscoveryService.class);
+    var publisher = spy(new OntopiaPublication(db, discovery, config, "D-180"));
+    var live = spy(new LiveCatalog(db,"tenant",publisher));
+    var head = new LiveCatalog.Head(null,0,null);
+    doReturn(head).when(live).latest();
+    doNothing().when(live).recordRelease(any());
+    var attempts = mock(RowModelCatalogAttempts.class);
+    var loads = mock(RowModelCatalogAttempts.class);
+    when(loads.publication(anyString())).thenReturn(attempts);
+    doAnswer(call -> { call.getArgument(1,Runnable.class).run(); return null; })
+        .when(loads).publish(any(),any());
+    var attempt = new RowModelCatalogAttempts.Attempt(UUID.randomUUID(),1,java.time.Instant.MAX,
+        java.time.Instant.MAX,"BUILDING",null);
+    when(attempts.begin(any())).thenReturn(attempt);
+    doAnswer(call -> { call.getArgument(1,Runnable.class).run(); return null; })
+        .when(attempts).publish(eq(attempt),any());
+    when(attempts.failed(attempt,null)).thenReturn(java.time.Instant.EPOCH);
+    var outbox = mock(RowModelOutbox.class);
+    var data = RowModelJson.JSON.createObjectNode().put("version","v1").put("publicationSetId",UUID.randomUUID().toString());
+    data.put("turtle","").putArray("valueMaps");
+    var catalog = Files.writeString(temp.resolve("catalog"),RowModelJson.canonical(data));
+    var pins = Files.writeString(temp.resolve("pins"),RowModelJson.JSON.createObjectNode().put("epoch",1)
+        .put("catalogHash",RowModelJson.hash(data)).put("mirrorManifestSha256",config.manifestSha256()).toString());
+    var worker = new RowModelCatalog(pins,catalog,config,outbox,provider,loads,live);
+    when(discovery.requireActiveFrame()).thenThrow(new ArtifactService.Conflict(DiscoveryFrame.DENIED)).thenReturn(1L);
+    var baseline = new LiveCatalog.Head(null, 0, new LiveCatalog.Previous(1, 1, RowModelJson.hash(data), null, null, 0));
+    doReturn(head, head, baseline).when(live).latest();
+    var base = worker.poll();
+    when(outbox.currentRevision()).thenReturn(base.revision());
+    assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.WAITING_FOR_FRAME);
+    var app = mock(ApplicationAvailability.class);
+    when(app.getReadinessState()).thenReturn(ReadinessState.ACCEPTING_TRAFFIC);
+    var health = new RowModelRemoteConfiguration().readinessStateHealthIndicator(worker, app);
+    Runnable serving = () -> {
+      assertThat(HttpCodeStatusMapper.DEFAULT.getStatusCode(health.health().getStatus())).isEqualTo(200);
+      assertThat(worker.snapshot()).isSameAs(base);
+    };
+    serving.run();
+    if (interruption.startsWith("ONTOPIA_")) {
+      when(attempts.failed(attempt,interruption)).thenReturn(java.time.Instant.EPOCH);
+      doThrow(new IllegalStateException(interruption)).doCallRealMethod().when(publisher).prepare(any(),any(),any());
+      assertThat(worker.poll()).isSameAs(base);
+      assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.REJECTED);
+      verify(attempts).failed(attempt,interruption);
+      serving.run();
+      assertThat(worker.poll()).isNotSameAs(base);
+      assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
+      return;
+    }
+    var failure = new org.springframework.dao.QueryTimeoutException("temporary");
+    switch (interruption) {
+      case "slow" -> {
+        doAnswer(call -> {
+          assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PREPARING);
+          serving.run();
+          return call.callRealMethod();
+        }).doCallRealMethod().when(publisher).prepare(any(),any(),any());
+        doAnswer(call -> {
+          assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHING);
+          serving.run();
+          throw failure;
+        }).doCallRealMethod().when(publisher).publish(any(),anyInt());
+      }
+      case "revoked" -> {
+        doThrow(new ArtifactService.Conflict(DiscoveryFrame.DENIED)).doCallRealMethod()
+            .when(publisher).publish(any(),anyInt());
+        assertThat(worker.poll()).isSameAs(base);
+        assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.WAITING_FOR_FRAME);
+        serving.run();
+        verify(outbox,never()).observePublication(any());
+        assertThat(worker.poll()).isNotSameAs(base);
+        assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
+        return;
+      }
+      case "exhausted" -> {
+        when(attempts.begin(anyString())).thenThrow(new RowModelCatalog.Exhausted(java.time.Instant.EPOCH))
+            .thenReturn(attempt);
+        assertThat(worker.poll()).isSameAs(base);
+        assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.EXHAUSTED);
+        verify(publisher,never()).prepare(any(),any(),any());
+        serving.run();
+        assertThat(worker.poll()).isNotSameAs(base);
+        assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
+        return;
+      }
+      case "prepare" -> doThrow(failure).doCallRealMethod().when(publisher).prepare(any(),any(),any());
+      case "fence" -> doThrow(failure).doCallRealMethod().when(live).fence(any());
+      case "publish" -> doThrow(failure).doNothing().when(db).execute(contains("insert into ouf_sem.semantic_publication_member"));
+      case "outbox" -> doThrow(failure).doNothing().when(outbox).observePublication(any());
+      case "catalog" -> doThrow(failure).doNothing().when(live).recordRelease(any());
+      case "verify" -> doThrow(failure).doNothing().when(outbox).requireCurrent(any());
+    }
+    assertThat(worker.poll()).isSameAs(base);
+    serving.run();
+    assertThat(worker.phase()).isEqualTo(RowModelCatalog.Phase.READY);
+    assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PAUSED);
+    verify(attempts).failed(attempt,null);
+    verify(loads,never()).failed(any(),any());
+    var restart = new RowModelCatalog(pins,catalog,config,outbox,provider,loads,live);
+    var release = restart.poll();
+    assertThat(restart.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
+    assertThat(release.evaluator().table().automatic()).isTrue();
+    assertThat(release.pins().catalogHash()).isEqualTo(RowModelJson.hash(RowModelJson.read(release.manifest())));
+    verify(discovery,atLeastOnce()).requireActiveFrame();
+    verify(outbox,times(2)).observe(any());
+    when(outbox.currentRevision()).thenReturn(release.revision());
+    var published = new LiveCatalog.Head(release.view().catalog().publicationSetId(), 1, null);
+    doReturn(published).when(live).latest();
+    clearInvocations(publisher, attempts);
+    for (int i = 0; i < 10; i++) assertThat(restart.poll()).isSameAs(release);
+    verifyNoInteractions(publisher, attempts);
+  }
+
+  @Test @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="mirror.dir", matches=".+")
+  void realRelease() throws Exception {
+    var dir = Path.of(System.getProperty("mirror.dir"));
+    var start = System.nanoTime();
+    var provider = new OntopiaMirrorProvider(RowModelMirror.settings(dir), true);
+    var loaded = System.nanoTime();
+    var plan = OntopiaRelease.prepare(provider);
+    var data = OntopiaPublication.payload(plan);
+    var reasons = new TreeMap<String,Integer>();
+    plan.values().forEach(t -> reasons.merge(Objects.toString(t.reason(), "OK"), 1, Integer::sum));
+    System.out.printf("D180 mirror %.3fs plan %.3fs bytes %d derived %d %s%n",
+        (loaded-start)/1e9, (System.nanoTime()-loaded)/1e9, data.getBytes(java.nio.charset.StandardCharsets.UTF_8).length,
+        plan.values().stream().filter(t -> !t.derivation().isEmpty()).count(), reasons);
+    var excluded = new ArrayList<String>();
+    excluded.add("iri\treason");
+    plan.forEach((iri,item) -> { if (item.reason()!=null) excluded.add(iri+"\t"+item.reason()); });
+    Files.write(Path.of("target","ontopia-excluded.tsv"),excluded);
+    assertThat(plan).isNotEmpty();
+    assertThat(plan.values()).allMatch(t -> Set.of("CLASS","PROPERTY","RELATIONSHIP").contains(t.candidate().artifactType()));
+  }
+}

@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic.api;
 
+import static it.comune.trieste.ouf.semantic.application.DiscoveryJobService.SELFCHECK_SUBJECT;
+
 import it.comune.trieste.ouf.authorization.PrincipalContext;
 import it.comune.trieste.ouf.authorization.ServletAuthorization;
 import it.comune.trieste.ouf.authorization.TrustedPrincipal;
@@ -23,14 +25,10 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.security.oauth2.core.OAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
 import org.springframework.security.oauth2.jwt.Jwt;
-import org.springframework.security.oauth2.jwt.JwtDecoder;
-import org.springframework.security.oauth2.jwt.JwtValidators;
-import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.web.filter.OncePerRequestFilter;
@@ -39,15 +37,13 @@ import org.springframework.web.filter.OncePerRequestFilter;
 @ConditionalOnProperty(name="ouf.iam.enabled",havingValue="true")
 public class SemanticIamSecurityConfiguration {
   @Bean
-  JwtDecoder jwtDecoder(
+  IamKeys jwtDecoder(
       @Value("${ouf.iam.issuer}") String issuer,
-      @Value("${ouf.iam.audience}") String audience) {
+      @Value("${ouf.iam.audience}") String audience, java.time.Clock startupClock,
+      @Value("${ouf.iam.key-max-age:PT15M}") java.time.Duration maxAge) {
     if(issuer==null||issuer.isBlank()||audience==null||audience.isBlank())
       throw new IllegalStateException("OUF IAM issuer and audience are required");
-    var decoder=NimbusJwtDecoder.withIssuerLocation(issuer).build();
-    OAuth2TokenValidator<Jwt> issuerValidator=JwtValidators.createDefaultWithIssuer(issuer);
-    decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(issuerValidator,requiredAudienceValidator(audience)));
-    return decoder;
+    return new IamKeys(issuer,audience,startupClock,maxAge);
   }
 
   static OAuth2TokenValidator<Jwt> requiredAudienceValidator(String audience){
@@ -64,6 +60,8 @@ public class SemanticIamSecurityConfiguration {
     return jwt->{
       String subject=text(jwt.getClaim("ouf_subject"));
       if(subject==null)subject=jwt.getSubject();
+      if(SELFCHECK_SUBJECT.equals(subject))
+        throw new IllegalArgumentException("SEM_RESERVED_SUBJECT");
       String tenant=text(jwt.getClaim("tenant_id"));
       String actorText=text(jwt.getClaim(actorTypeClaim));
       String acr=text(jwt.getClaim("acr"));
@@ -91,15 +89,30 @@ public class SemanticIamSecurityConfiguration {
     };
   }
 
+  static org.springframework.security.web.csrf.CookieCsrfTokenRepository recoveryCsrfTokens() {
+    var tokens = org.springframework.security.web.csrf.CookieCsrfTokenRepository.withHttpOnlyFalse();
+    tokens.setCookieName("__Host-OUF-SEM-XSRF");
+    tokens.setCookieCustomizer(cookie -> cookie.path("/").secure(true).sameSite("Strict"));
+    return tokens;
+  }
+
+  static boolean requiresRecoveryCsrf(HttpServletRequest request) {
+    return "POST".equals(request.getMethod())
+        && request.getRequestURI().equals(request.getContextPath() + RowModelRecoveryApi.PATH);
+  }
+
   @Bean
   SecurityFilterChain semanticIamSecurityFilterChain(
       HttpSecurity http,
+      @Value("${ouf.semantic.row-model.v2-enabled:false}") boolean recovery,
       Converter<Jwt,? extends AbstractAuthenticationToken> converter) throws Exception {
-    http.csrf(csrf->csrf.disable());
+    http.csrf(csrf -> csrf.csrfTokenRepository(recoveryCsrfTokens())
+        .csrfTokenRequestHandler(new org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler())
+        .requireCsrfProtectionMatcher(SemanticIamSecurityConfiguration::requiresRecoveryCsrf));
     http.sessionManagement(session->session.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
     http.authorizeHttpRequests(auth->auth.anyRequest().permitAll());
     http.oauth2ResourceServer(oauth->oauth.jwt(jwt->jwt.jwtAuthenticationConverter(converter)));
-    http.addFilterAfter(new TrustedBearerPrincipalBridgeFilter(),BearerTokenAuthenticationFilter.class);
+    http.addFilterAfter(new TrustedBearerPrincipalBridgeFilter(recovery),BearerTokenAuthenticationFilter.class);
     return http.build();
   }
 
@@ -163,12 +176,30 @@ public class SemanticIamSecurityConfiguration {
   }
 
   static final class TrustedBearerPrincipalBridgeFilter extends OncePerRequestFilter {
+    private final boolean recovery;
+    TrustedBearerPrincipalBridgeFilter(boolean recovery) { this.recovery = recovery; }
     @Override protected void doFilterInternal(HttpServletRequest request,HttpServletResponse response,FilterChain chain)
         throws ServletException,IOException {
       var authentication=SecurityContextHolder.getContext().getAuthentication();
       if(authentication!=null&&authentication.isAuthenticated()
-          &&authentication.getPrincipal() instanceof TrustedPrincipal principal)
+          &&authentication.getPrincipal() instanceof TrustedPrincipal principal) {
         request.setAttribute(ServletAuthorization.TRUSTED_PRINCIPAL,principal);
+        if (recovery && authentication instanceof TrustedJwtAuthenticationToken trusted
+            && trusted.jwt().getClaims().containsKey("source_id")) {
+          // A malformed claim is never an absent claim.
+          Object source = trusted.jwt().getClaims().get("source_id");
+          request.setAttribute(RowModelApi.SOURCE, source instanceof String id ? id : Boolean.FALSE);
+        }
+        if (recovery && "GET".equals(request.getMethod())
+            && request.getRequestURI().startsWith(request.getContextPath() + "/api/trusted-human/v1/")
+            && principal.context().actorType() == PrincipalContext.ActorType.HUMAN
+            && principal.context().scopes().contains(RowModelRecoveryApi.RETRY)
+            && request.getAttribute(org.springframework.security.web.csrf.CsrfToken.class.getName())
+                instanceof org.springframework.security.web.csrf.CsrfToken csrf) {
+          csrf.getToken(); // Materialize the deferred cookie on the trusted same-origin surface.
+          response.setHeader("Cache-Control", "no-store");
+        }
+      }
       chain.doFilter(request,response);
     }
   }

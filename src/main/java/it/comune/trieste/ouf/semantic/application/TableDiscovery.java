@@ -11,7 +11,12 @@ import java.util.*;
 public final class TableDiscovery {
   private TableDiscovery() {}
 
-  public enum DataType { STRING, INTEGER, DECIMAL, BOOLEAN, DATE, DATETIME, TIME, URI, IRI, UNKNOWN }
+  public enum DataType {
+    STRING, INTEGER, DECIMAL, BOOLEAN, DATE, DATETIME, TIME, URI, IRI, UNKNOWN;
+
+    @com.fasterxml.jackson.annotation.JsonCreator
+    public static DataType parse(String value) { return DataType.valueOf(value); }
+  }
   public enum Verdict { FIT, INSUFFICIENT_EVIDENCE, INCOMPATIBLE }
 
   public record Profile(String profileId, Integer profileVersion, String unitRef, String schemaHash,
@@ -59,6 +64,18 @@ public final class TableDiscovery {
   }
 
   public record Transform(String id, Integer version, JsonNode args) {
+    boolean typed() {
+      // The readers added after the first contract also exist without a proof, and stay unverified there.
+      if (!CsvReaderProofs.reader(id)
+          || !CsvReaderProofs.CONTRACTS.get(CsvReaderProofs.PROOFS_V1).containsKey(id) && !args.has("proofHash")) {
+        RowModelJson.require(!args.has("proofHash"), CsvReaderProofs.CONTEXT);
+        return false;
+      }
+      RowModelJson.require(version == 1 && args.size() == 1
+          && args.path("proofHash").asText().matches("sha256:[0-9a-f]{64}"), CsvReaderProofs.CONTEXT);
+      return true;
+    }
+
     public Transform {
       text(id);
       require(version != null && version >= 1 && args != null && args.isObject());
@@ -120,12 +137,40 @@ public final class TableDiscovery {
   @JsonInclude(JsonInclude.Include.NON_NULL)
   public record Evidence(String code, Integer ordinal, Map<String, ?> details) {}
   public record Definition(String text, String predicate, String sourceRef, String release, String fileSha256) {}
-  public record RowClass(String classRef, Definition definition, List<Evidence> evidence, List<String> gaps) {}
+  public record PublicationRef(String semanticId, String semanticVersion, UUID revisionId, UUID publicationSetId) {}
+  public record CsvTerm(String iri, String type, String role, Definition definition) {}
+  public record AssessedTerm(String semanticId, String artifactType, String role,
+                             @JsonInclude(JsonInclude.Include.ALWAYS) PublicationRef published,
+                             UUID assessRef, String bindingHash) {}
+  public record Availability(@JsonInclude(JsonInclude.Include.ALWAYS) PublicationRef published) {}
   @JsonInclude(JsonInclude.Include.NON_NULL)
-  public record RowClasses(List<RowClass> candidates, String recommendedRef) {}
+  public record RowClass(String classRef, Definition definition, List<Evidence> evidence, List<String> gaps,
+                         PublicationRef publicationRef,
+                         @com.fasterxml.jackson.annotation.JsonUnwrapped Availability availability) {
+    public RowClass(String classRef, Definition definition, List<Evidence> evidence, List<String> gaps,
+                    PublicationRef publicationRef) {
+      this(classRef, definition, evidence, gaps, publicationRef, null);
+    }
+    public RowClass(String classRef, Definition definition, List<Evidence> evidence, List<String> gaps) {
+      this(classRef, definition, evidence, gaps, null);
+    }
+  }
+  @JsonInclude(JsonInclude.Include.NON_NULL)
+  public record RowClasses(List<RowClass> candidates, String recommendedRef, String catalogHash) {
+    public RowClasses(List<RowClass> candidates, String recommendedRef) {
+      this(candidates, recommendedRef, null);
+    }
+  }
   public record Assessment(Verdict verdict, UUID assessRef, String bindingHash,
                            @JsonFormat(shape = JsonFormat.Shape.STRING) Instant expiresAt,
-                           List<Evidence> evidence, List<String> gaps, List<String> reasonCodes) {}
+                           List<Evidence> evidence, List<String> gaps, List<String> reasonCodes,
+                           @JsonInclude(JsonInclude.Include.NON_NULL) List<AssessedTerm> terms,
+                           @com.fasterxml.jackson.annotation.JsonUnwrapped Availability availability) {
+    public Assessment(Verdict verdict, UUID assessRef, String bindingHash, Instant expiresAt,
+        List<Evidence> evidence, List<String> gaps, List<String> reasonCodes) {
+      this(verdict, assessRef, bindingHash, expiresAt, evidence, gaps, reasonCodes, null, null);
+    }
+  }
 
   public static void text(String value) {
     require(value != null && !value.isBlank() && value.length() <= 2048 &&

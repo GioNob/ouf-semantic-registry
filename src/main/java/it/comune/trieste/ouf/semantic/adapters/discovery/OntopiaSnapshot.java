@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.security.DigestException;
 import java.security.NoSuchAlgorithmException;
 import java.security.DigestInputStream;
 import java.time.OffsetDateTime;
@@ -41,7 +42,11 @@ final class OntopiaSnapshot {
   @JsonIgnoreProperties("repository")
   record Manifest(int formatVersion, String commit, String date, String artifactSha256,
                   Map<String, String> files, Map<Kind, Integer> counts, Map<String, String> excludedFiles,
-                  boolean topConceptLinksPreserved) {
+                  boolean topConceptLinksPreserved, String closureSha256) {
+    Manifest(int version, String commit, String date, String artifact, Map<String,String> files,
+             Map<Kind,Integer> counts, Map<String,String> exclusions, boolean preserved) {
+      this(version, commit, date, artifact, files, counts, exclusions, preserved, null);
+    }
     Manifest {
       if (excludedFiles == null) excludedFiles = Map.of();
     }
@@ -49,7 +54,11 @@ final class OntopiaSnapshot {
   record Definition(String uri, Kind type, Map<String, List<String>> labels, Map<String, List<String>> comments,
                     String ontology, String sourceFile, String fileSha256, String rdf, String ontologyRdf) {}
   record Key(String uri, Kind type) {}
-  record Verified(Manifest manifest, String manifestSha256, List<Definition> definitions) {}
+  record Verified(Manifest manifest, String manifestSha256, List<Definition> definitions, OntopiaClosure.Summary closure) {
+    Verified(Manifest manifest, String pin, List<Definition> definitions) {
+      this(manifest, pin, definitions, OntopiaClosure.LEGACY);
+    }
+  }
 
   static final class TopConceptRebuildRequired extends IOException {
     TopConceptRebuildRequired() { super(REBUILD_REQUIRED); }
@@ -61,10 +70,10 @@ final class OntopiaSnapshot {
     var manifestBytes = bounded(directory.resolve(MANIFEST), MAX_MANIFEST_BYTES);
     String manifestHash = sha256(manifestBytes);
     if (!manifestHash.equalsIgnoreCase(pin.strip())) {
-      throw new IOException("Manifest digest mismatch");
+      throw new IOException("Manifest digest mismatch", new DigestException());
     }
     var manifest = JSON.readValue(manifestBytes, Manifest.class);
-    if (manifest == null || manifest.formatVersion() != VERSION
+    if (manifest == null || manifest.formatVersion() != VERSION && manifest.formatVersion() != 2
         || manifest.commit() == null || !manifest.commit().matches("[0-9a-f]{40}")
         || manifest.files() == null || manifest.files().isEmpty()
         || manifest.files().entrySet().stream().anyMatch(e -> !sourcePath(e.getKey()) || !digest(e.getValue()))
@@ -85,21 +94,30 @@ final class OntopiaSnapshot {
       definitions = JSON.readValue(parser, Definition[].class);
     }
     if (!HexFormat.of().formatHex(hash.digest()).equals(manifest.artifactSha256())) {
-      throw new IOException("Snapshot digest mismatch");
+      throw new IOException("Snapshot digest mismatch", new DigestException());
     }
     var keys = new HashSet<Key>();
-    for (var definition : definitions) {
+    Definition previous = null;
+    for (int i = 0; i < definitions.length; i++) {
+      var definition = definitions[i];
       if (definition == null || !admits(definition.uri()) || !URI.create(definition.uri()).isAbsolute()
           || definition.type() == null || !keys.add(new Key(definition.uri(), definition.type()))
           || !digest(definition.fileSha256())
           || !definition.fileSha256().equals(manifest.files().get(definition.sourceFile()))
           || manifest.excludedFiles().containsKey(definition.sourceFile())
           || definition.rdf() == null || definition.rdf().isBlank()
-          || definition.ontologyRdf() != null
+          || definition.ontologyRdf() != null && (previous == null || !definition.ontologyRdf().equals(previous.ontologyRdf()))
               && definition.ontologyRdf().getBytes(StandardCharsets.UTF_8).length > MAX_ONTOLOGY_BYTES
           || !validText(definition.labels()) || !validText(definition.comments())) {
         throw new IOException("Invalid snapshot definition");
       }
+      // Adjacent terms often repeat the same source and its entire ontology header.
+      if (previous != null && definition.sourceFile().equals(previous.sourceFile())) {
+        definitions[i] = new Definition(definition.uri(), definition.type(), definition.labels(), definition.comments(),
+            shared(definition.ontology(), previous.ontology()), previous.sourceFile(), previous.fileSha256(),
+            definition.rdf(), shared(definition.ontologyRdf(), previous.ontologyRdf()));
+      }
+      previous = definitions[i];
     }
     var entries = List.of(definitions);
     if (!counts(entries).equals(manifest.counts())) throw new IOException("Snapshot counts mismatch");
@@ -108,7 +126,20 @@ final class OntopiaSnapshot {
         && (manifest.counts().get(Kind.CONCEPT) > 0 || manifest.counts().get(Kind.VOCABULARY) > 0)) {
       throw new TopConceptRebuildRequired();
     }
-    return new Verified(manifest, manifestHash, entries);
+    return new Verified(manifest, manifestHash, entries, OntopiaClosure.verify(directory, manifest));
+  }
+
+  static void verifyFiles(Path directory, Verified verified) throws IOException {
+    if (!verified.manifestSha256().equals(sha256(bounded(directory.resolve(MANIFEST), MAX_MANIFEST_BYTES))))
+      throw new IOException("Manifest digest mismatch", new DigestException());
+    OntopiaClosure.verifyDigest(directory, verified.manifest());
+    var digest = sha256Digest();
+    try (var file = Files.newInputStream(directory.resolve(ARTIFACT));
+         var input = new DigestInputStream(new BoundedInput(file, MAX_ARTIFACT_BYTES), digest)) {
+      input.transferTo(java.io.OutputStream.nullOutputStream());
+    }
+    if (!HexFormat.of().formatHex(digest.digest()).equals(verified.manifest().artifactSha256()))
+      throw new IOException("Snapshot digest mismatch", new DigestException());
   }
 
   private static boolean validText(Map<String, List<String>> values) {
@@ -152,8 +183,14 @@ final class OntopiaSnapshot {
     }
   }
 
+  private static String shared(String value, String previous) {
+    return java.util.Objects.equals(value, previous) ? previous : value;
+  }
+
+  private static final java.util.regex.Pattern DIGEST = java.util.regex.Pattern.compile("[0-9a-f]{64}");
+
   private static boolean digest(String value) {
-    return value != null && value.matches("[0-9a-f]{64}");
+    return value != null && DIGEST.matcher(value).matches();
   }
 
   static boolean validPin(String value) {
@@ -172,7 +209,7 @@ final class OntopiaSnapshot {
     }
   }
 
-  private static final class BoundedInput extends FilterInputStream {
+  static final class BoundedInput extends FilterInputStream {
     private int remaining;
 
     BoundedInput(InputStream input, int limit) {

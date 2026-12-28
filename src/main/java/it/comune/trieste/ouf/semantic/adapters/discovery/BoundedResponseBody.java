@@ -9,7 +9,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.Flow;
 
 /** Bounds both allocation and elapsed time, including receipt after response headers. */
-final class BoundedResponseBody implements HttpResponse.BodySubscriber<byte[]> {
+public final class BoundedResponseBody implements HttpResponse.BodySubscriber<byte[]> {
   private final int limit;
   private final CompletableFuture<byte[]> result=new CompletableFuture<>();
   private final ByteArrayOutputStream bytes=new ByteArrayOutputStream();
@@ -19,7 +19,7 @@ final class BoundedResponseBody implements HttpResponse.BodySubscriber<byte[]> {
     if(limit<1)throw new IllegalArgumentException("positive response bound required");
     return info->new BoundedResponseBody(limit);
   }
-  static HttpResponse<byte[]> send(java.net.http.HttpClient client,java.net.http.HttpRequest request,int limit) throws Exception {
+  public static HttpResponse<byte[]> send(java.net.http.HttpClient client,java.net.http.HttpRequest request,int limit) throws Exception {
     return send(client,request,handler(limit));
   }
   static HttpResponse<byte[]> send(java.net.http.HttpClient client,java.net.http.HttpRequest request,

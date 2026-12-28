@@ -90,6 +90,8 @@ Inviare da 1 a 64 UUID in un solo parametro. I duplicati contano per il limite e
 
 Per la scheda usare `label.it`, `description.it`, `artifactType`, `publisher`, `license` e `licenseWarning` restituiti dal registro. Anche `en` è disponibile per etichetta e descrizione. Una traduzione assente vale `null`. Il publisher proviene dalla provenienza della revisione adottata, con ripiego su `authority_ref` dell’artefatto. Se la revisione non documenta una licenza, `license` vale `null` e `licenseWarning` vale `licenza mancante`. La THS deve rendere visibili le lacune e gli UUID in `missing`, senza completarli con i testi di `reviewTerms` dell’agente.
 
+Lo stesso parametro accetta la revisione di un vocabolario della copia nazionale, cioè il `revisionId` del suo indice pubblicato. In quel caso il termine ha `artifactType` `VOCABULARY` e `label.it` riporta il titolo italiano. La ricerca riguarda le ultime 32 pubblicazioni e legge un manifesto per vocabolario, mai le voci. Un vocabolario senza titolo italiano resta in `missing`. Se la copia nazionale non è disponibile restano in `missing` soltanto i vocabolari.
+
 ## Catalogo e grant al rilascio
 
 Aggiungere questo elemento a `catalogue/r4a-semantic-human-capabilities.json` nell’artefatto Onboarding.

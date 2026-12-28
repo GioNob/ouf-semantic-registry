@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic;
 
+import it.comune.trieste.ouf.semantic.application.DiscoveryFixtures;
+
 import static org.assertj.core.api.Assertions.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -46,15 +48,12 @@ class DiscoveryAdoptionRuntimeTest {
         +"<urn:unrelated> <http://purl.org/dc/terms/license> <urn:wrong> .\n";
     byte[] bytes=rdf.getBytes(StandardCharsets.UTF_8);
     String hash=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-    db.sql("""
-        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject)
-        values(:id,'CLASS',:intent,'SUCCEEDED',:actor)
-        """).param("id",request).param("intent",intent).param("actor",SemanticDiscoveryDelegation.jobSubject(principal,json)).update();
+    DiscoveryFixtures.completed(db,nativeDiscovery,request,"CLASS",intent,SemanticDiscoveryDelegation.jobSubject(principal,json));
     db.sql("""
         insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,
-          artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,expires_at)
+          artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,expires_at,discovery_labels)
         values(:id,:r,'TEST',:uri,:source,'CLASS','HIGH',1,'{}',:hash,'text/turtle',:bytes,
-          clock_timestamp()+cast(:ttl as interval))
+          clock_timestamp()+cast(:ttl as interval),'{"it":"Classe di prova"}')
         """).param("id",candidate).param("r",request).param("uri",uri).param("source",SOURCE).param("hash",hash)
         .param("bytes",bytes).param("ttl",expired?"-1 hour":"1 hour").update();
     return new Candidate(request,candidate,uri,bytes,hash);

@@ -15,7 +15,8 @@ class ContractInventoryTest {
   }
   @Test void allBundledSchemasAreDraft202012AndParseable() throws Exception {
     try(var files=Files.list(Path.of("contracts"))){
-      var frozen=java.util.Set.of("ouf-value-types-v1.json","ouf-value-maps-v1.json");
+      var frozen=java.util.Set.of("ouf-value-types-v1.json","ouf-value-maps-v1.json",
+          "discovery-candidates-page-v1.json"); // Shared example, not a schema.
       var schemas=files.filter(p->p.toString().endsWith(".json") && !frozen.contains(p.getFileName().toString())).toList();
       assertThat(schemas).hasSize(14).contains(
           Path.of("contracts/semantic-reference-batch-v1.json"),

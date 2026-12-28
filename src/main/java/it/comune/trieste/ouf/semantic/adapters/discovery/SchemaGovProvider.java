@@ -25,7 +25,42 @@ import org.springframework.stereotype.Component;
 
 @Component
 @EnableConfigurationProperties({SchemaGovProperties.class,GatewayOAuthProperties.class})
-public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
+public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider,
+    it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.HealthProbe {
+  private static final String PROBE_RESOURCE="https://w3id.org/italia/onto/CLV/lat";
+
+  @Override public void probe(Instant deadline){probe(deadline,null);}
+
+  public Set<DiscoveryTraffic.Route> requiredRoutes(DiscoveryTraffic.Route route){
+    // An installation that never admits the sample can only prove the search route.
+    // A refusal here would keep the incident open forever.
+    if(!cfg.admits(PROBE_RESOURCE))return Set.of(DiscoveryTraffic.Route.search);
+    return route==null?java.util.EnumSet.allOf(DiscoveryTraffic.Route.class):Set.of(route);
+  }
+
+  @Override public void probe(Instant deadline,DiscoveryTraffic.Route route){
+    probe(deadline,route,DiscoveryTraffic.NONE);
+  }
+
+  @Override public void probe(Instant deadline,DiscoveryTraffic.Route route,DiscoveryTraffic traffic){
+    var required=requiredRoutes(route);
+    if(required.contains(DiscoveryTraffic.Route.search))probeSearch(deadline,traffic);
+    if(required.contains(DiscoveryTraffic.Route.fetch)){
+      var rdf=fetch(PROBE_RESOURCE,deadline,traffic);
+      var model=new SafeRdfParser().model(rdf.body(),rdf.mediaType());
+      try{
+        if(!model.containsResource(model.getResource(PROBE_RESOURCE)))
+          throw new BoundedGatewayClient.ProviderFailure("PROVIDER_REQUEST_REJECTED");
+      }finally{model.close();}
+    }
+  }
+
+  private void probeSearch(Instant deadline,DiscoveryTraffic traffic){
+    var rows=new QueryCalls(deadline,traffic).select("SELECT (1 AS ?ok) WHERE {} LIMIT 1");
+    if(rows.size()!=1 || !"1".equals(rows.path(0).path("ok").path("value").asText()))
+      throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
+  }
+
   public static final String ID="SCHEMA_GOV_IT";
   public static final String FETCH_DENIED="CANDIDATE_FETCH_DENIED";
   private static final Logger LOG=LoggerFactory.getLogger(SchemaGovProvider.class);
@@ -38,6 +73,7 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
   private static final int MAX_ATTEMPT_FACTOR=3;
   private static final Pattern WORD=Pattern.compile("[\\p{L}\\p{Nd}][\\p{L}\\p{M}\\p{Nd}_]*");
   private final SchemaGovProperties cfg;private final BoundedGatewayClient client;private final ObjectMapper json;private final Clock clock;
+  private final String configurationIdentity;
   private final SchemaGovSparql sparql;
   private final SchemaGovHLazy hLazy;
   private volatile boolean portableFullText;
@@ -48,7 +84,31 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
   public SchemaGovProvider(SchemaGovProperties cfg,ObjectMapper json,GatewayOAuthProperties auth,
       Optional<RateLimitOriginVerifier> verifier){
     this(cfg,new BoundedGatewayClient(cfg.connectTimeout(),new ClientCredentialsTokenSource(auth,json),
-        verifier.orElse(RateLimitOriginVerifier.UNATTESTED)),json,Clock.systemUTC());
+        verifier.orElse(RateLimitOriginVerifier.UNATTESTED)),json,Clock.systemUTC(),
+        gatewayIdentity(auth,verifier.orElse(RateLimitOriginVerifier.UNATTESTED)));
+  }
+
+  @Autowired(required = false)
+  void configureTls(org.springframework.boot.ssl.SslBundles bundles) {
+    client.configureTls(bundles);
+  }
+
+  @jakarta.annotation.PostConstruct
+  void validateLocalCredentials() {
+    if (cfg.enabled()) client.validateLocalCredentials();
+  }
+
+  private static String gatewayIdentity(GatewayOAuthProperties auth,RateLimitOriginVerifier verifier){
+    // Hash only configuration references. Never open the credential or acquire a token here.
+    var fields=com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode()
+        .add(auth.enabled()).add(Objects.toString(auth.tokenEndpoint(),null)).add(auth.clientId())
+        .add(Objects.toString(auth.clientSecretFile(),null)).add(auth.scope())
+        .add(Objects.toString(auth.requestTimeout(),null)).add(Objects.toString(auth.refreshSkew(),null))
+        .add(auth.maxResponseBytes()).add(verifier.configurationIdentity());
+    try{
+      return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+          .digest(fields.toString().getBytes(StandardCharsets.UTF_8)));
+    }catch(java.security.NoSuchAlgorithmException impossible){throw new AssertionError(impossible);}
   }
   // Existing package-local HTTP fixtures cannot become a production anonymous provider.
   SchemaGovProvider(SchemaGovProperties cfg,ObjectMapper json){this(cfg,fixtureClient(cfg),json,Clock.systemUTC());}
@@ -58,11 +118,16 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
     return new BoundedGatewayClient(cfg.connectTimeout());
   }
   SchemaGovProvider(SchemaGovProperties cfg,BoundedGatewayClient client,ObjectMapper json,Clock clock){
+    this(cfg,client,json,clock,"fixture");
+  }
+  private SchemaGovProvider(SchemaGovProperties cfg,BoundedGatewayClient client,ObjectMapper json,Clock clock,String gateway){
+    this.configurationIdentity=cfg+"|"+gateway;
     this.cfg=cfg;this.client=client;this.json=json;this.clock=clock;
     this.sparql=new SchemaGovSparql(cfg);
     this.hLazy=new SchemaGovHLazy(cfg,sparql,clock);
   }
   public String providerId(){return ID;}
+  @Override public String configurationIdentity(){return configurationIdentity;}
   @Override public boolean enabled(){return cfg.enabled();}
   @Override public FilteredResult searchWithNamespaceFilter(Query q){
     return searchWithNamespaceFilter(q,DiscoveryTraffic.NONE);
@@ -186,10 +251,14 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
       sent++;
       URI endpoint=underGateway(cfg.searchPath());
       String form="query="+enc(query)+"&format="+enc("application/sparql-results+json");
+      traffic.operation(DiscoveryTraffic.Route.search);
       var response=client.postForm(cfg.gatewayBaseUrl(),endpoint,form,timeout(deadline),cfg.maxResponseBytes(),JSON,traffic);
       try {
         JsonNode root=json.readTree(response.body());
-        if(root!=null && root.path("results").path("bindings").isArray())return root.path("results").path("bindings");
+        if(root!=null && root.path("results").path("bindings").isArray()){
+          traffic.succeeded(DiscoveryTraffic.Route.search);
+          return root.path("results").path("bindings");
+        }
       }catch(java.io.IOException invalid){
         throw new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID",invalid);
       }
@@ -240,8 +309,11 @@ public class SchemaGovProvider implements NamespaceFilteredDiscoveryProvider {
         && namespace.codePoints().noneMatch(Character::isISOControl) ? namespace : null;
   }
   private BoundedGatewayClient.Response fetch(String resource,Instant deadline,DiscoveryTraffic traffic){
-    return client.get(cfg.gatewayBaseUrl(),underGateway(cfg.fetchPath()+"?uri="+enc(resource)),
+    traffic.operation(DiscoveryTraffic.Route.fetch);
+    var response=client.get(cfg.gatewayBaseUrl(),underGateway(cfg.fetchPath()+"?uri="+enc(resource)),
         timeout(deadline),cfg.maxResponseBytes(),RDF,traffic,resource);
+    traffic.succeeded(DiscoveryTraffic.Route.fetch);
+    return response;
   }
   private Duration timeout(Instant deadline){
     if(Thread.currentThread().isInterrupted())throw new BoundedGatewayClient.ProviderFailure("PROVIDER_INTERRUPTED");

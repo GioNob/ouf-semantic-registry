@@ -5,6 +5,10 @@ spring:
     url: ${OUF_SEM_DB_URL:jdbc:postgresql://127.0.0.1:5432/ouf_semantic}
     username: ${OUF_SEM_DB_USER}
     password: ${OUF_SEM_DB_PASSWORD}
+    hikari:
+      # Short queries only: compiling one can take seconds, running it takes milliseconds.
+      connection-init-sql: set jit=off
+      initialization-fail-timeout: -1
   flyway:
     enabled: true
     schemas: ouf_sem
@@ -12,6 +16,8 @@ spring:
 management:
   endpoints.web.exposure.include: health,info,prometheus,metrics
   endpoint.health.probes.enabled: true
+  endpoint.health.group.readiness.include: readinessState,discoveryFrame,db
+  endpoint.health.group.readiness.show-details: always
   metrics:
     tags:
       application: ${spring.application.name}
@@ -26,6 +32,48 @@ server:
   port: ${PORT:8080}
 ouf:
   semantic:
+    column-meaning-enabled: ${OUF_SEM_COLUMN_MEANING_ENABLED:false}
+    column-meaning:
+      name: https://w3id.org/italia/onto/l0/name
+      identifier: https://w3id.org/italia/onto/l0/identifier
+    ontopia-publication:
+      enabled: ${OUF_ONTOPIA_PUBLICATION_ENABLED:false}
+      policy-ref: ${OUF_ONTOPIA_PUBLICATION_POLICY_REF:}
+    row-model:
+      codelist-v3-enabled: ${OUF_SEM_ROW_MODEL_CODELIST_V3_ENABLED:false}
+      codelist-v2-enabled: ${OUF_SEM_ROW_MODEL_CODELIST_V2_ENABLED:false}
+      codelist-v2-identities-file: ${OUF_SEM_ROW_MODEL_CODELIST_V2_IDENTITIES_FILE:}
+      codelist-v2-cache-bytes: ${OUF_SEM_ROW_MODEL_CODELIST_V2_CACHE_BYTES:536870912}
+      codelist-heap-fraction: ${OUF_SEM_ROW_MODEL_CODELIST_HEAP_FRACTION:0.4}
+      codelist-v1-enabled: ${OUF_SEM_ROW_MODEL_CODELIST_V1_ENABLED:false}
+      # Archive of the verifications. What a practice or an accepted model cites never expires (docs/CODELIST_V1.md).
+      codelist-store-bytes: ${OUF_SEM_ROW_MODEL_CODELIST_STORE_BYTES:1073741824}
+      codelist-retention: ${OUF_SEM_ROW_MODEL_CODELIST_RETENTION:P7D}
+      codelist-retention-when-full: ${OUF_SEM_ROW_MODEL_CODELIST_RETENTION_WHEN_FULL:PT1H}
+      codelist-index-publications: ${OUF_SEM_ROW_MODEL_CODELIST_INDEX_PUBLICATIONS:8}
+      live-catalog: ${OUF_SEM_ROW_MODEL_LIVE_CATALOG:false}
+      v2-enabled: ${OUF_SEM_ROW_MODEL_V2_ENABLED:false}
+      families-enabled: ${OUF_SEM_ROW_MODEL_FAMILIES_ENABLED:false}
+      csv-key-file: ${OUF_SEM_ROW_MODEL_CSV_KEY_FILE:}
+      csv:
+        # The most rows of a file, up to 1000000. Onboarding has the same ceiling.
+        max-rows: ${OUF_SEM_ROW_MODEL_CSV_MAX_ROWS:10000}
+        # The most bytes of the pages of a file, up to 1 GiB. The memory of the service must hold them.
+        max-bytes: ${OUF_SEM_ROW_MODEL_CSV_MAX_BYTES:134217728}
+      enabled: ${OUF_SEM_ROW_MODEL_ENABLED:false}
+      catalog-hash: ${OUF_SEM_ROW_MODEL_CATALOG_HASH:}
+      remote-enabled: ${OUF_SEM_ROW_MODEL_REMOTE_ENABLED:false}
+      remote:
+        tenant: ${OUF_SEM_ROW_MODEL_TENANT:}
+        onboarding-client: ${OUF_SEM_ROW_MODEL_ONBOARDING_CLIENT:}
+        release-file: ${OUF_SEM_ROW_MODEL_RELEASE_FILE:}
+        catalog-file: ${OUF_SEM_ROW_MODEL_CATALOG_FILE:}
+        pin-uri: ${OUF_SEM_ROW_MODEL_PIN_URI:}
+        attest-uri: ${OUF_SEM_ROW_MODEL_ATTEST_URI:}
+        invalidate-uri: ${OUF_SEM_ROW_MODEL_INVALIDATE_URI:}
+        token-endpoint: ${OUF_SEM_ROW_MODEL_TOKEN_ENDPOINT:}
+        client-id: ${OUF_SEM_ROW_MODEL_CLIENT_ID:}
+        client-secret-file: ${OUF_SEM_ROW_MODEL_CLIENT_SECRET_FILE:}
     review-batch:
       enabled: ${OUF_SEM_REVIEW_BATCH_ENABLED:false}
       max-items: ${OUF_SEM_REVIEW_BATCH_MAX_ITEMS:100}
@@ -96,7 +144,14 @@ ouf:
       slot-max-seconds: ${OUF_DISCOVERY_SLOT_MAX_SECONDS:60}
       slot-wait-max-seconds: ${OUF_DISCOVERY_SLOT_WAIT_MAX_SECONDS:30}
       reconciliation-timeout-seconds: ${OUF_DISCOVERY_RECONCILIATION_TIMEOUT_SECONDS:300}
+    discovery:
+      selfcheck:
+        kind: ${OUF_SEM_DISCOVERY_SELFCHECK_KIND:}
+        intent: ${OUF_SEM_DISCOVERY_SELFCHECK_INTENT:}
+        iri: ${OUF_SEM_DISCOVERY_SELFCHECK_IRI:}
+        tenant: ${OUF_SEM_DISCOVERY_SELFCHECK_TENANT:}
     discovery-worker:
+      frame-id: ${OUF_DISCOVERY_WORKER_FRAME_ID:}
       enabled: ${OUF_DISCOVERY_WORKER_ENABLED:true}
       fixed-delay: ${OUF_DISCOVERY_WORKER_DELAY:2s}
 

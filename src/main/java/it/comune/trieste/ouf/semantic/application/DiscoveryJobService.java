@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.application;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
 import java.nio.charset.StandardCharsets;
@@ -14,6 +15,8 @@ import static it.comune.trieste.ouf.semantic.application.WorkflowAction.*;
 /** Native job access. MCP delegation and HUMAN governance are separate boundaries. */
 @Service
 public class DiscoveryJobService {
+  public static final String SELFCHECK_SUBJECT="ouf-discovery-selfcheck";
+  static final Set<String> TYPES=Set.of("CLASS","PROPERTY","RELATIONSHIP","VOCABULARY","CONCEPT","ONTOLOGY");
   private static final long MIN_POLL_SECONDS=5;
   public enum State { PENDING, RUNNING, SUCCEEDED, FAILED, CANCELLED }
   public enum RecoveryState { ACTIVE, RETRY_WAIT, PAUSED_EXHAUSTED, BLOCKED, CANCELLED }
@@ -31,7 +34,14 @@ public class DiscoveryJobService {
   @Transactional
   public Map<String,Object> request(String type,String intent,List<String> languages,String actor,String key,
       SemanticDiscoveryProvider.Context context){
-    if(type==null || !Set.of("CLASS","PROPERTY","RELATIONSHIP","VOCABULARY","CONCEPT","ONTOLOGY").contains(type)
+    return request(type,intent,languages,actor,key,context,null);
+  }
+  // The selfcheck producer holds the frame and admission locks in the same transaction.
+  @Transactional
+  Map<String,Object> request(String type,String intent,List<String> languages,String actor,String key,
+      SemanticDiscoveryProvider.Context context,Map<String,Object> selfcheck){
+    if(SELFCHECK_SUBJECT.equals(actor)!=(selfcheck!=null))throw new IllegalArgumentException("SEM_RESERVED_SUBJECT");
+    if(type==null || !TYPES.contains(type)
         || intent==null || intent.isBlank() || intent.length()>2000 || languages==null || languages.size()>5
         || languages.stream().anyMatch(x->x==null || !x.matches("[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8}){0,3}")))
       throw new IllegalArgumentException("SEM_DISCOVERY_REQUEST_INVALID");
@@ -41,15 +51,17 @@ public class DiscoveryJobService {
     if(key==null)return status(discovery.request(type,intent,languages,actor,context),actor);
     if(!key.matches("[A-Za-z0-9._:-]{16,128}"))throw new IllegalArgumentException("SEM_DISCOVERY_IDEMPOTENCY_KEY_INVALID");
     String keyHash=hash(key);
-    var selected=discovery.sourceProviders(providers);
-    var fingerprintInput=new ArrayList<Object>(List.of(type,intent,languages,selected.stream()
-        .filter(p->!DiscoverySourcePolicy.mirror(p) || p.enabled())
-        .map(SemanticDiscoveryProvider::providerId).sorted().toList()));
-    if(context.present())fingerprintInput.add(context);
-    String fingerprint=hash(write(fingerprintInput));
+    var request=new RequestIdentity(type,intent,languages,context);
+    // Serialize first admission with a concurrent replay before checking the
+    // producer fence. An already committed identity stays readable during drain.
+    db.sql("select pg_advisory_xact_lock(hashtextextended(?,0))").param(actor+":"+keyHash).query().singleRow();
     var previous=existing(actor,keyHash);
-    if(!previous.isEmpty())return replay(previous.getFirst(),fingerprint,actor);
-    if(selected.stream().noneMatch(SemanticDiscoveryProvider::enabled))throw new DiscoveryService.ProviderUnavailable();
+    if(!previous.isEmpty())return replay(previous.getFirst(),request,actor);
+    var policy=discovery.requestPolicy(context);
+    if(selfcheck!=null)policy.put("selfcheck",selfcheck);
+    var legacyIds=discovery.rollbackProviderIds();
+    policy.put("legacyProviderIds",legacyIds);
+    policy.put("requestFingerprint",fingerprintV2(request));
     UUID id=UUID.randomUUID();
     var inserted=db.sql("""
         insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,preferred_languages,state,
@@ -59,16 +71,79 @@ public class DiscoveryJobService {
         do nothing returning request_id
         """)
       .param("id",id).param("type",type).param("intent",intent).param("languages",languages.toArray(String[]::new))
-      .param("policy",discovery.contextPolicy(context))
-      .param("actor",actor).param("key",keyHash).param("fingerprint",fingerprint).query(UUID.class).list();
-    return inserted.isEmpty()?replay(existing(actor,keyHash).getFirst(),fingerprint,actor):status(id,actor);
+      .param("policy",write(policy))
+      .param("actor",actor).param("key",keyHash).param("fingerprint",legacyFingerprint(request,legacyIds))
+      .query(UUID.class).list();
+    return inserted.isEmpty()?replay(existing(actor,keyHash).getFirst(),request,actor):status(id,actor);
+  }
+  private record RequestIdentity(String type,String intent,List<String> languages,SemanticDiscoveryProvider.Context context){
+    List<Object> arguments(){
+      var args=new ArrayList<Object>(List.of(type,intent,languages));
+      if(context.present())args.add(context);
+      return args;
+    }
+  }
+  private Map<String,Object> fingerprintV2(RequestIdentity request){
+    return Map.of("version",2,"sha256",hash(write(request.arguments())));
+  }
+  private String legacyFingerprint(RequestIdentity request,List<String> ids){
+    var args=request.arguments();
+    args.add(3,ids);
+    return hash(write(args));
+  }
+  private boolean matchesStoredIds(JsonNode stored,RequestIdentity request,Object column){
+    if(!stored.isArray())return false;
+    var ids=new ArrayList<String>();
+    for(var node:stored){
+      String id=node.textValue();
+      if(id==null || id.isBlank() || DiscoverySourcePolicy.mirrorId(id)
+          || (!ids.isEmpty() && ids.getLast().compareTo(id)>0))return false;
+      ids.add(id);
+    }
+    return legacyFingerprint(request,ids).equals(column);
+  }
+  private boolean matchesHistoricalSelection(RequestIdentity request,Object column){
+    // Unversioned rows have no ID list. Only complete selections from a known
+    // policy and inventory are provable. #85 could never admit an empty one.
+    for(var selection:DiscoverySourcePolicy.values()){
+      for(boolean mirrorEnabled:List.of(false,true)){
+        var ids=selection.legacyIds(providers,mirrorEnabled);
+        if(!ids.isEmpty() && legacyFingerprint(request,ids).equals(column))return true;
+      }
+    }
+    return false;
   }
   private List<Map<String,Object>> existing(String actor,String key){
-    return db.sql("select request_id,request_fingerprint from ouf_sem.discovery_request where created_by_subject=:actor and idempotency_key_hash=:key")
+    return db.sql("""
+        select request_id,request_fingerprint,requested_artifact_type,intent,
+          to_json(preferred_languages)::text as languages,provider_policy::text as policy
+        from ouf_sem.discovery_request where created_by_subject=:actor and idempotency_key_hash=:key
+        """)
       .param("actor",actor).param("key",key).query().listOfRows();
   }
-  private Map<String,Object> replay(Map<String,Object> row,String fingerprint,String actor){
-    if(!fingerprint.equals(row.get("request_fingerprint")))throw new ArtifactService.Conflict("SEM_DISCOVERY_IDEMPOTENCY_CONFLICT");
+  private boolean matches(Map<String,Object> row,RequestIdentity request){
+    try{
+      var policy=json.readTree((String)row.get("policy"));
+      // Compare the stored JSON structurally. Deserializing Context would normalize
+      // damaged evidence (e.g. missing fields or duplicate samples) a second time.
+      if(!policy.isObject() || !request.type().equals(row.get("requested_artifact_type"))
+          || !request.intent().equals(row.get("intent"))
+          || !json.readTree((String)row.get("languages")).equals(json.valueToTree(request.languages()))
+          || !Objects.equals(policy.get("discoveryContext"),
+              request.context().present()?json.valueToTree(request.context()):null))return false;
+      var column=row.get("request_fingerprint");
+      if(policy.has("requestFingerprint")){
+        return policy.get("requestFingerprint").equals(json.valueToTree(fingerprintV2(request)))
+            && matchesStoredIds(policy.path("legacyProviderIds"),request,column);
+      }
+      return !policy.has("admittedProviderIds") && !policy.has("legacyProviderIds")
+          && matchesHistoricalSelection(request,column);
+    }catch(com.fasterxml.jackson.core.JsonProcessingException invalid){
+      return false;
+    }
+  }
+  private Map<String,Object> replay(Map<String,Object> row,RequestIdentity request,String actor){
+    if(!matches(row,request))throw new ArtifactService.Conflict("SEM_DISCOVERY_IDEMPOTENCY_CONFLICT");
     return status((UUID)row.get("request_id"),actor);
   }
   public Map<String,Object> status(UUID id,String actor){
@@ -111,13 +186,19 @@ public class DiscoveryJobService {
       String publicCode=switch(code){
         case "SEM_DISCOVERY_NO_ENABLED_PROVIDER","SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",
              "SEM_DISCOVERY_DEPENDENCY_PAUSED","SEM_DISCOVERY_PROVIDER_SLOT_BUSY",
-             "DISCOVERY_CAPACITY_CONFIG_DRIFT" -> code;
+             "DISCOVERY_CAPACITY_CONFIG_DRIFT","SEM_DISCOVERY_FRAME_NOT_DRAINED",
+             "ONTOPIA_INDEX_CHANGED","SEM_DISCOVERY_STATE_INVALID" -> code;
+        case "PROVIDER_TLS_UNPROVEN","PROVIDER_UNAVAILABLE" -> "RETRY_WAIT".equals(row.get("recovery_state"))
+            ?"SEM_DISCOVERY_DEPENDENCY_PAUSED":"SEM_DISCOVERY_PROVIDER_FAILED";
         case "PROVIDER_HTTP_400","PROVIDER_REQUEST_REJECTED","SCHEMA_GOV_SPARQL_RESULT_INVALID",
-             "GATEWAY_AUTH_CONFIGURATION_INVALID","PROVIDER_HTTP_506","PROVIDER_HTTP_511" -> "SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED";
+             "GATEWAY_AUTH_CONFIGURATION_INVALID" -> "SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED";
         case "PROVIDER_HTTP_429","PROVIDER_HTTP_429_RETRY_AFTER_INVALID" -> "SEM_DISCOVERY_RATE_LIMITED";
         default -> "SEM_DISCOVERY_PROVIDER_FAILED";
       };
       out.put("errorCode",publicCode);
+      if("RETRY_WAIT".equals(row.get("recovery_state")) &&
+          ("SEM_DISCOVERY_DEPENDENCY_PAUSED".equals(publicCode) || "PROVIDER_TIMEOUT".equals(code)))
+        out.put("errorMessage","Ricerca in attesa. OUF riproverà automaticamente.");
       if("SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED".equals(publicCode))
         out.put("errorMessage","Ricerca respinta dal provider di OUF per un errore di configurazione. Serve l’intervento dell’operatore.");
     }
@@ -154,7 +235,10 @@ public class DiscoveryJobService {
   }
   long trafficTotal(String metric,String route,String origin){
     return db.sql("""
-        select coalesce(sum(amount),0) from ouf_sem.discovery_job_traffic
+        select coalesce(sum(amount),0) from (
+          select metric,route,origin,amount from ouf_sem.discovery_job_traffic
+          union all select metric,route,origin,amount from ouf_sem.discovery_probe_traffic
+        ) traffic
         where metric=:metric and route=:route and origin=:origin
         """).param("metric",metric).param("route",route).param("origin",origin).query(Long.class).single();
   }

@@ -8,7 +8,15 @@ import java.util.Map;
 import java.util.Objects;
 
 public interface SemanticDiscoveryProvider {
+  /** Read-only, without user input or publication. A missing route requires full coverage. */
+  interface HealthProbe {
+    void probe(Instant deadline);
+    default void probe(Instant deadline,DiscoveryTraffic.Route route){probe(deadline);}
+    default void probe(Instant deadline,DiscoveryTraffic.Route route,DiscoveryTraffic traffic){probe(deadline,route);}
+  }
   String providerId();
+  /** Stable, non-secret effective parameters used only as frame digest input. */
+  default String configurationIdentity(){return providerId();}
   /** Configured adapters can be disabled without pretending an external search ran. */
   default boolean enabled(){return true;}
   List<Candidate> search(Query query);

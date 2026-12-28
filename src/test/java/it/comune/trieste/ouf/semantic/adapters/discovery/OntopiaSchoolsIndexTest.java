@@ -107,33 +107,24 @@ class OntopiaSchoolsIndexTest {
         .anyMatch(reason -> reason.contains("SAMPLE_COMPATIBLE"));
   }
 
-  @Test void ranksSchoolSiteBeforeInstitutionUsingReferenceAndSiteFlagColumns() throws IOException {
-    var columns = columns().toList();
-    var profileColumns = java.util.stream.IntStream.range(0, columns.size()).mapToObj(i -> {
-      var column = columns.get(i);
-      var type = column.samples().equals(List.of("Sì", "No")) ? DataType.BOOLEAN : DataType.STRING;
-      return new it.comune.trieste.ouf.semantic.application.TableDiscovery.Column(i, column.header(), type, 2L);
-    }).toList();
-    var input = new RowClassesRequest("school-fixture", new Profile("profile", 1, "table:0", "a".repeat(64), "b".repeat(64)),
-        "c".repeat(64), new ProfileSummary(2L, profileColumns), List.of());
+  @Test void ranksByPropertyDomainsAndAbstainsWithoutEvidence() {
     var ontology = new TableOntology(mirror);
-    var classes = ontology.rowClasses(input);
-    assertThat(classes).isEqualTo(ontology.rowClasses(input));
-    assertThat(classes.recommendedRef()).isEqualTo(SCHOOL + "Sede");
-    assertThat(classes.candidates()).hasSizeLessThanOrEqualTo(5);
-    assertThat(classes.candidates().getFirst().evidence()).anySatisfy(evidence -> {
-      assertThat(evidence.code()).isEqualTo("REFERENCE_INSTITUTION_CODE");
-      assertThat(evidence.ordinal()).isEqualTo(14);
-    }).anySatisfy(evidence -> {
-      assertThat(evidence.code()).isEqualTo("REFERENCE_INSTITUTION_NAME");
-      assertThat(evidence.ordinal()).isEqualTo(15);
-    }).anySatisfy(evidence -> {
-      assertThat(evidence.code()).isEqualTo("SITE_FLAG");
-      assertThat(evidence.ordinal()).isIn(21, 22);
-    });
-    assertThat(classes.candidates()).filteredOn(c -> c.classRef().equals(SCHOOL + "IstituzioneScolastica"))
-        .singleElement().satisfies(c -> assertThat(c.gaps())
-            .contains("ROW_IDENTITY_DISTINCT_FROM_REFERENCE_INSTITUTION_UNRESOLVED"));
+    var profile = new Profile(UUID.randomUUID().toString(), 1, "table:0", "a".repeat(64), "b".repeat(64));
+    var columns = List.of(
+        new it.comune.trieste.ouf.semantic.application.TableDiscovery.Column(0, "Latitude", DataType.DECIMAL, 2L),
+        new it.comune.trieste.ouf.semantic.application.TableDiscovery.Column(1, "Longitude", DataType.DECIMAL, 2L));
+    var request = new RowClassesRequest("a".repeat(64), profile, "c".repeat(64),
+        new ProfileSummary(2L, columns), List.of());
+    var result = ontology.rowClasses(request);
+    assertThat(result).isEqualTo(ontology.rowClasses(request));
+    assertThat(result.recommendedRef()).isEqualTo(CLV + "Geometry");
+    assertThat(result.candidates().getFirst().evidence()).extracting(Evidence::ordinal).contains(0, 1);
+    assertThat(result.candidates().getFirst().publicationRef()).isNull();
+    var unknown = new it.comune.trieste.ouf.semantic.application.TableDiscovery.Column(0, "unknown", DataType.UNKNOWN, 0L);
+    var abstain = ontology.rowClasses(new RowClassesRequest(request.analysisId(), profile, request.catalogHash(),
+        new ProfileSummary(2L, List.of(unknown)), List.of()));
+    assertThat(abstain.recommendedRef()).isNull();
+    assertThat(abstain.candidates()).isEmpty();
   }
 
   @Test void restrictsPropertiesToTheClassItsParentsAndOneRangeStep() {
@@ -198,5 +189,30 @@ class OntopiaSchoolsIndexTest {
   private static Query query(String header, String rowClass, String description, List<String> samples) {
     return new Query("PROPERTY", header, List.of("it", "en"), Instant.now().plusSeconds(30),
         new Context(rowClass, samples, description));
+  }
+  @Test void disabledV2KeepsHistoricalRankingAndEvidence() {
+    var ontology = new TableOntology(mirror);
+    var profile = new Profile(UUID.randomUUID().toString(), 1, "table:0", "a".repeat(64), "b".repeat(64));
+    var columns = List.of(
+        new it.comune.trieste.ouf.semantic.application.TableDiscovery.Column(0, "Codice istituto riferimento", DataType.STRING, 2L),
+        new it.comune.trieste.ouf.semantic.application.TableDiscovery.Column(1, "Sede centrale", DataType.BOOLEAN, 2L));
+    var request = new RowClassesRequest("a".repeat(64), profile, "c".repeat(64),
+        new ProfileSummary(2L, columns), List.of());
+    var service = new it.comune.trieste.ouf.semantic.application.DiscoveryAssessmentService(null, null,
+        new it.comune.trieste.ouf.semantic.application.ReviewBatchProperties(true, 10, java.time.Duration.ofHours(1), 1024),
+        ontology, null);
+    var legacy = service.rowClasses(request);
+    assertThat(legacy.candidates()).extracting(RowClass::classRef)
+        .containsExactly(SCHOOL + "Sede", SCHOOL + "IstituzioneScolastica");
+    assertThat(legacy.recommendedRef()).isEqualTo(SCHOOL + "Sede");
+    assertThat(legacy.candidates().getFirst().evidence()).extracting(Evidence::code)
+        .containsExactly("REFERENCE_INSTITUTION_CODE", "SITE_FLAG");
+    var csv = ontology.rowClasses(request);
+    assertThat(csv.recommendedRef()).isNull();
+    assertThat(csv.candidates()).extracting(RowClass::classRef)
+        .containsExactly(SCHOOL + "Sede", SCHOOL + "IstituzioneScolastica");
+    assertThat(csv.candidates().getFirst().evidence()).extracting(Evidence::code)
+        .containsExactly("COLUMN_CLASS_LABEL_CONTAINED");
+    assertThat(csv.candidates().getLast()).isEqualTo(legacy.candidates().getLast());
   }
 }

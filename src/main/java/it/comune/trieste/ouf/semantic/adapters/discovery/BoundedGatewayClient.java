@@ -6,6 +6,9 @@ import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import javax.net.ssl.SSLContext;
+import org.springframework.boot.ssl.SslBundles;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Route;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Origin;
@@ -13,6 +16,7 @@ import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Origin;
 public class BoundedGatewayClient {
   private static final String EXCHANGE_ID = "X-OUF-Exchange-Id";
   private final Duration connectTimeout;
+  private volatile SSLContext context;
   private final java.util.function.Supplier<String> tokenSource;
   private final RateLimitOriginVerifier originVerifier;
   public BoundedGatewayClient(Duration connectTimeout){this(connectTimeout,null);}
@@ -23,6 +27,23 @@ public class BoundedGatewayClient {
     this.tokenSource=tokenSource;this.originVerifier=originVerifier;
     this.connectTimeout=connectTimeout;
   }
+  static void gatewayTls(SslBundles bundles, Consumer<SSLContext> install) {
+    if (!bundles.getBundleNames().contains("ingresso")) return;
+    // Serialize the initial snapshot with a renewal during registration.
+    synchronized (install) {
+      bundles.addBundleUpdateHandler("ingresso", updated -> {
+        synchronized (install) { install.accept(updated.createSslContext()); }
+      });
+      install.accept(bundles.getBundle("ingresso").createSslContext());
+    }
+  }
+  void configureTls(SslBundles bundles) {
+    gatewayTls(bundles, updated -> context = updated);
+  }
+  void validateLocalCredentials() {
+    if (tokenSource instanceof ClientCredentialsTokenSource oauth) oauth.validateLocal();
+  }
+
   public Response get(URI base,URI uri,Duration timeout,int maxBytes,Set<String> mediaTypes){
     return get(base,uri,timeout,maxBytes,mediaTypes,DiscoveryTraffic.NONE,null);
   }
@@ -56,8 +77,7 @@ public class BoundedGatewayClient {
           var failure=ProviderFailurePolicy.http(headers.statusCode(),
               headers.headers().firstValue("Retry-After").orElse(null),java.time.Clock.systemUTC());
           if(headers.statusCode()==429 && exchangeId!=null)limited.set(origin(req,exchangeId,headers));
-          if(headers.statusCode()==429 || failure.kind()==ProviderFailurePolicy.Kind.TRANSIENT
-              || failure.code().equals("PROVIDER_RETRY_AFTER_INVALID")){
+          if(headers.statusCode()>=400){
             rejected.set(failure);
             throw new ProviderFailure(failure);
           }
@@ -72,12 +92,14 @@ public class BoundedGatewayClient {
       outcome=DiscoveryTraffic.Outcome.SUCCESS;
       return new Response(res.body(),type);
     }catch(Exception e){
-      var decision=ProviderFailurePolicy.exception(e);
+      var decision=rejected.get()!=null?rejected.get():ProviderFailurePolicy.exception(e);
+      boolean lost=rejected.get()==null && ProviderFailurePolicy.issuerNetworkFailure(e);
+      if (lost) decision=ProviderFailurePolicy.code("PROVIDER_UNAVAILABLE");
       if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)retryAfter=decision.retryAfter();
-      if(rejected.get()!=null || decision.code().equals("PROVIDER_UNAVAILABLE"))
+      if(rejected.get()!=null || decision.code().equals("PROVIDER_UNAVAILABLE") && !lost)
         outcome=DiscoveryTraffic.Outcome.KNOWN_ERROR;
-      if(decision.kind()==ProviderFailurePolicy.Kind.CANCELLED)Thread.currentThread().interrupt();
-      if(e instanceof RuntimeException runtime)throw runtime;
+      if(decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED)Thread.currentThread().interrupt();
+      if(rejected.get()==null && e instanceof RuntimeException runtime)throw runtime;
       throw new ProviderFailure(decision,e);
     }finally{
       outstanding.set(null);
@@ -90,8 +112,11 @@ public class BoundedGatewayClient {
   private HttpResponse<byte[]> dispatchOnce(HttpRequest request,HttpResponse.BodyHandler<byte[]> handler,
       Runnable dispatched,DiscoveryTraffic.Reservation reservation) throws Exception {
     // Isolate this HTTP/1.1 send from stale pooled connections and HTTP/2 stream retries.
-    var http=HttpClient.newBuilder().connectTimeout(connectTimeout).version(HttpClient.Version.HTTP_1_1)
-        .followRedirects(HttpClient.Redirect.NEVER).build();
+    var builder=HttpClient.newBuilder().connectTimeout(connectTimeout).version(HttpClient.Version.HTTP_1_1)
+        .followRedirects(HttpClient.Redirect.NEVER);
+    var current=context;
+    if(current!=null)builder.sslContext(current);
+    var http=builder.build();
     try{return BoundedResponseBody.send(http,request,handler,dispatched,reservation);}
     finally{http.shutdownNow();}
   }
@@ -111,7 +136,7 @@ public class BoundedGatewayClient {
     var builder=HttpRequest.newBuilder(URI.create(target.toASCIIString()));
     long deadline=System.nanoTime()+timeout.toNanos();
     if(tokenSource!=null){
-      String token=tokenSource instanceof ClientCredentialsTokenSource oauth?oauth.get(deadline):tokenSource.get();
+      String token=tokenSource instanceof ClientCredentialsTokenSource oauth?oauth.discoveryToken(deadline):tokenSource.get();
       builder.header("Authorization","Bearer "+token);
     }
     return builder.header(EXCHANGE_ID,UUID.randomUUID().toString()).timeout(remaining(deadline));

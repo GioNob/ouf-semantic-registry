@@ -24,11 +24,21 @@ public enum DiscoverySourcePolicy {
         && enabled.stream().anyMatch(DiscoverySourcePolicy::national);
   }
 
+  // #85 filtered only the mirror by enablement, after applying the source policy.
+  List<String> legacyIds(List<SemanticDiscoveryProvider> configured,boolean mirrorEnabled) {
+    return select(configured).stream().filter(p -> mirrorEnabled || !mirror(p))
+        .map(SemanticDiscoveryProvider::providerId).sorted().toList();
+  }
+
   static boolean national(SemanticDiscoveryProvider provider) {
     return SchemaGovProvider.ID.equals(provider.providerId());
   }
 
   static boolean mirror(SemanticDiscoveryProvider provider) {
-    return OntopiaMirrorProvider.ID.equals(provider.providerId());
+    return mirrorId(provider.providerId());
+  }
+
+  static boolean mirrorId(String id) {
+    return OntopiaMirrorProvider.ID.equals(id);
   }
 }

@@ -2,10 +2,16 @@ package it.comune.trieste.ouf.semantic.application;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
+import it.comune.trieste.ouf.semantic.adapters.discovery.FamilyHierarchy;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /** Internal search and exact historical reads; no discovery or lifecycle mutation. */
 @Service
@@ -14,19 +20,52 @@ public class SemanticReadService {
   private final JdbcClient db;
   private final ObjectMapper json;
   private final int maxResultBytes;
+  private final PublishedClassHierarchy classHierarchy;
+  @Value("${ouf.semantic.row-model.live-catalog:false}")
+  private boolean live;
+  private TableOntology discovery;
+  private RowModelCatalog catalog;
+  private TransactionOperations searchSnapshot = TransactionOperations.withoutTransaction();
+
+  @org.springframework.beans.factory.annotation.Autowired
+  void configureSearch(Optional<TableOntology> discovery, Optional<RowModelCatalog> catalog) {
+    this.discovery = discovery.orElse(null);
+    this.catalog = catalog.orElse(null);
+  }
+
+  private CodelistV2Store vocabularies;
+
+  @org.springframework.beans.factory.annotation.Autowired
+  void configureVocabularies(Optional<CodelistV2Store> vocabularies) {
+    this.vocabularies = vocabularies.orElse(null);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  void configureSearchSnapshot(PlatformTransactionManager transactions) {
+    var snapshot = new TransactionTemplate(transactions);
+    snapshot.setReadOnly(true);
+    snapshot.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+    searchSnapshot = snapshot;
+  }
   public SemanticReadService(JdbcClient db, ObjectMapper json,
       @Value("${ouf.semantic.read.max-result-bytes:262144}") int maxResultBytes) {
     if (maxResultBytes < 1024 || maxResultBytes > 1048576)
       throw new IllegalArgumentException("SEM_READ_LIMIT_INVALID");
     this.db=db; this.json=json; this.maxResultBytes=maxResultBytes;
+    this.classHierarchy = new PublishedClassHierarchy(db,json);
   }
 
+  // Match domain and range IRIs as declared references, without tokenizing their shared namespace.
+  private static final String SEARCH_DEFINITION = """
+      case when a.artifact_type in ('PROPERTY','RELATIONSHIP')
+           then r.definition_json - 'domainRefs' - 'rangeRefs' - 'adoptionProvenance' else r.definition_json end
+      """;
   private static final String REVISION_FIELDS = "r.revision_id,r.semantic_version,r.lifecycle_status status,r.content_hash";
   static final String REFERENCE_DETAIL = "a.semantic_id,a.artifact_type,"+REVISION_FIELDS;
   private static final String DETAIL = """
       a.semantic_id,a.artifact_id,a.artifact_type,a.namespace,a.local_name,
-      a.owner_ref,a.authority_ref,a.origin_kind,%s,r.label_json::text label,
-      r.description_json::text description,r.definition_json::text definition
+      a.owner_ref,a.authority_ref,a.origin_kind,%s,r.label_json label,
+      r.description_json description,r.definition_json definition
       """.formatted(REVISION_FIELDS);
   static final String PUBLICATION_FIELDS = "m.publication_set_id,s.checksum publication_checksum";
   static final String PUBLICATION_JOINS = """
@@ -39,7 +78,9 @@ public class SemanticReadService {
       a.semantic_id=m.semantic_id and s.status='PUBLISHED'
       and r.lifecycle_status in ('ACTIVE','DEPRECATED','RETIRED')
       """;
-  static final String SEARCH_JOINS = """
+  static final String SEARCH_JOINS = searchJoins(false);
+  static String searchJoins(boolean pinned) {
+    return """
       from ouf_sem.semantic_artifact a
       join ouf_sem.artifact_revision r on r.artifact_id=a.artifact_id
       left join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id
@@ -48,14 +89,24 @@ public class SemanticReadService {
         from ouf_sem.semantic_publication_member m
         join ouf_sem.semantic_publication_set s using(publication_set_id)
         where m.revision_id=r.revision_id and m.semantic_id=a.semantic_id and s.status='PUBLISHED'
+        %s
         order by s.publication_no desc,m.publication_set_id limit 1
       ) p on true
-      """;
+      """.formatted(pinned ? "and m.publication_set_id=?" : "");
+  }
   static final String CURRENT_PUBLISHED =
       "a.retired_at is null and ar.revision_id=r.revision_id and p.publication_set_id is not null";
   static String referenceFilter(String role,String parameter) {
+    return referenceFilter(role,parameter,false);
+  }
+  static String referenceFilter(String role,String parameter,boolean live) {
     String key=role.toLowerCase(Locale.ROOT);
-    return "(jsonb_exists(r.definition_json->'"+key+"Refs',"+parameter+") or exists(select 1 from ouf_sem.semantic_dependency d where d.source_revision_id=r.revision_id and d.dependency_role='"+role+"' and d.target_semantic_id="+parameter+"))";
+    String historical = live && "DOMAIN".equals(role) ? """
+        or exists(select from ouf_sem.revision_adoption b
+          join ouf_sem.mirror_domain_projection mp using(snapshot_id)
+          where b.revision_id=r.revision_id and (%s)=any(mp.domains))
+        """.formatted(parameter) : "";
+    return "(jsonb_exists(r.definition_json->'"+key+"Refs',"+parameter+") or exists(select 1 from ouf_sem.semantic_dependency d where d.source_revision_id=r.revision_id and d.dependency_role='"+role+"' and d.target_semantic_id="+parameter+") "+historical+")";
   }
 
   public record LocalizedText(String it, String en) {}
@@ -69,9 +120,11 @@ public class SemanticReadService {
         select r.revision_id, a.semantic_id, a.artifact_type, r.semantic_version, r.lifecycle_status,
                r.label_json->>'it' label_it, r.label_json->>'en' label_en,
                r.description_json->>'it' description_it, r.description_json->>'en' description_en,
-               coalesce(case when b.revision_id is not null then r.definition_json #>> '{adoptionProvenance,publisher}' end,
+               coalesce(case when b.revision_id is not null or auto.revision_id is not null
+                             then r.definition_json #>> '{adoptionProvenance,publisher}' end,
                         a.authority_ref) publisher,
-               case when b.revision_id is not null then r.definition_json #>> '{adoptionProvenance,license}' end license,
+               case when b.revision_id is not null or auto.revision_id is not null
+                    then r.definition_json #>> '{adoptionProvenance,license}' end license,
                p.publication_set_id
         from ouf_sem.artifact_revision r
         join ouf_sem.semantic_artifact a using (artifact_id)
@@ -83,6 +136,7 @@ public class SemanticReadService {
           order by s.publication_no limit 1
         ) p on true
         left join ouf_sem.revision_adoption b on b.revision_id=r.revision_id
+        left join ouf_sem.ontopia_revision auto on auto.revision_id=r.revision_id
         where r.revision_id in (:ids) and r.lifecycle_status='ACTIVE' and a.retired_at is null
         """).param("ids", revisionIds).query((rs, n) -> {
           String license = rs.getString("license");
@@ -95,6 +149,10 @@ public class SemanticReadService {
         }).list();
     var byId = new HashMap<UUID, PublishedTerm>();
     for (var term : rows) byId.put(term.revisionId(), term);
+    var unresolved = revisionIds.stream().filter(id -> !byId.containsKey(id)).toList();
+    // Vocabularies of the national copy live in the sealed indexes, not among the published artifacts.
+    if (vocabularies != null && !unresolved.isEmpty())
+      for (var term : vocabularies.published(unresolved)) byId.put(term.revisionId(), term);
     var terms = new ArrayList<PublishedTerm>();
     var missing = new ArrayList<UUID>();
     for (var id : revisionIds) {
@@ -114,37 +172,147 @@ public class SemanticReadService {
       throw new IllegalArgumentException("SEM_SEARCH_STATUS_INVALID");
     if (type!=null && !Set.of("CLASS","PROPERTY","RELATIONSHIP","VOCABULARY","CONCEPT","ONTOLOGY","DATATYPE","VALUE_MAP").contains(type))
       throw new IllegalArgumentException("SEM_SEARCH_TYPE_INVALID");
+    boolean active = "ACTIVE".equals(status), filtered = domain != null || range != null;
+    boolean propertySearch = active && (type == null || AssessmentRules.propertyType(type));
+    if (active && filtered && !propertySearch) return List.of();
+    var refs = propertySearch ? new PublishedReferences(live && filtered ? catalog : null,discovery,null,json) : null;
+    String lexical = """
+        ((not :iriQuery and (a.semantic_id %% :q or a.local_name %% :q)) or
+         strpos(lower(a.semantic_id),lower(:q))>0 or
+         exists(select 1 from jsonb_each_text(r.label_json) l where starts_with(lower(l.value),lower(:q))) or
+         jsonb_to_tsvector('simple',jsonb_build_array(r.label_json,r.description_json,%s),'["string"]')
+             @@ plainto_tsquery('simple',:q) or
+         (a.artifact_type='CLASS' and cardinality(search_terms.terms)>0
+           and description.hits>=least(2,cardinality(search_terms.terms))))
+        """.formatted(SEARCH_DEFINITION);
+    // Historical RDF-only adoptions may name classes that have no JSON projection.
+    // Send those candidates to the same asserted-reference reader used for applicability.
+    String namedReferences = """
+        or (a.artifact_type in ('PROPERTY','RELATIONSHIP') and (
+          rdf.content_hash is not null or exists (
+            select from jsonb_array_elements_text(jsonb_path_query_array(r.definition_json,
+              '$.domainRefs[*] ? (@.type() == "string")')) ref(iri)
+            where lower(ref.iri)=lower(:q) or lower(regexp_replace(ref.iri,'^.*[/#:]',''))=lower(:q)
+          ) or exists (
+            select from jsonb_array_elements_text(jsonb_path_query_array(r.definition_json,
+              '$.rangeRefs[*] ? (@.type() == "string")')) ref(iri)
+            where lower(ref.iri)=lower(:q) or lower(regexp_replace(ref.iri,'^.*[/#:]',''))=lower(:q)
+          )))
+        """;
     String sql="""
+        with search_terms as (
+          select tsvector_to_array(to_tsvector('italian',:q)) terms
+        )
         select %s,p.publication_set_id,p.checksum publication_checksum,
           case when lower(a.semantic_id)=lower(:q) or lower(a.local_name)=lower(:q) then 10
                when exists(select 1 from jsonb_each_text(r.label_json) l where lower(l.value)=lower(:q)) then 8
                else 0 end + greatest(similarity(a.semantic_id,:q),similarity(a.local_name,:q)) +
-          ts_rank(jsonb_to_tsvector('simple',jsonb_build_array(r.label_json,r.description_json,r.definition_json),'["string"]'),
-                  plainto_tsquery('simple',:q)) score
+          ts_rank(jsonb_to_tsvector('simple',jsonb_build_array(r.label_json,r.description_json,%s),'["string"]'),
+                  plainto_tsquery('simple',:q)) + least(.95, .15 * coalesce(description.hits,0)) score%s
         %s
+        cross join search_terms
+        left join lateral (
+          select count(*) hits from unnest(search_terms.terms) word
+          where word = any(tsvector_to_array(jsonb_to_tsvector('italian',r.description_json,'["string"]')))
+        ) description on a.artifact_type='CLASS'
         where r.lifecycle_status=:status
+          and (:status<>'DRAFT' or a.retired_at is null)
           and (:status<>'ACTIVE' or (%s))
-          and (a.semantic_id %% :q or a.local_name %% :q or
-               strpos(lower(a.semantic_id),lower(:q))>0 or
-               exists(select 1 from jsonb_each_text(r.label_json) l where starts_with(lower(l.value),lower(:q))) or
-               jsonb_to_tsvector('simple',jsonb_build_array(r.label_json,r.description_json,r.definition_json),'["string"]')
-                   @@ plainto_tsquery('simple',:q))
-        """.formatted(DETAIL,SEARCH_JOINS,CURRENT_PUBLISHED);
+          and (%s%s)
+        """.formatted(refs == null ? DETAIL : DETAIL+PublishedReferences.FIELDS,
+            SEARCH_DEFINITION,refs == null ? "" : ","+lexical+" lexical_match",
+            refs == null ? SEARCH_JOINS : SEARCH_JOINS+PublishedReferences.JOIN,CURRENT_PUBLISHED,
+            lexical, refs == null ? "" : namedReferences);
     var params=new LinkedHashMap<String,Object>();
-    params.put("q",q.strip()); params.put("status",status); params.put("n",limit);
+    params.put("q",q.strip()); params.put("iriQuery",q.strip().matches("[A-Za-z][A-Za-z0-9+.-]*:\\S+"));
+    params.put("status",status); params.put("n",limit);
     if(type!=null){sql+=" and a.artifact_type=:type";params.put("type",type);}
     if(namespace!=null){sql+=" and a.namespace=:namespace";params.put("namespace",namespace);}
+    if (refs != null) {
+      if (filtered && type == null) sql+=" and a.artifact_type in ('PROPERTY','RELATIONSHIP')";
+      sql+=" order by score desc,a.semantic_id,r.revision_no desc";
+      var query = db.sql(sql).params(params);
+      var rows = searchSnapshot.execute(ignored -> {
+        var hierarchy = filtered ? classHierarchy.current(refs.ontology()) : Map.<String,Map<String,Integer>>of();
+        return refs.search(query,q.strip(),domain,range,limit,hierarchy);
+      });
+      // Check the admitted release outside the database snapshot used for matching.
+      refs.checkCurrent();
+      return boundedResult(JsonbRows.decode(json, rows));
+    }
     for(var filter:Map.of("DOMAIN",domain==null?"":domain,"RANGE",range==null?"":range).entrySet()) {
       if(!filter.getValue().isEmpty()) {
         String key=filter.getKey().toLowerCase(Locale.ROOT);
-        sql+=" and "+referenceFilter(filter.getKey(),":"+key);
+        sql+=" and "+referenceFilter(filter.getKey(),":"+key,live);
         params.put(key,filter.getValue());
       }
     }
     sql+=" order by score desc,a.semantic_id,r.revision_no desc limit :n";
     var rows=db.sql(sql).params(params).query().listOfRows();
-    rows.forEach(this::decode);
-    return boundedResult(rows);
+    return boundedResult(JsonbRows.decode(json, rows));
+  }
+
+  public record ReleaseTerm(String semanticId, String semanticVersion, UUID revisionId,
+                            UUID publicationSetId, String artifactType) {}
+
+  // One snapshot of the requested publication, including members carried over from prior sets.
+  Map<String, ReleaseTerm> releaseTerms(UUID publicationSet, List<String> ids) {
+    var rows = db.sql("""
+        select a.semantic_id,r.semantic_version,r.revision_id,m.publication_set_id,a.artifact_type
+        """ + PUBLICATION_JOINS + """
+        join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id and ar.revision_id=r.revision_id
+        where a.semantic_id=m.semantic_id and s.status='PUBLISHED' and r.lifecycle_status='ACTIVE'
+          and a.retired_at is null and m.publication_set_id=:set and m.semantic_id in (:ids)
+        """).param("set", publicationSet).param("ids", ids)
+        .query((rs, i) -> new ReleaseTerm(rs.getString(1), rs.getString(2), rs.getObject(3, UUID.class),
+            rs.getObject(4, UUID.class), rs.getString(5))).list();
+    var terms = new HashMap<String, ReleaseTerm>();
+    for (var term : rows)
+      if (terms.putIfAbsent(term.semanticId(), term) != null) throw new RowModelRemote.TermNotInRelease();
+    return terms;
+  }
+
+  FamilyHierarchy familyDefinitions(UUID publicationSet, List<UUID> revisions) {
+    var graph = new FamilyHierarchy();
+    var snapshots = new PublishedRdfSnapshot();
+    db.sql("select a.semantic_id,a.artifact_type,r.definition_json definition " + PublishedReferences.FIELDS
+        + " " + PUBLICATION_JOINS + PublishedReferences.JOIN + """
+        where m.publication_set_id=:set and m.revision_id in (:revisions)
+          and a.semantic_id=m.semantic_id and s.status='PUBLISHED'
+        """).param("set", publicationSet).param("revisions", revisions)
+        .query((org.springframework.jdbc.core.RowCallbackHandler) row -> {
+          String iri = row.getString("semantic_id");
+          String type = row.getString("artifact_type");
+          String hash = row.getString("rdf_hash");
+          if (hash != null) {
+            var model = snapshots.verifiedModel(row.getBytes("rdf_bytes"), row.getString("rdf_media"), hash);
+            try { graph.add(model.getResource(iri), type); }
+            finally { model.close(); }
+          } else {
+            try { graph.addNative(iri, type, json.readTree(row.getString("definition"))); }
+            catch (JsonProcessingException invalid) { throw new IllegalStateException("SEM_READ_JSON_INVALID"); }
+          }
+        });
+    return graph;
+  }
+
+  public record ExactPublication(String semanticId, String semanticVersion, UUID revisionId,
+                                 UUID publicationSetId, String artifactType, String status) {}
+
+  public ExactPublication exact(String semanticId, UUID revision, UUID publicationSet) {
+    bounded(semanticId, "semanticId", 2048, true);
+    if (revision == null || publicationSet == null) throw new IllegalArgumentException("SEM_REFERENCE_INVALID");
+    var rows = db.sql("""
+        select a.semantic_id,r.semantic_version,r.revision_id,m.publication_set_id,a.artifact_type,r.lifecycle_status
+        """ + PUBLICATION_JOINS + """
+        join ouf_sem.artifact_active_revision ar on ar.artifact_id=a.artifact_id and ar.revision_id=r.revision_id
+        where a.semantic_id=m.semantic_id and s.status='PUBLISHED' and r.lifecycle_status='ACTIVE'
+          and a.retired_at is null and m.semantic_id=:id and m.revision_id=:revision and m.publication_set_id=:set
+        """).param("id", semanticId).param("revision", revision).param("set", publicationSet)
+        .query((rs, i) -> new ExactPublication(rs.getString(1), rs.getString(2), rs.getObject(3, UUID.class),
+            rs.getObject(4, UUID.class), rs.getString(5), rs.getString(6))).list();
+    if (rows.size() != 1) throw new NoSuchElementException("SEMANTIC_REFERENCE_NOT_FOUND");
+    return boundedResult(rows.getFirst());
   }
 
   public Map<String,Object> resolve(String semanticId,UUID revision,UUID publicationSet) {
@@ -160,8 +328,7 @@ public class SemanticReadService {
           and
         """+VISIBLE_REFERENCE).param("p",publicationSet).param("r",revision).param("s",semanticId).query().listOfRows();
     if(rows.size()!=1)throw new NoSuchElementException("SEMANTIC_REFERENCE_NOT_FOUND");
-    var row=rows.get(0);
-    decode(row);
+    var row=JsonbRows.decode(json, rows.getFirst());
     boolean valueMap="VALUE_MAP".equals(row.get("artifact_type"));
     if (valueMap || "DATATYPE".equals(row.get("artifact_type"))) {
       try {
@@ -235,12 +402,6 @@ public class SemanticReadService {
     if((required && (value==null || value.isBlank())) ||
         (value!=null && (value.isBlank() || value.length()>max)))
       throw new IllegalArgumentException("SEM_READ_INPUT_INVALID:"+name);
-  }
-  private void decode(Map<String,Object> row) {
-    for(String key:List.of("label","description","definition")) {
-      try {row.put(key,json.readValue((String)row.get(key),Object.class));}
-      catch(JsonProcessingException e){throw new IllegalStateException("SEM_READ_JSON_INVALID",e);}
-    }
   }
   private int encodedSize(Object result) {
     try {return json.writeValueAsBytes(result).length;}

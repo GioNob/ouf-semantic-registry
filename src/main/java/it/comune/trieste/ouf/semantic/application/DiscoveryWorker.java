@@ -10,6 +10,10 @@ import org.springframework.stereotype.Component;
 @Component
 @ConditionalOnProperty(prefix="ouf.semantic.discovery-worker",name="enabled",havingValue="true",matchIfMissing=true)
 public class DiscoveryWorker {
+  private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(DiscoveryWorker.class);
+  // Only the poller holding running may update this flag.
+  private boolean frameDenied;
+  @Autowired private StartupDatabase database;
   private final DiscoveryService service;
   private final int batchSize;
   private final AtomicBoolean running=new AtomicBoolean();
@@ -22,10 +26,18 @@ public class DiscoveryWorker {
   }
   @Scheduled(fixedDelayString="${ouf.semantic.discovery-worker.fixed-delay:2s}")
   public void poll(){
+    if(database!=null && !database.started())return;
     if(!running.compareAndSet(false,true))return;
     try{
-      for(int claimed=0;claimed<batchSize && !Thread.currentThread().isInterrupted();claimed++)
-        if(service.executeOne()==0)break;
+      for(int claimed=0;claimed<batchSize && !Thread.currentThread().isInterrupted();claimed++){
+        int count=service.executeOne();
+        frameDenied=false;
+        if(count==0)break;
+      }
+    }catch(ArtifactService.Conflict conflict){
+      if(!DiscoveryFrame.DENIED.equals(conflict.getMessage()))throw conflict;
+      if(!frameDenied)log.error("Discovery worker paused: {}",DiscoveryFrame.DENIED);
+      frameDenied=true;
     }finally{running.set(false);}
   }
 }

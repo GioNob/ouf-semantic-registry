@@ -25,7 +25,7 @@ paths:
             items: {type: string, format: uuid}
       responses:
         '200':
-          description: Each list follows request order. An unavailable revision is represented only by its requested UUID.
+          description: Each list follows request order. A published vocabulary of the national copy is a VOCABULARY term named by its Italian title. An unavailable revision, or a vocabulary whose Italian title cannot be read, is represented only by its requested UUID.
           content:
             application/json:
               schema:
@@ -204,10 +204,10 @@ components:
         semanticVersion: {type: [string, 'null']}
         label: {$ref: '#/components/schemas/LocalizedText'}
         description: {$ref: '#/components/schemas/LocalizedText'}
-        publisher: {type: string, description: Publisher recorded in the adopted revision or its artifact authority_ref.}
+        publisher: {type: string, description: Publisher recorded in the adopted revision or in the national copy of a vocabulary. Otherwise the authority_ref of the artifact or the policy of the publication.}
         license: {type: [string, 'null']}
         licenseWarning: {enum: ['licenza mancante', null]}
-        publicationSetId: {type: string, format: uuid, description: First published set containing this exact revision and semanticId.}
+        publicationSetId: {type: string, format: uuid, description: First published set containing this exact revision and semanticId. For a vocabulary the set its index was built for.}
         status: {const: ACTIVE}
   parameters:
     Id:

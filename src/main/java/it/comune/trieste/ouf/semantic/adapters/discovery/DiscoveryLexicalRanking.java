@@ -34,7 +34,11 @@ final class DiscoveryLexicalRanking {
     Label(String text, String language) { this(text, language, ItalianDiscoveryText.concepts(text)); }
   }
 
-  record Term(List<Label> labels, Set<String> localName, Set<String> comments, Set<String> ranges) {
+  record Term(List<Label> labels, Set<String> localName, Set<String> comments, Set<String> ranges,
+              Set<Set<String>> commentForms) {
+    Term(List<Label> labels, Set<String> localName, Set<String> comments, Set<String> ranges) {
+      this(labels, localName, comments, ranges, Set.of());
+    }
     Term(List<Label> labels, String localName, String comments, Set<String> ranges) {
       this(labels, ItalianDiscoveryText.concepts(localName), ItalianDiscoveryText.concepts(comments), ranges);
     }
@@ -50,8 +54,12 @@ final class DiscoveryLexicalRanking {
     static Corpus of(List<Term> terms) {
       var counts = new HashMap<String, Integer>();
       for (var term : terms) for (String token : term.vocabulary()) counts.merge(token, 1, Integer::sum);
+      return fromCounts(terms.size(), counts);
+    }
+
+    static Corpus fromCounts(int termCount, Map<String, Integer> counts) {
       var idf = new HashMap<String, Double>();
-      double size = terms.size() + 1.0;
+      double size = termCount + 1.0;
       counts.forEach((token, count) -> idf.put(token, 1 + Math.log(size / (1 + count))));
       return new Corpus(Map.copyOf(idf), 1 + Math.log(size));
     }
@@ -60,6 +68,10 @@ final class DiscoveryLexicalRanking {
 
   record Evidence(Set<String> intent, Set<String> description, List<String> samples,
                   List<String> languages, DataType sampleType) {
+    Evidence withIntent(Set<String> property) {
+      return new Evidence(property, description, samples, languages, sampleType);
+    }
+
     Evidence(Query query, int limit) {
       this(ItalianDiscoveryText.concepts(query.intent(), limit),
           ItalianDiscoveryText.concepts(Objects.toString(query.context().description(), ""), 48),
@@ -83,6 +95,8 @@ final class DiscoveryLexicalRanking {
     }
     double local = settings.localNameWeight() * similarity(query.intent(), term.localName(), corpus);
     double primary = Math.max(label, local);
+    boolean commentForm = term.commentForms().contains(query.intent()) && primary < settings.localNameWeight();
+    if (commentForm) primary = settings.localNameWeight();
     if (primary == 0) return new Match(0, "NO_HEADER_TOKEN_MATCH", best);
     double comments = settings.commentWeight() * coverage(query.intent(), term.comments(), corpus);
     Set<String> vocabulary = term.vocabulary();
@@ -96,8 +110,8 @@ final class DiscoveryLexicalRanking {
       default -> 0;
     };
     var matched = new TreeSet<>(query.intent());
-    matched.retainAll(local > label ? term.localName() : best.tokens());
-    String reason = "TOKEN_MATCH:" + String.join(",", matched) + (local > label ? " [LOCAL_NAME]" : " [LABEL]");
+    if (!commentForm) matched.retainAll(local > label ? term.localName() : best.tokens());
+    String reason = "TOKEN_MATCH:" + String.join(",", matched) + (commentForm ? " [COMMENT]" : local > label ? " [LOCAL_NAME]" : " [LABEL]");
     if (description > 0) reason += "; DESCRIPTION";
     if (samples != 0) reason += samples > 0 ? "; SAMPLE_COMPATIBLE" : "; SAMPLE_TYPE_CONFLICT";
     if (hop > 0) reason += switch (hop) {
@@ -108,6 +122,15 @@ final class DiscoveryLexicalRanking {
     double support = comments + description + Math.max(samples, 0) + domain;
     double score = primary + (1 - primary) * support + Math.min(samples, 0);
     return new Match(Math.clamp(score, 0, 1), reason, best);
+  }
+
+  /** Require distinctive overlap before definitions alone can recall a class. */
+  static double definitionMatch(Set<String> intent, Term term, Corpus corpus) {
+    if (intent.isEmpty() || term.comments().isEmpty()) return 0;
+    long overlap = intent.stream().filter(term.comments()::contains).count();
+    if (overlap < Math.min(2, intent.size())) return 0;
+    double coverage = coverage(intent, term.comments(), corpus);
+    return coverage < .40 ? 0 : coverage * (.80 + .20 * coverage(term.comments(), intent, corpus));
   }
 
   private static double similarity(Set<String> intent, Set<String> field, Corpus corpus) {

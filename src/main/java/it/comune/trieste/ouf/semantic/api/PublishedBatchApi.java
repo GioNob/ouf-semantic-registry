@@ -3,6 +3,9 @@ package it.comune.trieste.ouf.semantic.api;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.*;
 import it.comune.trieste.ouf.authorization.ResourceContext;
+import it.comune.trieste.ouf.semantic.application.ColumnMeaning;
+import it.comune.trieste.ouf.semantic.application.ColumnSearch;
+import it.comune.trieste.ouf.semantic.application.RowModelCatalog;
 import it.comune.trieste.ouf.semantic.application.PublishedBatchSearch;
 import it.comune.trieste.ouf.semantic.application.PublishedBatchSearch.*;
 import jakarta.servlet.http.HttpServletRequest;
@@ -31,6 +34,12 @@ public class PublishedBatchApi {
   private static final Logger log = LoggerFactory.getLogger(PublishedBatchApi.class);
   private static final String CAP = SemanticReadDelegation.BATCH;
   private static final Pattern ID = Pattern.compile("[A-Za-z0-9_-]{1,64}");
+  @Value("${ouf.semantic.row-model.live-catalog:false}")
+  private boolean liveCatalog;
+  @Value("${ouf.semantic.column-meaning-enabled:false}")
+  private boolean columns;
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  private ColumnSearch columnSearch;
   private final SemanticReadDelegation receipts;
   private final PublishedBatchSearch reads;
   private final ObjectMapper json;
@@ -91,16 +100,50 @@ public class PublishedBatchApi {
         resultBytes = negotiated.bigIntegerValue().min(java.math.BigInteger.valueOf(maxResponseBytes)).intValueExact();
       }
       var args = envelope.path("Arguments");
-      fields(args,Set.of("contract","limitPerIntent","intents"));
+      java.util.function.Predicate<UUID> visible = id -> {
+        var resource = new ResourceContext("semantic.artifact",id.toString(),tenant,null,Map.of("module","SEMANTIC"));
+        return owner.decide(CAP,resource).allowed() && owner.decide(SemanticReadDelegation.SEARCH,resource).allowed();
+      };
+      if (columns && liveCatalog && ColumnMeaning.CONTRACT.equals(args.path("contract").textValue())) {
+        var query = ColumnMeaning.parse(args);
+        if (query.intents().size()>maxIntents) throw invalid();
+        try {
+          byte[] bytes = json.writeValueAsBytes(columnSearch.search(query,visible));
+          if (bytes.length > resultBytes) return error(422,"SEM_BATCH_RESULT_TOO_LARGE");
+          return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(bytes);
+        } catch (RowModelCatalog.Temporary wait) {
+          return ResponseEntity.status(503).header("Retry-After",Long.toString(wait.retrySeconds()))
+              .body(Map.of("code","SEM_BATCH_UNAVAILABLE"));
+        } catch (DataAccessException | org.springframework.transaction.TransactionException failure) {
+          if (it.comune.trieste.ouf.semantic.application.RowModelFailure.temporaryDatabase(failure))
+            return ResponseEntity.status(503).header("Retry-After","5").body(Map.of("code","SEM_BATCH_UNAVAILABLE"));
+          return ResponseEntity.internalServerError().build();
+        }
+      }
+      fields(args,Set.of("contract","limitPerIntent","intents","publicationSetId"));
+      UUID set = null;
+      if (args.has("publicationSetId")) {
+        if (!liveCatalog) throw invalid();
+        String value = string(args, "publicationSetId", 36);
+        try { set = UUID.fromString(value); } catch (IllegalArgumentException invalidId) { throw invalid(); }
+        if (!set.toString().equals(value)) throw invalid();
+      }
       if (!PublishedBatchSearch.CONTRACT.equals(args.path("contract").textValue())) throw invalid();
       var limit = args.path("limitPerIntent");
       if (!limit.isIntegralNumber() || !limit.canConvertToInt() || limit.intValue() < 1 || limit.intValue() > maxHits)
         throw invalid();
       var intents = intents(args.path("intents"));
-      var response = reads.search(intents,limit.intValue(),id -> {
-        var resource = new ResourceContext("semantic.artifact",id.toString(),tenant,null,Map.of("module","SEMANTIC"));
-        return owner.decide(CAP,resource).allowed() && owner.decide(SemanticReadDelegation.SEARCH,resource).allowed();
-      });
+      Response response;
+      if (set == null) response = reads.search(intents,limit.intValue(),visible);
+      else {
+        try {
+          response = reads.search(intents,limit.intValue(),visible,set);
+        } catch (DataAccessException | org.springframework.transaction.TransactionException failure) {
+          if (it.comune.trieste.ouf.semantic.application.RowModelFailure.temporaryDatabase(failure))
+            return ResponseEntity.status(503).header("Retry-After","5").body(Map.of("code","SEM_BATCH_UNAVAILABLE"));
+          return ResponseEntity.internalServerError().build();
+        }
+      }
       byte[] bytes = json.writeValueAsBytes(response);
       var counts = new EnumMap<State,Integer>(State.class);
       response.results().forEach(result -> counts.merge(result.state(),1,Integer::sum));
