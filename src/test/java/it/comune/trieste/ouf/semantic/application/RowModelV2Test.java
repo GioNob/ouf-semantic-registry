@@ -985,6 +985,115 @@ class RowModelV2Test {
     return profile;
   }
 
+  private static final it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec NATIVE =
+      new it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec(new it.comune.trieste.ouf.semantic.domain.SafeRdfParser());
+
+  private static RowModelIndex.Published published(String iri, String type, String label, ObjectNode definition) {
+    TermGovernanceRules.checkDefinition(type,definition);
+    var model = NATIVE.nativeView(iri,type,JSON.createObjectNode().put("it",label),null,definition);
+    try {
+      return new RowModelIndex.Published(iri,type,UUID.randomUUID(),"1.0.0",
+          new String(NATIVE.serialize(model,"application/n-triples"),UTF_8));
+    } finally { model.close(); }
+  }
+
+  @Test void publishedEnumAndValueMap() throws Exception {
+    linked("INTEGER_V1");
+    var property = "urn:ouf:shade";
+    var scheme = "urn:ouf:palette";
+    var concept = "urn:ouf:amber";
+    var range = org.apache.jena.vocabulary.SKOS.Concept.getURI();
+    var definition = JSON.createObjectNode().put("vocabularyRef",scheme);
+    definition.putArray("domainRefs").add("urn:fixture:prisma:Modulo");
+    var category = published(scheme,"VOCABULARY","Tonalità",JSON.createObjectNode());
+    var member = published(concept,"CONCEPT","Ambra",JSON.createObjectNode().put("vocabularyRef",scheme).put("notation","A"));
+    var field = published(property,"PROPERTY","Tonalità",definition);
+    var set = manifest.get("publicationSetId").asText();
+    var ref = "urn:ouf:codes@"+set;
+    var map = ((ArrayNode)basis.at("/plan/valueMaps")).addObject().put("valueMapRef",ref)
+        .put("revisionId",UUID.randomUUID().toString()).put("targetVocabulary",scheme+"@"+set);
+    var body = map.putObject("definition").put("targetVocabulary",scheme+"@"+set);
+    body.putArray("entries").addObject().put("code","A").put("concept",concept);
+    var digest = SemanticReadService.definitionSha256(canonical(body));
+    map.put("definitionSha256",digest);
+    var codes = new RowModelIndex.Published("urn:ouf:codes","VALUE_MAP",UUID.fromString(map.get("revisionId").asText()),"1.0.0",digest);
+    var evaluator = new RowModelAssessmentService(release.evaluator(),Map.of(),List.of(category,member,field,codes));
+    var index = evaluator.second();
+    assertThat(index.schemes(property)).extracting(RowModelIndex.Scheme::schemeIri).containsExactly(scheme);
+    for (boolean third : List.of(false,true)) {
+      var projection = evaluator.localVocabulary(release.view(),property,range,scheme,third);
+      assertThat(evaluator.localVocabulary(release.view(),property,range,scheme,third)).isSameAs(projection);
+      assertThat(projection.manifest().get("revisionId").textValue()).isEqualTo(category.revision().toString());
+      assertThat(projection.page(0).at("/concepts/0/notations/0").asText()).isEqualTo("A");
+    }
+    var leaf = (ObjectNode)basis.at("/plan/leaves/2");
+    leaf.put("reader","VALUE_MAP_V1").put("valueMapRef",ref);
+    ((ObjectNode)leaf.get("target")).put("role","CONCEPT").put("propertyIri",property);
+    var profile = population(List.of("1","2"),List.of("A","X"));
+    var rules = new RowModelRules(index,profile,manifest);
+    assertThat(rules.evaluate(RowModelAssessmentService.binding(basis)).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(rules.heldPositions()).containsExactly(1);
+    map.put("revisionId",UUID.randomUUID().toString());
+    assertThatThrownBy(() -> new RowModelRules(index,profile,manifest)).hasMessage("MAP_PIN");
+    assertThat(index.published(List.of(category,field)).forV2().schemes(property)).isEmpty();
+    assertThatThrownBy(() -> index.concept(property,new RowModelIndex.Subject("urn:fixture:prisma:Modulo",false),
+        false,"urn:fixture:toni:toni","urn:fixture:toni:blu")).isInstanceOf(RowModelIndex.Violation.class);
+  }
+
+  @Test void unitRequiresNumericProperty() {
+    var definition = JSON.createObjectNode().put("datatype",CsvReaderProofs.XSD+"decimal");
+    var unit = definition.putObject("unit").put("label","metri");
+    TermGovernanceRules.checkDefinition("PROPERTY",definition);
+    assertThatThrownBy(() -> TermGovernanceRules.checkDefinition("CLASS",definition)).hasMessage("SEMANTIC_UNIT_INVALID");
+    unit.put("iri","relative");
+    assertThatThrownBy(() -> TermGovernanceRules.checkDefinition("PROPERTY",definition)).hasMessage("SEMANTIC_UNIT_INVALID");
+    unit.remove("iri");
+    definition.put("datatype",CsvReaderProofs.XSD+"string");
+    assertThatThrownBy(() -> TermGovernanceRules.checkDefinition("PROPERTY",definition)).hasMessage("SEMANTIC_UNIT_INVALID");
+  }
+
+  @Test void publishedNativeColumn() throws Exception {
+    linked("INTEGER_V1");
+    var property = "urn:ouf:amount";
+    var definition = JSON.createObjectNode().put("datatype", CsvReaderProofs.XSD+"integer");
+    definition.putArray("domainRefs").add("urn:fixture:prisma:Modulo");
+    var revision = UUID.randomUUID();
+    definition.putObject("unit").put("label","pezzi");
+    var model = NATIVE.nativeView(property,"PROPERTY",null,null,definition);
+    var term = ColumnIndex.project(property,revision,"1.0.0","PROPERTY",Map.of("it","Quantità"),
+        model,null,Set.of(property),ignored -> List.of());
+    var row = new RowModelIndex.Published(property,"PROPERTY",revision,"1.0.0",
+        new String(NATIVE.serialize(model,"application/n-triples"),UTF_8));
+    model.close();
+    assertThat(term.meaning().unit()).containsEntry("label","pezzi");
+    assertThat(term.revision()).isEqualTo(revision);
+    var evaluator = new RowModelAssessmentService(release.evaluator(),Map.of(),List.of(row));
+    var index = evaluator.second();
+    assertThat(index.revision(property)).isEqualTo(term.revision());
+    assertThat(release.evaluator().second().revision(property)).isNull();
+    assertThat(new RowModelAssessmentService(evaluator,Map.of(),List.of()).second().revision(property)).isNull();
+    var binding = RowModelAssessmentService.binding(basis);
+    var profile = population(List.of("1","2"),List.of("A","B"));
+    if (Boolean.getBoolean("measureCsv")) measureCsv(index,profile,binding);
+    ((ObjectNode)basis.at("/plan/leaves/1/target")).put("propertyIri",term.iri());
+    var result = new RowModelRules(index,profile,manifest).evaluate(RowModelAssessmentService.binding(basis));
+    assertThat(result.rules()).filteredOn(rule -> rule.status().equals("FAIL")).isEmpty();
+    if (Boolean.getBoolean("measureCsv")) measureCsv(index,profile,RowModelAssessmentService.binding(basis));
+  }
+
+  private void measureCsv(RowModelIndex index, RowModelProfile profile, RowModelAssessmentService.Binding binding) {
+    long[] samples = new long[11];
+    for (int i=-5; i<samples.length; i++) {
+      long start = System.nanoTime();
+      for (int j=0; j<2000; j++)
+        if (new RowModelRules(index,profile,manifest).evaluate(binding).status()!=RowModelAssessmentService.Status.PASS)
+          throw new AssertionError();
+      if (i>=0) samples[i]=(System.nanoTime()-start)/2000;
+    }
+    Arrays.sort(samples);
+    System.out.println("CSV ns/check "+Arrays.toString(samples));
+  }
+
   private RowModelAssessmentService.Result evaluate(RowModelProfile profile) {
     return new RowModelRules(release.evaluator().second(), profile, manifest)
         .evaluate(RowModelAssessmentService.binding(basis));

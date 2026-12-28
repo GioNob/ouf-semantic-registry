@@ -59,7 +59,8 @@ public final class RowModelCatalog {
       if (!configured.isEmpty()) return configured;
       String catalog = view.catalog().hash();
       var key = JSON.createArrayNode().add(scheme).add(catalog).add(view.generation());
-      UUID revision = UUID.nameUUIDFromBytes(canonical(key).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      UUID revision = evaluator.second().enumeration(property) ? evaluator.second().revision(scheme) : null;
+      if (revision == null) revision = UUID.nameUUIDFromBytes(canonical(key).getBytes(java.nio.charset.StandardCharsets.UTF_8));
       try {
         String edition = evaluator.second().edition(property, range, scheme, revision.toString());
         return List.of(new RowModelNegotiation.Vocabulary(catalog, view.generation(), property, range,
@@ -304,8 +305,14 @@ public final class RowModelCatalog {
         // revision instead of racing another catalog build for that same commit.
         if (publication != null && head.previous() != null && head.previous().epoch() > ready.pins().epoch())
           return snapshot();
-        if (head == null || head.target() == null || head.target().equals(ready.view().catalog().publicationSetId()))
-          return ready;
+        if (head == null || head.target() == null) return ready;
+        if (head.target().equals(ready.view().catalog().publicationSetId())) {
+          int count = ready.evaluator().second().publishedCount();
+          if (count==0 || !live.withdrawn(head.target(),count)) return ready;
+          // Stop serving withdrawn revisions before reloading under the existing attempt budget.
+          if (seen.release!=ready || !state.compareAndSet(seen,new State(Phase.BUILDING,null,Instant.EPOCH)))
+            throw new Advancing();
+        }
       }
       return build(head);
     } catch (Exhausted spent) {
@@ -412,16 +419,24 @@ public final class RowModelCatalog {
   }
 
   private Release withProofs(Release next) {
-    if (publication == null) return next;
-    var proofs = live.publisher.proofs(next.view().catalog().publicationSetId());
+    var set = next.view().catalog().publicationSetId();
+    var rows = live.published(set);
+    if (publication == null && rows.isEmpty() && next.evaluator().second().publishedCount()==0) return next;
+    var proofs = publication == null ? null : live.publisher.proofs(set);
     return new Release(next.pins(), next.view(), next.manifest(),
-        new RowModelAssessmentService(next.evaluator(), proofs), next.installed(), next.live());
+        new RowModelAssessmentService(next.evaluator(), proofs, rows), next.installed(), next.live());
   }
 
   private Release admit(RowModelCatalogAttempts budget, RowModelCatalogAttempts.Attempt attempt, Release prepared,
       LiveCatalog.Head head, OntopiaPublication.Plan plan) {
     var installed = prepared.installed();
+    // D-180 carries the independent local members forward. Parse them before taking the publication lock.
     var result = new AtomicReference<>(prepared);
+    if (live != null && plan == null && head.target() != null) result.set(withProofs(prepared));
+    if (plan != null && head.set() != null) {
+      var evaluator = new RowModelAssessmentService(prepared.evaluator(),null,live.published(head.set()));
+      result.set(new Release(prepared.pins(),prepared.view(),prepared.manifest(),evaluator,installed,live));
+    }
     budget.publish(attempt, () -> {
       if (live != null) {
         if (plan != null) live.publisher.boundTransaction();
@@ -440,7 +455,10 @@ public final class RowModelCatalog {
       boolean registered = live != null && (plan != null || head.target() != null);
       if (registered) live.recordRelease(prepared);
       outbox.requireCurrent(prepared);
-      if (registered) result.set(withProofs(prepared));
+      if (plan != null) {
+        var evaluator = new RowModelAssessmentService(result.get().evaluator(),live.publisher.proofs(plan.set()));
+        result.set(new Release(prepared.pins(),prepared.view(),prepared.manifest(),evaluator,installed,live));
+      }
       try {
         if (!installed.equals(readPins())) throw new Temporary();
       } catch (IOException changed) {

@@ -5,6 +5,10 @@ import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Vocabularies;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
+import it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec;
+import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 
@@ -21,6 +25,36 @@ final class LiveCatalog {
     this.publisher = publisher;
     this.db = db;
     this.tenant = tenant;
+  }
+
+  private static final String PUBLISHED = ColumnSearch.ACTIVE + PublishedReferences.JOIN + ColumnSearch.FILTER + """
+          and ((a.origin_kind='OUF' and a.artifact_type='PROPERTY' and rdf.revision_id is null)
+               or a.artifact_type in ('VOCABULARY','CONCEPT','VALUE_MAP'))
+        """;
+
+  // Within an immutable set an active revision can only leave. V8 does not create another set.
+  boolean withdrawn(UUID set, int count) {
+    return db.queryForObject("select count(*)"+PUBLISHED,Long.class,set) < count;
+  }
+
+  List<RowModelIndex.Published> published(UUID set) {
+    var codec = new RdfInterchangeCodec(new SafeRdfParser());
+    return db.query("""
+        select a.semantic_id,a.artifact_type,r.revision_id,r.semantic_version,r.label_json,r.definition_json,
+               rdf.content_bytes,rdf.media_type,rdf.content_hash
+        """ + PUBLISHED, (row,i) -> {
+          String iri = row.getString(1), kind = row.getString(2);
+          if ("VALUE_MAP".equals(kind))
+            return new RowModelIndex.Published(iri,kind,row.getObject(3,UUID.class),row.getString(4),
+                SemanticReadService.definitionSha256(canonical(read(row.getBytes(6)))));
+          var model = row.getString(9)==null
+              ? codec.nativeView(iri,kind,read(row.getBytes(5)),null,read(row.getBytes(6)))
+              : new PublishedRdfSnapshot().verifiedModel(row.getBytes(7),row.getString(8),row.getString(9));
+          try {
+            return new RowModelIndex.Published(iri,kind,row.getObject(3,UUID.class),row.getString(4),
+                new String(codec.serialize(model,"application/n-triples"),UTF_8));
+          } finally { model.close(); }
+        }, set);
   }
 
   // The live manifest pins the set, while the immutable revision owns the RDF.

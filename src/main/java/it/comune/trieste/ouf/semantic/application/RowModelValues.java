@@ -58,7 +58,11 @@ final class RowModelValues {
       }
       var codes = codes(map);
       total += canonical(map.get("definition")).getBytes(StandardCharsets.UTF_8).length;
-      require(map.equals(published.get(entry.getKey())), "MAP_PIN");
+      String ref = entry.getKey();
+      String suffix = "@" + manifest.path("publicationSetId").asText();
+      require(map.equals(published.get(ref)) || ref.endsWith(suffix)
+          && index.valueMap(ref.substring(0,ref.length()-suffix.length()),map.path("revisionId").asText(),
+              map.path("definitionSha256").asText()), "MAP_PIN");
       mappings.put(entry.getKey(), codes);
     }
     require(total <= 1048576, "MAP_BUNDLE");
@@ -104,6 +108,7 @@ final class RowModelValues {
     var selection = profile.typed.get(field);
     boolean partial = selection != null && selection.partial(), evidence = false;
     var parts = key ? new Object[cells.size()] : null;
+    boolean enumeration = codes != null && index.enumeration(leaf.at("/target/propertyIri").asText());
     boolean nodeProperty = profile.numbered && !key && profile.nodes.containsKey(leaf.at("/target/node").asText())
         && codes == null && !leaf.has("nativeList") && !leaf.has("valueMapRef");
     for (int row = rows.nextSetBit(0); row >= 0; row = rows.nextSetBit(row + 1)) {
@@ -113,7 +118,7 @@ final class RowModelValues {
           : key ? keyPart(raw, reader) : scalar(transform(raw, leaf), type, reader);
       // An unreadable key cannot identify this row. An unreadable scalar publishes absence.
       if (value == null) {
-        if (key && profile.numbered) held.set(row);
+        if (enumeration || key && profile.numbered) held.set(row);
         else if (!partial && !nodeProperty) reject(field, row);
         continue;
       }

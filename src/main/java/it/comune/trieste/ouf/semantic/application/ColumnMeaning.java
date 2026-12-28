@@ -21,7 +21,16 @@ public final class ColumnMeaning {
   public record Response(String contract, String ruleVersion, UUID publicationSetId, List<Result> results) {}
   public record Result(String intentId, String state, boolean hasMore, boolean complete, List<Hit> hits) {}
   public record Hit(String semanticId, String semanticVersion, UUID revisionId, List<String> path, String label,
-                    int score, List<String> reasons, String reader) {}
+                    int score, List<String> reasons, String reader,
+                    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                    Map<String,String> unit,
+                    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                    String vocabularyRef) {
+    Hit(String semanticId, String semanticVersion, UUID revisionId, List<String> path, String label,
+        int score, List<String> reasons, String reader) {
+      this(semanticId,semanticVersion,revisionId,path,label,score,reasons,reader,null,null);
+    }
+  }
 
   static IllegalArgumentException invalid() { return new IllegalArgumentException("SEM_BATCH_ARGUMENTS_INVALID"); }
 

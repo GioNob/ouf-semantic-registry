@@ -88,6 +88,30 @@ class ColumnVocabularyTest {
 
   private static boolean link(List<String> path) { return terms.get(path.getLast()).kind()==ColumnIndex.Kind.LINK; }
 
+  @Test void nativeEnumAndUnitSurviveColumnRanking() {
+    var all=new HashMap<>(terms);
+    String category="urn:ouf:structure", unit="urn:ouf:unit";
+    var codec=new it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec(
+        new it.comune.trieste.ouf.semantic.domain.SafeRdfParser());
+    for (String id : List.of(category,unit)) {
+      var definition=RowModelJson.JSON.createObjectNode();
+      definition.putArray("domainRefs").add(F+"Faro");
+      if (id.equals(category)) definition.put("vocabularyRef","urn:ouf:materials");
+      else definition.put("datatype",CsvReaderProofs.XSD+"integer").putObject("unit").put("label","pezzi");
+      var model=codec.nativeView(id,"PROPERTY",null,null,definition);
+      try {
+        all.put(id,ColumnIndex.project(id,UUID.randomUUID(),"1.0.0","PROPERTY",
+            Map.of("it",id.equals(category)?"Materiale":"Quantità"),model,null,all.keySet(),
+            p -> List.of(new RowModelIndex.Scheme(org.apache.jena.vocabulary.SKOS.Concept.getURI(),
+                "urn:ouf:materials","Materiali"))));
+      } finally { model.close(); }
+    }
+    var catalog=new ColumnIndex(all,GENERICS);
+    assertThat(find(catalog,intent("materiale")).hits().getFirst().vocabularyRef()).isEqualTo("urn:ouf:materials");
+    var number=new Intent("n","Quantità",List.of("it"),TableDiscovery.DataType.INTEGER,Shape.INTEGER,false,null);
+    assertThat(find(catalog,number).hits().getFirst().unit()).containsEntry("label","pezzi");
+  }
+
   @Test void onlyActiveSelectiveVocabulariesMakeADestination() {
     assertThat(terms.values()).filteredOn(ColumnIndex.Term::vocabulary).extracting(ColumnIndex.Term::iri)
         .containsExactlyInAnyOrder(F+"haPorto",F+"haLampada",F+"hasPattern",F+"haBacino");

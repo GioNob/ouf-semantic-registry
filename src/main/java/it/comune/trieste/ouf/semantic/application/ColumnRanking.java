@@ -155,7 +155,7 @@ final class ColumnRanking {
 
   private static Hit scored(Hit hit, int score) {
     return new Hit(hit.semanticId(),hit.semanticVersion(),hit.revisionId(),hit.path(),hit.label(),score,
-        hit.reasons(),hit.reader());
+        hit.reasons(),hit.reader(),hit.unit(),hit.vocabularyRef());
   }
 
   private static DataType expected(String range) {
@@ -424,7 +424,7 @@ final class ColumnRanking {
     String label = String.join(" → ",steps.stream().map(t -> t.label(intent.languages())).toList())
         .replaceAll("[\\p{Cc}\\s]+"," ").strip();
     return new Hit(p.iri(),p.version(),p.revision(),steps.stream().map(Term::iri).toList(),clip(label,90),
-        (int)Math.round(score*10000),List.copyOf(reasons),reader);
+        (int)Math.round(score*10000),List.copyOf(reasons),reader,p.meaning().unit(),p.meaning().vocabularyRef());
   }
 
   private static String clip(String text, int size) {
@@ -439,7 +439,7 @@ final class ColumnRanking {
       String difference = clip(difference(hit,others),44);
       return new Hit(hit.semanticId(),hit.semanticVersion(),hit.revisionId(),hit.path(),
           clip(hit.label(),87-difference.codePointCount(0,difference.length()))+" ("+difference+")",
-          hit.score(),hit.reasons(),hit.reader());
+          hit.score(),hit.reasons(),hit.reader(),hit.unit(),hit.vocabularyRef());
     }
 
     private String difference(Hit hit, List<Hit> others) {

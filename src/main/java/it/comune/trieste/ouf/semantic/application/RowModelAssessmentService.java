@@ -81,12 +81,31 @@ public final class RowModelAssessmentService {
   RowModelAssessmentService rebind(String hash) { return new RowModelAssessmentService(this, hash); }
 
   RowModelAssessmentService(RowModelAssessmentService base, Map<String,TableOntology.Proof> proofs) {
+    this(base, proofs, base.index);
+  }
+
+  RowModelAssessmentService(RowModelAssessmentService base, Map<String,TableOntology.Proof> proofs,
+                            List<RowModelIndex.Published> rows) {
+    this(base,proofs,base.index.published(rows));
+  }
+
+  private RowModelAssessmentService(RowModelAssessmentService base, Map<String,TableOntology.Proof> proofs,
+                                    RowModelIndex published) {
     mirror = base.mirror;
-    index = base.index;
+    index = published;
     catalogHash = base.catalogHash;
     second = index.forV2(proofs);
     table = new TableIndex(true, proofs);
   }
+  // Only the two negotiated formats per active scheme. A new release starts with an empty cache.
+  private final Map<String,CodelistV2Projection> vocabularies = new java.util.concurrent.ConcurrentHashMap<>();
+
+  CodelistV2Projection localVocabulary(RowModelCatalog.View view,String property,String range,String scheme,boolean third) {
+    require(catalogHash.equals(view.catalog().hash()),"CATALOG_HASH");
+    return vocabularies.computeIfAbsent(third+":"+scheme,
+        ignored -> CodelistV2Store.localVocabulary(view,second,property,range,scheme,third));
+  }
+
   OntopiaMirrorProvider mirror() { return mirror; }
 
   String generation() { return index.generation(); }

@@ -11,7 +11,10 @@ import org.apache.jena.vocabulary.*;
 final class ColumnIndex {
   enum Kind { CLASS, LINK, LITERAL }
   /** What a person can read of a term, and how much it declares: names and comments in Italian, or in what it has. */
-  record Meaning(Set<String> names, String comment, long declarations) {}
+  record Meaning(Set<String> names, String comment, long declarations,
+                 Map<String,String> unit, String vocabularyRef) {
+    Meaning(Set<String> names, String comment, long declarations) { this(names,comment,declarations,null,null); }
+  }
   record Term(String iri, UUID revision, String version, Kind kind, String namespace,
               Map<String,String> labels, ColumnLexicon.Forms forms, Set<String> parents,
               List<Set<String>> domains, List<Set<String>> ranges, boolean vocabulary, Meaning meaning) {
@@ -33,6 +36,8 @@ final class ColumnIndex {
     var asserted = TableOntology.assertedTerm(model, iri, type,
         new TableOntology.Release(null, revision.toString(), null, null));
     Kind kind = Kind.CLASS;
+    String vocabulary = asserted.vocabularies().schemes().size()==1
+        ? asserted.vocabularies().schemes().iterator().next() : null;
     var domain = asserted.domain();
     var range = asserted.range();
     if ("PROPERTY".equals(type)) {
@@ -54,7 +59,8 @@ final class ColumnIndex {
       if (domain.declarations().isEmpty() && (kind != Kind.LITERAL || proof == null || !proof.unrestricted()))
         return null;
       if (kind == Kind.LINK && range.declarations().stream().flatMap(Set::stream)
-          .anyMatch(c -> !THING.equals(c) && !visible.contains(c))) return null;
+          .anyMatch(c -> !THING.equals(c) && !visible.contains(c)
+              && !(vocabulary != null && SKOS.Concept.getURI().equals(c)))) return null;
     }
     var parents = new TreeSet<String>();
     subject.listProperties(kind == Kind.CLASS ? RDFS.subClassOf : RDFS.subPropertyOf).forEachRemaining(s -> {
@@ -84,8 +90,15 @@ final class ColumnIndex {
     });
     var comment = comments.containsKey("it") ? comments.get("it")
         : comments.values().stream().flatMap(Set::stream).collect(java.util.stream.Collectors.toCollection(TreeSet::new));
+    Map<String,String> unit = null;
+    var measure = subject.getPropertyResourceValue(model.createProperty(
+        it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec.MU+"hasMeasurementUnit"));
+    if (measure!=null && measure.hasProperty(RDFS.label) && measure.getProperty(RDFS.label).getObject().isLiteral()) {
+      var label = measure.getProperty(RDFS.label).getString();
+      unit = measure.isURIResource() ? Map.of("iri",measure.getURI(),"label",label) : Map.of("label",label);
+    }
     var meaning = new Meaning(names.containsKey("it") ? Set.copyOf(names.get("it")) : Set.of(display.get("")),
-        String.join(" ",comment),subject.listProperties().toList().size());
+        String.join(" ",comment),subject.listProperties().toList().size(),unit,vocabulary);
     return new Term(iri,revision,version,kind,subject.getNameSpace(),Map.copyOf(display),
         ColumnLexicon.Forms.of(forms,local),Set.copyOf(parents),
         kind == Kind.CLASS ? List.of() : freeze(domain), kind == Kind.CLASS ? List.of() : freeze(range),
@@ -94,7 +107,7 @@ final class ColumnIndex {
 
   /** The properties that say nothing another one does not say too. A person would read the same proposal twice. */
   private static Set<String> repeated(Collection<Term> terms) {
-    record Reading(Kind kind, String label, String comment, Set<Set<String>> domains, Set<Set<String>> ranges) {}
+    record Reading(Kind kind, String label, String comment, Map<String,String> unit, String vocabulary, Set<Set<String>> domains, Set<Set<String>> ranges) {}
     var readings = new HashMap<Reading,List<Term>>();
     var repeated = new HashSet<String>();
     // The one that declares more comes first. The name only makes the choice stable.
@@ -103,7 +116,7 @@ final class ColumnIndex {
             .thenComparing(t -> !t.vocabulary()).thenComparing(t -> -t.meaning().declarations()).thenComparing(Term::iri))
         .forEach(t -> {
           var kept = readings.computeIfAbsent(new Reading(t.kind(),t.labels().get(""),t.meaning().comment(),
-              Set.copyOf(t.domains()),Set.copyOf(t.ranges())),k -> new ArrayList<>());
+              t.meaning().unit(),t.meaning().vocabularyRef(),              Set.copyOf(t.domains()),Set.copyOf(t.ranges())),k -> new ArrayList<>());
           if (kept.stream().anyMatch(k -> k.meaning().names().containsAll(t.meaning().names())
               && (k.vocabulary() || !t.vocabulary()))) repeated.add(t.iri());
           else kept.add(t);
@@ -185,6 +198,12 @@ final class ColumnIndex {
       var targets = new TreeSet<String>();
       for (var group : term.ranges()) targets.addAll(group);
       targets.remove(THING);
+      if (term.vocabulary() && targets.equals(Set.of(SKOS.Concept.getURI())) && !terms.containsKey(SKOS.Concept.getURI())) {
+        var key = Set.copyOf(targets);
+        links.put(term.iri(),new Edge(term,key,0));
+        graph.put(key,new Node(List.of(),key,Set.of(),List.of(),List.of()));
+        continue;
+      }
       if (targets.isEmpty() || targets.stream().anyMatch(c -> !terms.containsKey(c) || terms.get(c).kind()!=Kind.CLASS))
         continue;
       var words = new HashSet<String>();
@@ -195,7 +214,7 @@ final class ColumnIndex {
       links.put(term.iri(),new Edge(term,key,extra));
       graph.put(key,null);
     }
-    graph.replaceAll((roots,ignored) -> node(roots,terms,links,byDomain));
+    graph.replaceAll((roots,terminal) -> terminal != null ? terminal : node(roots,terms,links,byDomain));
     nodes = Map.copyOf(graph);
   }
 

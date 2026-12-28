@@ -10,14 +10,41 @@ import org.apache.jena.riot.Lang;
 import org.apache.jena.riot.RDFParser;
 import org.apache.jena.vocabulary.*;
 
-/** Read-only view over the admitted portion of one verified mirror. No remote fallback. */
+/** Read-only view over the admitted portion of one verified mirror and its exact live publication. No remote fallback. */
 public final class RowModelIndex {
   private final Map<String, Map<String, OntopiaIndex.Entry>> terms = new HashMap<>();
   private final Map<OntopiaIndex.Entry, Boolean> deprecated = new ConcurrentHashMap<>();
   private final String generation;
   private final RowModelOntology ontology;
 
+  /** N-Triples for a published term, or the canonical definition digest for a VALUE_MAP. */
+  public record Published(String iri, String kind, UUID revision, String version, String content) {}
+  private final Map<String,Published> publication;
+  private final Map<String,OntopiaIndex.Entry> local;
+  private final CodelistValues localValues;
   private final RowModelIndex mirrorIndex;
+
+  public int publishedCount() { return publication.size(); }
+
+  public UUID revision(String iri) {
+    var term = publication.get(iri);
+    return term == null ? null : term.revision();
+  }
+
+  public boolean valueMap(String iri, String revision, String digest) {
+    var term = publication.get(iri);
+    return term != null && "VALUE_MAP".equals(term.kind()) && term.revision().toString().equals(revision)
+        && term.content().equals(digest);
+  }
+
+  public boolean enumeration(String property) {
+    var term = local.get(property);
+    return term != null && !term.schemes().isEmpty() && "PROPERTY".equals(publication.get(property).kind());
+  }
+
+  public CodelistValues vocabularyValues(String property) {
+    return enumeration(property) ? localValues : values();
+  }
   private final CodelistValues.LinkedFacts linked;
   private volatile CodelistValues values;
 
@@ -32,16 +59,47 @@ public final class RowModelIndex {
     }
   }
 
+  private RowModelIndex(RowModelIndex base, List<Published> rows) {
+    mirrorIndex = base.mirrorIndex;
+    linked = base.linked;
+    terms.putAll(mirrorIndex.terms);
+    generation = base.generation;
+    ontology = null;
+    publication = new HashMap<>();
+    local = new HashMap<>();
+    var schemes = new HashMap<String,OntopiaIndex.Entry>();
+    var concepts = new HashMap<String,OntopiaIndex.Entry>();
+    for (var row : rows) {
+      if ("PROPERTY".equals(row.kind()) && terms.get("PROPERTY").containsKey(row.iri()))
+        throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
+      if (publication.put(row.iri(),row)!=null) throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
+      if ("VALUE_MAP".equals(row.kind())) continue;
+      var entry = OntopiaIndex.published(row.iri(),row.kind(),row.content());
+      local.put(row.iri(),entry);
+      if ("VOCABULARY".equals(row.kind())) schemes.put(row.iri(),entry);
+      if ("CONCEPT".equals(row.kind())) concepts.put(row.iri(),entry);
+    }
+    localValues = new CodelistValues(schemes,concepts,
+        entry -> deprecated.computeIfAbsent(entry,RowModelIndex::deprecated),linked,64L * 1024 * 1024);
+  }
+
+  public RowModelIndex forV2() { return forV2(null); }
+  public RowModelIndex forV2(Map<String, TableOntology.Proof> proofs) {
+    return new RowModelIndex(this, proofs);
+  }
+  public RowModelIndex published(List<Published> rows) {
+    return new RowModelIndex(this, rows);
+  }
   private RowModelIndex(RowModelIndex base, Map<String, TableOntology.Proof> proofs) {
     mirrorIndex = base.mirrorIndex;
     linked = base.linked;
     terms.putAll(base.terms);
     generation = base.generation;
     ontology = new RowModelOntology(proofs);
+    publication = base.publication;
+    local = base.local;
+    localValues = base.localValues;
   }
-
-  public RowModelIndex forV2() { return new RowModelIndex(this, null); }
-  public RowModelIndex forV2(Map<String, TableOntology.Proof> proofs) { return new RowModelIndex(this, proofs); }
 
   public RowModelIndex(OntopiaMirrorProvider mirror) {
     this(mirror, (iri, rdf) -> List.of());
@@ -49,6 +107,9 @@ public final class RowModelIndex {
 
   public RowModelIndex(OntopiaMirrorProvider mirror, CodelistValues.LinkedFacts linked) {
     this.mirrorIndex = this;
+    this.localValues = null;
+    publication = Map.of();
+    local = Map.of();
     this.linked = Objects.requireNonNull(linked);
     ontology = null;
     var index = mirror.tableIndex();
@@ -88,7 +149,13 @@ public final class RowModelIndex {
   }
 
   private OntopiaIndex.Entry active(String kind, String iri) {
-    var entry = terms.get(kind).get(iri);
+    return active(kind,iri,false);
+  }
+
+  private OntopiaIndex.Entry active(String kind, String iri, boolean publishedOnly) {
+    var entry = publishedOnly ? null : terms.get(kind).get(iri);
+    if (entry == null && (publishedOnly || "PROPERTY".equals(kind)) && local.containsKey(iri)
+        && publication.get(iri).kind().equals(kind)) entry = local.get(iri);
     if (entry == null) throw new Violation(kind + "_UNRESOLVED", iri);
     if (deprecated.computeIfAbsent(entry, RowModelIndex::deprecated)) throw new Violation("IRI_DEPRECATED", iri);
     return entry;
@@ -244,7 +311,7 @@ public final class RowModelIndex {
   }
 
   private OntopiaIndex.Entry scheme(String iri, RowModelOntology.Facts facts, String scheme) {
-    var entry = active("VOCABULARY", scheme);
+    var entry = active("VOCABULARY", scheme, enumeration(iri));
     if (!facts.vocabularies().allows(scheme))
       throw new Violation("VOCABULARY_CONSTRAINT", iri);
     return entry;
@@ -260,7 +327,7 @@ public final class RowModelIndex {
     var facts = ontology.facts(property(iri, true));
     scheme(iri, facts, scheme);
     range(iri, facts, range);
-    return values().scheme(scheme);
+    return vocabularyValues(iri).scheme(scheme);
   }
 
   private boolean matches(List<String> types, String range) {
@@ -307,14 +374,15 @@ public final class RowModelIndex {
     });
     if (ranges.isEmpty()) return List.of();
     var found = new ArrayList<Scheme>();
-    for (var id : values().schemes()) {
+    var ids = facts.vocabularies().schemes();
+    for (var id : ids.isEmpty() ? values().schemes() : ids) {
       String name;
       try { name = label(scheme(iri, facts, id)); }
       catch (Violation unavailable) { continue; }
       for (String range : ranges) {
         try {
           boolean compatible = false;
-          for (var types : values().types(id)) {
+          for (var types : vocabularyValues(iri).types(id)) {
             if (!matches(types,range)) continue;
             consistent(Set.copyOf(types));
             compatible = true;
@@ -333,7 +401,8 @@ public final class RowModelIndex {
     if (facts.ranges().stream().noneMatch(group -> group.contains(range)))
       throw new Violation("RANGE_NOT_ESTABLISHED", iri);
     range(iri, facts, range);
-    return entry.versions().stream().filter(v -> !v.isBlank()).findFirst().orElse(fallback);
+    return enumeration(iri) ? publication.get(scheme).version()
+        : entry.versions().stream().filter(v -> !v.isBlank()).findFirst().orElse(fallback);
   }
 
   public void controlled(String property, Subject owner, String range) {
@@ -344,12 +413,15 @@ public final class RowModelIndex {
     var source = compatible(iri,range,scheme);
     var members = select(source,range,branch);
     if (members.isEmpty()) throw new Violation("VOCABULARY_EMPTY", scheme);
-    return new CodelistIndexBuilder(source, members, key -> active("CONCEPT", key));
+    return new CodelistIndexBuilder(source, members, key -> active("CONCEPT", key, enumeration(iri)));
   }
 
   public void concept(String iri, Subject owner, boolean inverse, String scheme, String concept) {
-    active("VOCABULARY", scheme);
-    var entry = active("CONCEPT", concept);
+    boolean published = enumeration(iri);
+    active("VOCABULARY", scheme, published);
+    if (published && !local.get(iri).schemes().contains(scheme))
+      throw new Violation("VOCABULARY_CONSTRAINT", iri);
+    var entry = active("CONCEPT", concept, published);
     if (!entry.schemes().contains(scheme)) throw new Violation("CONCEPT_SCHEME", concept);
     link(iri, owner, entry.types(), inverse);
   }
