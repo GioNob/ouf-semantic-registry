@@ -3,7 +3,6 @@ package it.comune.trieste.ouf.semantic.application;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.*;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.*;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -33,6 +32,15 @@ public class ReviewBatchGovernance {
   }
   public record Choice(int position,UUID revisionId,String decision,String comment){}
   public record Decision(String expectedContentHash,List<Choice> items) {}
+
+  // Persist the decision's wire values in position order, independent of DTO
+  // declaration order, mapper inclusion settings and presentation of the card.
+  static String decisionDigest(Decision decision) {
+    var values=RowModelJson.JSON.createArrayNode().add("review-decision-v1").add(decision.expectedContentHash());
+    for(var choice:decision.items())
+      values.addArray().add(choice.position()).add(choice.revisionId().toString()).add(choice.decision()).add(choice.comment());
+    return SemanticReadService.definitionSha256(RowModelJson.canonical(values));
+  }
   public Decision parse(JsonNode body) {
     var rows=body.path("items");
     if(body.size()!=2 || !body.path("expectedContentHash").isTextual() || !body.path("expectedContentHash").asText("").matches("[a-f0-9]{64}") ||
@@ -115,7 +123,7 @@ public class ReviewBatchGovernance {
     String payload,digest;
     try {
       payload=json.writeValueAsString(decision.items());
-      digest=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(decision)));
+      digest=decisionDigest(decision);
     } catch(Exception e){throw new IllegalStateException("SEMANTIC_DECISION_ENCODING_FAILED",e);}
     var batch=db.sql("select * from ouf_sem.review_batch where review_batch_id=:id for update")
         .param("id",id).query().singleRow();

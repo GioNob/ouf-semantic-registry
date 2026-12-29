@@ -20,6 +20,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   private static final String LINEAGE = "https://w3id.org/ouf/semantic/provenance#";
   private final OntopiaMirrorProperties config;
   private final OntopiaSnapshot.Verified snapshot;
+  private final String structuralHash;
   private final OntopiaIndex index;
   private final boolean missing;
   private final String rejection;
@@ -77,6 +78,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     }
     if (rejected != null) LoggerFactory.getLogger(OntopiaMirrorProvider.class).warn("{}", rejected);
     snapshot = verified;
+    structuralHash = verified == null ? null : verified.structuralHash();
     index = loaded;
     rejection = rejected;
     labelSources = sources;
@@ -141,7 +143,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
   String catalogIdentity() {
     if (missing) return "missing:" + config.manifestSha256().strip().toLowerCase(Locale.ROOT);
     if (index == null) return null;
-    String identity = snapshot.manifestSha256() + "\n" + index.sha256 + "\n" + config.ranking()
+    String identity = snapshot.manifestSha256() + "\n" + structuralHash + "\n" + config.ranking()
         + "\n" + String.join("\n", new TreeSet<>(config.namespacePrefixes()));
     return OntopiaSnapshot.sha256(identity.getBytes(StandardCharsets.UTF_8));
   }
@@ -318,7 +320,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     return triple(source, "providerId", ID) + triple(source, "commit", manifest.commit())
         + triple(source, "fileSha256", definition.fileSha256())
         + triple(source, "snapshotSha256", manifest.artifactSha256())
-        + triple(source, "manifestSha256", snapshot.manifestSha256()) + triple(source, "indexSha256", index.sha256)
+        + triple(source, "manifestSha256", snapshot.manifestSha256()) + triple(source, "indexSha256", structuralHash)
         + Objects.toString(definition.ontologyRdf(), "");
   }
 

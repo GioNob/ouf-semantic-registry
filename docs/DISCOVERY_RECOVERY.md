@@ -164,7 +164,7 @@ prima di decidere, senza reiterare il cambio o modificare la scadenza.
 
 All'ammissione il job conserva `frameGeneration`, `frameDigest` e la lista ordinata
 `admittedProviderIds`. Il digest è separato dall'impronta v2 della richiesta.
-Include versione del worker, identificativo di frame, policy delle sorgenti, profili
+Include contratto di ripresa `discovery-frame-v2`, identificativo di frame, policy delle sorgenti, profili
 di capacità e recupero, inventario, configurazione di ricerca e identità del mirror
 caricato, compresa l'assenza dello snapshot. Per il Gateway include abilitazione,
 endpoint del token, client, riferimento al file della credenziale, scope, timeout,
@@ -173,7 +173,11 @@ l'assenza di verifica dalla chiave pubblica Ed25519 con installazione e tolleran
 temporale. Il calcolo non legge né registra la credenziale. Configurare
 `ouf.semantic.discovery-worker.frame-id` (`OUF_DISCOVERY_WORKER_FRAME_ID`) con un riferimento stabile del rilascio
 per distinguere anche materiali esterni non letti dal servizio, per esempio cambi di
-identità IAM o build diverse con la stessa versione. Non inserirvi credenziali.
+identità IAM. Non inserirvi credenziali. Mantenere lo stesso identificativo durante
+una correzione compatibile e al ritorno. La versione Maven resta nella traccia dei
+tentativi. Per un formato di checkpoint incompatibile cambiare il contratto e
+svuotare il frame prima del passaggio. Finché serve il ritorno, entrambi i JAR
+devono poter leggere i formati scritti e le migrazioni devono essere additive.
 I nuovi adapter configurabili devono fornire `configurationIdentity()`.
 Lo stesso vale per un verificatore di attestazione personalizzato. Il comando
 HUMAN di rinnovo usa il profilo della replica. La replica passa a PostgreSQL

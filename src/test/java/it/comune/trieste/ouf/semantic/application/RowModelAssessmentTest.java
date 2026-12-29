@@ -129,6 +129,27 @@ class RowModelAssessmentTest {
     }
   }
 
+  @Test void aFreshEvaluationLeavesTheApprovedBasisAndOriginalRuleProofIntact() throws Exception {
+    var model = example("csv");
+    var rows = columns(read(Files.readAllBytes(ROOT.resolve("casi-riferimento/csv.json"))));
+    var approved = model.at("/result/approval").deepCopy();
+    var signed = bytes(model);
+    var receipt = service.assess(signed,catalog,rows);
+    var restarted = new RowModelAssessmentService(new OntopiaMirrorProvider(RowModelMirror.settings(temp.resolve("base"))),pin);
+    restarted.requireCurrent(receipt,signed,catalog,rows);
+    assertThat(receipt.result().binding().basisHash()).isEqualTo(approved.get("basisHash").asText());
+    assertThat(receipt.result().status()).isEqualTo(Status.PASS);
+    var altered = model.deepCopy();
+    ((ObjectNode)altered.at("/result/approval")).put("rulesHash",hash(JSON.createArrayNode()));
+    assertThatIllegalArgumentException().isThrownBy(() -> restarted.assess(bytes(altered),catalog,rows))
+        .withMessage("STALE_RULES");
+    var changed = model.deepCopy();
+    ((ObjectNode)changed.at("/plan/leaves/0")).put("reason","Nuova decisione");
+    assertThatIllegalArgumentException().isThrownBy(() -> restarted.assess(bytes(changed),catalog,rows))
+        .withMessage("STALE_BINDING");
+    service.requireCurrent(receipt,signed,catalog,rows);
+  }
+
   @Test void v1CsvKeepsHistoricalOffsetDateTimes() throws Exception {
     var model = draft("csv");
     ((ObjectNode) model.at("/plan/leaves/1")).put("reader", "DATETIME_ISO_OFFSET_V1");

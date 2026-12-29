@@ -35,6 +35,9 @@ class OntopiaClosureTest {
     assertTrue(Files.readString(dir.resolve("closure.json")).contains("0017"));
     var snapshot = read(dir, OntopiaMirrorProviderTest.manifestPin(dir));
     var closure = snapshot.closure();
+    // Frozen v1 extraction profile. Existing pinned copies are verified before
+    // any generated index can be rebuilt, including after a JAR replacement.
+    assertEquals("295ba926b14374d8e73bbb8c4e466d2fb01efed78567bf98f45ce87cdb9ad545",closure.profileSha256());
     assertTrue(closure.linkedDefinitionsPreserved());
     assertEquals(3, closure.nodeCount());
     assertEquals(snapshot.manifest().closureSha256(), closure.closureSha256());

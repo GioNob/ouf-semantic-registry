@@ -3,7 +3,6 @@ package it.comune.trieste.ouf.semantic.adapters.discovery;
 import static it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaSnapshot.Kind.*;
 
 import it.comune.trieste.ouf.semantic.domain.ItalianTermLabel;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ForkJoinPool;
 import org.apache.jena.graph.Triple;
@@ -106,10 +105,7 @@ final class OntopiaIndex {
     valuesByRange = Map.copyOf(rangeValues);
     iris = snapshot.definitions().stream().map(OntopiaSnapshot.Definition::uri)
         .collect(java.util.stream.Collectors.toUnmodifiableSet());
-    // Keep the admitted structural projection and candidate companion pinned to v2.
-    // Class recall and display labels do not change the asserted RDF or catalog generation.
-    sha256 = OntopiaSnapshot.sha256(("ontopia-index-v2\n" + snapshot.manifest().artifactSha256())
-        .getBytes(StandardCharsets.UTF_8));
+    sha256 = snapshot.structuralHash();
     org.slf4j.LoggerFactory.getLogger(OntopiaIndex.class).debug("definitions={} rdfAndTermsMs={} indexesMs={}",
         definitions.size(), (projectedAt-start)/1000000, (System.nanoTime()-projectedAt)/1000000);
   }

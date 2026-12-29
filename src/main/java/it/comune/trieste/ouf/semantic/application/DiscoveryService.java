@@ -117,11 +117,13 @@ public class DiscoveryService {
         && mirror.enabled() && mirror.checkpointIdentity()==null);
     var inventory=DiscoverySourcePolicy.MIRROR_THEN_LIVE.select(providers).stream()
         .map(p->List.of(p.providerId(),p.enabled(),p.configurationIdentity())).toList();
-    // Preserve the historical digest when off. Changing D-180 authority requires a D-141 frame transition.
+    // BuildProperties identifies the writer in discovery_attempt. Only the durable
+    // checkpoint contract and admission inputs fence a compatible replacement.
+    // An incompatible reader/writer must change the contract and drain first (D-141).
     Object authority=publish ? List.of(frameId,"ontopia-publication",publicationPolicy) : frameId;
     if(!v32ProviderId.isEmpty())authority=List.of(authority,"v32-provider",v32ProviderId);
-    frame=new DiscoveryFrame(db,DiscoveryJobService.hash(write(List.of("discovery-frame-v1",
-        authority,Objects.toString(workerVersion,""),sourcePolicy.name(),capacity.toString(),recovery.toString(),inventory))));
+    frame=new DiscoveryFrame(db,DiscoveryJobService.hash(write(List.of("discovery-frame-v2",
+        authority,sourcePolicy.name(),capacity.toString(),recovery.toString(),inventory))));
   }
 
   public void initializeFrame(){

@@ -59,6 +59,12 @@ final class OntopiaSnapshot {
                     String ontology, String sourceFile, String fileSha256, String rdf, String ontologyRdf) {}
   record Key(String uri, Kind type) {}
   record Verified(Manifest manifest, String manifestSha256, List<Definition> definitions, OntopiaClosure.Summary closure) {
+    // Frozen lineage field of the asserted RDF. Rebuilding the in-memory search
+    // index must not change catalog pins or the bytes of an adopted companion.
+    String structuralHash() {
+      return sha256(("ontopia-index-v2\n" + manifest.artifactSha256()).getBytes(StandardCharsets.UTF_8));
+    }
+
     Verified(Manifest manifest, String pin, List<Definition> definitions) {
       this(manifest, pin, definitions, OntopiaClosure.LEGACY);
     }

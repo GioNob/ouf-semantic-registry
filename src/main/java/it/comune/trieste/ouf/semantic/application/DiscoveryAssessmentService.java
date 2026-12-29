@@ -356,6 +356,21 @@ public class DiscoveryAssessmentService {
       for (var previous = superseded(key, binding); previous.isPresent(); previous = superseded(key, binding))
         key = RowModelJson.hash(RowModelJson.JSON.valueToTree(List.of(key, previous.get())));
     }
+    // A correction can change the evidence even within the same rules contract.
+    // Reserve the original question first. Only an identical set of inputs may
+    // acquire another derived answer. A -> B -> A reuses A, including its TTL.
+    String primary = key;
+    var receipt = reserve(primary, binding).orElseGet(() -> {
+      var variant = RowModelJson.hash(RowModelJson.JSON.valueToTree(List.of(primary, binding.rules(), result)));
+      return reserve(variant, binding).orElseThrow(() -> new GovernanceService.Conflict("IDEMPOTENCY_KEY_REUSE"));
+    });
+    fenceAtCommit(generation, active, receipt.expiresAt());
+    return receipt;
+  }
+
+  private Optional<Assessment> reserve(String key, Binding binding) {
+    var request = binding.request();
+    var result = binding.result();
     String payload = encode(binding);
     db.sql("""
         insert into ouf_sem.discovery_assessment
@@ -367,16 +382,19 @@ public class DiscoveryAssessmentService {
         .param("verdict", result.verdict().name()).param("payload", payload).param("key", key)
         .param("expires", OffsetDateTime.parse(binding.expiresAt())).update();
     // A competing insert is visible in the next READ COMMITTED statement. Never renew the TTL.
-    var receipt = db.sql("""
-        select assess_ref,binding_hash,expires_at from ouf_sem.discovery_assessment
+    return db.sql("""
+        select assess_ref,binding_hash,expires_at,
+          (binding-'expiresAt')=(cast(:payload as jsonb)-'expiresAt') as exact
+        from ouf_sem.discovery_assessment
         where logical_key=:key and scope_ref=:scope and analysis_id=:analysis
-          and (binding-'expiresAt')=(cast(:payload as jsonb)-'expiresAt')
+          and (binding-'expiresAt'-'rules'-'result')=(cast(:payload as jsonb)-'expiresAt'-'rules'-'result')
         """).param("key", key).param("scope", binding.scope()).param("analysis", request.analysisId())
-        .param("payload", payload).query((rs, i) -> new Assessment(result.verdict(), rs.getObject(1, UUID.class),
-            rs.getString(2), rs.getObject(3, OffsetDateTime.class).toInstant(), result.evidence(), result.gaps(), result.reasons()))
-        .optional().orElseThrow(() -> new GovernanceService.Conflict("IDEMPOTENCY_KEY_REUSE"));
-    fenceAtCommit(generation, active, receipt.expiresAt());
-    return receipt;
+        .param("payload", payload).query(rs -> {
+          if (!rs.next()) throw new GovernanceService.Conflict("IDEMPOTENCY_KEY_REUSE");
+          if (!rs.getBoolean("exact")) return Optional.empty();
+          return Optional.of(new Assessment(result.verdict(), rs.getObject(1, UUID.class), rs.getString(2),
+              rs.getObject(3, OffsetDateTime.class).toInstant(), result.evidence(), result.gaps(), result.reasons()));
+        });
   }
 
   private Optional<UUID> superseded(String key, Binding current) {
@@ -439,12 +457,12 @@ public class DiscoveryAssessmentService {
     if (!binding.scope().equals(scope) || !binding.request().analysisId().equals(analysisId) ||
         !binding.expiresAt().equals(receipt.expiresAt().toString()) ||
         !binding.authority().equals(generation) || !context.profile().profileDigest().equals(current.profileDigest()) ||
-        !context.catalogHash().equals(current.catalogHash()) || !context.rowClassRef().equals(current.rowClassRef()) ||
-        !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION, AssessmentRules.AUTOMATIC_VERSION,
+        !context.catalogHash().equals(current.catalogHash()) || !context.rowClassRef().equals(current.rowClassRef())) throw stale();
+    if (binding.rules() == null || !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION, AssessmentRules.AUTOMATIC_VERSION,
             AssessmentRules.CODELIST_VERSION, CsvReaderProofs.RULES, AssessmentRules.COLUMN_VERSION,
             CsvReaderProofs.UNION_RULES, AssessmentRules.COLUMN_UNION_VERSION,
             AssessmentRules.TEXT_URI_VERSION, AssessmentRules.COLUMN_TEXT_URI_VERSION)
-            .contains(binding.rules())) throw stale();
+            .contains(binding.rules())) throw new GovernanceService.Conflict(STALE, "ASSESS_RULES_UNSUPPORTED");
     if (AssessmentRules.automaticRules(binding.rules())
         && (selected == null || !selected.ontology().automatic())) throw stale();
     if (AssessmentRules.CODELIST_VERSION.equals(binding.rules())
@@ -464,7 +482,8 @@ public class DiscoveryAssessmentService {
     String mirrorGeneration;
     try { mirrorGeneration = (selected == null ? ontology : selected.ontology()).generation(); }
     catch (GovernanceService.Conflict unavailable) { throw stale(); }
-    if (!binding.mirrorGeneration().equals(mirrorGeneration)) throw stale();
+    if (!binding.mirrorGeneration().equals(mirrorGeneration))
+      throw new GovernanceService.Conflict(STALE, "MIRROR_GENERATION_CHANGED");
     if (binding.result().verdict() != Verdict.FIT) throw new GovernanceService.Conflict("SEM_ASSESS_FIT_REQUIRED");
 
     var candidate = binding.request().candidate();
@@ -505,8 +524,8 @@ public class DiscoveryAssessmentService {
   }
 
   private void checkLive(AuthorityGeneration expected, Supplier<AuthorityGeneration> active, Instant expiresAt) {
-    if (!expiresAt.isAfter(now())) throw stale();
-    if (!currentAuthority(expected,active)) throw stale();
+    if (!expiresAt.isAfter(now())) throw new GovernanceService.Conflict(STALE, "ASSESS_RECEIPT_EXPIRED");
+    if (!currentAuthority(expected,active)) throw new GovernanceService.Conflict(STALE, "ASSESS_AUTHORITY_CHANGED");
   }
 
   public static boolean currentAuthority(AuthorityGeneration expected, Supplier<AuthorityGeneration> active) {
