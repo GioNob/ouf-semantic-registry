@@ -13,6 +13,7 @@ public final class ColumnMeaning {
   private ColumnMeaning() {}
   public static final String CONTRACT = "ouf.semantic.published-batch.v2";
   public static final String VERSION = "D187-v1";
+  public static final String GEOMETRY_VERSION = "D187-v2";
   enum Shape { UNCERTAIN, TEXT, INTEGER, CODE, DATE }
   record Intent(String id, String title, List<String> languages, DataType type, Shape shape, boolean outsideInt,
                 String reader) {}
@@ -97,8 +98,9 @@ public final class ColumnMeaning {
       count(summary, "distinctCount", available);
       Shape shape = Shape.UNCERTAIN;
       boolean outside = false;
-      String reader = null;
+      String reader = type == DataType.GEOMETRY ? RowGeometry.READER : null;
       if (summary.has("readers")) {
+        if (type == DataType.GEOMETRY) throw invalid();
         if (rows > RowModelLimits.CONTRACT.rows()) throw invalid();
         var readers = summary.get("readers");
         // The size names the contract, and the keys of its readers are mandatory below.

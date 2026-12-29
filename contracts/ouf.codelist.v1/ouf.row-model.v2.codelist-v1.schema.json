@@ -199,6 +199,41 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "properties": {
+                  "mode": {
+                    "const": "SCHEMA"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "plan": {
+                "properties": {
+                  "leaves": {
+                    "items": {
+                      "not": {
+                        "required": [
+                          "reader"
+                        ],
+                        "properties": {
+                          "reader": {
+                            "const": "WKT_V1"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       ]
     }
@@ -2923,6 +2958,27 @@
         },
         "policyRef": {
           "$ref": "#/$defs/text"
+        },
+        "transformParams": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "crs",
+            "sourceAxisOrder"
+          ],
+          "properties": {
+            "crs": {
+              "type": "string",
+              "pattern": "^EPSG:[1-9][0-9]{0,5}$",
+              "maxLength": 11
+            },
+            "sourceAxisOrder": {
+              "enum": [
+                "XY",
+                "YX"
+              ]
+            }
+          }
         }
       },
       "allOf": [
@@ -3322,6 +3378,63 @@
                   ]
                 }
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "reader"
+            ],
+            "properties": {
+              "reader": {
+                "const": "WKT_V1"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "transformParams"
+            ],
+            "properties": {
+              "target": {
+                "properties": {
+                  "node": {
+                    "const": "record"
+                  },
+                  "role": {
+                    "const": "PROPERTY"
+                  },
+                  "direction": {
+                    "const": "FORWARD"
+                  }
+                }
+              },
+              "dependsOn": {
+                "maxItems": 0
+              }
+            },
+            "not": {
+              "required": [
+                "transformations"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "transformParams"
+            ]
+          },
+          "then": {
+            "required": [
+              "reader"
+            ],
+            "properties": {
+              "reader": {
+                "const": "WKT_V1"
+              }
             }
           }
         }

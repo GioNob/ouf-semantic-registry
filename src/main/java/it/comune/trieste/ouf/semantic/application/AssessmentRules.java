@@ -27,6 +27,7 @@ public final class AssessmentRules {
   // Only for receipts that accepted text in an address range, without and with the column rules.
   static final String TEXT_URI_VERSION = "d129-assess-v8";
   static final String COLUMN_TEXT_URI_VERSION = "d129-assess-v9";
+  static final String GEOMETRY_VERSION = "d129-assess-v10";
   private static final String TEXT_URI = "TEXT_IN_ANY_URI";
   private final boolean live;
   private boolean textUris;
@@ -56,7 +57,7 @@ public final class AssessmentRules {
   static Match match(TableOntology ontology, Term term, String domain, String range) {
     var rules = new AssessmentRules(true);
     if (domain != null && ontology != null && !ontology.hasClass(domain)) return null;
-    boolean object = range != null && !range.startsWith(XSD);
+    boolean object = range != null && !range.startsWith(XSD) && !RowGeometry.RANGE.equals(range);
     DataType actual = range == null ? null : (object ? DataType.IRI : literalType(range));
     rules.terminal(ontology, domain == null ? null : Set.of(domain), term,
         actual, object ? range : null, 0);
@@ -84,6 +85,7 @@ public final class AssessmentRules {
   }
 
   static String version(TableOntology ontology, Target target, Term candidate) {
+    if (RowGeometry.READER.equals(target.transform().id())) return GEOMETRY_VERSION;
     boolean union = readerUnion(ontology, target, candidate);
     if (ontology.columnRules() && (columnProof(ontology, candidate) || target.path().stream().limit(target.path().size()-1)
         .map(ontology::property).filter(Objects::nonNull).anyMatch(t -> columnProof(ontology, t)))) return union ? COLUMN_UNION_VERSION : COLUMN_VERSION;
@@ -107,7 +109,7 @@ public final class AssessmentRules {
 
   /** The final verification reads a union of datatypes only with the automatic rules. */
   static boolean automaticRules(String version) {
-    return AUTOMATIC_VERSION.equals(version) || CsvReaderProofs.UNION_RULES.equals(version)
+    return GEOMETRY_VERSION.equals(version) || AUTOMATIC_VERSION.equals(version) || CsvReaderProofs.UNION_RULES.equals(version)
         || COLUMN_UNION_VERSION.equals(version) || TEXT_URI_VERSION.equals(version)
         || COLUMN_TEXT_URI_VERSION.equals(version);
   }
@@ -183,12 +185,22 @@ public final class AssessmentRules {
     if (!releaseAdmitted) gap("CANDIDATE_RELEASE_UNPROVEN");
     if (!ontology.hasClass(context.rowClassRef())) gap("ROW_CLASS_UNRESOLVED");
     boolean union = readerUnion(ontology, target, candidate);
-    if (column != null) typed(target, candidate, profile, union);
+    boolean geometry = profile.dataType() == DataType.GEOMETRY;
+    if (geometry) {
+      var transform = target.transform();
+      if (!live || !ontology.automatic() || !"table:0".equals(context.profile().unitRef())
+          || target.path().size() != 1 || !RowGeometry.READER.equals(transform.id())
+          || transform.version() != 1 || !RowModelJson.geometryParameters(transform.args()))
+        gap("TRANSFORM_UNSUPPORTED");
+      else if (!RowGeometry.compatible(candidate.range().declarations())) reject("RANGE_TYPE_INCOMPATIBLE");
+      else evidence.add(new Evidence(RowGeometry.READER, target.ordinal(),
+          Map.of("version", 1, "transformParams", transform.args())));
+    } else if (column != null) typed(target, candidate, profile, union);
     else if (!"IDENTITY".equals(target.transform().id()) || target.transform().version() != 1
         || !target.transform().args().isEmpty()) gap("TRANSFORM_UNSUPPORTED");
     else evidence.add(new Evidence("IDENTITY_TRANSFORM", target.ordinal(), Map.of("version", 1)));
-    if (missingValues(profile.nonNullCount())) gap("VALUE_EVIDENCE_MISSING");
-    if (profile.invalidCount() != 0 && (column == null || !CsvReaderProofs.applies(column, target.transform().id()))) reject("TARGET_VALUES_INVALID");
+    if (!geometry && missingValues(profile.nonNullCount())) gap("VALUE_EVIDENCE_MISSING");
+    if (!geometry && profile.invalidCount() != 0 && (column == null || !CsvReaderProofs.applies(column, target.transform().id()))) reject("TARGET_VALUES_INVALID");
     evidence.add(new Evidence("TYPED_TARGET_PROFILE", target.ordinal(), Map.of("dataType", profile.dataType(),
         "nonNullCount", profile.nonNullCount(), "invalidCount", profile.invalidCount(),
         "targetContextDigest", context.targetContextDigest())));
@@ -386,6 +398,7 @@ public final class AssessmentRules {
       case XSD + "dateTime" -> DataType.DATETIME;
       case XSD + "time" -> DataType.TIME;
       case XSD + "anyURI" -> DataType.URI;
+      case RowGeometry.RANGE -> DataType.GEOMETRY;
       default -> DataType.UNKNOWN;
     };
   }
@@ -417,7 +430,8 @@ public final class AssessmentRules {
     if (expected == DataType.UNKNOWN) gap("DATATYPE_RANGE_UNSUPPORTED");
     else if (actual == DataType.UNKNOWN) gap("TARGET_TYPE_UNRESOLVED");
     else if (!acceptsLiteral(actual, expected)) reject("RANGE_TYPE_INCOMPATIBLE");
-    else rangeDistance = Math.min(rangeDistance, !range.startsWith(XSD) ? Integer.MAX_VALUE : actual == expected ? 0 : 1);
+    else if (range.startsWith(XSD) || RowGeometry.RANGE.equals(range))
+      rangeDistance = Math.min(rangeDistance, actual == expected ? 0 : 1);
   }
 
   private void declaration(TableOntology ontology, String name, Term term, ClassExpressions role,

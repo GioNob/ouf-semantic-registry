@@ -42,6 +42,7 @@ final class RowModelValues {
   private final Map<String, Map<String, String>> mappings = new HashMap<>();
   private final Map<String, BitSet> badRows = new HashMap<>();
   private final Map<String, Set<String>> pointErrors = new HashMap<>();
+  private final Map<String, Map<String, BitSet>> geometryErrors = new HashMap<>();
   private BitSet selected;
 
   RowModelValues(RowModelIndex index, RowModelProfile profile, JsonNode manifest) {
@@ -85,10 +86,27 @@ final class RowModelValues {
   /** The rows that can enter. Without a choice every row counts. */
   void select(BitSet rows) { selected = rows; }
 
+  // Exclude the whole row before it can collide with a usable identity or linked node.
+  boolean invalidGeometry(List<String> fields, int row) {
+    boolean invalid = false;
+    for (String field : fields) {
+      var reading = RowGeometry.read(profile.values.get(field).get(row), profile.leaves.get(field));
+      if (reading.error() != null) {
+        geometryErrors.computeIfAbsent(field, ignored -> new LinkedHashMap<>())
+            .computeIfAbsent(reading.error(), ignored -> new BitSet()).set(row);
+        invalid = true;
+      }
+    }
+    return invalid;
+  }
+
+  Map<String, BitSet> geometryErrors(String field) { return geometryErrors.getOrDefault(field, Map.of()); }
+
   // Only key columns need to survive the validation pass. Empty cells have no key part.
   Object[] convertCsv(String field, BitSet rows, boolean key, BitSet held) {
     var leaf = profile.leaves.get(field);
     String reader = leaf.get("reader").asText();
+    if (RowGeometry.declared(leaf)) return null; // Already checked before grouping identities.
     if (indexed(leaf)) {
       proposal(!key, "IDENTITY_INPUT", ProposalRefusal.Reason.NODE_KEY);
       return null;
@@ -200,7 +218,7 @@ final class RowModelValues {
       return;
     }
     if (profile.schema) reader(field, type, format, reader);
-    else {
+    else if (!profile.v2 || !RowGeometry.declared(leaf)) {
       var values = profile.values.getOrDefault(field, List.of());
       if (AssessmentRules.missingValues(values.stream().filter(value -> present(value, reader)).count()))
         throw new Violation("VALUE_EVIDENCE_MISSING", field);
@@ -231,7 +249,11 @@ final class RowModelValues {
     var ranges = new LinkedHashSet<Set<String>>();
     for (var owner : subjects) ranges.addAll(index.literalGroups(property, owner, inverse(target)));
     DataType actual = output(reader);
-    if (actual == UNKNOWN) throw new Violation("TRANSFORM_UNSUPPORTED", reader);
+    if (profile.v2 && actual == GEOMETRY) {
+      if (!RowGeometry.compatible(ranges)) throw new Violation("RANGE_TYPE_INCOMPATIBLE", field);
+      return;
+    }
+    if (actual == UNKNOWN || actual == GEOMETRY) throw new Violation("TRANSFORM_UNSUPPORTED", reader);
     if (!profile.schema && !profile.v2) {
       var bad = new ArrayList<Integer>();
       int position = 0;
@@ -338,6 +360,7 @@ final class RowModelValues {
 
   private static DataType output(String reader) {
     return switch (reader) {
+      case RowGeometry.READER -> GEOMETRY;
       case "IDENTITY", "TEXT_NFC_TRIM_V1" -> STRING;
       case "INTEGER_V1", "INTEGER_GROUP_DOT_V1" -> INTEGER;
       case "DECIMAL_DOT_V1", "DECIMAL_COMMA_V1", "DECIMAL_GROUP_DOT_COMMA_V1", "DECIMAL_GROUP_COMMA_DOT_V1" -> DECIMAL;
@@ -396,6 +419,11 @@ final class RowModelValues {
 
   // A plain IDENTITY property preserves its spelling, unlike a key component.
   static Object published(String raw, JsonNode column) {
+    if (RowGeometry.declared(column)) {
+      var reading = RowGeometry.read(raw, column);
+      if (reading.error() != null) throw new IllegalArgumentException(reading.error());
+      return reading.value();
+    }
     if (raw == null || trim(raw).isEmpty()) return null;
     String reader = column.get("reader").asText();
     if (column.has("transformations")) raw = transform(trim(raw), column); // as UDP does: the edges go first

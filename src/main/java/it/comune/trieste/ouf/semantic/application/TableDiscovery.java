@@ -12,7 +12,7 @@ public final class TableDiscovery {
   private TableDiscovery() {}
 
   public enum DataType {
-    STRING, INTEGER, DECIMAL, BOOLEAN, DATE, DATETIME, TIME, URI, IRI, UNKNOWN;
+    STRING, INTEGER, DECIMAL, BOOLEAN, DATE, DATETIME, TIME, URI, IRI, GEOMETRY, UNKNOWN;
 
     @com.fasterxml.jackson.annotation.JsonCreator
     public static DataType parse(String value) { return DataType.valueOf(value); }

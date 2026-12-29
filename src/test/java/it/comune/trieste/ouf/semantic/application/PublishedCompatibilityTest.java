@@ -120,7 +120,8 @@ class PublishedCompatibilityTest {
             .addProperty(RDFS.domain,model.createResource(NS+"Child")).addProperty(RDFS.range,model.createResource(range));
         var term = TableOntology.assertedTerm(model,ID,"PROPERTY",new TableOntology.Release("fixture",ID,HASH,null));
         for (var type : DataType.values()) {
-          boolean expected = !object && (type == DataType.STRING
+          // IDENTITY cannot read a WKT cell, even for a generic literal.
+          boolean expected = !object && type != DataType.GEOMETRY && (type == DataType.STRING
               || range.equals(LITERAL) && type != DataType.IRI && type != DataType.UNKNOWN);
           assertThat(fits(live,term,NS+"Child",NS+"Child",type)).as("%s %s %s",range,object,type).isEqualTo(expected);
           assertThat(fits(historical,term,NS+"Child",NS+"Child",type)).as("off %s %s %s",range,object,type)

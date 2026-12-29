@@ -95,8 +95,15 @@ final class RowModelV2Checks {
 
   private void leaf(String field, JsonNode leaf) {
     if (!include(leaf)) return;
+    if (RowGeometry.declared(leaf)) {
+      proposal(!profile.schema && text(field), TRANSFORM_TYPE);
+      proposal(!profile.keys.contains(field), "IDENTITY_INPUT", RECORD_KEY);
+    }
     var deps = strings(leaf.get("dependsOn"));
-    for (String dep : deps) proposal(include(profile.leaves.get(dep)), EXCLUDED_DEPENDENCY);
+    for (String dep : deps) {
+      proposal(include(profile.leaves.get(dep)), EXCLUDED_DEPENDENCY);
+      proposal(!RowGeometry.declared(profile.leaves.get(dep)), INPUT_DEPENDENCY);
+    }
     if (leaf.has("nativeList")) {
       var list = leaf.get("nativeList");
       proposal(text(field) && leaf.path("verdict").asText().equals("FIT"), LIST_TYPE);
@@ -168,6 +175,7 @@ final class RowModelV2Checks {
     for (var when : group.get("when")) {
       String field = when.get("field").asText();
       proposal(include(profile.leaves.get(field)), EXCLUDED_CONDITION);
+      proposal(!RowGeometry.declared(profile.leaves.get(field)), GROUP_CONDITION);
       var values = new HashSet<>(strings(when.get("in")));
       if (tests.containsKey(field)) values.retainAll(tests.get(field));
       proposal(!values.isEmpty(), "GROUP_EMPTY", GROUP_CONDITION);
@@ -269,6 +277,7 @@ final class RowModelV2Checks {
       byGroup.put(group, population);
     });
     var columns = keyColumns();
+    var geometries = profile.included.stream().filter(f -> RowGeometry.declared(profile.leaves.get(f))).toList();
     String incompleteGroup = null, incompleteNode = null;
     boolean gap = false, unattributed = false;
     for (int i = 0; i < profile.rowCount; i++) {
@@ -294,6 +303,11 @@ final class RowModelV2Checks {
       var key = profile.groupKeys.get(group);
       if (key == null) continue; // An approved exclusion is not a held row.
       var population = byGroup.get(group);
+      if (values != null && !geometries.isEmpty() && values.invalidGeometry(geometries, row)) {
+        held.set(row);
+        population.hasHeldRows = true;
+        continue;
+      }
       String node = incompleteNode(row);
       if (!profile.numbered) {
         owners[row] = row;

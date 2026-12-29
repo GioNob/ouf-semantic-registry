@@ -10,7 +10,7 @@ class ContractInventoryTest {
   @Test void d084ContractMatchesFrozenBytes() throws Exception {
     byte[] bytes=Files.readAllBytes(Path.of("contracts/ouf-value-types-v1.json"));
     assertThat(java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)))
-        .isEqualTo("3b85052e253b985f1082527eb595d2f02e5336047203deb3503a9766c1324295");
+        .isEqualTo("48d4e3ad5fd335029978c7763f0d9c4b8c901726a186cee8f5adb17bd6fdec7c");
     assertThat(json.readTree(bytes).required("schema").asText()).isEqualTo("ouf.value-types.v1");
   }
   @Test void allBundledSchemasAreDraft202012AndParseable() throws Exception {

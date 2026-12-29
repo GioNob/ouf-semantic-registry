@@ -38,6 +38,7 @@
         "TIME",
         "URI",
         "IRI",
+        "GEOMETRY",
         "UNKNOWN"
       ]
     },
@@ -391,7 +392,7 @@
         "version",
         "args"
       ],
-      "description": "IDENTITY version 1 with empty args is the only supported transform. Other shapes may be assessed but cannot yield FIT."
+      "description": "IDENTITY version 1 uses empty args. For a declared CSV GEOMETRY use WKT_V1 version 1 with args equal to the closed transformParams of the row-model leaf. Reader proofs for integers and dates retain their own rules."
     },
     "target": {
       "type": "object",

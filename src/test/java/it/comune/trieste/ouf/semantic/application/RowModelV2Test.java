@@ -2016,10 +2016,8 @@ class RowModelV2Test {
     });
   }
 
-  @ParameterizedTest
-  @ValueSource(strings = {"GEOJSON_V1", "WKT_V1"})
-  void geometryReadersAreNotExecutableLotLeaves(String reader) throws Exception {
-    linked(reader);
+  @Test void geoJsonIsNotAnExecutableLotLeaf() throws Exception {
+    linked("GEOJSON_V1");
     assertThat(evaluate(population(List.of("{}", "POINT (0 0)"), List.of("A", "B"))).rules())
         .extracting(RowModelAssessmentService.Rule::code).contains("TRANSFORM_UNSUPPORTED");
   }

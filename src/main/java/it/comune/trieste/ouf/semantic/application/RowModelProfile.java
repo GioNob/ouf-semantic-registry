@@ -278,7 +278,8 @@ final class RowModelProfile {
           if (v2) {
             for (String field : key) {
               var component = leaves.get(field);
-              proposal(!component.has("constructor") && !component.has("transformations")
+              proposal(!RowGeometry.declared(component) && !component.has("constructor")
+                  && !component.has("transformations")
                   && !component.has("valueMapRef") && !component.has("nativeList"), "IDENTITY_INPUT", NODE_KEY);
             }
           }

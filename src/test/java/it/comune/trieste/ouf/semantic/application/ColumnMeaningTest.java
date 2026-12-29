@@ -61,6 +61,36 @@ class ColumnMeaningTest {
     return index.search(query(root,ColumnMeasureTest.intent(title))).results().getFirst();
   }
 
+  @Test void declaredGeometryOnlyOffersTheRowsGeometryEvenForAnIdentifierTitle(
+      @org.junit.jupiter.api.io.TempDir Path temp) throws Exception {
+    var provider = RowModelMirror.load(temp.resolve("geometry"), GRAPH + """
+        m:posizione a owl:DatatypeProperty ; rdfs:isDefinedBy m: ; rdfs:domain m:Rotore ;
+          rdfs:range <http://www.opengis.net/ont/geosparql#geoJSONLiteral> .
+        m:coordinate a owl:DatatypeProperty ; rdfs:isDefinedBy m: ; rdfs:domain m:Luna ;
+          rdfs:range <http://www.opengis.net/ont/geosparql#geoJSONLiteral> .
+        """);
+    var columns = new ColumnIndex(ColumnMeasureTest.project(OntopiaRelease.prepare(provider,true)),
+        ColumnMeasureTest.GENERICS);
+    var args = RowModelJson.JSON.createObjectNode().put("contract", CONTRACT)
+        .put("publicationSetId", ColumnMeasureTest.SET.toString()).put("rowClassRef", B+"Rotore")
+        .put("rowCount",155).put("limitPerIntent",5).put("maxDepth",3);
+    var intent = args.putArray("intents").addObject().put("intentId","g").put("intent","codice")
+        .put("requestedArtifactType","PROPERTY");
+    intent.putArray("preferredLanguages").add("it");
+    var summary = intent.putObject("summary").put("dataType","GEOMETRY").put("nullCount",0).put("distinctCount",155);
+    var answer = columns.search(parse(args));
+    assertThat(ColumnRanking.search(columns, parse(args), 1)).isEqualTo(answer);
+    assertThat(answer.ruleVersion()).isNotEqualTo(VERSION);
+    assertThat(answer.results().getFirst().hits()).singleElement().satisfies(hit -> {
+      assertThat(hit.reader()).isEqualTo("WKT_V1");
+      assertThat(hit.path()).containsExactly(B+"posizione");
+    });
+    summary.put("dataType","STRING");
+    assertThat(columns.search(parse(args)).ruleVersion()).isEqualTo(VERSION);
+    summary.put("dataType","GEOMETRY").put("sample","POINT(1 2)");
+    assertThatThrownBy(() -> parse(args)).isInstanceOf(IllegalArgumentException.class);
+  }
+
   @Test void admissionRequiresACompleteProof() {
     assertThat(plan.get(B+"ignota").reason()).isEqualTo("DOMAIN_EXPRESSION_UNRESOLVED");
     assertThat(plan.get(B+"persa").reason()).isEqualTo("DOMAIN_EXPRESSION_UNRESOLVED");

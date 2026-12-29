@@ -106,6 +106,23 @@ function matches(s,x) {
   return true;
 }
 
+{
+  // The compiled CSV mapping preserves the same declaration as the row plan.
+  const nativeFields = schema.$defs.nativeCsv.properties;
+  const property = nativeFields.semanticMapping.properties.propertyMappings.items;
+  const spatial = nativeFields.extractionProfile.properties.runtime.properties.udp.properties.spatial.properties.geometry;
+  const placement = {sourceField:'posizione',targetPropertyIri:'urn:test:posizione',transform:'WKT_V1',
+    transformParams:{crs:'EPSG:32633',sourceAxisOrder:'YX'}};
+  const rule = {sourceField:placement.targetPropertyIri,accessLabel:'RESTRICTED',expectedSourceCrs:'EPSG:32633',
+    canonicalSrid:4326,normalizationVersion:'WKT_V1',crsPolicy:{sourceAxisOrder:'XY',mismatchAction:'CONVERT'}};
+  assert(matches(property,placement));
+  assert(!matches(property,omit(placement,'transformParams')));
+  assert(!matches(property,{...placement,transform:'IDENTITY'}));
+  assert(matches(spatial,rule));
+  assert(!matches(spatial,{...rule,normalizationVersion:'POINT_FROM_LAT_LON_V1'}));
+  assert(!matches(spatial,{...rule,crsPolicy:{...rule.crsPolicy,sourceAxisOrder:'YX'}}));
+}
+
 function checkBody(name,x,max) {
   if (!name) return assert.equal(x,null);
   assert(Buffer.byteLength(canonical(x)) <= max,'size');

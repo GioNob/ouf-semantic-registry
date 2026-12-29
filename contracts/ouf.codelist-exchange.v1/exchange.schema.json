@@ -2381,6 +2381,41 @@
                   }
                 }
               }
+            },
+            {
+              "if": {
+                "properties": {
+                  "source": {
+                    "properties": {
+                      "mode": {
+                        "const": "SCHEMA"
+                      }
+                    }
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "plan": {
+                    "properties": {
+                      "leaves": {
+                        "items": {
+                          "not": {
+                            "required": [
+                              "reader"
+                            ],
+                            "properties": {
+                              "reader": {
+                                "const": "WKT_V1"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             }
           ]
         }
@@ -5105,6 +5140,27 @@
             },
             "policyRef": {
               "$ref": "#/$defs/model/$defs/text"
+            },
+            "transformParams": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "crs",
+                "sourceAxisOrder"
+              ],
+              "properties": {
+                "crs": {
+                  "type": "string",
+                  "pattern": "^EPSG:[1-9][0-9]{0,5}$",
+                  "maxLength": 11
+                },
+                "sourceAxisOrder": {
+                  "enum": [
+                    "XY",
+                    "YX"
+                  ]
+                }
+              }
             }
           },
           "allOf": [
@@ -5504,6 +5560,63 @@
                       ]
                     }
                   ]
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "reader"
+                ],
+                "properties": {
+                  "reader": {
+                    "const": "WKT_V1"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "transformParams"
+                ],
+                "properties": {
+                  "target": {
+                    "properties": {
+                      "node": {
+                        "const": "record"
+                      },
+                      "role": {
+                        "const": "PROPERTY"
+                      },
+                      "direction": {
+                        "const": "FORWARD"
+                      }
+                    }
+                  },
+                  "dependsOn": {
+                    "maxItems": 0
+                  }
+                },
+                "not": {
+                  "required": [
+                    "transformations"
+                  ]
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "transformParams"
+                ]
+              },
+              "then": {
+                "required": [
+                  "reader"
+                ],
+                "properties": {
+                  "reader": {
+                    "const": "WKT_V1"
+                  }
                 }
               }
             }
@@ -7477,6 +7590,27 @@
             },
             "policyRef": {
               "$ref": "#/$defs/bundle/$defs/text"
+            },
+            "transformParams": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "crs",
+                "sourceAxisOrder"
+              ],
+              "properties": {
+                "crs": {
+                  "type": "string",
+                  "pattern": "^EPSG:[1-9][0-9]{0,5}$",
+                  "maxLength": 11
+                },
+                "sourceAxisOrder": {
+                  "enum": [
+                    "XY",
+                    "YX"
+                  ]
+                }
+              }
             }
           },
           "allOf": [
@@ -7897,6 +8031,63 @@
                       ]
                     }
                   ]
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "reader"
+                ],
+                "properties": {
+                  "reader": {
+                    "const": "WKT_V1"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "transformParams"
+                ],
+                "properties": {
+                  "target": {
+                    "properties": {
+                      "node": {
+                        "const": "record"
+                      },
+                      "role": {
+                        "const": "PROPERTY"
+                      },
+                      "direction": {
+                        "const": "FORWARD"
+                      }
+                    }
+                  },
+                  "dependsOn": {
+                    "maxItems": 0
+                  }
+                },
+                "not": {
+                  "required": [
+                    "transformations"
+                  ]
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "transformParams"
+                ]
+              },
+              "then": {
+                "required": [
+                  "reader"
+                ],
+                "properties": {
+                  "reader": {
+                    "const": "WKT_V1"
+                  }
                 }
               }
             }
@@ -9457,6 +9648,37 @@
                             "const": "LOCAL_KEY"
                           }
                         }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "source": {
+                "properties": {
+                  "mode": {
+                    "const": "SCHEMA"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "include": {
+                "items": {
+                  "not": {
+                    "required": [
+                      "reader"
+                    ],
+                    "properties": {
+                      "reader": {
+                        "const": "WKT_V1"
                       }
                     }
                   }
@@ -12529,7 +12751,8 @@
             },
             "tenant": {
               "type": "string",
-              "minLength": 1, "maxLength": 4096
+              "minLength": 1,
+              "maxLength": 4096
             },
             "typeCode": {
               "type": "string",
@@ -13026,13 +13249,16 @@
                               ]
                             },
                             "expectedSourceCrs": {
-                              "const": "EPSG:4326"
+                              "$ref": "#/$defs/bundle/$defs/include/properties/transformParams/properties/crs"
                             },
                             "canonicalSrid": {
                               "const": 4326
                             },
                             "normalizationVersion": {
-                              "const": "POINT_FROM_LAT_LON_V1"
+                              "enum": [
+                                "POINT_FROM_LAT_LON_V1",
+                                "WKT_V1"
+                              ]
                             },
                             "crsPolicy": {
                               "type": "object",
@@ -13046,11 +13272,74 @@
                                   "const": "XY"
                                 },
                                 "mismatchAction": {
-                                  "const": "REJECT"
+                                  "enum": [
+                                    "REJECT",
+                                    "CONVERT"
+                                  ]
                                 }
                               }
                             }
-                          }
+                          },
+                          "allOf": [
+                            {
+                              "if": {
+                                "properties": {
+                                  "normalizationVersion": {
+                                    "const": "POINT_FROM_LAT_LON_V1"
+                                  }
+                                }
+                              },
+                              "then": {
+                                "properties": {
+                                  "expectedSourceCrs": {
+                                    "const": "EPSG:4326"
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "if": {
+                                "properties": {
+                                  "expectedSourceCrs": {
+                                    "const": "EPSG:4326"
+                                  }
+                                }
+                              },
+                              "then": {
+                                "properties": {
+                                  "crsPolicy": {
+                                    "properties": {
+                                      "mismatchAction": {
+                                        "const": "REJECT"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "if": {
+                                "properties": {
+                                  "expectedSourceCrs": {
+                                    "not": {
+                                      "const": "EPSG:4326"
+                                    }
+                                  }
+                                }
+                              },
+                              "then": {
+                                "properties": {
+                                  "crsPolicy": {
+                                    "properties": {
+                                      "mismatchAction": {
+                                        "const": "CONVERT"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
                         }
                       }
                     }
@@ -13181,8 +13470,52 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 4096
+                  },
+                  "transformParams": {
+                    "$ref": "#/$defs/bundle/$defs/include/properties/transformParams"
                   }
-                }
+                },
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "transform"
+                      ],
+                      "properties": {
+                        "transform": {
+                          "const": "WKT_V1"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "transformParams"
+                      ],
+                      "not": {
+                        "required": [
+                          "valueMapRef"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "required": [
+                        "transformParams"
+                      ]
+                    },
+                    "then": {
+                      "required": [
+                        "transform"
+                      ],
+                      "properties": {
+                        "transform": {
+                          "const": "WKT_V1"
+                        }
+                      }
+                    }
+                  }
+                ]
               },
               "minItems": 1,
               "maxItems": 10000
@@ -14377,7 +14710,8 @@
             },
             "tenant": {
               "type": "string",
-              "minLength": 1, "maxLength": 4096
+              "minLength": 1,
+              "maxLength": 4096
             },
             "typeCode": {
               "type": "string",
@@ -14925,6 +15259,27 @@
                       },
                       "policyRef": {
                         "$ref": "#/$defs/model/$defs/text"
+                      },
+                      "transformParams": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "crs",
+                          "sourceAxisOrder"
+                        ],
+                        "properties": {
+                          "crs": {
+                            "type": "string",
+                            "pattern": "^EPSG:[1-9][0-9]{0,5}$",
+                            "maxLength": 11
+                          },
+                          "sourceAxisOrder": {
+                            "enum": [
+                              "XY",
+                              "YX"
+                            ]
+                          }
+                        }
                       }
                     },
                     "allOf": [
@@ -15324,6 +15679,63 @@
                                 ]
                               }
                             ]
+                          }
+                        }
+                      },
+                      {
+                        "if": {
+                          "required": [
+                            "reader"
+                          ],
+                          "properties": {
+                            "reader": {
+                              "const": "WKT_V1"
+                            }
+                          }
+                        },
+                        "then": {
+                          "required": [
+                            "transformParams"
+                          ],
+                          "properties": {
+                            "target": {
+                              "properties": {
+                                "node": {
+                                  "const": "record"
+                                },
+                                "role": {
+                                  "const": "PROPERTY"
+                                },
+                                "direction": {
+                                  "const": "FORWARD"
+                                }
+                              }
+                            },
+                            "dependsOn": {
+                              "maxItems": 0
+                            }
+                          },
+                          "not": {
+                            "required": [
+                              "transformations"
+                            ]
+                          }
+                        }
+                      },
+                      {
+                        "if": {
+                          "required": [
+                            "transformParams"
+                          ]
+                        },
+                        "then": {
+                          "required": [
+                            "reader"
+                          ],
+                          "properties": {
+                            "reader": {
+                              "const": "WKT_V1"
+                            }
                           }
                         }
                       }

@@ -325,6 +325,9 @@ public class DiscoveryAssessmentService {
       identity.add(request.target().transform());
       identity.add(request.target().path());
       if (!pins.live()) identity.addAll(List.of(binding.rules(), binding.pinHash()));
+    } else if (RowGeometry.READER.equals(request.target().transform().id())) {
+      identity.add(request.target().transform());
+      identity.add(request.target().path());
     } else if (request.target().path().size() > 1) {
       // Two routes may reach the same term: each is its own question. Keys of a direct property stay as they were.
       identity.add(request.target().path());
@@ -434,7 +437,7 @@ public class DiscoveryAssessmentService {
         !Set.of(AssessmentRules.VERSION, AssessmentRules.UNION_VERSION, AssessmentRules.AUTOMATIC_VERSION,
             AssessmentRules.CODELIST_VERSION, CsvReaderProofs.RULES, AssessmentRules.COLUMN_VERSION,
             CsvReaderProofs.UNION_RULES, AssessmentRules.COLUMN_UNION_VERSION,
-            AssessmentRules.TEXT_URI_VERSION, AssessmentRules.COLUMN_TEXT_URI_VERSION)
+            AssessmentRules.TEXT_URI_VERSION, AssessmentRules.COLUMN_TEXT_URI_VERSION, AssessmentRules.GEOMETRY_VERSION)
             .contains(binding.rules())) throw stale();
     if (AssessmentRules.automaticRules(binding.rules())
         && (selected == null || !selected.ontology().automatic())) throw stale();

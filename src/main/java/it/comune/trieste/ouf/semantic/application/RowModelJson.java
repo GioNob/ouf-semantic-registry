@@ -128,6 +128,7 @@ final class RowModelJson {
       return;
     }
     require(enabled && V2.equals(model.path("contract").textValue()), "CODELIST_NEGOTIATION");
+    checkGeometry(model);
     if (RowModelLocalKey.requested(model)) {
       require(local, "CSV_LOCAL_KEY_INVALID");
       RowModelLocalKey.check(model);
@@ -228,6 +229,18 @@ final class RowModelJson {
     return values;
   }
 
+  private static void checkGeometry(JsonNode model) {
+    for (var leaf : model.at("/plan/leaves")) if (RowGeometry.declared(leaf))
+      require(geometryParameters(leaf.path("transformParams")), "SPATIAL_POLICY_INVALID");
+  }
+
+  static boolean geometryParameters(JsonNode params) {
+    var shape = Second.ROOT.at("/$defs/leaf/properties/transformParams");
+    // Java's $ also matches before a final line break. Require the complete EPSG token.
+    return violation(Second.ROOT, params, shape, "$") == null
+        && params.path("crs").asText().matches(shape.at("/properties/crs/pattern").asText());
+  }
+
   static void validateV2(JsonNode value, String definition) {
     var root = Second.ROOT;
     String error = violation(root, value, root.path("$defs").get(definition), "$");
@@ -244,6 +257,7 @@ final class RowModelJson {
       validate(model);
       return;
     }
+    checkGeometry(model);
     // A malformed technical leaf takes precedence over a conflicting use elsewhere in the plan.
     require("CSV".equals(model.at("/source/mode").textValue())
         && "table:0".equals(model.at("/source/unitProfileRef/unitRef").textValue()), "CSV_LOCAL_KEY_INVALID");
@@ -261,6 +275,7 @@ final class RowModelJson {
     // Assessment accepts the pre-result basis too. Never synthesize observations or a prior result.
     var schema = model.has("result") ? SCHEMA : BASIS;
     boolean second = V2.equals(model.path("contract").textValue());
+    if (second) checkGeometry(model);
     var shape = second ? (model.has("result") ? Second.MODEL : Second.BASIS) : schema;
     String error = violation(second ? Second.ROOT : SCHEMA, model, shape, "$");
     if (error != null) throw new IllegalArgumentException(error);

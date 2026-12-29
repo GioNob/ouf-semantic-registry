@@ -25,7 +25,7 @@ incluse una cella nulla o vuota dopo il trim Unicode è assente.
 | `VALUE_MAP_V1` | Codice dopo trim, corrispondenza esatta nella mappa pubblicata. Un codice sconosciuto è invalido. | Stesso concetto o mancata corrispondenza |
 | `VALUE_MAP_V2` | Stessa ricerca. Copertura richiesta alla proposta. Nel lotto un nuovo codice resta grezzo con `UNRESOLVED_CODE` e `KEEP_RAW`. | Stessa ricerca, controlli distinti per fase |
 | `GEOJSON_V1` | Presente nello schema, escluso dalle foglie eseguibili del lotto. | Rifiutato dai tre moduli |
-| `WKT_V1` | Presente nello schema, CRS del lettore non negoziato per queste foglie. | Rifiutato dai tre moduli |
+| `WKT_V1` | [Geometria 2D](ROW_MODEL_GEOMETRY.md) con CRS e assi dichiarati. | Semantic verifica il piano e le righe. Ingestion e UDP devono applicare lo stesso profilo. |
 
 I decimali ammettono il segno e richiedono cifre ASCII prima del separatore
 e, se presente, dopo. Dopo `stripTrailingZeros()` si controllano
@@ -67,6 +67,7 @@ Un modello da correggere riceve 400 con il codice del motivo, vedi [Rifiuti](COD
 `RowModelReaderTest` controlla il censimento rispetto allo schema e i casi
 parametrici dei 14 lettori scalari. Gli stessi 89 vettori, dopo il trim
 delle chiavi, sono stati verificati direttamente su Ingestion e UDP nei
-worktree del task 133-semantic-b. `RowModelV2Test` copre le mappe, le due
-esclusioni geometriche, gli ingressi del punto e gli esiti della prova CSV.
+worktree del task 133-semantic-b. `RowModelV2Test` copre le mappe,
+l'esclusione di `GEOJSON_V1`, gli ingressi del punto e gli esiti della prova CSV.
+`RowGeometryTest` verifica i vettori WKT e le righe trattenute.
 I test del modulo sono autonomi e non richiedono gli altri worktree.

@@ -70,7 +70,7 @@ final class RowModelRules {
     for (String id : profile.order) node(id, ++number);
     profile.leaves.forEach(this::leaf);
     if (profile.schema) obligations();
-    boolean failed = rules.stream().anyMatch(rule -> rule.status().equals("FAIL"));
+    boolean failed = rules.stream().anyMatch(rule -> rule.status().equals("FAIL") && rule.severity().equals("ERROR"));
     return new Result(AssessmentRules.rowModelStatus(profile.schema, failed), binding, List.copyOf(rules));
   }
 
@@ -159,6 +159,11 @@ final class RowModelRules {
     boolean map = leaf.has("valueMapRef");
     String phase = map ? "VALUES" : "FIELDS";
     var errors = values.errors(field, leaf, terminal ? subjects : null);
+    values.geometryErrors(field).forEach((code, rows) -> rules.add(
+        new Rule(code, "FAIL", "WARNING", "SEMANTIC", "VALUES", fields, null,
+            "Geometria non valida in " + rows.cardinality() + " righe. Posizioni "
+                + rows.stream().limit(16).map(i -> i + 1).boxed().toList()
+                + (rows.cardinality() > 16 ? " (prime 16)" : ""), null)));
     for (var error : errors) fail(error, phase, fields);
     if (terminal && errors.isEmpty() && profile.typed.containsKey(field))
       pass("CSV_READER_PROVEN", "VALUES", fields, proofs);

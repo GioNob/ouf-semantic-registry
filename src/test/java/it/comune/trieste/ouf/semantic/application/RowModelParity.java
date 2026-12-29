@@ -12,13 +12,13 @@ final class RowModelParity {
   static void inventory() throws Exception {
     var root = Path.of("contracts/ouf.row-model.v2");
     var inventory = read(Files.readAllBytes(root.resolve("impronte.json")));
-    assertThat(inventory.size()).isEqualTo(51);
+    assertThat(inventory.size()).isEqualTo(52);
     var namesExpected = new HashSet<>(inventory.properties().stream().map(Map.Entry::getKey).toList());
     var manifest = "csv-130/impronte.json";
     var digest = java.security.MessageDigest.getInstance("SHA-256");
     var raw = Files.readAllBytes(root.resolve(manifest));
     assertThat(HexFormat.of().formatHex(digest.digest(raw)))
-        .isEqualTo("7aabb1cc7a05feab2e8b6ca2ac4688175248d6141369d44295d6697893cb5c02");
+        .isEqualTo("57ee5e8d5aec09c7101cbd8caabb33cc6ca0bcbffb425182605c5cfa112adee3");
     namesExpected.add(manifest);
     for (var entry : read(raw).properties()) {
       String name = entry.getKey().endsWith(".schema.json") ? entry.getKey() : "csv-130/" + entry.getKey();
@@ -32,9 +32,13 @@ final class RowModelParity {
           .filter(n -> !n.equals("impronte.json")).toList();
       assertThat(names).containsExactlyInAnyOrderElementsOf(namesExpected);
     }
-    for (var entry : inventory.properties())
-      assertThat(hash(read(Files.readAllBytes(root.resolve(entry.getKey()))))).as(entry.getKey())
-          .isEqualTo(entry.getValue().asText());
+    for (var entry : inventory.properties()) {
+      byte[] bytes = Files.readAllBytes(root.resolve(entry.getKey()));
+      // Geometry payloads contain binary64 values outside the model hash domain.
+      String actual = entry.getKey().equals("geometry-vectors.json")
+          ? "sha256:" + HexFormat.of().formatHex(digest.digest(bytes)) : hash(read(bytes));
+      assertThat(actual).as(entry.getKey()).isEqualTo(entry.getValue().asText());
+    }
   }
 
   static void compare(String version, String name, JsonNode vector, JsonNode result) {

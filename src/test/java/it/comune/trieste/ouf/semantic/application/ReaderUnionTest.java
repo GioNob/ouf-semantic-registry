@@ -59,6 +59,24 @@ class ReaderUnionTest {
     return new Target(0,"row",List.of(term),new Transform(reader,1,args));
   }
 
+  @Test void declaredWktHasItsOwnAssessmentAndNeedsBothParameters(@TempDir Path temp) throws Exception {
+    var provider = mirror(temp.resolve("geometry"), "<http://www.opengis.net/ont/geosparql#geoJSONLiteral>");
+    var table = new TableOntology(provider, true, Map.of());
+    var profile = new TargetProfile(0,"row",DataType.GEOMETRY,155L,1L,null);
+    var context = new AssessContext(new Profile("id",1,"table:0",HASH,HASH),HASH,ROW,HASH,profile,null,null);
+    var args = JSON.createObjectNode().put("crs","EPSG:32633").put("sourceAxisOrder","XY");
+    var target = new Target(0,"row",List.of(TERM),new Transform("WKT_V1",1,args));
+    var request = new AssessRequest("test",1L,new CandidateRef(null,null,UUID.randomUUID()),target);
+    var term = table.property(TERM);
+    assertThat(AssessmentRules.version(table,target,term)).isEqualTo("d129-assess-v10");
+    assertThat(AssessmentRules.evaluate(table,request,context,term,true).verdict()).isEqualTo(Verdict.FIT);
+    assertThat(AssessmentRules.match(table,term,ROW,RowGeometry.RANGE)).isNotNull();
+    args.remove("crs");
+    assertThat(AssessmentRules.evaluate(table,request,context,term,true).verdict()).isNotEqualTo(Verdict.FIT);
+    var identity = new AssessRequest("test",1L,request.candidate(),target(TERM,"IDENTITY",null));
+    assertThat(AssessmentRules.evaluate(table,identity,context,term,true).verdict()).isNotEqualTo(Verdict.FIT);
+  }
+
   private static AssessmentRules.Result assess(TableOntology table, String row, String term, String reader, List<String> cells) {
     var proofs = proofs(cells);
     var c = proofs.transport().at("/columns/0");

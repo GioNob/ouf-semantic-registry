@@ -72,10 +72,13 @@ final class ColumnRanking {
   static Response search(ColumnIndex index, Request request, int maxPaths) {
     Node root = index.nodes.get(Set.of(request.rowClassRef()));
     if (root == null) throw invalid();
-    var rankings = request.intents().stream().map(i -> new ColumnRanking(index,root,i,request.includeTermDetails())).toList();
+    var all = request.intents().stream().map(i -> new ColumnRanking(index,root,i,request.includeTermDetails())).toList();
+    var rankings = all.stream().filter(r -> r.intent.type() != DataType.GEOMETRY).toList();
     var paths = new ArrayList<Path>();
     var possible = new IdentityHashMap<Node,List<Edge>>();
-    paths.add(new Path(root,List.of(),0,Set.of(),false));
+    var direct = new Path(root,List.of(),0,Set.of(),false);
+    for (var ranking : all) if (ranking.intent.type() == DataType.GEOMETRY) ranking.geometry(direct);
+    if (!rankings.isEmpty()) paths.add(direct);
     boolean complete = true;
     // Breadth first, lexical edge order. A path never comes back to a class: the way back through an inverse
     // only finds the object it left, and a receipt that names a class twice cannot be read.
@@ -113,8 +116,12 @@ final class ColumnRanking {
       }
     }
     var results = new ArrayList<Result>();
-    for (var ranking : rankings) results.add(ranking.result(complete && !ranking.truncated,request.limitPerIntent()));
-    return new Response(CONTRACT,VERSION,request.publicationSetId(),List.copyOf(results));
+    for (var ranking : all) {
+      boolean searched = complete || ranking.intent.type() == DataType.GEOMETRY;
+      results.add(ranking.result(searched && !ranking.truncated,request.limitPerIntent()));
+    }
+    boolean geometry = all.size() != rankings.size();
+    return new Response(CONTRACT,geometry ? GEOMETRY_VERSION : VERSION,request.publicationSetId(),List.copyOf(results));
   }
 
   private Result result(boolean complete,int limit) {
@@ -324,6 +331,19 @@ final class ColumnRanking {
     var explained = new HashMap<>(used);
     merge(explained,candidate.match);
     return title.coverage(explained,candidate.role);
+  }
+
+  // A GIS declaration refers to the row itself, even if its title looks like a code.
+  private void geometry(Path path) {
+    for (var leaf : root.leaves()) {
+      var term = leaf.property();
+      if (index.lexicon.generics.role(term.iri()) != null || index.lexicon.declared(term.iri()) != null
+          || !RowGeometry.compatible(term.ranges())) continue;
+      if (++evaluations > MAX_EVALUATIONS) { truncated = true; return; }
+      var match = match(term);
+      var reasons = match.touched() ? List.of("PROPERTY_LABEL","TYPE_COMPATIBLE") : List.of("TYPE_COMPATIBLE");
+      keep(texts,hit(path,term,true,.8 + .2 * match.fraction(),reasons,RowGeometry.READER));
+    }
   }
 
   private void consider(Path path) {
