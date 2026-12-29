@@ -2,8 +2,10 @@ package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
+import com.ibm.icu.text.Normalizer2;
 import java.util.List;
-import java.util.Locale;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /** Only the dedicated meaning slots cross the boundary. Never derive them from free text. */
@@ -17,26 +19,36 @@ final class MeaningTerms {
     var terms=context.meaningTerms();
     if(!eligible(context,limit))return null;
     var classes=context.classTerms();
-    String subject=classes.isEmpty() || !safe(classes,context,limit)?null:String.join(" ",classes);
+    String subject=classes.isEmpty()?null:String.join(" ",classes);
     // No row class identifier, context description or sample survives this projection.
     return new Query(local.artifactType(),String.join(" ",terms),local.preferredLanguages().stream()
         .filter(l->"it".equals(l) || "en".equals(l)).limit(5).toList(),local.deadline(),new Context(subject,List.of()));
   }
 
   static boolean eligible(Context context,int limit){
-    return !context.meaningTerms().isEmpty() && safe(context.meaningTerms(),context,limit);
+    if(!context.verifiedTerms() || context.meaningTerms().isEmpty())return false;
+    int cost=Stream.concat(context.meaningTerms().stream(),context.classTerms().stream())
+        .mapToInt(String::length).sum();
+    if(cost>48)return false;
+    var samples=context.sampleValues().stream().flatMap(MeaningTerms::tokens).collect(Collectors.toSet());
+    return safe(context.meaningTerms(),context,limit,samples)
+        && (context.classTerms().isEmpty() || safe(context.classTerms(),context,limit,samples));
   }
 
-  private static boolean safe(List<String> terms,Context context,int limit){
+  // Match compatibility forms and case folds, including the accent-free terms used by full text.
+  private static Stream<String> tokens(String text){
+    String folded=Normalizer2.getNFKCCasefoldInstance().normalize(text);
+    return Stream.of(ItalianDiscoveryText.stripAccents(folded).split("[^\\p{L}]+")).filter(t->!t.isEmpty());
+  }
+
+  private static boolean safe(List<String> terms,Context context,int limit,Set<String> samples){
     if(terms.size()>limit || !terms.stream().allMatch(MeaningTerms::word))return false;
-    var tokens=terms.stream().flatMap(t->Stream.of(t.toLowerCase(Locale.ROOT).split("_"))).toList();
-    if(tokens.size()>3 || tokens.stream().anyMatch(t->!word(t)))return false;
-    var samples=context.sampleValues().stream().flatMap(v->Stream.of(v.toLowerCase(Locale.ROOT).split("[^\\p{L}]+"))).toList();
-    if(tokens.stream().anyMatch(samples::contains))return false;
     String text=String.join(" ",terms);
-    return !text.equalsIgnoreCase(context.description()) &&
-        ItalianDiscoveryText.searchAlternatives(ItalianDiscoveryText.groups(text,limit)).stream()
-            .flatMap(List::stream).allMatch(w->word(w.text()) && !samples.contains(w.text()));
+    var words=tokens(text).toList();
+    if(words.isEmpty() || words.size()>3 || words.stream().anyMatch(w->!word(w) || samples.contains(w)))return false;
+    if(context.description()!=null && words.equals(tokens(context.description()).toList()))return false;
+    return ItalianDiscoveryText.searchAlternatives(ItalianDiscoveryText.groups(text,limit)).stream()
+        .flatMap(List::stream).allMatch(w->word(w.text()) && tokens(w.text()).noneMatch(samples::contains));
   }
 
   private MeaningTerms(){}

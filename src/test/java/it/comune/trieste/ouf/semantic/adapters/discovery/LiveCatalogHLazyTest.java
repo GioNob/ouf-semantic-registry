@@ -170,7 +170,7 @@ class LiveCatalogHLazyTest {
     var datatype=graph.createResource(LiveCatalogSparql.OWL+"DatatypeProperty");
     String profileUri=NS+"School/distanzaSuperficiePerimetroDiametro";
     String globalUri=NS+"Measurements/altitudineDistanzaSuperficiePerimetroDiametro";
-    String secondary="distanza superficie";
+    String secondary="distanza superfici"; // 48 UTF-16 units including the class terms.
     graph.createResource(profileUri).addProperty(org.apache.jena.vocabulary.RDF.type,datatype)
         .addProperty(org.apache.jena.vocabulary.RDFS.domain,graph.createResource(SCHOOL))
         .addProperty(org.apache.jena.vocabulary.RDFS.label,secondary,"it")

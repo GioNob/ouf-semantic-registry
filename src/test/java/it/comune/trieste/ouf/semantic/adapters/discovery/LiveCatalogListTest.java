@@ -27,6 +27,29 @@ class LiveCatalogListTest {
         });
   }
 
+  @Test void optionalCatalogFailuresDoNotPreventStartup(@org.junit.jupiter.api.io.TempDir Path dir){
+    var app=new ApplicationContextRunner().withUserConfiguration(LiveCatalogRegistry.class)
+        .withBean(ObjectMapper.class,ObjectMapper::new)
+        .withPropertyValues(LiveCatalogPropertiesTest.entry(0,"first",1,"HIGH"))
+        .withPropertyValues("ouf.semantic.providers.live.gateway-auth.enabled=true",
+            "ouf.semantic.providers.live.gateway-auth.token-endpoint=https://issuer.invalid/token",
+            "ouf.semantic.providers.live.gateway-auth.client-id=fixture",
+            "ouf.semantic.providers.live.gateway-auth.scope=fixture",
+            "ouf.semantic.providers.live.gateway-auth.request-timeout=2s",
+            "ouf.semantic.providers.live.gateway-auth.refresh-skew=1s",
+            "ouf.semantic.providers.live.gateway-auth.max-response-bytes=4096",
+            "ouf.semantic.providers.live.gateway-auth.client-secret-file="+dir.resolve("absent"));
+    app.run(ctx->{
+      var catalog=ctx.getBean(LiveCatalogRegistry.Inventory.class).entries().getFirst();
+      assertThatThrownBy(()->catalog.search(CatalogFixture.query("CLASS","teatro",List.of())))
+          .hasMessage("GATEWAY_CREDENTIAL_FILE_INVALID");
+    });
+    for(String invalid:List.of("catalogs[0].order=bad","live.origin-attestation.public-key=bad",
+        "live.gateway-auth.request-timeout=bad"))
+      app.withPropertyValues("ouf.semantic.providers."+invalid)
+          .run(ctx->assertThat(ctx.getBean(LiveCatalogRegistry.Inventory.class).entries()).isEmpty());
+  }
+
   @Test void emptyInstallationRequiresNoGateway(){
     new ApplicationContextRunner().withUserConfiguration(LiveCatalogRegistry.class)
         .withBean(ObjectMapper.class,ObjectMapper::new).withPropertyValues("ouf.semantic.providers.catalogs=")

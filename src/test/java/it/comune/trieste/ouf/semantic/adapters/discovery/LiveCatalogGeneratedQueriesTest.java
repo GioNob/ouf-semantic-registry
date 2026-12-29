@@ -38,9 +38,29 @@ class LiveCatalogGeneratedQueriesTest {
       Pattern.DOTALL);
 
   @Test
+  void onlyAttestedNonRowTermsWithinTheCombinedBudgetReachTheWire(){
+    var upper=List.of("a".repeat(24),"b".repeat(24));
+    var tooLong=List.of("internazionalizzazione","responsabilizzazione","organizzazione");
+    for(var context:List.of(
+        new Context(null,List.of(),null,List.of("Müller"),List.of()),
+        new Context(null,List.of("X MU\u0308LLER Y"),null,List.of("Muller"),List.of(),true),
+        new Context(null,List.of("Müller"),null,List.of("Mu\u0308ller"),List.of(),true),
+        new Context(null,List.of("müller"),null,List.of("nome"),List.of("Muller"),true),
+        new Context(null,List.of("address"),null,List.of("indirizzo"),List.of(),true),
+        new Context(null,List.of(),null,tooLong,List.of(),true),
+        new Context(null,List.of(),null,List.of("a".repeat(24),"b".repeat(25)),List.of(),true),
+        new Context(null,List.of(),null,List.of("nome"),upper,true),
+        new Context(null,List.of(),null,List.of("nome"),tooLong,true))){
+      assertEquals(List.of(),capture(TEST_GRAPH,List.of(NS),false,query("PROPERTY","test",List.of(),context)));
+    }
+    assertFalse(capture(TEST_GRAPH,List.of(NS),false,query("CLASS","test",List.of(),
+        new Context(null,List.of(),null,upper,List.of(),true))).isEmpty());
+  }
+
+  @Test
   void onlyDedicatedTermsReachEitherDialect() throws IOException {
     var local=new Context("internal-column-123",List.of("Rossi","032006"),"Testo privato",
-        List.of("indirizzo","completo"),List.of());
+        List.of("indirizzo","completo"),List.of(),true);
     var query=query("PROPERTY","anche questo resta locale",List.of("it"),local);
     var forms=capture(TEST_GRAPH,List.of(NS),true,query);
     assertEquals(2,forms.size());
@@ -56,7 +76,7 @@ class LiveCatalogGeneratedQueriesTest {
 
   @Test
   void addressUsesScopedNativeAndPortableShapes() throws IOException {
-    var address = query("CLASS", "Address", List.of("en", "it"), new Context(null,List.of(),null,List.of("Address"),List.of()));
+    var address = query("CLASS", "Address", List.of("en", "it"), CatalogFixture.terms("Address"));
     var queries = capture(DEFAULTS.graph(), List.of(NS), true, address);
     assertEquals(2, queries.size());
     for (int i = 0; i < queries.size(); i++) {
@@ -67,7 +87,7 @@ class LiveCatalogGeneratedQueriesTest {
       assertEquals(expected, queries.get(i), dialect);
     }
     var withDescription = query("CLASS", "Address", List.of("en", "it"),
-        new Context(null,List.of(),"Postal address",List.of("Address"),List.of()));
+        new Context(null,List.of(),"Postal address",List.of("Address"),List.of(),true));
     assertEquals(queries, capture(DEFAULTS.graph(), List.of(NS), true, withDescription));
   }
 

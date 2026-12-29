@@ -287,6 +287,24 @@ class SemanticDiscoveryMcpTest {
     assertThatThrownBy(()->api.status(shortId,badId)).isInstanceOf(IllegalArgumentException.class);
     verifyNoInteractions(jobs);
   }
+  @Test void originMustBeBoundToTheVerifiedReceipt() throws Exception {
+    var jobs=mock(DiscoveryJobService.class);
+    var api=new SemanticDiscoveryMcpApi(verifier(),jobs,json);
+    String cap="ouf.semantic.discovery";
+    var raw=body(cap,"COMMAND",Map.of("requestedArtifactType","CLASS","intent","locale",
+        "preferredLanguages",List.of(),"idempotencyKey","discovery-test-0001","meaningTerms",List.of("teatro")));
+    api.create(raw,request(raw,cap,"request",Set.of(cap)));
+    var signed=request(raw,cap,"request",Set.of(cap));
+    var proof=receipt(raw,cap,prefix+"request");
+    proof.put("termsOrigin","MCP_ONBOARDING_METADATA_V1");
+    signed.removeHeader("X-OUF-Semantic-Discovery-Receipt");
+    signed.addHeader("X-OUF-Semantic-Discovery-Receipt",sign(proof,"ouf-semantic-discovery-owner-v1."));
+    api.create(raw,signed);
+    var contexts=org.mockito.ArgumentCaptor.forClass(Context.class);
+    verify(jobs,times(2)).request(anyString(),anyString(),anyList(),anyString(),anyString(),contexts.capture());
+    assertThat(contexts.getAllValues()).extracting(Context::verifiedTerms).containsExactly(false,true);
+  }
+
   @Test void signedRequestMaySupplyEitherContextFieldAndEnforcesItsShape() throws Exception {
     var jobs=mock(DiscoveryJobService.class);
     var api=new SemanticDiscoveryMcpApi(verifier(),jobs,json);

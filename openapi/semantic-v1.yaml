@@ -270,6 +270,11 @@ paths:
   /api/internal/v1/semantic/discovery/request:
     post:
       operationId: requestDelegatedSemanticDiscovery
+      description: >
+        Live discovery requires termsOrigin MCP_ONBOARDING_METADATA_V1 on the signed
+        Gateway receipt. MCP and Onboarding must verify both lists against row data
+        before attestation. Arguments cannot assert provenance. Without proof or when
+        the lists exceed 48 UTF-16 units combined, only local sources are eligible.
       x-ouf-mcp-capability: ouf.semantic.discovery
       requestBody:
         required: true
@@ -291,6 +296,8 @@ paths:
                     idempotencyKey: {type: string, minLength: 16, maxLength: 128}
                     rowClass: {type: string, maxLength: 512}
                     sampleValues: {type: array, maxItems: 8, items: {type: string, maxLength: 128}}
+                    meaningTerms: {type: array, maxItems: 3, items: {type: string, minLength: 2, maxLength: 32}}
+                    classTerms: {type: array, maxItems: 3, items: {type: string, minLength: 2, maxLength: 32}}
       responses:
         '200':
           description: Current discovery job. An idempotent replay returns the current observation.
@@ -869,6 +876,9 @@ components:
       properties:
         requestId: {type: string, format: uuid}
         state: {type: string, enum: [PENDING, RUNNING, SUCCEEDED, FAILED, CANCELLED]}
+        localOnlyReason:
+          type: string
+          enum: [TERMS_ORIGIN_UNVERIFIED, LIVE_TERMS_OR_CATALOG_UNAVAILABLE]
         completedCandidateCount:
           type: integer
           minimum: 0
@@ -895,6 +905,7 @@ components:
         errorCode:
           type: string
           description: >
+            INTENT_INVALID rejects only the current search.
             SEM_DISCOVERY_RATE_LIMITED reports HTTP 429 with unattested origin.
             While retrying, nextAttemptAt respects both Retry-After and the durable backoff.
             Provider timeouts and transient HTTP 5xx use SEM_DISCOVERY_PROVIDER_FAILED.

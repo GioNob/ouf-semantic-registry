@@ -73,6 +73,12 @@ public record LiveCatalogProperties(
 
   boolean admits(String uri) { return identifier(namespacePrefixes,uri); }
 
+  boolean admitsOntology(String uri){
+    if(!uri.endsWith("/"))return admits(uri);
+    return namespacePrefixes.stream().anyMatch(prefix->uri.startsWith(prefix)
+        && uri.length()-prefix.length()<=160 && identifier(List.of(prefix),uri.substring(0,uri.length()-1)));
+  }
+
   private static boolean identifier(List<String> prefixes,String uri){
     for(String prefix:prefixes)if(uri.startsWith(prefix)){
       String local=uri.substring(prefix.length());

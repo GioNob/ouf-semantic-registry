@@ -86,13 +86,13 @@ BEGIN
  RETURN artifact;
 END $$;
 
--- Preserve V28 operator eligibility, including legacy blocked 506/511 incidents.
-CREATE OR REPLACE FUNCTION ouf_sem.discovery_operator_recoverable(p_state text,p_code text)
+-- Keep the V55 decision for historical codes without changing incident evidence.
+ALTER FUNCTION ouf_sem.discovery_operator_recoverable(text,text)
+ RENAME TO discovery_operator_recoverable_v55;
+
+CREATE FUNCTION ouf_sem.discovery_operator_recoverable(p_state text,p_code text)
 RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
- SELECT coalesce(
-  (p_state IN ('BLOCKED','PAUSED_EXHAUSTED') AND p_code IN ('PROVIDER_HTTP_400','PROVIDER_REQUEST_REJECTED','LIVE_CATALOG_SPARQL_RESULT_INVALID',
-   'GATEWAY_AUTH_CONFIGURATION_INVALID','PROVIDER_HTTP_506','PROVIDER_HTTP_511'))
-  OR (p_state='PAUSED_EXHAUSTED' AND (p_code IN ('PROVIDER_TIMEOUT','PROVIDER_UNAVAILABLE','PROVIDER_RESULT_UNPROVEN',
-   'PROVIDER_HTTP_408','PROVIDER_HTTP_425','PROVIDER_HTTP_429') OR
-   p_code ~ '^PROVIDER_HTTP_5[0-9]{2}$')),false)
+ SELECT ouf_sem.discovery_operator_recoverable_v55(p_state,p_code)
+   OR coalesce(p_state IN ('BLOCKED','PAUSED_EXHAUSTED')
+      AND p_code='LIVE_CATALOG_SPARQL_RESULT_INVALID',false)
 $$;

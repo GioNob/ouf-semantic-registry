@@ -104,8 +104,23 @@ public class DiscoveryJobService {
           || !Objects.equals(policy.get("discoveryContext"),
               request.context().present()?json.valueToTree(request.context()):null))return false;
       var fingerprint=fingerprintV2(request);
-      return fingerprint.get("sha256").equals(row.get("request_fingerprint"))
-          && json.valueToTree(fingerprint).equals(policy.get("requestFingerprint"));
+      if(!json.valueToTree(fingerprint).equals(policy.get("requestFingerprint")))return false;
+      var column=row.get("request_fingerprint");
+      if(!policy.has("legacyProviderIds"))return fingerprint.get("sha256").equals(column);
+      // V55 wrote a second digest including its sorted inventory. Verify both
+      // from the original evidence, independently of today's configured sources.
+      var stored=policy.get("legacyProviderIds");
+      if(!stored.isArray() || request.context().verifiedTerms())return false;
+      var ids=new ArrayList<String>();
+      for(var entry:stored){
+        String id=entry.textValue();
+        if(id==null || id.isBlank() || DiscoverySourcePolicy.mirrorId(id)
+            || !ids.isEmpty() && ids.getLast().compareTo(id)>=0)return false;
+        ids.add(id);
+      }
+      var arguments=request.arguments();
+      arguments.add(3,ids);
+      return hash(write(arguments)).equals(column);
     }catch(com.fasterxml.jackson.core.JsonProcessingException invalid){
       return false;
     }
@@ -121,6 +136,7 @@ public class DiscoveryJobService {
           (e.detail_json->>'completedCandidateCount')::integer as completed_candidate_count,
           (e.detail_json->'sourceProviderIds')::text as source_provider_ids,
           coalesce((r.provider_policy->>'namespaceExcluded')::integer,0) as namespace_excluded_count,
+          r.provider_policy->>'localOnlyReason' as local_only_reason,
           (r.provider_policy->'localMatches')::text as local_matches,
           (r.provider_policy->'catalogWaits')::text as catalog_waits,
           (r.provider_policy->'searchDiagnostics')::text as search_diagnostics,
@@ -144,6 +160,7 @@ public class DiscoveryJobService {
     out.put("createdAt",row.get("created_at"));out.put("completedAt",row.get("completed_at"));out.put("candidateCount",row.get("candidate_count"));
     if(row.get("completed_candidate_count")!=null)out.put("completedCandidateCount",row.get("completed_candidate_count"));
     if(row.get("source_provider_ids") instanceof String ids)out.put("sourceProviderIds",DiscoveryService.sourceProviderIds(json,ids));
+    if(row.get("local_only_reason") instanceof String reason)out.put("localOnlyReason",reason);
     if(row.get("local_matches") instanceof String saved)out.put("localMatches",discovery.localMatches(saved));
     if(row.get("catalog_waits") instanceof String waits){
       try{
@@ -165,7 +182,7 @@ public class DiscoveryJobService {
     // Provider exception text may contain endpoint/credential details; never expose it.
     if(row.get("last_error_code") instanceof String code){
       String publicCode=switch(code){
-        case "SEM_DISCOVERY_NO_ENABLED_PROVIDER","SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",
+        case "INTENT_INVALID","SEM_DISCOVERY_NO_ENABLED_PROVIDER","SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",
              "SEM_DISCOVERY_DEPENDENCY_PAUSED","SEM_DISCOVERY_PROVIDER_SLOT_BUSY",
              "DISCOVERY_CAPACITY_CONFIG_DRIFT","SEM_DISCOVERY_FRAME_NOT_DRAINED",
              "ONTOPIA_INDEX_CHANGED","SEM_DISCOVERY_STATE_INVALID" -> code;

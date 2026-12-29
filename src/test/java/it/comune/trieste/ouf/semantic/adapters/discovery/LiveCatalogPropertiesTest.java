@@ -36,6 +36,11 @@ class LiveCatalogPropertiesTest {
       assertThat(cfg.maxSearchWords()).isEqualTo(3);
       assertThat(cfg.minMatchedWords()).isEqualTo(2);
       assertThat(cfg.admits("https://a.example.test/è/term")).isTrue();
+      String ontology="https://a.example.test/è/vocab/";
+      assertThat(cfg.admitsOntology(ontology)).isTrue();
+      assertThat(cfg.admits(ontology)).isFalse();
+      for(String invalid:List.of(ontology+"/",ontology+"../",ontology+"?x","https://a.example.test/è/"))
+        assertThat(cfg.admitsOntology(invalid)).isFalse();
       assertThat(cfg.admits("https://b.example.test/v#term")).isTrue();
       assertThat(cfg.admits("https://b.example.test/v#")).isFalse();
       assertThat(cfg.admits("https://b.example.test/v/term")).isFalse();

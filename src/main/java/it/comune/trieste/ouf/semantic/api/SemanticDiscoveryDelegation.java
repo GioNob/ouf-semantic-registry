@@ -25,7 +25,7 @@ public class SemanticDiscoveryDelegation {
   private final byte[] key;
   public record Receipt(int v,String purpose,String method,String path,String bodyHash,String capability,
       long iat,long exp,String issuer,String audience,String workload,String subject,String tenant,
-      String acr,String roles,String scope){}
+      String acr,String roles,String scope,String termsOrigin){}
   public SemanticDiscoveryDelegation(ObjectMapper json,
       @Value("${ouf.semantic.discovery-delegation.key-file:}") String file,
       @Value("${ouf.iam.issuer:}") String issuer,@Value("${ouf.iam.audience:}") String audience,
@@ -58,7 +58,13 @@ public class SemanticDiscoveryDelegation {
       return mac.doFinal(binding);
     } catch(GeneralSecurityException e){throw new IllegalStateException("SEM_DISCOVERY_CURSOR_SIGNING_UNAVAILABLE",e);}
   }
+  record Verified(PrincipalContext principal,boolean verifiedTerms) {}
+
   public PrincipalContext verify(String proof,String path,String capability,byte[] body) {
+    return verified(proof,path,capability,body).principal();
+  }
+
+  Verified verified(String proof,String path,String capability,byte[] body) {
     try {
       if(key.length!=64 || !Set.of("ouf.semantic.discovery","ouf.semantic.discovery.status","ouf.semantic.discovery.candidates",
           ROW_CLASSES, ASSESS).contains(capability)
@@ -84,8 +90,9 @@ public class SemanticDiscoveryDelegation {
       var scopes=new HashSet<>(Arrays.asList(r.scope().split(" +")));
       String scope="ouf.semantic.discovery";
       if(!scopes.contains(scope))throw new SecurityException();
-      return new PrincipalContext(r.subject(),r.tenant(),PrincipalContext.ActorType.HUMAN,r.workload(),r.acr(),
-          r.issuer(),r.audience(),scopes,new PrincipalContext.IdentityClaims(roles,r.acr(),Set.of(),null));
+      return new Verified(new PrincipalContext(r.subject(),r.tenant(),PrincipalContext.ActorType.HUMAN,r.workload(),r.acr(),
+          r.issuer(),r.audience(),scopes,new PrincipalContext.IdentityClaims(roles,r.acr(),Set.of(),null)),
+          "ouf.semantic.discovery".equals(capability) && "MCP_ONBOARDING_METADATA_V1".equals(r.termsOrigin()));
     }catch(Exception e){throw new SecurityException("SEM_DISCOVERY_RECEIPT_INVALID");}
   }
   private static boolean text(String s,int max){return s!=null&&!s.isBlank()&&s.length()<=max&&s.chars().noneMatch(Character::isISOControl);}

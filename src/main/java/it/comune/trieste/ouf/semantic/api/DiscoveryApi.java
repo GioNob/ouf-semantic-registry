@@ -13,13 +13,15 @@ public class DiscoveryApi {
   public DiscoveryApi(DiscoveryService service,DiscoveryJobService jobs,TrustedActorResolver actors){
     this.service=service;this.jobs=jobs;this.providers=service.providers();this.actors=actors;
   }
-  public record Request(String requestedArtifactType,String intent,List<String> preferredLanguages,String idempotencyKey,List<String> meaningTerms){}
+  public record Request(String requestedArtifactType,String intent,List<String> preferredLanguages,String idempotencyKey,
+                        List<String> meaningTerms,List<String> classTerms,List<String> sampleValues,
+                        String rowClass,String description){}
   public record Adoption(String semanticId,String namespace,String localName,String ownerRef,String authorityRef){}
   @SemanticCapability("ouf.semantic.discovery") @PostMapping
   Map<String,Object> create(@RequestBody Request r,HttpServletRequest request){
     return jobs.request(r.requestedArtifactType(),r.intent(),r.preferredLanguages()==null?List.of():r.preferredLanguages(),
         actors.actor(request).subject(),r.idempotencyKey(),
-        new SemanticDiscoveryProvider.Context(null,List.of(),null,r.meaningTerms(),List.of()));
+        new SemanticDiscoveryProvider.Context(r.rowClass(),r.sampleValues(),r.description(),r.meaningTerms(),r.classTerms()));
   }
   @SemanticCapability("ouf.semantic.discovery") @GetMapping("/{id}") Map<String,Object> status(@PathVariable UUID id,HttpServletRequest request){return jobs.status(id,actors.actor(request).subject());}
   @SemanticCapability("ouf.semantic.discovery") @GetMapping("/{id}/candidates") List<Map<String,Object>> candidates(@PathVariable UUID id,HttpServletRequest request){return jobs.candidates(id,actors.actor(request).subject());}

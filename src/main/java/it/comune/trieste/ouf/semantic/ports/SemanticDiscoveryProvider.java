@@ -48,7 +48,11 @@ public interface SemanticDiscoveryProvider {
   record Context(String rowClass,List<String> sampleValues,
                  @JsonInclude(JsonInclude.Include.NON_NULL) String description,
                  @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> meaningTerms,
-                 @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> classTerms){
+                 @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> classTerms,
+                 @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean verifiedTerms){
+    public Context(String rowClass,List<String> sampleValues,String description,List<String> meaningTerms,List<String> classTerms){
+      this(rowClass,sampleValues,description,meaningTerms,classTerms,false);
+    }
     public Context(String rowClass,List<String> sampleValues,String description){
       this(rowClass,sampleValues,description,List.of(),List.of());
     }
@@ -73,7 +77,9 @@ public interface SemanticDiscoveryProvider {
     }
     private static List<String> checked(List<String> terms){
       if(terms==null)return List.of();
-      if(terms.size()>3 || terms.stream().anyMatch(t->t==null || t.length()<2 || t.length()>32
+      if(terms.size()>3 || terms.stream().anyMatch(t->t==null || t.length()>128))throw invalid();
+      terms=terms.stream().map(t->java.text.Normalizer.normalize(t,java.text.Normalizer.Form.NFC)).toList();
+      if(terms.stream().anyMatch(t->t.length()<2 || t.length()>32
           || !t.matches("\\p{L}+(?:_\\p{L}+)*")))throw invalid();
       return List.copyOf(terms);
     }

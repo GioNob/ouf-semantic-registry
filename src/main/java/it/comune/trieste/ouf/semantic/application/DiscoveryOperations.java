@@ -36,7 +36,8 @@ public class DiscoveryOperations {
   public Snapshot snapshot(int limit) {
     var rows = db.sql("""
         select d.dependency_id,d.provider_id,d.state,d.generation,d.attempts,d.cumulative_attempts,
-          case when d.state='RETRY_WAIT' then coalesce(d.next_attempt_at,%s) end as next_attempt_at,
+          case when d.state='RETRY_WAIT' then coalesce(d.next_attempt_at,%s)
+            when d.state in ('PAUSED_EXHAUSTED','BLOCKED') and %s then %s end as next_attempt_at,
           d.budget_deadline,i.incident_id,i.code,i.first_seen_at,i.last_seen_at,
           case when isfinite(d.retry_not_before) then d.retry_not_before end as retry_not_before,
           coalesce(not isfinite(d.retry_not_before),false) as retry_hold_indefinite,
@@ -49,7 +50,7 @@ public class DiscoveryOperations {
                       when i.incident_id is not null then 2 else 3 end,
           i.last_seen_at desc nulls last,d.dependency_id
         limit :fetch
-        """.formatted(DiscoveryRecovery.PROBE_AT)).param("fetch",limit+1)
+        """.formatted(DiscoveryRecovery.PROBE_AT,DiscoveryRecovery.PROBE_CAUSE,DiscoveryRecovery.PROBE_AT)).param("fetch",limit+1)
         .param("reserved",DiscoveryJobService.SELFCHECK_SUBJECT)
         .param("cap",service.recoveryPolicy().backoffCap().getSeconds()).query((rs, row) -> {
           UUID incidentId=rs.getObject("incident_id",UUID.class);

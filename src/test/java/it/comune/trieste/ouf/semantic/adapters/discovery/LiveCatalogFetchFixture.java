@@ -54,6 +54,14 @@ final class LiveCatalogFetchFixture {
     when(client.postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any()))
         .thenThrow(new BoundedGatewayClient.ProviderFailure(decision)).thenReturn(searchResponse);
   }
+  void expectSaturatedSlot(){
+    when(client.postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any()))
+        .thenAnswer(call->{
+          call.getArgument(6,it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.class).acquire();
+          throw new AssertionError("Unexpected free slot");
+        }).thenReturn(searchResponse);
+  }
+
   void beforeFirstSearch(Runnable step){
     when(client.postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any()))
         .thenAnswer(invocation->{step.run();return searchResponse;}).thenReturn(searchResponse);

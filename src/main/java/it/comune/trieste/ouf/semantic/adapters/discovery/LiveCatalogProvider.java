@@ -160,7 +160,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
     record Fetched(LiveCatalogRanking.Match match,BoundedGatewayClient.Response body,OntologyProvenance.Description description){}
     var descriptions=new ArrayList<Fetched>();
     boolean dataColumn=LiveCatalogHLazy.dataColumn(q);
-    var evidence=new OntologyProvenance(Math.min(cfg.maxResponseBytes(),65536),cfg::admits,traffic);
+    var evidence=new OntologyProvenance(Math.min(cfg.maxResponseBytes(),65536),cfg::admitsOntology,traffic);
     var seen=new HashSet<String>();
     var excludedNamespaces=new LinkedHashMap<String,Integer>();
     int attempted=0,namespaceExcluded=0,denied=0,invalid=0,bound=0;
@@ -247,7 +247,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
       sent++;
       URI endpoint=underGateway(cfg.searchPath());
       String form="query="+enc(query)+"&format="+enc("application/sparql-results+json");
-      if(form.length()>cfg.maxRequestBytes())throw new BoundedGatewayClient.ProviderFailure("PROVIDER_REQUEST_REJECTED");
+      if(form.length()>cfg.maxRequestBytes())throw new BoundedGatewayClient.ProviderFailure("INTENT_INVALID");
       traffic.operation(DiscoveryTraffic.Route.search);
       var response=client.postForm(cfg.gatewayBaseUrl(),endpoint,form,timeout(deadline),cfg.maxResponseBytes(),JSON,traffic);
       try {
@@ -306,7 +306,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
         && namespace.codePoints().noneMatch(Character::isISOControl) ? namespace : null;
   }
   private BoundedGatewayClient.Response fetch(String resource,Instant deadline,DiscoveryTraffic traffic){
-    if(!cfg.admits(resource) || enc(resource).length()+4>cfg.maxRequestBytes())
+    if(!cfg.admitsOntology(resource) || enc(resource).length()+4>cfg.maxRequestBytes())
       throw new BoundedGatewayClient.ProviderFailure("PROVIDER_REQUEST_REJECTED");
     traffic.operation(DiscoveryTraffic.Route.fetch);
     var response=client.get(cfg.gatewayBaseUrl(),underGateway(cfg.fetchPath()+"?uri="+enc(resource)),

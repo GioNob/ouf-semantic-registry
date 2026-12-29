@@ -204,10 +204,10 @@ class DiscoveryOperationsRuntimeTest {
         """).param("t",interval).param("caller",caller).update();
   }
 
-  /** D-155: no operator and no restart. One request at a time asks again, then the provider serves or waits again. */
+  /** Explicit refusals cannot be cleared by aging the incident or by a new job. */
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(strings={"PROVIDER_HTTP_401","PROVIDER_HTTP_403","GATEWAY_TOKEN_INVALID","PROVIDER_HTTP_400"})
-  void suspendedProviderIsAskedAgainByTheNextSearch(String cause) {
+  void permanentRefusalIsNotRetriedByTheNextSearch(String cause) {
     var calls=new AtomicInteger();
     var healthy=new java.util.concurrent.atomic.AtomicBoolean();
     var provider=new SemanticDiscoveryProvider(){
@@ -226,27 +226,25 @@ class DiscoveryOperationsRuntimeTest {
     enqueue(worker(provider));
     worker(provider).executeOne();
     assertThat(calls).hasValue(1);
-    // Longer than a day of fault: one call for every wait, never more.
+    // The operator fence survives repeated submissions.
     for(int i=2;i<5;i++){
       age("1 day");
       enqueue(worker(provider));
       worker(provider).executeOne();
-      assertThat(calls).hasValue(i);
+      assertThat(calls).hasValue(1);
       assertThat(dependency()).containsEntry("state","BLOCKED");
       enqueue(worker(provider));
       worker(provider).executeOne();
-      assertThat(calls).hasValue(i);
+      assertThat(calls).hasValue(1);
     }
     healthy.set(true);
     age("6 seconds");
     UUID request=enqueue(worker(provider));
     worker(provider).executeOne();
-    assertThat(calls).hasValue(5);
+    assertThat(calls).hasValue(1);
     assertThat(new DiscoveryJobService(db,worker(provider),List.of(provider),json).status(request,caller))
-        .containsEntry("state","SUCCEEDED");
-    assertThat(dependency()).containsEntry("state","HEALTHY");
-    assertThat(db.sql("select state from ouf_sem.discovery_incident where incident_id=:i")
-        .param("i",incident).query(String.class).single()).isEqualTo("RESOLVED");
+        .containsEntry("recoveryState","BLOCKED");
+    assertThat(dependency()).containsEntry("state","BLOCKED").containsEntry("incident_id",incident);
   }
 
   // The idle worker selects across all subjects. Run before other fixtures leave suspended incidents.
@@ -303,15 +301,18 @@ class DiscoveryOperationsRuntimeTest {
         .param(incident).query(String.class).single()).isEqualTo("RESOLVED");
   }
 
+  @org.junit.jupiter.api.Order(2)
   @Test void exhaustedProviderRespectsRetryAfterBeforeItIsAskedAgain() {
     var calls=new AtomicInteger();
-    var provider=new SemanticDiscoveryProvider(){
+    class AvailableAfterOutage implements SemanticDiscoveryProvider, SemanticDiscoveryProvider.HealthProbe {
       public String providerId(){return "OPS_TEST";}
       public List<Candidate> search(Query query){
         if(calls.incrementAndGet()==1)throw new ProviderFailure(ProviderFailurePolicy.http(503,"7200",Clock.systemUTC()));
         return List.of();
       }
-    };
+      public void probe(java.time.Instant deadline){calls.incrementAndGet();}
+    }
+    var provider=new AvailableAfterOutage();
     enqueue(worker(provider));
     assertThat(worker(provider).executeOne()).isOne();
     assertThat(dependency()).containsEntry("state","PAUSED_EXHAUSTED");
@@ -323,7 +324,7 @@ class DiscoveryOperationsRuntimeTest {
         .param("caller",caller).update();
     UUID request=enqueue(worker(provider));
     worker(provider).executeOne();
-    assertThat(calls).hasValue(2);
+    assertThat(calls).hasValue(3); // failed search, successful health check, fresh search
     assertThat(new DiscoveryJobService(db,worker(provider),List.of(provider),json).status(request,caller))
         .containsEntry("state","SUCCEEDED");
   }

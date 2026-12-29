@@ -112,13 +112,40 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
     assertThat(count(id,"getRepeated")).isEqualTo(repeated);
   }
 
+  @Test void gatewayIntentErrorIsTerminalOnlyForTheRejectedQuery(){
+    gateway.createContext("/search",x->{
+      if(searches.incrementAndGet()==1){
+        try(x){
+          byte[] body="{\"error\":\"INTENT_INVALID\"}".getBytes(UTF_8);
+          x.getResponseHeaders().set("Content-Type","application/json");
+          x.sendResponseHeaders(422,body.length);
+          x.getResponseBody().write(body);
+        }
+      }else reply(x,"application/json","{\"results\":{\"bindings\":[]}}");
+    });
+    var service=worker();
+    var rejected=queue(service);
+    assertThat(service.executeOne()).isOne();
+    assertThat(searches).hasValue(1);
+    assertThat(db.sql("select last_error_code from ouf_sem.discovery_request where request_id=?")
+        .param(rejected).query(String.class).single()).isEqualTo("INTENT_INVALID");
+    var next=queue(service);
+    assertThat(service.executeOne()).isOne();
+    assertThat(db.sql("select state from ouf_sem.discovery_request where request_id=?")
+        .param(next).query(String.class).single()).isEqualTo("SUCCEEDED");
+    assertThat(searches).hasValue(2);
+  }
+
   @Test void idleProbeDefersAtCapacityThenChargesBothCallsAfterReconciliation(){
     cfg=CatalogFixture.config(cfg.gatewayBaseUrl(),"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(3),
         8192,1,List.of("https://w3id.org/italia/onto/"));
     gateway.createContext("/search",x->{
       if(searches.incrementAndGet()==1){
-        try(x){x.sendResponseHeaders(401,-1);}
-      }else reply(x,"application/json","{\"results\":{\"bindings\":[{\"ok\":{\"value\":\"1\"}}]}}");
+        try(x){
+          x.getResponseHeaders().set("Retry-After","93600");
+          x.sendResponseHeaders(503,-1);
+        }
+      }else reply(x,"application/json","{\"results\":{\"bindings\":[{\"resource\":{\"value\":\""+cfg.probeResource()+"\"}}]}}");
     });
     gateway.createContext("/fetch",x->{fetches.incrementAndGet();description(x);});
     var service=worker();

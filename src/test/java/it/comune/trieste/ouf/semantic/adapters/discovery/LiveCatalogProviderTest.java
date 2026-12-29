@@ -20,6 +20,18 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LiveCatalogProviderTest {
+  @Test void oversizedFormRejectsOnlyThisSearchBeforeDispatch(){
+    var cfg=spy(CatalogFixture.config(URI.create("https://gateway.invalid"),"/search","/fetch",
+        Duration.ofSeconds(1),Duration.ofSeconds(2),8192,1,List.of(TEST_NAMESPACE)));
+    doReturn(10).when(cfg).maxRequestBytes();
+    var gateway=mock(BoundedGatewayClient.class);
+    var provider=new LiveCatalogProvider(cfg,gateway,new ObjectMapper(),Clock.systemUTC());
+    assertThatThrownBy(()->provider.searchWithNamespaceFilter(property))
+        .hasMessage("INTENT_INVALID");
+    verify(gateway).expectCatalog(cfg.id(),cfg.authority());
+    verifyNoMoreInteractions(gateway);
+  }
+
   @Test void incidentRequiresTheFailedRouteOrAllConfiguredProbeRoutes(){
     var provider=new LiveCatalogFetchFixture(1).provider;
     assertThat(provider.requiredRoutes(Route.search)).containsExactly(Route.search);
@@ -235,6 +247,26 @@ class LiveCatalogProviderTest {
       assertThat(c.ontologyProvenance()).isNull();
       assertThat(c.gaps()).containsExactly("ONTOLOGY_PROVENANCE_UNAVAILABLE");
     });
+  }
+
+  @Test void invalidIntentIsNotADialectProbeOrACatalogFailure(){
+    var gateway=new LiveCatalogFetchFixture(1);
+    gateway.rejectSearch("INTENT_INVALID");
+    assertThatThrownBy(()->gateway.provider.search(property)).hasMessage("INTENT_INVALID");
+    gateway.verifySearches(1);
+    assertThat(BoundedGatewayClient.invalidIntent("{\"error\":\"INTENT_INVALID\"}".getBytes(UTF_8))).isTrue();
+    assertThat(BoundedGatewayClient.invalidIntent("{\"message\":\"INTENT_INVALID\"}".getBytes(UTF_8))).isFalse();
+    assertThat(BoundedGatewayClient.invalidIntent("bad".getBytes(UTF_8))).isFalse();
+  }
+
+  @Test void slashIsRetainedWhenReadingThePublisher(){
+    var gateway=new LiveCatalogFetchFixture(1,VALID);
+    String ontology=VALID.substring(0,VALID.lastIndexOf('/')+1);
+    gateway.describe(VALID,"<"+VALID+"> <http://www.w3.org/2000/01/rdf-schema#isDefinedBy> <"+ontology+"> .");
+    gateway.describe(ontology,"<"+ontology+"> <http://purl.org/dc/terms/publisher> <urn:publisher> .");
+    var result=gateway.provider.search(property).getFirst();
+    assertThat(new String(result.ontologyProvenance(),UTF_8)).contains("<"+ontology+">","urn:publisher");
+    gateway.verifyFetches(ontology,1);
   }
 
   @Test void searchDenialRemainsAProviderFailure(){

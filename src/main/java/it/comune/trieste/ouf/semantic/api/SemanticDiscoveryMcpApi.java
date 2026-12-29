@@ -29,9 +29,10 @@ public class SemanticDiscoveryMcpApi {
     this.json=json.copy().enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     this.cursors=new DiscoveryCandidateCursor(receipts);
   }
-  private record Input(JsonNode arguments,String actor,PrincipalContext principal) {}
+  private record Input(JsonNode arguments,String actor,PrincipalContext principal,boolean verifiedTerms) {}
   private Input input(byte[] raw,HttpServletRequest request,String capability,String operation,Set<String> keys) {
-    var principal=receipts.verify(request.getHeader("X-OUF-Semantic-Discovery-Receipt"),request.getRequestURI(),capability,raw);
+    var receipt=receipts.verified(request.getHeader("X-OUF-Semantic-Discovery-Receipt"),request.getRequestURI(),capability,raw);
+    var principal=receipt.principal();
     request.setAttribute(ServletAuthorization.TRUSTED_PRINCIPAL,new TrustedPrincipal(principal));
     if(!CANDIDATES.equals(capability))authorize(request,capability,principal,null);
     try {
@@ -41,7 +42,7 @@ public class SemanticDiscoveryMcpApi {
       for(var fields=a.fieldNames();fields.hasNext();)if(!keys.contains(fields.next()))throw new IllegalArgumentException();
       // Namespace delegated jobs by trusted issuer, tenant and subject, never caller-supplied identity.
       // Native subject-only job history is preserved and cannot alias this bridge's namespace.
-      return new Input(a,SemanticDiscoveryDelegation.jobSubject(principal,json),principal);
+      return new Input(a,SemanticDiscoveryDelegation.jobSubject(principal,json),principal,receipt.verifiedTerms());
     }catch(Exception e){
       if(CANDIDATES.equals(capability))authorize(request,capability,principal,null);
       throw invalid();
@@ -66,7 +67,7 @@ public class SemanticDiscoveryMcpApi {
       for(var value:samples){if(!value.isTextual())throw invalid();values.add(value.textValue());}
     }
     return jobs.request(type,intent,languages,in.actor(),key,new Context(rowClass,values,description,
-        terms(a,"meaningTerms"),terms(a,"classTerms")));
+        terms(a,"meaningTerms"),terms(a,"classTerms"),in.verifiedTerms()));
   }
   private static List<String> terms(JsonNode args,String key){
     if(!args.has(key))return List.of();

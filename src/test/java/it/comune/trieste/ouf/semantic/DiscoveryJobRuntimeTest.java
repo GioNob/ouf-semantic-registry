@@ -29,6 +29,25 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
   @Autowired MockMvc http;
   @Autowired TransactionTemplate transactions;
   @Autowired ArtifactService artifacts;
+  @Test void emptyInstallationCompletesBothLocalPathsUnderTheActiveProducerGate(
+      @Autowired DiscoveryJobService jobs,@Autowired DiscoveryService discovery) {
+    discovery.initializeFrame();
+    String actor=unique(),key=unique();
+    for(String token:Arrays.asList(null,key)){
+      var result=jobs.request("CLASS","inesistente",List.of("it"),actor,token);
+      assertThat(result).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",0)
+          .containsEntry("completedCandidateCount",0).containsEntry("sourceProviderIds",List.of());
+      assertThat(db.sql("""
+          select count(*) from ouf_sem.discovery_request r join ouf_sem.discovery_frame f
+            on f.configuration_digest=r.provider_policy->>'frameDigest'
+            and f.generation::text=r.provider_policy->>'frameGeneration'
+          where r.request_id=? and f.state='ACTIVE' and f.configuration_digest<>'LEGACY'
+          and r.provider_policy->'admittedProviderIds'='[]'::jsonb
+          """).param(id(result)).query(Long.class).single()).isOne();
+      if(token!=null)assertThat(id(jobs.request("CLASS","inesistente",List.of("it"),actor,token)))
+          .isEqualTo(id(result));
+    }
+  }
   @Test
   void postgresEvidenceThroughMcpController(@org.junit.jupiter.api.io.TempDir java.nio.file.Path temp,
       @Autowired DiscoveryJobService jobs) throws Exception {
@@ -83,6 +102,85 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
     return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
         .digest(json.writeValueAsBytes(value)));
   }
+  @Test void v55UpgradePreservesOnlyProvenReplayAndRecovery(@Autowired DiscoveryService discovery,
+      @Autowired ProposalCommandService commands) throws Exception {
+    install("55");
+    discovery.initializeFrame();
+    var human=new it.comune.trieste.ouf.authorization.PrincipalContext("reader","tenant",
+        it.comune.trieste.ouf.authorization.PrincipalContext.ActorType.HUMAN,"gateway","1","issuer","audience",
+        Set.of("ouf.semantic.discovery"));
+    String actor=it.comune.trieste.ouf.semantic.api.SemanticDiscoveryDelegation.jobSubject(human,json);
+    String key=unique(),uri="https://example.test/term";
+    var jobs=new DiscoveryJobService(db,discovery,List.of(),json);
+    UUID request=id(jobs.request("CLASS","term",List.of("it"),actor,key)),candidate=UUID.randomUUID();
+    var ids=List.of("PREVIOUS");
+    String hash=digest(List.of("CLASS","term",List.of("it"),ids));
+    db.sql("""
+        update ouf_sem.discovery_request set request_fingerprint=?,
+          provider_policy=provider_policy || jsonb_build_object('legacyProviderIds',cast(? as jsonb))
+        where request_id=?
+        """).param(hash).param(json.writeValueAsString(ids)).param(request).update();
+    db.sql("""
+        insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,
+            artifact_type,provider_trust,score,normalized_payload,content_bytes,content_hash,media_type,expires_at)
+        values(?,?,'PREVIOUS',?,?,'CLASS','HIGH',1,'{}',convert_to('fixture','UTF8'),
+            encode(sha256(convert_to('fixture','UTF8')),'hex'),'text/turtle',now()+interval '1 hour')
+        """).param(candidate).param(request).param(uri).param(uri).update();
+    var artifact=db.sql("""
+        select ouf_sem.adopt_candidate(?,?,'https://example.test/','term','owner','authority',?,
+            'publisher',null,'{}','{}')
+        """).param(candidate).param(uri).param(actor).query(UUID.class).single();
+    String revision="select definition_json::text from ouf_sem.artifact_revision where artifact_id=?";
+    var before=db.sql(revision).param(artifact).query(String.class).single();
+    var historical=db.sql("""
+        select substring(prosrc from '[A-Z_]+_SPARQL_RESULT_INVALID') from pg_proc
+        where oid='ouf_sem.discovery_operator_recoverable(text,text)'::regprocedure
+        """).query(String.class).single();
+    var incident=UUID.randomUUID();
+    db.sql("""
+        insert into ouf_sem.discovery_incident(incident_id,scope_subject,provider_id,state,code,attempts)
+        values(?,?,'PREVIOUS','OPEN',?,1)
+        """).param(incident).param(actor).param(historical).update();
+    db.sql("""
+        insert into ouf_sem.discovery_dependency(scope_subject,provider_id,state,attempts,cumulative_attempts,incident_id)
+        values(?,'PREVIOUS','BLOCKED',1,1,?)
+        """).param(actor).param(incident).update();
+    upgrade();
+    assertThat(commands.adopt(human,unique(),request,candidate)).containsEntry("artifactId",artifact.toString());
+    assertThat(db.sql(revision).param(artifact).query(String.class).single()).isEqualTo(before);
+    for(String code:List.of(historical,"LIVE_CATALOG_SPARQL_RESULT_INVALID"))
+      assertThat(db.sql("select ouf_sem.discovery_operator_recoverable('BLOCKED',?)")
+          .param(code).query(Boolean.class).single()).isTrue();
+    var session=db.sql("""
+        select ouf_sem.resume_discovery_dependency(?,0,'operator','tenant','issuer','fixture-decision',
+            'fixture repair',60,1,?,0)
+        """).param(incident).param(discovery.configurationDigest()).query(UUID.class).single();
+    assertThat(db.sql("select previous_code from ouf_sem.discovery_recovery_session where session_id=?")
+        .param(session).query(String.class).single()).isEqualTo(historical);
+    assertThat(id(jobs.request("CLASS","term",List.of("it"),actor,key))).isEqualTo(request);
+    db.sql("update ouf_sem.discovery_request set request_fingerprint=repeat('a',64) where request_id=?")
+        .param(request).update();
+    assertThatThrownBy(()->jobs.request("CLASS","term",List.of("it"),actor,key))
+        .hasMessage("SEM_DISCOVERY_IDEMPOTENCY_CONFLICT");
+  }
+
+  @Test void publishedHitSkipsEnabledProvidersUnderTheSameGate(@Autowired ProviderCapacityProfile capacity,
+      @Autowired DiscoveryRecoveryPolicy recovery){
+    var reads=org.mockito.Mockito.mock(SemanticReadService.class);
+    org.mockito.Mockito.when(reads.search("term","ACTIVE",32,"CLASS",null,null,null))
+        .thenReturn(List.of(Map.of("artifact_id",UUID.randomUUID(),"local_name","term","semantic_id","urn:term",
+            "revision_id",UUID.randomUUID(),"publication_set_id",UUID.randomUUID())));
+    var local=new DiscoveryLocalCatalog(reads,ignored->true);
+    var providers=List.of(adapter("TEST",true));
+    var discovery=new DiscoveryService(db,providers,parser,json,transactions,null,capacity,
+        new it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogRegistry.Inventory(List.of()),local,
+        DiscoverySourcePolicy.MIRROR_THEN_LIVE,recovery,"",false,"");
+    var jobs=new DiscoveryJobService(db,discovery,providers,json);
+    var result=transactions.execute(tx->jobs.request("CLASS","term",List.of(),unique(),unique()));
+    assertThat(result).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",0);
+    assertThat((List<?>)result.get("localMatches")).hasSize(1);
+  }
+
   @Test void changingMeaningTermsCannotReplayAnExistingRequest(){
     var actor=unique();
     var key=unique();
@@ -283,6 +381,17 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
     assertThatThrownBy(()->jobs.request("CLASS","teatro",List.of("secret?"),actor,unique())).isInstanceOf(IllegalArgumentException.class);
     assertThat(db.sql("select count(*) from ouf_sem.discovery_request where created_by_subject=:a").param("a",actor).query(Long.class).single()).isZero();
   }
+  @Test void nativeTermsStayLocalWithoutProvenance(@Autowired DiscoveryService discovery) throws Exception {
+    discovery.initializeFrame();
+    var actor=unique();
+    http.perform(post("/api/semantic/v1/discovery-requests")
+        .with(r->{it.comune.trieste.ouf.authorization.TestAuthorization.bind(r,actor,"SERVICE",Set.of("ouf.semantic.discovery"));return r;})
+        .contentType("application/json").content(json.writeValueAsBytes(Map.of("requestedArtifactType","CLASS",
+            "intent","test","meaningTerms",List.of("Mu\u0308ller"),"sampleValues",List.of("Müller")))))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.state").value("SUCCEEDED"))
+        .andExpect(jsonPath("$.localOnlyReason").value("TERMS_ORIGIN_UNVERIFIED"));
+  }
+
   @Test void nativeHttpStatusIsCallerScopedAndDoesNotExposeProviderErrorText() throws Exception {
     String actor=unique();UUID request=id(service(true).request("CLASS","teatro",List.of(),actor,unique()));
     for(String path:List.of("/api/semantic/v1/discovery-requests/"+request,"/api/semantic/v1/discovery-requests/"+request+"/candidates")){

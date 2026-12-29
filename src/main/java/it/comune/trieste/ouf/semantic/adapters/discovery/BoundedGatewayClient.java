@@ -75,6 +75,19 @@ public class BoundedGatewayClient {
         .header("Content-Type","application/x-www-form-urlencoded; charset=UTF-8").POST(HttpRequest.BodyPublishers.ofString(form)).build();
     return send(base,req,maxBytes,mediaTypes,traffic,Route.search,null);
   }
+  private static final com.fasterxml.jackson.databind.ObjectReader ERROR_BODY=
+      new com.fasterxml.jackson.databind.ObjectMapper()
+          .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+          .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+          .readerFor(com.fasterxml.jackson.databind.JsonNode.class);
+
+  static boolean invalidIntent(byte[] body){
+    try{
+      com.fasterxml.jackson.databind.JsonNode error=ERROR_BODY.readValue(body);
+      return error!=null && "INTENT_INVALID".equals(error.path("error").textValue());
+    }catch(java.io.IOException malformed){return false;}
+  }
+
   private Response send(URI base,HttpRequest req,int maxBytes,Set<String> mediaTypes,DiscoveryTraffic traffic,Route route,String resource){
     URI uri=req.uri();
     requireSameOrigin(base,uri);
@@ -93,6 +106,8 @@ public class BoundedGatewayClient {
           var failure=ProviderFailurePolicy.http(headers.statusCode(),
               headers.headers().firstValue("Retry-After").orElse(null),java.time.Clock.systemUTC());
           if(headers.statusCode()==429 && exchangeId!=null)limited.set(origin(req,exchangeId,headers));
+          if(headers.statusCode()==422 && route==Route.search && catalog!=null)
+            return BoundedResponseBody.handler(Math.min(maxBytes,4096)).apply(headers);
           if(headers.statusCode()>=400){
             rejected.set(failure);
             throw new ProviderFailure(failure);
@@ -101,6 +116,8 @@ public class BoundedGatewayClient {
         return boundedBody.apply(headers);
       },()->traffic.sent(route,resource),reservation);
       outcome=DiscoveryTraffic.Outcome.KNOWN_ERROR;
+      if(res.statusCode()==422 && route==Route.search && catalog!=null && invalidIntent(res.body()))
+        throw new ProviderFailure("INTENT_INVALID");
       if(res.statusCode()/100==3)throw new ProviderFailure("PROVIDER_REDIRECT_FORBIDDEN");
       if(res.statusCode()!=200)throw new ProviderFailure(ProviderFailurePolicy.http(res.statusCode(),res.headers().firstValue("retry-after").orElse(null),java.time.Clock.systemUTC()));
       verifyCatalog(res.headers(),route);

@@ -18,6 +18,41 @@ Lo stato effettivo diventa `DRAIN_FAILED` anche se il poller si ferma prima di r
 il timeout. Anche una prova di quiete venuta meno dopo `DRAINED` rende negativo il controllo.
 Il servizio di lettura resta disponibile. Il polling di controllo può continuare a worker fermi.
 
+### Ricerca locale e cataloghi facoltativi
+
+Ogni richiesta, anche se soddisfatta subito da un pubblicato o senza fonti
+ammesse, richiede il frame attivo. Un errore di configurazione della lista
+disabilita i cataloghi dal vivo. La verifica del file delle credenziali avviene
+prima dell'invio anche con token in cache. Restano validi i vincoli di cambio
+del frame quando cambia la configurazione.
+
+Solo la ricevuta firmata del Gateway, legata al corpo e alla capability di
+discovery, può attestare `termsOrigin = MCP_ONBOARDING_METADATA_V1`.
+È un'estensione del contratto da attivare a monte. Onboarding deve distinguere
+i metadati dai valori di **tutte** le righe. MCP deve ricavare `meaningTerms`
+e `classTerms` solo dai metadati autorizzati e verificare con Onboarding
+che nessun termine provenga dalle righe. Il Gateway deve emettere il campo
+solo dopo questa verifica, mai copiarlo dagli argomenti del chiamante.
+Semantic non vede le righe omesse da `sampleValues` e non può garantire da solo
+questa proprietà. Il confronto Unicode dei campioni dichiarati, anche sulle
+espansioni, è un controllo aggiuntivo.
+
+Senza attestazione, inclusa l'API nativa, restano disponibili i pubblicati
+e la copia locale. Lo stato riporta `localOnlyReason` con
+`TERMS_ORIGIN_UNVERIFIED` oppure `LIVE_TERMS_OR_CATALOG_UNAVAILABLE` se la
+verifica locale fallisce o manca un catalogo utilizzabile. Un riscontro
+pubblicato è indicato da `localMatches`. Il limite complessivo è 48 unità UTF-16
+sommando le due liste, senza separatori aggiunti. Il 422 `INTENT_INVALID`
+termina la singola ricerca.
+
+Per un guasto transitorio, anche a tentativi esauriti, il worker verifica
+periodicamente la rotta guasta con il termine o la risorsa di configurazione.
+In assenza della rotta verifica entrambe. La sonda rispetta `Retry-After`,
+generazione e capacità. Dopo l'esaurimento è un controllo di disponibilità
+senza dati utente, al più uno per intervallo `backoff-cap` per dipendenza.
+Solo il successo riapre il catalogo. Non rinnova i budget dei job esauriti
+e non ripete le loro ricerche. Revoche e rifiuti permanenti escludono la sonda.
+
 ### Primo avvio e migrazione da #85
 
 Su una base nuova o con quiete già provata, il servizio crea il frame `ACTIVE` di

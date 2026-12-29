@@ -36,6 +36,6 @@ final class CatalogFixture {
 
   static Context context(String text,Context local){
     return new Context(local.rowClass(),local.sampleValues(),local.description(),List.of(text.split(" ")),
-        local.rowClass()==null?List.of():List.of("istituzione","scolastica"));
+        local.rowClass()==null?List.of():List.of("istituzione","scolastica"),true);
   }
 }

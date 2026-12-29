@@ -163,10 +163,13 @@ public class DiscoveryService {
 
     var policy=new LinkedHashMap<String,Object>();
     if(!hits.isEmpty())policy.put("localMatches",hits);
-    if(!enabled.isEmpty()){
-      policy.put("frameDigest",frame.digest());
-      policy.put("frameGeneration",requireActiveFrame());
-    }
+    else if(enabled.stream().noneMatch(p->p instanceof SemanticDiscoveryProvider.GatewayCatalog)
+        && (!context.meaningTerms().isEmpty() || !context.classTerms().isEmpty()
+            || enabledProviders(providers).stream().anyMatch(p->p instanceof SemanticDiscoveryProvider.GatewayCatalog)))
+      policy.put("localOnlyReason",context.verifiedTerms()?"LIVE_TERMS_OR_CATALOG_UNAVAILABLE":"TERMS_ORIGIN_UNVERIFIED");
+    // V33 fences every INSERT, including jobs completed in this transaction.
+    policy.put("frameDigest",frame.digest());
+    policy.put("frameGeneration",requireActiveFrame());
     if(context.present())policy.put("discoveryContext",context);
     policy.put("admittedProviderIds",enabled.stream().map(SemanticDiscoveryProvider::providerId).toList());
     return policy;
@@ -380,7 +383,7 @@ public class DiscoveryService {
     boolean unavailable(){return diagnostics!=null && OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(diagnostics.code());}
     boolean abstains(){return size()==0 && (unavailable() || diagnostics==null || NO_CANDIDATE.equals(diagnostics.code()));}
   }
-  private record Plan(List<SemanticDiscoveryProvider> remaining,List<Step> completed,boolean localFirst,boolean savedMirror){}
+  private record Plan(List<SemanticDiscoveryProvider> remaining,List<Step> completed,boolean localFirst,boolean savedMirror,Set<String> saturated){}
   private record Run(Lease lease,Plan plan){}
   private record Reading(Step step,ProviderFailurePolicy.Decision optionalFailure){}
 
@@ -437,7 +440,7 @@ public class DiscoveryService {
       throw new IllegalStateException(INVALID);
     var remaining=new ArrayList<SemanticDiscoveryProvider>();
     for(String id:residual)remaining.add(selected.get(id));
-    var plan=new Plan(remaining,completed,sourcePolicy.hasResidualRoute(remaining),saved!=null);
+    var plan=new Plan(remaining,completed,sourcePolicy.hasResidualRoute(remaining),saved!=null,new HashSet<>());
     if(initial)machine.checkpoint(job,checkpoint(plan,null));
     return plan;
   }
@@ -477,15 +480,18 @@ public class DiscoveryService {
     return new Run(admitNext(job,plan,resume),plan);
   }
 
-  private void probeIdle(long generation){
-    for(var provider:enabledProviders(providers)){
-      if(!(provider instanceof SemanticDiscoveryProvider.HealthProbe health))continue;
-      var probe=transactions.execute(tx->{
-        var gate=frame.enter();
-        return gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && gate.generation()==generation
-            ? machine.reserveProbe(provider.providerId()) : null;
-      });
-      if(probe==null)continue;
+  private void probeDue(long generation,boolean suspended){
+    var adapters=enabledProviders(providers).stream().filter(SemanticDiscoveryProvider.HealthProbe.class::isInstance)
+        .collect(java.util.stream.Collectors.toMap(SemanticDiscoveryProvider::providerId,p->p));
+    if(adapters.isEmpty())return;
+    var probe=transactions.execute(tx->{
+      var gate=frame.enter();
+      return gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && gate.generation()==generation
+          ? machine.reserveProbe(adapters.keySet().toArray(String[]::new),suspended) : null;
+    });
+    if(probe==null)return;
+    var provider=adapters.get(probe.provider());
+    if(provider instanceof SemanticDiscoveryProvider.HealthProbe health){
       ProviderFailurePolicy.Decision result;
       try{
         var traffic=new ProbeDiscoveryTraffic(db,transactions,capacity.forProvider(provider),frame,generation,provider.providerId(),
@@ -497,6 +503,10 @@ public class DiscoveryService {
         return;
       }catch(RuntimeException failure){
         result=ProviderFailurePolicy.exception(failure);
+        if(result.kind()==ProviderFailurePolicy.Kind.INTERRUPTED){
+          Thread.currentThread().interrupt();
+          return;
+        }
       }
       var outcome=result;
       transactions.executeWithoutResult(tx->{
@@ -504,7 +514,6 @@ public class DiscoveryService {
         if(gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE && gate.generation()==generation)
           machine.finishProbe(probe,outcome==null?null:outcome.code(),outcome==null?0:outcome.retrySeconds());
       });
-      return;
     }
   }
 
@@ -513,9 +522,15 @@ public class DiscoveryService {
   private Lease admitNext(Job job,Plan plan,List<Open> resume){
     var remaining=plan.remaining();
     var first=remaining.getFirst();
-    if(resume.isEmpty() && first instanceof SemanticDiscoveryProvider.GatewayCatalog && remaining.size()>1){
-      var chosen=DiscoverySourcePolicy.available(remaining,id->{
-        var denied=machine.admission(job,id);
+    if(resume.isEmpty() && first instanceof SemanticDiscoveryProvider.GatewayCatalog){
+      var eligible=remaining.stream().filter(p->!plan.saturated().contains(p.providerId())).toList();
+      if(eligible.isEmpty() || !plan.saturated().isEmpty()
+          && eligible.stream().noneMatch(p->machine.admission(job,p.providerId(),true)==null)){
+        machine.waitForSlots(job);
+        return null;
+      }
+      var chosen=DiscoverySourcePolicy.available(eligible,id->{
+        var denied=machine.admission(job,id,true);
         if(denied!=null)rememberDelay(job,id,denied.state());
         return denied;
       });
@@ -525,7 +540,8 @@ public class DiscoveryService {
         machine.checkpoint(job,checkpoint(plan,null));
       }
     }
-    return machine.admit(job,List.of(remaining.getFirst().providerId()),resume);
+    var next=remaining.getFirst();
+    return machine.admit(job,List.of(next.providerId()),resume,next instanceof SemanticDiscoveryProvider.GatewayCatalog);
   }
 
   private Lease advance(Job job,Plan plan){
@@ -559,6 +575,9 @@ public class DiscoveryService {
       }
       transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.retireOne();});
       transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.expireOne();});
+      // Suspended catalogs need a health check even with a non-empty queue.
+      if(initial.state()==DiscoveryFrame.State.ACTIVE)probeDue(initial.generation(),true);
+      if(Thread.currentThread().isInterrupted())return 0;
       Run run=transactions.execute(tx->{
         var gate=frame.enter();
         if(!gate.runnable())return null;
@@ -569,7 +588,7 @@ public class DiscoveryService {
       if(run==null){
         if(initial.state()==DiscoveryFrame.State.ACTIVE){
           transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.reconcileDeferred();});
-          probeIdle(initial.generation());
+          probeDue(initial.generation(),false);
         }else{
           transactions.executeWithoutResult(tx->frame.progress(machine,initial.generation()));
         }
@@ -606,12 +625,30 @@ public class DiscoveryService {
       }catch(JobDiscoveryTraffic.Stale stale){
         throw stale;
       }catch(JobDiscoveryTraffic.SlotWaitExpired timeout){
-        transition(lease,()->machine.slotTimeout(lease));
-        return;
+        if(plan.remaining().isEmpty()){
+          transition(lease,()->machine.slotTimeout(lease));
+          return;
+        }
+        plan.saturated().add(lease.provider());
+        plan.remaining().add(provider);
+        transition(lease,()->{
+          machine.deferSlot(lease);
+          rememberDelay(lease.job(),lease.provider(),"RETRY_WAIT");
+          machine.checkpoint(lease.job(),checkpoint(plan,null));
+        });
+        current=advance(lease.job(),plan);
+        continue;
       }catch(RuntimeException error){
         var decision=error instanceof JobDiscoveryTraffic.ProfileDrift
             ?new ProviderFailurePolicy.Decision(ProviderFailurePolicy.Kind.BLOCKED,"DISCOVERY_CAPACITY_CONFIG_DRIFT",java.time.Duration.ZERO)
             :ProviderFailurePolicy.exception(error);
+        if(provider instanceof SemanticDiscoveryProvider.GatewayCatalog && "INTENT_INVALID".equals(decision.code())){
+          transition(lease,()->{
+            DiscoveryRecovery.started(db,recovery,lease,true);
+            machine.rejectIntent(lease);
+          });
+          return;
+        }
         if("PROVIDER_UNKNOWN".equals(decision.code()))logUnknown(error);
         if(decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED){
           // Transport interruption is process loss. Preserve the lease and the

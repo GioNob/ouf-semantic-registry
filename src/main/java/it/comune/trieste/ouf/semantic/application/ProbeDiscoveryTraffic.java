@@ -65,12 +65,23 @@ record ProbeDiscoveryTraffic(JdbcClient db,TransactionTemplate transactions,Prov
       }
 
       @Override public void finish(Outcome outcome,Duration retryAfter){
-        if(db.sql("""
-            update ouf_sem.discovery_provider_slot set outcome=?
-            where reservation=? and request_id=? and dependency_generation=? and outcome='IN_FLIGHT'
-              and expires_at>clock_timestamp()
-            """).param(outcome.name()).param(id).param(probe.incident()).param(probe.generation()).update()!=1)
-          throw new JobDiscoveryTraffic.Stale();
+        transactions.executeWithoutResult(tx->{
+          // Persist the hint even if the worker dies before recording the probe result.
+          // Keep the reservation deadline distinct from the server's cooldown.
+          if(retryAfter!=null && !retryAfter.isZero())
+            db.sql("""
+                update ouf_sem.discovery_dependency set next_attempt_at=greatest(next_attempt_at,
+                  ouf_sem.discovery_retry_at(clock_timestamp(),?))
+                where incident_id=? and generation=? and active_request is null
+                """).param(it.comune.trieste.ouf.semantic.adapters.discovery.ProviderFailurePolicy.retrySeconds(retryAfter))
+                .param(probe.incident()).param(probe.generation()).update();
+          if(db.sql("""
+              update ouf_sem.discovery_provider_slot set outcome=?
+              where reservation=? and request_id=? and dependency_generation=? and outcome='IN_FLIGHT'
+                and expires_at>clock_timestamp()
+              """).param(outcome.name()).param(id).param(probe.incident()).param(probe.generation()).update()!=1)
+            throw new JobDiscoveryTraffic.Stale();
+        });
       }
     };
   }

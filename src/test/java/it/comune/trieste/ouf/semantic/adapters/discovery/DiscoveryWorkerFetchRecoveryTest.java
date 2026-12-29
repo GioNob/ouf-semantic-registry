@@ -60,6 +60,54 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
   @Autowired DiscoveryRecoveryPolicy recovery;
   @TempDir Path mirrorFixture;
 
+  @Test void saturatedCatalogReleasesItsReservationBeforeTheSecondSearch(){
+    var first=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
+    var second=new LiveCatalogFetchFixture("second",2,"LOW",VALID);
+    first.expectSaturatedSlot();
+    var profile=new ProviderCapacityProfile("fixture","live","1",1,1,5,60,1);
+    List<SemanticDiscoveryProvider> configured=List.of(first.provider,second.provider);
+    var worker=new DiscoveryService(db,configured,parser,json,publicationTx,release,profile);
+    var request=queueProperty(worker);
+    db.sql("""
+        insert into ouf_sem.discovery_provider_capacity(installation,logical_provider,adapter,profile_version)
+        values('fixture','first','first','1')
+        """).update();
+    db.sql("""
+        insert into ouf_sem.discovery_provider_slot(installation,logical_provider,cell,reservation,request_id,
+          worker_generation,dependency_generation,expires_at,reconcile_at,outcome)
+        values('fixture','first',1,gen_random_uuid(),gen_random_uuid(),1,1,
+          now()+interval '30 seconds',now()+interval '60 seconds','IN_FLIGHT')
+        """).update();
+    second.describe(VALID,"<"+VALID+"> a <urn:property> .");
+    assertThat(worker.executeOne()).isOne();
+    assertThat(new DiscoveryJobService(db,worker,configured,json).status(request,actor))
+        .containsEntry("state","SUCCEEDED").containsEntry("sourceProviderIds",List.of("second"));
+    assertThat(db.sql("""
+        select a.outcome='DEFERRED' and d.active_request is null and d.attempts=0
+          and not exists(select from ouf_sem.discovery_provider_owner where request_id=a.request_id)
+        from ouf_sem.discovery_attempt a join ouf_sem.discovery_dependency d using(scope_subject,provider_id)
+        where a.request_id=? and a.provider_id='first'
+        """).param(request).query(Boolean.class).single()).isTrue();
+    first.verifySearches(1);
+    second.verifySearches(1);
+  }
+
+  @Test void rejectedIntentFailsOnlyOneJob(){
+    var gateway=new LiveCatalogFetchFixture(1);
+    gateway.failFirstSearch(ProviderFailurePolicy.code("INTENT_INVALID"));
+    List<SemanticDiscoveryProvider> providers=List.of(gateway.provider);
+    var worker=new DiscoveryService(db,providers,parser,json,publicationTx);
+    var jobs=new DiscoveryJobService(db,worker,providers,json);
+    var first=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    assertThat(jobs.status(first,actor)).containsEntry("state","FAILED").containsEntry("errorCode","INTENT_INVALID");
+    var next=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED");
+    assertThat(db.sql("select count(*) from ouf_sem.discovery_incident where scope_subject=?")
+        .param(actor).query(Long.class).single()).isZero();
+  }
+
   @Test void outageRemainsScopedAcrossRestartAndAdoptionRetainsTheSecondDeclaration(){
     var first=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
     var second=new LiveCatalogFetchFixture("second",2,"LOW",VALID);
@@ -1168,10 +1216,11 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
   void emptySearchPublishesWithoutSpendingOrResolvingRdfIncident(boolean legacy){
     var outage=new LiveCatalogFetchFixture(1,VALID);
     outage.reject(VALID,"PROVIDER_HTTP_503");
-    var once=new DiscoveryRecoveryPolicy(recovery.budget(),1,recovery.backoffSteps(),recovery.backoffCap(),
+    // Leave one attempt for the route probe. Ordinary searches cannot use exhausted budgets.
+    var two=new DiscoveryRecoveryPolicy(recovery.budget(),2,recovery.backoffSteps(),recovery.backoffCap(),
         0,recovery.workerLease(),recovery.slotRetry());
     java.util.function.Function<LiveCatalogFetchFixture,DiscoveryService> worker=g->new DiscoveryService(db,
-        List.of(g.provider),parser,json,publicationTx,release,capacity,DiscoverySourcePolicy.MIRROR_THEN_LIVE,once);
+        List.of(g.provider),parser,json,publicationTx,release,capacity,DiscoverySourcePolicy.MIRROR_THEN_LIVE,two);
     var first=worker.apply(outage);
     queueProperty(first);
     assertThat(first.executeOne()).isOne();
@@ -1180,7 +1229,10 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
           last_seen_at=last_seen_at-interval '2 hours',failed_route=case when ? then null else failed_route end
         where scope_subject=?
         """).param(legacy).param(actor).update();
-    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now() where scope_subject=?").param(actor).update();
+    db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now(),retry_not_before=now() where scope_subject=?")
+        .param(actor).update();
+    db.sql("update ouf_sem.discovery_request set state='CANCELLED',recovery_state='CANCELLED' where created_by_subject=?")
+        .param(actor).update();
     var empty=new LiveCatalogFetchFixture(1);
     var next=worker.apply(empty);
     for(int i=0;i<2;i++){
@@ -1198,7 +1250,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     empty.verifySearches(2);
     assertThat(first.executeOne()).isZero();
     outage.verifySearches(legacy?2:1);
-    outage.verifyFetches(VALID,legacy?1:2);
+    outage.verifyFetches(VALID,2);
     // The predecessor admits and an operator can resume only this suspended state.
     assertThat(db.sql("""
         select d.state='PAUSED_EXHAUSTED' and ouf_sem.discovery_operator_recoverable(d.state,i.code)
@@ -1218,6 +1270,30 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
       assertThat(db.sql("select state from ouf_sem.discovery_incident where scope_subject=?")
           .param(actor).query(String.class).single()).isEqualTo("RESOLVED");
     }
+  }
+
+  @Test void freshJobWaitsForProofWithoutRenewingTheExhaustedJob(){
+    var gateway=new LiveCatalogFetchFixture(1,VALID);
+    gateway.failFirstSearch(ProviderFailurePolicy.http(503,null,Clock.systemUTC()));
+    gateway.describe(VALID,"<"+VALID+"> a <urn:property> .");
+    var once=new DiscoveryRecoveryPolicy(recovery.budget(),1,recovery.backoffSteps(),recovery.backoffCap(),
+        0,recovery.workerLease(),recovery.slotRetry());
+    var worker=new DiscoveryService(db,List.of(gateway.provider),parser,json,publicationTx,release,capacity,
+        DiscoverySourcePolicy.MIRROR_THEN_LIVE,once);
+    var jobs=new DiscoveryJobService(db,worker,List.of(gateway.provider),json);
+    var original=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    var next=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    assertThat(jobs.status(next,actor)).containsEntry("recoveryState","RETRY_WAIT").containsEntry("attemptCount",0);
+    gateway.verifySearches(1);
+    db.sql("update ouf_sem.discovery_incident set last_seen_at=now()-interval '2 hours' where scope_subject=?")
+        .param(actor).update();
+    db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(next).update();
+    assertThat(worker.executeOne()).isOne();
+    gateway.verifySearches(3);
+    assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED");
+    assertThat(jobs.status(original,actor)).containsEntry("recoveryState","PAUSED_EXHAUSTED").containsEntry("attemptCount",1);
   }
 
   @Test void persistentRdfOutageSurvivesRestartAndIdleProbe(){
@@ -1243,6 +1319,31 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
         .containsEntry("state","OPEN").containsEntry("failed_route","fetch");
     gateway.verifySearches(1);
     gateway.verifyFetches(VALID,2);
+    assertThat(restart.get().executeOne()).isZero();
+    gateway.verifyFetches(VALID,2);
+    db.sql("update ouf_sem.discovery_incident set last_seen_at=now()-interval '2 hours' where scope_subject=?")
+        .param(actor).update();
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now()+interval '1 hour' where scope_subject=?")
+        .param(actor).update();
+    assertThat(restart.get().executeOne()).isZero();
+    gateway.verifyFetches(VALID,2);
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now() where scope_subject=?").param(actor).update();
+    var restored=new LiveCatalogFetchFixture(1,VALID);
+    restored.describe(VALID,"<"+VALID+"> a <urn:property> .");
+    var recovered=new DiscoveryService(db,List.of(restored.provider),parser,json,publicationTx,release,capacity,
+        DiscoverySourcePolicy.MIRROR_THEN_LIVE,once);
+    assertThat(recovered.executeOne()).isZero();
+    restored.verifySearches(0);
+    restored.verifyFetches(VALID,1);
+    assertThat(db.sql(incident).param(actor).query().singleRow()).containsEntry("state","RESOLVED");
+    assertThat(db.sql("""
+        select state='HEALTHY' and cumulative_attempts=3 and incident_id is null
+        from ouf_sem.discovery_dependency where scope_subject=?
+        """).param(actor).query(Boolean.class).single()).isTrue();
+    var next=queueProperty(recovered);
+    assertThat(recovered.executeOne()).isOne();
+    assertThat(db.sql("select state from ouf_sem.discovery_request where request_id=?")
+        .param(next).query(String.class).single()).isEqualTo("SUCCEEDED");
   }
 
   @ParameterizedTest @ValueSource(strings={"search","fetch","ontology","blocked"})
@@ -1324,7 +1425,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
       public String providerId(){return "TEST";}
       public List<Candidate> search(Query query){
         calls.incrementAndGet();
-        throw new BoundedGatewayClient.ProviderFailure(ProviderFailurePolicy.http(429,"14400",Clock.systemUTC()));
+        throw new BoundedGatewayClient.ProviderFailure(ProviderFailurePolicy.http(429,"93600",Clock.systemUTC()));
       }
     };
     var worker=new DiscoveryService(db,List.of(provider),parser,json,publicationTx);
