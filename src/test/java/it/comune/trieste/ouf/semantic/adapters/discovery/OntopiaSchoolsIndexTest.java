@@ -207,12 +207,26 @@ class OntopiaSchoolsIndexTest {
     assertThat(legacy.recommendedRef()).isEqualTo(SCHOOL + "Sede");
     assertThat(legacy.candidates().getFirst().evidence()).extracting(Evidence::code)
         .containsExactly("REFERENCE_INSTITUTION_CODE", "SITE_FLAG");
+    var institution = legacy.candidates().getLast();
+    assertThat(institution.evidence()).isEqualTo(legacy.candidates().getFirst().evidence());
+    assertThat(institution.gaps()).containsExactly("ROW_IDENTITY_DISTINCT_FROM_REFERENCE_INSTITUTION_UNRESOLVED");
+
+    // A reference code names a related entity. Neither heading names its class
+    // or a property with that domain, so CSV must not inherit the legacy heuristic.
     var csv = ontology.rowClasses(request);
     assertThat(csv.recommendedRef()).isNull();
-    assertThat(csv.candidates()).extracting(RowClass::classRef)
+    assertThat(csv.candidates()).extracting(RowClass::classRef).containsExactly(SCHOOL + "Sede");
+    assertThat(csv.candidates().getFirst().evidence()).extracting(Evidence::code, Evidence::ordinal)
+        .containsExactly(tuple("COLUMN_CLASS_LABEL_CONTAINED", 1));
+
+    // The mirror declares IstituzioneScolastica as the domain of "Ha sede".
+    var link = new it.comune.trieste.ouf.semantic.application.TableDiscovery.Column(0, "Ha sede", DataType.IRI, 2L);
+    var linked = ontology.rowClasses(new RowClassesRequest(request.analysisId(), profile, request.catalogHash(),
+        new ProfileSummary(2L, List.of(link, columns.get(1))), List.of()));
+    assertThat(linked.candidates()).extracting(RowClass::classRef)
         .containsExactly(SCHOOL + "Sede", SCHOOL + "IstituzioneScolastica");
-    assertThat(csv.candidates().getFirst().evidence()).extracting(Evidence::code)
-        .containsExactly("COLUMN_CLASS_LABEL_CONTAINED");
-    assertThat(csv.candidates().getLast()).isEqualTo(legacy.candidates().getLast());
+    assertThat(linked.candidates().getLast().definition()).isEqualTo(institution.definition());
+    assertThat(linked.candidates().getLast().evidence()).containsExactly(new Evidence("DOMAIN_COMPATIBLE", 0,
+        Map.of("propertyIri", SCHOOL + "haSede", "domain", institution.classRef(), "dataType", DataType.IRI, "nonNullCount", 2L)));
   }
 }

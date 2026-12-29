@@ -1667,20 +1667,54 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
       var status=new DiscoveryJobService(db,worker,configured,json).status(id,actor);
       assertThat(status).containsEntry("attemptCount",round);
       if(round<3){
-        assertThat(status).containsEntry("recoveryState","RETRY_WAIT");
-        assertThat(db.sql("""
-            select not (provider_policy @> '{"roundStarted":true}'::jsonb)
-              and r.next_attempt_at>=max(a.started_at)+make_interval(secs=>?)
-            from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
-            where r.request_id=? group by r.request_id
-            """).param(round==1?600:15).param(id).query(Boolean.class).single()).isTrue();
+        assertThat(status).containsEntry("state","PENDING").containsEntry("recoveryState","RETRY_WAIT")
+            .containsEntry("missingProviderIds",List.of("first","second"));
+        var waits=catalogRoundWaits(id);
+        assertThat(waits).extracting(row->row.get("provider_id")).containsExactly("first","second");
+        for(var wait:waits){
+          assertThat(wait).containsEntry("round_closed",true).containsEntry("state","RETRY_WAIT")
+              .containsEntry("catalog_state","WAITING").containsEntry("catalog_wait","RETRY_WAIT")
+              .containsEntry("attempts",round).containsEntry("outcome","TRANSIENT").containsEntry("code","PROVIDER_HTTP_503");
+          if(round==1)assertThat(wait).containsEntry("full_retry_after",true).containsEntry("first_due",true);
+          else assertThat(wait).containsEntry("second_backoff",true);
+        }
         assertThat(worker.executeOne()).isZero();
+        var restarted=new DiscoveryService(db,configured,parser,json,publicationTx,release,capacity);
+        assertThat(restarted.executeOne()).isZero();
+        assertThat(catalogRoundWaits(id)).isEqualTo(waits);
+        if(round==1){
+          // Wake only the job. Admission must restore the same deadline without a new dispatch.
+          db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
+          assertThat(restarted.executeOne()).isOne();
+          assertThat(catalogRoundWaits(id)).isEqualTo(waits);
+        }
         db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now(),retry_not_before=now() where scope_subject=?")
             .param(actor).update();
         db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
       }else assertThat(status).containsEntry("state","SUCCEEDED").containsEntry("candidateCount",1L);
       fixtures.forEach(f->f.verifySearches(1));
     }
+  }
+
+  private List<Map<String,Object>> catalogRoundWaits(UUID id){
+    // The mock bypasses dispatch, so each 503 is charged and closed in turn.
+    // Each hint runs from its own completion. The first eligible catalog wakes the job.
+    return db.sql("""
+        select a.provider_id,a.started_at,a.completed_at,a.outcome,a.code,d.state,d.attempts,
+          d.retry_not_before,d.next_attempt_at,r.next_attempt_at as job_due,r.attempt_count,r.state as job_state,
+          r.recovery_state,r.budget_deadline,r.provider_policy->'catalogStates'->>a.provider_id as catalog_state,
+          r.provider_policy->'catalogWaits'->>a.provider_id as catalog_wait,
+          not (r.provider_policy @> '{"roundStarted":true}'::jsonb)
+            and r.provider_policy @> '{"catalogRoundWait":true}'::jsonb as round_closed,
+          d.retry_not_before>=a.completed_at+interval '600 seconds'
+            and d.next_attempt_at>=d.retry_not_before as full_retry_after,
+          r.next_attempt_at=min(d.next_attempt_at) over () as first_due,
+          d.next_attempt_at>=a.completed_at+interval '15 seconds'
+            and r.next_attempt_at>=a.completed_at+interval '15 seconds' as second_backoff
+        from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+        join ouf_sem.discovery_dependency d using(scope_subject,provider_id,generation)
+        where r.request_id=? order by a.provider_id
+        """).param(id).query().listOfRows();
   }
 
   @ParameterizedTest @ValueSource(ints={6,7})
