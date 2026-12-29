@@ -11,7 +11,7 @@ import java.time.*;
 /** Driven only by the catalog scheduler, after admission. Never owns the serving state. */
 final class OntopiaPublicationWorker {
   enum Phase { PENDING, WAITING_FOR_FRAME, WAITING_FOR_ACK, FOLLOWING, PREPARING, PUBLISHING,
-               PAUSED, EXHAUSTED, REJECTED, PUBLISHED }
+               PAUSED, REJECTED, PUBLISHED }
 
   private final LiveCatalog live;
   private final OntopiaPublication publisher;
@@ -19,7 +19,6 @@ final class OntopiaPublicationWorker {
   private final RowModelCatalogAttempts loads;
   private volatile Phase phase = Phase.PENDING;
   private Instant next = Instant.EPOCH;
-  private Instant storageDeadline;
   private int storageFailures;
 
   OntopiaPublicationWorker(LiveCatalog live, RowModelCatalogAttempts loads, OntopiaMirrorProvider discovery) {
@@ -35,7 +34,7 @@ final class OntopiaPublicationWorker {
     try {
       switch (phase) {
         case PUBLISHED -> { return ready; }
-        case REJECTED, EXHAUSTED, PAUSED -> { if (Instant.now().isBefore(next)) return ready; }
+        case REJECTED, PAUSED -> { if (loads.now().isBefore(next)) return ready; }
         case WAITING_FOR_ACK -> { if (live.latest().pending()) return ready; }
         case PENDING, FOLLOWING, WAITING_FOR_FRAME -> { }
         case PREPARING, PUBLISHING -> { return ready; }
@@ -47,9 +46,6 @@ final class OntopiaPublicationWorker {
       var ticket = budget.begin(identity);
       storageFailures = 0;
       return run(catalog, ready, budget, ticket, generation);
-    } catch (Exhausted spent) {
-      next = spent.next;
-      phase = Phase.EXHAUSTED;
     } catch (Rejected refused) {
       next = refused.next;
       phase = Phase.REJECTED;
@@ -57,21 +53,15 @@ final class OntopiaPublicationWorker {
       next = busy.next;
       phase = next.equals(Instant.EPOCH) ? Phase.FOLLOWING : Phase.PAUSED;
     } catch (ArtifactService.Conflict denied) {
-      next = RowModelCatalogAttempts.retryAt(Instant.now(), RowModelFailure.DELAYS.length);
+      next = RowModelCatalogAttempts.retryAt(loads.now(), RowModelFailure.DELAYS.length);
       phase = DiscoveryFrame.DENIED.equals(denied.getMessage()) ? Phase.WAITING_FOR_FRAME : Phase.REJECTED;
     } catch (RuntimeException unavailable) {
       // The store itself is unreachable. Leave any outstanding durable lease intact.
-      if (!RowModelFailure.temporaryDatabase(unavailable)) {
-        next = RowModelCatalogAttempts.retryAt(Instant.now(), RowModelFailure.DELAYS.length);
-        phase = Phase.REJECTED;
-      }
-      else {
-        var now = Instant.now();
-        if (storageFailures == 0) storageDeadline = now.plus(Duration.ofHours(24));
-        next = RowModelCatalogAttempts.retryAt(now, ++storageFailures);
-        phase = storageFailures >= 128 || !now.isBefore(storageDeadline) ? Phase.EXHAUSTED : Phase.PAUSED;
-        if (phase == Phase.EXHAUSTED) next = RowModelCatalogAttempts.retryAt(now, RowModelFailure.DELAYS.length);
-      }
+      boolean temporary = RowModelFailure.temporaryDatabase(unavailable);
+      storageFailures = temporary ? Math.min(storageFailures + 1, RowModelFailure.DELAYS.length)
+          : RowModelFailure.DELAYS.length;
+      next = RowModelCatalogAttempts.retryAt(loads.now(), storageFailures);
+      phase = temporary ? Phase.PAUSED : Phase.REJECTED;
     }
     return ready;
   }
@@ -105,11 +95,11 @@ final class OntopiaPublicationWorker {
       boolean transientFailure = failure instanceof Temporary || failure instanceof NoSuchFileException
           || failure instanceof RowModelGateway.Unavailable || RowModelFailure.transientDatabase(failure);
       if (failure instanceof RowModelGateway.Unavailable gateway)
-        next = budget.failed(ticket, null, Instant.now().plus(gateway.retryAfter));
+        next = budget.failed(ticket, null, loads.now().plus(gateway.retryAfter));
       else if (failure instanceof Temporary wait && !wait.next.equals(Instant.EPOCH))
         next = budget.failed(ticket, null, wait.next);
       else next = budget.failed(ticket, transientFailure ? null : rejection(failure));
-      phase = !transientFailure ? Phase.REJECTED : ticket.expired(Instant.now()) ? Phase.EXHAUSTED : Phase.PAUSED;
+      phase = transientFailure ? Phase.PAUSED : Phase.REJECTED;
       return ready;
     }
   }

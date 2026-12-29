@@ -89,10 +89,10 @@ class RowModelCatalogStartupTest {
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
-  void drainedFrameOrSpentPublicationBudgetStillServesInstalledCatalog(boolean exhausted) {
+  void drainedFrameOrPausedPublicationStillServesInstalledCatalog(boolean paused) {
     var db = mock(JdbcTemplate.class);
     var service = mock(DiscoveryService.class);
-    if (exhausted) when(service.requireActiveFrame()).thenReturn(1L);
+    if (paused) when(service.requireActiveFrame()).thenReturn(1L);
     else when(service.requireActiveFrame()).thenThrow(new ArtifactService.Conflict(DiscoveryFrame.DENIED));
     var publisher = new OntopiaPublication(db, service, settings, "D-180");
     var live = spy(new LiveCatalog(db, "tenant-a", publisher));
@@ -107,7 +107,8 @@ class RowModelCatalogStartupTest {
     }).when(attempts).publish(any(), any());
     var budget = mock(RowModelCatalogAttempts.class);
     when(attempts.publication(anyString(),eq(1L))).thenReturn(budget);
-    if (exhausted) when(budget.begin(anyString())).thenThrow(new RowModelCatalog.Exhausted());
+    when(attempts.now()).thenReturn(Instant.EPOCH);
+    if (paused) when(budget.begin(anyString())).thenThrow(new RowModelCatalog.Temporary(Instant.EPOCH.plusSeconds(900)));
     var catalog = new RowModelCatalog(temp.resolve("release"), temp.resolve("catalog"), settings,
         outbox, new OntopiaMirrorProvider(settings), attempts, live);
     var app = mock(ApplicationAvailability.class);
@@ -118,10 +119,10 @@ class RowModelCatalogStartupTest {
     assertThat(HttpCodeStatusMapper.DEFAULT.getStatusCode(health.health().getStatus())).isEqualTo(200);
     assertThat(catalog.poll()).isSameAs(base);
     assertThat(catalog.snapshot()).isSameAs(base);
-    assertThat(catalog.publicationPhase()).isEqualTo(exhausted
-        ? OntopiaPublicationWorker.Phase.EXHAUSTED : OntopiaPublicationWorker.Phase.WAITING_FOR_FRAME);
+    assertThat(catalog.publicationPhase()).isEqualTo(paused
+        ? OntopiaPublicationWorker.Phase.PAUSED : OntopiaPublicationWorker.Phase.WAITING_FOR_FRAME);
     assertThat(base.live()).isSameAs(live);
-    if (exhausted) verify(budget).begin(anyString());
+    if (paused) verify(budget).begin(anyString());
     else verifyNoInteractions(budget);
     verify(outbox).observe(base);
     verify(live, never()).recordRelease(any());
@@ -426,7 +427,7 @@ class RowModelCatalogStartupTest {
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
-  void restartHonoursDelayAndPublicationLimits(boolean publication) {
+  void restartHonoursDelayAndResumesBeyondBothFormerLimits(boolean publication) {
     var db = mock(JdbcTemplate.class);
     var tx = new org.springframework.transaction.support.TransactionTemplate(
         mock(org.springframework.transaction.PlatformTransactionManager.class));
@@ -436,6 +437,7 @@ class RowModelCatalogStartupTest {
     var hold = now.plus(Duration.ofHours(4));
     var id = java.util.UUID.randomUUID();
     String table = publication ? "ontopia_publication_attempt" : "row_model_catalog_load";
+    when(db.queryForObject(contains("discovery_frame"),eq(Boolean.class),eq(1L))).thenReturn(true);
     String key = publication ? RowModelCatalogAttempts.operation("tenant-a","pins") : "tenant-a";
     when(db.queryForObject(contains(table), any(RowMapper.class), eq(key)))
         .thenReturn(new RowModelCatalogAttempts.Attempt(id, 12, deadline, hold, "PAUSED", null),
@@ -454,13 +456,6 @@ class RowModelCatalogStartupTest {
     assertThatThrownBy(() -> later.publish(resumed, () -> fail("lost lease")))
         .isInstanceOf(RowModelCatalog.Temporary.class);
     when(db.update(contains("rejected_pin=?"), any(), any(), any(), any(), any(), any())).thenReturn(1);
-    if (publication) {
-      assertThatThrownBy(() -> attempts.begin("pins")).isInstanceOf(RowModelCatalog.Exhausted.class);
-      assertThatThrownBy(() -> later.begin("pins")).isInstanceOf(RowModelCatalog.Exhausted.class);
-      verify(db).update(contains("set state='EXHAUSTED'"),eq(key));
-      verify(db,times(1)).update(contains("attempts=attempts+1"),any(),any(),eq(key));
-      return;
-    }
     for (int expected : new int[]{129, 2}) {
       var ticket = attempts.begin("pins");
       assertThat(ticket.number()).isEqualTo(expected);
@@ -474,5 +469,31 @@ class RowModelCatalogStartupTest {
       var next = RowModelCatalogAttempts.retryAt(now, ++number);
       assertThat(next).isBetween(now.plusSeconds(delay), now.plusMillis(delay * 1200L));
     }
+  }
+
+  @Test void rejectedPublicationWaitsUntilItsStoredRetryThenCanCommitAfterTwoDays() {
+    var db = mock(JdbcTemplate.class);
+    var tx = new TransactionTemplate(mock(org.springframework.transaction.PlatformTransactionManager.class));
+    var now = Instant.parse("2026-12-15T00:00:00Z");
+    var deadline = now.minus(Duration.ofHours(24));
+    var retry = now.plusSeconds(900);
+    when(db.queryForObject(contains("discovery_frame"),eq(Boolean.class),eq(7L))).thenReturn(true);
+    var prior = new RowModelCatalogAttempts.Attempt(java.util.UUID.randomUUID(), 170, deadline, retry,
+        "BLOCKED", "ONTOPIA_EMPTY_SCOPE");
+    when(db.queryForObject(contains("ontopia_publication_attempt"), any(RowMapper.class), anyString()))
+        .thenReturn(prior);
+    var clock = Clock.fixed(now, java.time.ZoneOffset.UTC);
+    var early = new RowModelCatalogAttempts(db, tx, "tenant-a", clock).publication("pins", 7);
+    assertThatThrownBy(() -> early.begin("pins")).isInstanceOfSatisfying(RowModelCatalog.Rejected.class,
+        e -> assertThat(e.next).isEqualTo(retry));
+    var due = new RowModelCatalogAttempts(db, tx, "tenant-a", Clock.offset(clock, Duration.ofMinutes(15)))
+        .publication("pins", 7);
+    var ticket = due.begin("pins");
+    assertThat(ticket.number()).isEqualTo(171);
+    assertThat(ticket.rejected()).isEqualTo("ONTOPIA_EMPTY_SCOPE");
+    when(db.update(contains("delete from"), anyString(), eq(ticket.token()), any())).thenReturn(1);
+    var admission = mock(Runnable.class);
+    due.publish(ticket, admission);
+    verify(admission).run();
   }
 }

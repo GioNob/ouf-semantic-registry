@@ -81,6 +81,31 @@ abstract class OntopiaRuntimeFixture extends IsolatedDiscoveryContext {
 }
 
 class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
+  // The actual Onboarding call is in the outbox, after admission. Every retry
+  // must announce the very same set and event, even across a window change.
+  private void onboardingReturnsAfter48Hours(RowModelCatalog worker, RowModelCatalog.Release release) {
+    var gateway = mock(RowModelGateway.class);
+    var start = clock.instant();
+    var now = new java.util.concurrent.atomic.AtomicReference<>(start);
+    var events = new HashSet<String>();
+    doAnswer(call -> {
+      events.add(read(call.getArgument(0,byte[].class)).required("eventId").asText());
+      if (now.get().isBefore(start.plus(Duration.ofHours(48)))) throw new RowModelGateway.Unavailable(Duration.ZERO);
+      return null;
+    }).when(gateway).catalogChanged(any());
+    for (int step=0; step<=160; step++) {
+      now.set(start.plusSeconds(step * 1080L));
+      var queue = new RowModelOutbox(db,tx,TENANT,"e".repeat(64),Clock.fixed(now.get(),ZoneOffset.UTC));
+      var current = worker.poll().revision();
+      assertThat(current).isEqualTo(release.revision());
+      queue.deliver(gateway,current);
+      assertThat(queue.pending()).isEqualTo(step < 160 ? 1 : 0);
+    }
+    verify(gateway,times(161)).catalogChanged(any());
+    assertThat(events).hasSize(1);
+    assertThat(db.queryForObject("select count(*) from ouf_sem.ontopia_release",Integer.class)).isOne();
+  }
+
   private void emptyExclusionsAndDurableRejection(RowModelGateway gateway) throws Exception {
     var dir = temp.resolve("clean");
     RowModelMirror.load(dir, LiveCatalogTest.TURTLE + """
@@ -99,7 +124,7 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
         """, Integer.class, published.view().catalog().publicationSetId(),
         "https://w3id.org/italia/controlled-vocabulary/test/item",
         "https://w3id.org/italia/controlled-vocabulary/test/id")).isZero();
-    assertThat(publication(dir)).isEqualTo(Map.of("status","PUBLISHED","commit","a".repeat(40),
+    assertThat(publication(dir)).isEqualTo(Map.of("status","PUBLISHED","incidentOpen",false,"commit","a".repeat(40),
         "manifestSha256",RowModelMirror.settings(dir).manifestSha256(),
         "classes",2L,"properties",2L,"relations",0L,"excluded",List.of()));
     var changed = temp.resolve("changed");
@@ -150,16 +175,16 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
     serving(interrupted,base);
     var retry = db.queryForObject("select next_at from ouf_sem.ontopia_publication_attempt",
         java.sql.Timestamp.class);
-    assertThat(publication(first)).isEqualTo(Map.of("status","WAITING","reason","PUBLICATION_PAUSED",
+    assertThat(publication(first)).isEqualTo(Map.of("status","WAITING","incidentOpen",false,"reason","PUBLICATION_PAUSED",
         "retryAt",retry.toInstant().toString()));
     assertThat(db.queryForObject("select count(*) from ouf_sem.semantic_publication_set",Integer.class)).isZero();
     assertThat(queue().pending()).isZero();
     assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_publication_attempt",Integer.class)).isEqualTo(2);
     assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_catalog_load",Integer.class)).isZero();
-    // An unattended restart can use the last reservation but cannot replenish it.
+    // Both former limits have passed. Restarts and concurrent polls see the same open incident.
     db.update("""
-        update ouf_sem.ontopia_publication_attempt set next_at=now(), attempts=126,
-          deadline=now()+interval '1 hour', failing_since=now()-interval '23 hours'
+        update ouf_sem.ontopia_publication_attempt set next_at=now(), attempts=170,
+          deadline=now()-interval '24 hours', failing_since=now()-interval '48 hours'
         """);
     var since = db.queryForObject("select failing_since from ouf_sem.ontopia_publication_attempt",java.sql.Timestamp.class).toInstant();
     var delayed = worker(first,1,broken);
@@ -167,10 +192,11 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
     serving(delayed,base);
     assertThat(delayed.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PAUSED);
     assertThat(db.queryForObject("""
-        select state='PAUSED' and attempts=127 and failing_since=? and next_at > now()+interval '14 minutes'
+        select state='PAUSED' and attempts=171 and failing_since=? and next_at > now()+interval '14 minutes'
         from ouf_sem.ontopia_publication_attempt
         """,Boolean.class,java.sql.Timestamp.from(since))).isTrue();
     assertThat(worker(first,1,queue()).poll().revision()).isEqualTo(base.revision());
+    assertThat(publication(first)).containsEntry("incidentOpen",true);
     db.update("update ouf_sem.ontopia_publication_attempt set next_at=now()");
     var leader = spy(publisher(first));
     var preparing = new CountDownLatch(1);
@@ -186,6 +212,7 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
       var pending = pool.submit(primary::poll);
       try {
         assertThat(preparing.await(10,TimeUnit.SECONDS)).isTrue();
+        assertThat(publication(first)).containsEntry("incidentOpen",true);
         serving(primary,base);
         assertThat(replica.poll()).isSameAs(base);
         serving(replica,base);
@@ -195,7 +222,8 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
     serving(primary,release);
     serving(replica,release);
     assertThat(replica.poll().evaluator().table().property(B+"inversa").domains()).containsExactly(A+"Strumento");
-    assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_release",Integer.class)).isEqualTo(128);
+    assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_release",Integer.class)).isEqualTo(172);
+    assertThat(publication(first)).containsEntry("incidentOpen",false);
     assertThat(db.queryForObject("select count(*) from ouf_sem.ontopia_publication_attempt",Integer.class)).isZero();
     assertThatThrownBy(() -> attempts.publish(lost, () -> fail("expired worker"))).isInstanceOf(RowModelCatalog.Temporary.class);
     var set = release.view().catalog().publicationSetId();
@@ -203,9 +231,8 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
     assertThat(release.evaluator().table().property(B+"inversa").domains()).containsExactly(A+"Strumento");
     assertThat(worker(first,1,queue()).poll().view()).isEqualTo(release.view());
     assertThat(queue().pending()).isOne();
+    onboardingReturnsAfter48Hours(primary,release);
     var gateway = mock(RowModelGateway.class);
-    queue().deliver(gateway, release.revision());
-    verify(gateway).catalogChanged(any());
 
     var second = temp.resolve("second");
     RowModelMirror.load(second, TTL.replace("Focale", "Focale aggiornata")
@@ -218,7 +245,7 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
     var change = worker(second,2,queue());
     acknowledgeBase(change,gateway);
     var next = change.poll();
-    assertThat(publication(second)).isEqualTo(Map.of("status","PUBLISHED","commit","a".repeat(40),
+    assertThat(publication(second)).isEqualTo(Map.of("status","PUBLISHED","incidentOpen",false,"commit","a".repeat(40),
         "manifestSha256",RowModelMirror.settings(second).manifestSha256(),
         "classes",3L,"properties",6L,"relations",0L,"excluded",List.of(
             Map.of("iri",B+"ciclo","reason","Dominio mancante"),
@@ -246,13 +273,14 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
     var rollback = worker(first,3,queue());
     var previous = acknowledgeBase(rollback,gateway);
     assertThat(rollback.poll()).isSameAs(previous);
-    assertThat(publication(first)).isEqualTo(Map.of("status","REJECTED","reason","ONTOPIA_SUPERSEDED"));
+    assertThat(publication(first)).containsEntry("status","REJECTED").containsEntry("reason","ONTOPIA_SUPERSEDED")
+        .containsEntry("incidentOpen",false).containsKey("retryAt");
     serving(rollback,previous);
     db.update("update ouf_sem.ontopia_publication_attempt set next_at=now()");
     var restarted = worker(first,3,queue());
     serving(restarted,restarted.poll());
     assertThat(restarted.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.REJECTED);
-    assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_publication_attempt",Integer.class)).isOne();
+    assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_publication_attempt",Integer.class)).isEqualTo(2);
     assertThat(db.queryForObject("select count(*) from ouf_sem.ontopia_release",Integer.class)).isEqualTo(2);
     emptyExclusionsAndDurableRejection(gateway);
   }

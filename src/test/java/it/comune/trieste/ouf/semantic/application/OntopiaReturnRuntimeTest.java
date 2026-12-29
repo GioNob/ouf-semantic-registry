@@ -136,13 +136,17 @@ class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
     acknowledgeBase(early,gateway);
     early.poll();
     assertThat(publication(first)).containsEntry("reason","ONTOPIA_SUPERSEDED");
+    var retired = new RowModelCatalogAttempts(db,tx,TENANT,clock).publication(publisher(first).identity(),2);
+    db.update("update ouf_sem.ontopia_publication_attempt set failing_since=now()-interval '24 hours'");
+    assertThat(publication(first)).containsEntry("incidentOpen",true).containsEntry("reason","ONTOPIA_SUPERSEDED");
     activate(first,2);
+    assertThatThrownBy(() -> retired.begin("pins")).hasMessage(DiscoveryFrame.DENIED);
     assertThat(publication(first)).containsEntry("status","PENDING");
     var returned = resumeOnce(first);
     assertThat(returned).isNotEqualTo(original);
     assertThat(db.queryForObject("""
         select count(*) from ouf_sem.ontopia_publication_attempt
-        where frame_generation=2 and state='BLOCKED' and rejected_pin='ONTOPIA_SUPERSEDED'
+        where frame_generation=2 and state='SUPERSEDED' and token is null and rejected_pin='ONTOPIA_SUPERSEDED'
         """,Integer.class)).isOne();
     assertThat(db.queryForObject("""
         select count(*) from ouf_sem.ontopia_result where publication_set_id=? and previous_revision=?

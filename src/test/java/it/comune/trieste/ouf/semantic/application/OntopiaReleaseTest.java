@@ -4,7 +4,9 @@ import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
+import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.nio.file.*;
+import java.time.*;
 import java.util.*;
 import org.springframework.boot.availability.*;
 import org.springframework.boot.health.actuate.endpoint.HttpCodeStatusMapper;
@@ -191,7 +193,7 @@ class OntopiaReleaseTest {
 
   @org.junit.jupiter.params.ParameterizedTest
   @org.junit.jupiter.params.provider.ValueSource(strings={"prepare","fence","publish","outbox","catalog","verify",
-      "ONTOPIA_SCOPE_CHANGED","ONTOPIA_SUPERSEDED","ONTOPIA_EMPTY_SCOPE","exhausted","revoked","slow"})
+      "ONTOPIA_SCOPE_CHANGED","ONTOPIA_SUPERSEDED","ONTOPIA_EMPTY_SCOPE","revoked","slow"})
   void interruptedStagesNeverInstallAPartialView(String interruption) throws Exception {
     var dir = temp.resolve("mirror");
     RowModelMirror.load(dir, TTL);
@@ -206,6 +208,7 @@ class OntopiaReleaseTest {
     doNothing().when(live).recordRelease(any());
     var attempts = mock(RowModelCatalogAttempts.class);
     var loads = mock(RowModelCatalogAttempts.class);
+    when(loads.now()).thenReturn(Instant.EPOCH);
     when(loads.publication(anyString(),eq(1L))).thenReturn(attempts);
     doAnswer(call -> { call.getArgument(1,Runnable.class).run(); return null; })
         .when(loads).publish(any(),any());
@@ -272,17 +275,6 @@ class OntopiaReleaseTest {
         assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
         return;
       }
-      case "exhausted" -> {
-        when(attempts.begin(anyString())).thenThrow(new RowModelCatalog.Exhausted(java.time.Instant.EPOCH))
-            .thenReturn(attempt);
-        assertThat(worker.poll()).isSameAs(base);
-        assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.EXHAUSTED);
-        verify(publisher,never()).prepare(any(),any(),any());
-        serving.run();
-        assertThat(worker.poll()).isNotSameAs(base);
-        assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
-        return;
-      }
       case "prepare" -> doThrow(failure).doCallRealMethod().when(publisher).prepare(any(),any(),any());
       case "fence" -> doThrow(failure).doCallRealMethod().when(live).fence(any());
       case "publish" -> doThrow(failure).doNothing().when(db).execute(contains("insert into ouf_sem.semantic_publication_member"));
@@ -309,6 +301,83 @@ class OntopiaReleaseTest {
     clearInvocations(publisher, attempts);
     for (int i = 0; i < 10; i++) assertThat(restart.poll()).isSameAs(release);
     verifyNoInteractions(publisher, attempts);
+  }
+
+  @Test void sameIncidentFrom24HoursThroughTheRecheckWithThePublicReason() {
+    var since = Instant.parse("2026-12-01T10:00:00Z");
+    var day = since.plus(Duration.ofHours(24));
+    var next = day.plusSeconds(900);
+    var reason = "ONTOPIA_EMPTY_SCOPE";
+    assertThat(OntopiaPublicationStatus.reservation("PAUSED",next,null,since,day.minusNanos(1)))
+        .containsEntry("incidentOpen",false);
+    assertThat(OntopiaPublicationStatus.reservation("PAUSED",next,null,since,day))
+        .containsEntry("incidentOpen",true).containsEntry("status","WAITING");
+    assertThat(OntopiaPublicationStatus.reservation("BLOCKED",next,reason,since,day))
+        .containsEntry("incidentOpen",true).containsEntry("retryAt",next.toString()).containsEntry("reason",reason);
+    assertThat(OntopiaPublicationStatus.reservation("BUILDING",next.plusSeconds(300),reason,since,next))
+        .containsEntry("incidentOpen",true).containsEntry("reason",reason).doesNotContainKey("retryAt");
+  }
+
+  @Test void publishesAutomaticallyAfter48HoursWithoutOnboarding() throws Exception {
+    var start = Instant.parse("2026-12-01T10:00:00Z");
+    var recovered = start.plus(Duration.ofHours(48));
+    var clock = mock(Clock.class);
+    var now = new java.util.concurrent.atomic.AtomicReference<>(start);
+    when(clock.instant()).thenAnswer(call -> now.get());
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var tx = new org.springframework.transaction.support.TransactionTemplate(
+        mock(org.springframework.transaction.PlatformTransactionManager.class));
+    var loads = new RowModelCatalogAttempts(db, tx, "tenant", clock);
+    when(db.queryForObject(contains("discovery_frame"),eq(Boolean.class),eq(7L))).thenReturn(true);
+    var publisher = mock(OntopiaPublication.class);
+    when(publisher.identity()).thenReturn("pins");
+    when(publisher.checkFrame()).thenReturn(7L);
+    var live = spy(new LiveCatalog(db,"tenant",publisher));
+    var head = new LiveCatalog.Head(null,0,new LiveCatalog.Previous(1,1,null,null,null,0));
+    doReturn(head).when(live).latest();
+    var ready = new RowModelCatalog.Release(new RowModelCatalog.Pins(1,"base","mirror"),null,null,null);
+    var plan = new OntopiaPublication.Plan(UUID.randomUUID(),"mirror","commit","[]",7);
+    when(publisher.prepare(any(),eq(head),isNull())).thenAnswer(call -> {
+      if (now.get().isBefore(recovered)) throw new RowModelGateway.Unavailable(Duration.ZERO);
+      return plan;
+    });
+    var catalog = mock(RowModelCatalog.class);
+    var published = mock(RowModelCatalog.Release.class);
+    when(catalog.publish(any(),any(),eq(ready),eq(head),eq(plan))).thenAnswer(call -> {
+      call.getArgument(0,RowModelCatalogAttempts.class).publish(call.getArgument(1), () -> {});
+      return published;
+    });
+    var count = new java.util.concurrent.atomic.AtomicInteger();
+    var next = new java.util.concurrent.atomic.AtomicReference<>(start);
+    when(db.queryForObject(contains("ontopia_publication_attempt"),any(org.springframework.jdbc.core.RowMapper.class),
+        anyString())).thenAnswer(call -> new RowModelCatalogAttempts.Attempt(null,count.get(),
+            start.plus(Duration.ofHours(24)),next.get(),"PAUSED",null));
+    when(db.update(contains("rejected_pin=?"),any(),any(),any(),any(),any(),any())).thenAnswer(call -> {
+      assertThat(call.getArgument(1, String.class)).isEqualTo("PAUSED");
+      next.set(call.getArgument(2, java.sql.Timestamp.class).toInstant());
+      count.incrementAndGet();
+      return 1;
+    });
+    when(db.update(contains("delete from"),anyString(),any(),any())).thenReturn(1);
+    var worker = new OntopiaPublicationWorker(live,loads,null);
+    while (now.get().isBefore(recovered)) {
+      int before = count.get();
+      assertThat(worker.advance(catalog,ready)).isSameAs(ready);
+      assertThat(count.get()).isEqualTo(before + 1);
+      assertThat(worker.phase()).isEqualTo(OntopiaPublicationWorker.Phase.PAUSED);
+      assertThat(next.get()).isAfter(now.get()).isBeforeOrEqualTo(now.get().plusSeconds(1080));
+      if (count.get() >= 5) assertThat(next.get()).isAfterOrEqualTo(now.get().plusSeconds(900));
+      if (count.get() == 128) worker = new OntopiaPublicationWorker(live,loads,null);
+      now.set(next.get().minusMillis(1));
+      assertThat(worker.advance(catalog,ready)).isSameAs(ready);
+      assertThat(count.get()).isEqualTo(before + 1);
+      now.set(next.get());
+    }
+    assertThat(count.get()).isGreaterThan(128);
+    assertThat(worker.advance(catalog,ready)).isSameAs(published);
+    assertThat(worker.phase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
+    assertThat(worker.advance(catalog,published)).isSameAs(published);
+    verify(catalog).publish(any(),any(),eq(ready),eq(head),eq(plan));
   }
 
   @Test @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="mirror.dir", matches=".+")

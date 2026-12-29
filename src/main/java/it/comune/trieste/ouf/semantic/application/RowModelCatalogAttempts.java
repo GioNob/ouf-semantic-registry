@@ -48,8 +48,20 @@ final class RowModelCatalogAttempts {
     return now.plus(RowModelFailure.backoff(number));
   }
 
+  Instant now() { return clock.instant(); }
+
+  // Lock the frame before the reservation, in the same order as activation. A late
+  // replica cannot recreate a reservation or commit against a retired generation.
+  private void fenceFrame() {
+    if (generation == null) return;
+    db.execute("set local lock_timeout='3s'");
+    if (!Boolean.TRUE.equals(db.queryForObject("""
+        select exists(select from ouf_sem.discovery_frame where generation=? and state='ACTIVE' for share)
+        """, Boolean.class, generation))) throw new ArtifactService.Conflict(DiscoveryFrame.DENIED);
+  }
+
   Attempt begin(String pins) {
-    Attempt reserved = tx.execute(status -> {
+    return tx.execute(status -> {
       var now = clock.instant();
       var deadline = Timestamp.from(now.plus(Duration.ofHours(24)));
       var start = Timestamp.from(now);
@@ -59,7 +71,7 @@ final class RowModelCatalogAttempts {
             values (?,?,?,?) on conflict do nothing
             """, key, deadline, start, start);
       } else {
-        db.execute("set local lock_timeout='3s'");
+        fenceFrame();
         db.update("""
             insert into ouf_sem.ontopia_publication_attempt(operation_id,frame_generation,deadline,next_at,failing_since)
             values (?,?,?,?,?) on conflict do nothing
@@ -77,53 +89,43 @@ final class RowModelCatalogAttempts {
         throw new RowModelCatalog.Temporary();
       }
       now = clock.instant();
-      if (generation != null) {
-        // A poll after next_at is not permission to reopen a rejected or spent publication.
-        if ("BLOCKED".equals(prior.state))
-          throw new RowModelCatalog.Rejected(retryAt(now, RowModelFailure.DELAYS.length));
-        if ("EXHAUSTED".equals(prior.state)) throw new RowModelCatalog.Exhausted();
-        boolean leased = "BUILDING".equals(prior.state) && now.isBefore(prior.next);
-        if (!now.isBefore(prior.deadline) || (!leased && prior.number >= 128)) {
-          db.update(sql("update %s set state='EXHAUSTED' where %s=?"), key);
-          return null;
-        }
-      }
       if (now.isBefore(prior.next)) {
         switch (prior.state) {
           case "BUILDING" -> throw new RowModelCatalog.Temporary();
           case "BLOCKED" -> {
+            if (generation != null) throw new RowModelCatalog.Rejected(prior.next);
             if (pins.equals(prior.rejected)) throw new RowModelCatalog.Unavailable();
           }
-          case "EXHAUSTED" -> throw new RowModelCatalog.Exhausted(prior.next);
+          case "EXHAUSTED" -> {
+            if (generation == null) throw new RowModelCatalog.Exhausted(prior.next);
+            throw new RowModelCatalog.Temporary(prior.next);
+          }
           default -> throw new RowModelCatalog.Temporary(prior.next);
         }
       }
       var token = UUID.randomUUID();
       var until = now.plusSeconds(300);
+      // Keep the public reason visible throughout a recheck, including a crashed lease.
+      String rejected = generation == null ? null : prior.rejected;
       db.update(sql("""
           update %s set token=?, attempts=attempts+1, state='BUILDING',
-            next_at=?, rejected_pin=null where %s=?
-          """), token, Timestamp.from(until), key);
-      return new Attempt(token, prior.number + 1, prior.deadline, until, "BUILDING", null);
+            next_at=?, rejected_pin=? where %s=?
+          """), token, Timestamp.from(until), rejected, key);
+      return new Attempt(token, prior.number + 1, prior.deadline, until, "BUILDING", rejected);
     });
-    // Let the exhaustion transition commit even after a crash on the last attempt.
-    if (reserved == null) throw new RowModelCatalog.Exhausted();
-    return reserved;
   }
 
   // Removal and outbox admission commit together or both roll back. No index work in the transaction.
   void publish(Attempt attempt, Runnable admission) {
     tx.executeWithoutResult(status -> {
-      if (generation != null) db.execute("set local lock_timeout='3s'");
-      if (generation != null && !clock.instant().isBefore(attempt.deadline)) throw new RowModelCatalog.Temporary();
+      fenceFrame();
       if (db.update(sql("""
           delete from %s where %s=? and token=? and state='BUILDING'
             and next_at>?
           """), key, attempt.token, Timestamp.from(clock.instant())) != 1) throw new RowModelCatalog.Temporary();
       admission.run();
       var now = clock.instant();
-      if (!now.isBefore(attempt.next) || generation != null && !now.isBefore(attempt.deadline)
-          || Thread.currentThread().isInterrupted())
+      if (!now.isBefore(attempt.next) || Thread.currentThread().isInterrupted())
         throw new RowModelCatalog.Temporary();
     });
   }
@@ -133,7 +135,8 @@ final class RowModelCatalogAttempts {
     if (attempt.number == 1)
       db.update(sql("delete from %s where %s=? and token=? and state='BUILDING' and next_at>?"), key, attempt.token, Timestamp.from(clock.instant()));
     else db.update(sql("""
-        update %s set state='PAUSED', attempts=attempts-1, next_at=?
+        update %s set state=case when rejected_pin is null then 'PAUSED' else 'BLOCKED' end,
+          attempts=attempts-1, next_at=?
           where %s=? and token=? and state='BUILDING' and next_at>?
         """), Timestamp.from(clock.instant()), key, attempt.token, Timestamp.from(clock.instant()));
   }
@@ -148,10 +151,11 @@ final class RowModelCatalogAttempts {
 
   Instant failed(Attempt attempt, String rejected, Instant minimum) {
     var now = clock.instant();
-    boolean slow = attempt.expired(now) || generation != null && rejected != null;
+    boolean exhausted = generation == null && attempt.expired(now);
+    boolean slow = exhausted || generation != null && (rejected != null || !now.isBefore(attempt.deadline));
     var next = retryAt(now, slow ? RowModelFailure.DELAYS.length : attempt.number);
     if (minimum != null && minimum.isAfter(next)) next = minimum;
-    String state = rejected != null ? "BLOCKED" : attempt.expired(now) ? "EXHAUSTED" : "PAUSED";
+    String state = rejected != null ? "BLOCKED" : exhausted ? "EXHAUSTED" : "PAUSED";
     if (db.update(sql("""
         update %s set state=?, next_at=?, rejected_pin=?
           where %s=? and token=? and state='BUILDING' and next_at>?

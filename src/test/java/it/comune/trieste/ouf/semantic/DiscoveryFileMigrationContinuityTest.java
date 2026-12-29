@@ -31,7 +31,8 @@ class DiscoveryFileMigrationContinuityTest {
           sql.executeUpdate("insert into ouf_sem.discovery_frame(generation,configuration_digest) values (7,repeat('b',64))");
           sql.executeUpdate("""
               insert into ouf_sem.ontopia_publication_attempt(operation_id,attempts,state,next_at,deadline,failing_since)
-              values(repeat('a',64),11,'PAUSED',now()+interval '1 hour',now()+interval '2 hours',now())
+              values(repeat('a',64),11,'PAUSED',now()+interval '1 hour',now()+interval '2 hours',now()),
+                    (repeat('b',64),128,'EXHAUSTED',now()+interval '1 hour',now(),now()-interval '24 hours')
               """);
         }
         var latest = config.target(inventory.lastKey().toString()).load();
@@ -50,11 +51,15 @@ class DiscoveryFileMigrationContinuityTest {
               where operation_id=repeat('a',64) and next_at=failing_since+interval '1 hour'
                 and deadline=failing_since+interval '2 hours'
               """)).isEqualTo("7/PAUSED/11");
+          assertThat(value(db,"""
+              select concat_ws('/',frame_generation,state,attempts) from ouf_sem.ontopia_publication_attempt
+              where operation_id=repeat('b',64) and next_at=failing_since+interval '25 hours'
+              """)).isEqualTo("7/PAUSED/128");
           sql.executeUpdate("""
               insert into ouf_sem.ontopia_publication_attempt(operation_id,frame_generation,next_at,deadline,failing_since)
               values(repeat('a',64),8,now(),now()+interval '1 day',now())
               """);
-          assertThat(value(db,"select count(*) from ouf_sem.ontopia_publication_attempt")).isEqualTo("2");
+          assertThat(value(db,"select count(*) from ouf_sem.ontopia_publication_attempt")).isEqualTo("3");
         }
       }
     }

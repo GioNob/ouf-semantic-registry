@@ -18,6 +18,10 @@ paths:
               schema:
                 type: object
                 required: [status]
+                properties:
+                  incidentOpen:
+                    type: boolean
+                    description: One incident per current publication reservation from 24 hours until success or supersession.
                 oneOf:
                   - properties:
                       status: {enum: [DISABLED, PENDING]}
@@ -29,6 +33,7 @@ paths:
                   - required: [reason]
                     properties:
                       status: {const: REJECTED}
+                      retryAt: {type: string, format: date-time}
                       reason: {enum: [CATALOG_REJECTED, RETRY_EXHAUSTED, ONTOPIA_SCOPE_CHANGED,
                         ONTOPIA_SUPERSEDED, ONTOPIA_EMPTY_SCOPE, ONTOPIA_NOT_VERIFIED, ONTOPIA_PIN_CHANGED,
                         ONTOPIA_AMBIGUOUS_IDENTITY, ONTOPIA_REJECTED]}

@@ -117,13 +117,23 @@ non rilegge il mirror a ogni ciclo.
 La prenotazione V46 è separata dal caricamento V36 e identifica tenant, manifesto, namespace,
 regole di ammissione e generazione D-141. Applicare V58 prima del cambio di frame, con i vecchi
 worker di pubblicazione fermi. Le prenotazioni preesistenti vengono associate alla generazione
-installata in quel momento, conservando token, contatori e scadenze.
-Un errore temporaneo sospende solo la pubblicazione, con attese di 5, 15, 60, 300 e 900 secondi
-e una variazione fino al 20%. Il limite è di 128 tentativi o 24 ore, compreso il tempo di esecuzione.
-`GET /api/semantic/v1/ontopia/publication` restituisce `WAITING` con `retryAt` durante la pausa
-e `REJECTED` con il motivo per un rifiuto definitivo o per esaurimento del budget. Il riavvio
-con la stessa copia conserva il limite. Una nuova copia ammessa con la procedura di cambio del
-mirror ha una propria prenotazione.
+installata in quel momento, conservando token, contatori, inizio e prossimo tentativo.
+V58 riporta in `PAUSED` anche le eventuali prenotazioni `EXHAUSTED`.
+
+Un guasto temporaneo sospende solo la pubblicazione. Le attese crescono da 5 a 15, 60, 300 e
+900 secondi, poi proseguono a 900 secondi, con una variazione fino al 20% e nel rispetto di
+`Retry-After`. Il worker riprova da solo finché la generazione è corrente (D-155, D-174).
+Un contenuto incompatibile resta in `BLOCKED` e viene riesaminato ogni 900 secondi con la
+stessa variazione. Il riesame ripete tutti i controlli, compreso quello sulla generazione
+necessaria per tornare a una copia precedente. Il riavvio conserva l'attesa già fissata.
+
+`GET /api/semantic/v1/ontopia/publication` restituisce `WAITING` durante la pausa e `REJECTED`
+con il motivo del rifiuto. In entrambi i casi `retryAt` indica il prossimo tentativo.
+Trascorse 24 ore da `failing_since`, `incidentOpen` segnala un solo incidente per prenotazione,
+anche durante i riesami e tra più repliche. Il commit della pubblicazione elimina la prenotazione
+e chiude la segnalazione. Se prima viene attivata una nuova generazione D-141, V58 chiude la
+vecchia prenotazione come `SUPERSEDED`, conservando contatore e motivo. La nuova generazione
+ha una propria prenotazione.
 
 Il worker prepara i termini fuori transazione. Una sola transazione verifica la prenotazione
 V46, la testa V26 e il frame attivo, registra insieme le revisioni e il nuovo insieme, ammette l'impronta

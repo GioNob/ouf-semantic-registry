@@ -2,6 +2,8 @@ package it.comune.trieste.ouf.semantic.application;
 
 import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProperties;
 import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaRelease;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -73,7 +75,7 @@ public class OntopiaPublicationStatus {
     var result = new LinkedHashMap<String,Object>();
     if (valuesV3) result.put("codelistV3",CodelistV2Store.status(db,tenant,release.set(),true));
     if (valuesV2) result.put("codelistV2",CodelistV2Store.status(db,tenant,release.set()));
-    result.putAll(Map.of("status","PUBLISHED","commit",release.commit(),"manifestSha256",manifest,
+    result.putAll(Map.of("status","PUBLISHED","incidentOpen",false,"commit",release.commit(),"manifestSha256",manifest,
         "classes",counts.get("classes"),"properties",counts.get("properties"),
         "relations",counts.get("relations"),"excluded",excluded));
     return result;
@@ -82,17 +84,13 @@ public class OntopiaPublicationStatus {
   private Map<String,Object> progress() {
     var operation = RowModelCatalogAttempts.operation(tenant, OntopiaPublication.identity(manifest, scope, columns));
     var progress = db.query("""
-        select state,next_at,rejected_pin from ouf_sem.ontopia_publication_attempt where operation_id=?
+        select state,next_at,rejected_pin,failing_since,now()
+        from ouf_sem.ontopia_publication_attempt where operation_id=?
           and frame_generation=(select generation from ouf_sem.discovery_frame where state='ACTIVE')
         """, rs -> {
           if (!rs.next()) return null;
-          return switch (rs.getString(1)) {
-            case "PAUSED" -> Map.<String,Object>of("status","WAITING","reason","PUBLICATION_PAUSED",
-                "retryAt",rs.getTimestamp(2).toInstant().toString());
-            case "BLOCKED" -> Map.<String,Object>of("status","REJECTED","reason",rs.getString(3));
-            case "EXHAUSTED" -> Map.<String,Object>of("status","REJECTED","reason","RETRY_EXHAUSTED");
-            default -> Map.<String,Object>of("status","PENDING");
-          };
+          return reservation(rs.getString(1),rs.getTimestamp(2).toInstant(),rs.getString(3),
+              rs.getTimestamp(4).toInstant(),rs.getTimestamp(5).toInstant());
         }, operation);
     if (progress != null) return progress;
 
@@ -113,6 +111,18 @@ public class OntopiaPublicationStatus {
           }
           return Map.of("status","PENDING");
         }, tenant);
+  }
+
+  // One V46 row per operation and generation, also during a retry. Admission
+  // removes it atomically, so no poll, replica or restart can duplicate the incident.
+  static Map<String,Object> reservation(String state, Instant next, String reason, Instant since, Instant now) {
+    boolean open = !now.isBefore(since.plus(Duration.ofHours(24)));
+    if ("BUILDING".equals(state)) {
+      if (reason == null) return Map.of("status","PENDING","incidentOpen",open);
+      return Map.of("status","REJECTED","reason",reason,"incidentOpen",open);
+    }
+    return Map.of("status",reason == null ? "WAITING" : "REJECTED",
+        "reason",reason == null ? "PUBLICATION_PAUSED" : reason,"retryAt",next.toString(),"incidentOpen",open);
   }
 
   private static String reason(String code) {
