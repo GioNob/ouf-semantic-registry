@@ -30,8 +30,14 @@ final class ColumnIndex {
   static Term project(String iri, UUID revision, String version, String type, Map<String,String> labels,
                       Model model, TableOntology.Proof proof, Set<String> visible,
                       Function<String,List<RowModelIndex.Scheme>> schemes) {
-    if (!ColumnMeaning.iri(iri) || !PublishedBatchSearch.boundedText(version,128))
-      throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
+    if (!CatalogTerm.valid(iri,revision,version) || labels == null || !("PROPERTY".equals(type) || "CLASS".equals(type))) {
+      CatalogTerm.exclude(revision,"SEM_TERM_IDENTITY_INVALID");
+      return null;
+    }
+    if (proof != null && (!revision.equals(proof.revision()) || !proof.valid())) {
+      CatalogTerm.exclude(revision,"ONTOPIA_PROOF_INVALID");
+      return null;
+    }
     var subject = model.getResource(iri);
     var asserted = TableOntology.assertedTerm(model, iri, type,
         new TableOntology.Release(null, revision.toString(), null, null));
@@ -44,7 +50,6 @@ final class ColumnIndex {
       if (asserted.objectProperty() == asserted.rdfTypes().contains(OWL.DatatypeProperty.getURI())) return null;
       kind = asserted.objectProperty() ? Kind.LINK : Kind.LITERAL;
       if (proof != null) {
-        if (!revision.equals(proof.revision())) throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
         // A derived declaration may depend on several other properties.
         for (var assertions : proof.derivation().values()) for (String assertion : assertions) {
           String[] words = assertion.split(" ");

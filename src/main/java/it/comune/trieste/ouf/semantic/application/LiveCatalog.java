@@ -28,7 +28,8 @@ final class LiveCatalog {
   }
 
   private static final String PUBLISHED = ColumnSearch.ACTIVE + PublishedReferences.JOIN + ColumnSearch.FILTER + """
-          and ((a.origin_kind='OUF' and a.artifact_type in ('CLASS','PROPERTY') and rdf.revision_id is null)
+          and ((a.artifact_type in ('CLASS','PROPERTY') and not exists
+                (select from ouf_sem.ontopia_revision o where o.revision_id=r.revision_id))
                or a.artifact_type in ('VOCABULARY','CONCEPT','VALUE_MAP'))
         """;
 
@@ -44,16 +45,23 @@ final class LiveCatalog {
                rdf.content_bytes,rdf.media_type,rdf.content_hash
         """ + PUBLISHED, (row,i) -> {
           String iri = row.getString(1), kind = row.getString(2);
-          if ("VALUE_MAP".equals(kind))
-            return new RowModelIndex.Published(iri,kind,row.getObject(3,UUID.class),row.getString(4),
-                canonical(read(row.getBytes(6))));
-          var model = row.getString(9)==null
-              ? codec.nativeView(iri,kind,read(row.getBytes(5)),null,read(row.getBytes(6)))
-              : new PublishedRdfSnapshot().verifiedModel(row.getBytes(7),row.getString(8),row.getString(9));
+          var revision = row.getObject(3,UUID.class);
+          String version = row.getString(4);
           try {
-            return new RowModelIndex.Published(iri,kind,row.getObject(3,UUID.class),row.getString(4),
-                new String(codec.serialize(model,"application/n-triples"),UTF_8));
-          } finally { model.close(); }
+            if ("VALUE_MAP".equals(kind))
+              return new RowModelIndex.Published(iri,kind,revision,version,canonical(read(row.getBytes(6))));
+            var model = row.getString(9)==null
+                ? codec.nativeView(iri,kind,read(row.getBytes(5)),null,read(row.getBytes(6)))
+                : new PublishedRdfSnapshot().verifiedModel(row.getBytes(7),row.getString(8),row.getString(9));
+            try {
+              return new RowModelIndex.Published(iri,kind,revision,version,
+                  new String(codec.serialize(model,"application/n-triples"),UTF_8));
+            } finally { model.close(); }
+          } catch (RuntimeException failure) {
+            CatalogTerm.malformed(revision,failure);
+            // Keep the reservation and withdrawal count. No fallback to a different definition.
+            return new RowModelIndex.Published(iri,kind,revision,version,null);
+          }
         }, set);
   }
 
@@ -119,9 +127,16 @@ final class LiveCatalog {
 
   static com.fasterxml.jackson.databind.node.ArrayNode maps(UUID set, List<RowModelIndex.Published> rows) {
     var maps = JSON.createArrayNode();
-    rows.stream().filter(row -> "VALUE_MAP".equals(row.kind()))
+    rows.stream().filter(row -> "VALUE_MAP".equals(row.kind()) && row.content()!=null
+            && CatalogTerm.valid(row.iri(),row.revision(),row.version()))
         .sorted(java.util.Comparator.comparing(RowModelIndex.Published::iri)).forEach(row -> {
-          var definition = read(row.content().getBytes(UTF_8));
+          com.fasterxml.jackson.databind.node.ObjectNode definition;
+          try { definition = read(row.content().getBytes(UTF_8)); }
+          catch (IllegalArgumentException invalid) { CatalogTerm.malformed(row.revision(),invalid); return; }
+          if (!definition.path("targetVocabulary").isTextual() || !definition.path("entries").isArray()) {
+            CatalogTerm.exclude(row.revision(),"SEM_TERM_VALUE_MAP_INVALID");
+            return;
+          }
           maps.addObject().put("valueMapRef",row.iri()+"@"+set).put("revisionId",row.revision().toString())
               .put("targetVocabulary",definition.required("targetVocabulary").asText())
               .put("definitionSha256",SemanticReadService.definitionSha256(row.content()))

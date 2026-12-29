@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import it.comune.trieste.ouf.semantic.adapters.discovery.CodelistValues.Member;
 import it.comune.trieste.ouf.semantic.application.CodelistIndexStore.Direct;
+import it.comune.trieste.ouf.semantic.application.CatalogTerm;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -24,7 +25,26 @@ public final class RowModelIndex {
   private final CodelistValues localValues;
   private final RowModelIndex mirrorIndex;
 
-  public int publishedCount() { return publication.size(); }
+  // Count every source row for the withdrawal fence, even if its projection is unusable.
+  private final int publishedCount;
+  private final Set<String> reserved;
+  private final Map<String,String> conflicts;
+  public int publishedCount() { return publishedCount; }
+  public Map<String,String> conflicts() { return conflicts; }
+
+  private String conflict(Published row, OntopiaIndex.Entry entry) {
+    var other = terms.get("PROPERTY").get(row.iri());
+    if (terms.get("CLASS").containsKey(row.iri()) && !"CLASS".equals(row.kind())
+        || other != null && !"PROPERTY".equals(row.kind())) return "PUBLISHED_KIND_CONFLICT";
+    if (other != null) {
+      if (entry.types().contains(OWL.DatatypeProperty.getURI()) != other.types().contains(OWL.DatatypeProperty.getURI())
+          || entry.types().contains(OWL.ObjectProperty.getURI()) != other.types().contains(OWL.ObjectProperty.getURI()))
+        return "PUBLISHED_PROPERTY_CONFLICT";
+      if (entry.types().contains(OWL.DatatypeProperty.getURI()) && !entry.range().equals(other.range()))
+        return "PUBLISHED_DATATYPE_CONFLICT";
+    }
+    return other != null || terms.get("CLASS").containsKey(row.iri()) ? "PUBLISHED_IDENTITY" : null;
+  }
 
   public UUID revision(String iri) {
     var term = publication.get(iri);
@@ -63,18 +83,74 @@ public final class RowModelIndex {
     local = new HashMap<>();
     var schemes = new HashMap<String,OntopiaIndex.Entry>();
     var concepts = new HashMap<String,OntopiaIndex.Entry>();
+    publishedCount = rows.size();
+    reserved = new HashSet<>();
+    var collisions = new TreeMap<String,String>();
+    // D-180 carries independent publications forward. Only membership can replace one.
+    // Equal copies collapse. Two different rows claiming the same pin have no proven winner.
+    var unique = new TreeMap<String,Published>();
     for (var row : rows) {
-      if (("PROPERTY".equals(row.kind()) || "CLASS".equals(row.kind())) && terms.get(row.kind()).containsKey(row.iri()))
-        throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
-      if (publication.put(row.iri(),row)!=null) throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
-      if ("VALUE_MAP".equals(row.kind())) continue;
-      var entry = OntopiaIndex.published(row.iri(),row.kind(),row.content());
+      if (row.iri() == null) {
+        CatalogTerm.exclude(row.revision(),"SEM_TERM_IDENTITY_INVALID");
+        continue;
+      }
+      if (reserved.add(row.iri())) unique.put(row.iri(),row);
+      else if (!row.equals(unique.get(row.iri()))) {
+        unique.remove(row.iri());
+        CatalogTerm.exclude(row.revision(),"SEM_TERM_AMBIGUOUS_PUBLICATION");
+      }
+    }
+    for (var row : unique.values()) {
+      if (!CatalogTerm.valid(row.iri(),row.revision(),row.version()) || row.kind()==null
+          || !("VALUE_MAP".equals(row.kind()) || terms.containsKey(row.kind()))) {
+        CatalogTerm.exclude(row.revision(),"SEM_TERM_IDENTITY_INVALID");
+        continue;
+      }
+      if (row.content()==null || row.content().isBlank()) {
+        CatalogTerm.exclude(row.revision(),"SEM_TERM_CONTENT_INVALID");
+        continue;
+      }
+      if ("VALUE_MAP".equals(row.kind())) {
+        publication.put(row.iri(),row);
+        continue;
+      }
+      OntopiaIndex.Entry entry;
+      try { entry = OntopiaIndex.published(row.iri(),row.kind(),row.content()); }
+      catch (org.apache.jena.riot.RiotException malformed) {
+        CatalogTerm.exclude(row.revision(),"SEM_TERM_RDF_INVALID");
+        continue;
+      }
+      if (!describes(row.kind(),entry.types())) {
+        CatalogTerm.exclude(row.revision(),"SEM_TERM_RDF_INVALID");
+        continue;
+      }
+      String conflict = conflict(row,entry);
+      if (conflict != null) collisions.put(row.iri(),conflict);
+      publication.put(row.iri(),row);
       local.put(row.iri(),entry);
       if ("VOCABULARY".equals(row.kind())) schemes.put(row.iri(),entry);
       if ("CONCEPT".equals(row.kind())) concepts.put(row.iri(),entry);
     }
+    conflicts = Map.copyOf(collisions);
+    if (!conflicts.isEmpty()) {
+      var counts = new TreeMap<String,Integer>();
+      conflicts.values().forEach(code -> counts.merge(code,1,Integer::sum));
+      org.slf4j.LoggerFactory.getLogger(RowModelIndex.class).info(
+          "catalog source=PUBLISHED shadowed=ONTOPIA conflicts={}",counts);
+    }
     localValues = new CodelistValues(schemes,concepts,
         entry -> deprecated.computeIfAbsent(entry,RowModelIndex::deprecated),linked,64L * 1024 * 1024);
+  }
+
+  private static boolean describes(String kind, Set<String> types) {
+    return switch (kind) {
+      case "CLASS" -> types.contains(OWL.Class.getURI()) || types.contains(RDFS.Class.getURI());
+      case "PROPERTY" -> types.contains(RDF.Property.getURI()) || types.contains(OWL.DatatypeProperty.getURI())
+          || types.contains(OWL.ObjectProperty.getURI());
+      case "VOCABULARY" -> types.contains(SKOS.ConceptScheme.getURI());
+      case "CONCEPT" -> types.contains(SKOS.Concept.getURI());
+      default -> false;
+    };
   }
 
   public RowModelIndex forV2() { return forV2(null); }
@@ -89,6 +165,13 @@ public final class RowModelIndex {
     linked = base.linked;
     terms.putAll(base.terms);
     generation = base.generation;
+    publishedCount = base.publishedCount;
+    reserved = base.reserved;
+    conflicts = base.conflicts;
+    if (proofs != null && !reserved.isEmpty()) {
+      proofs = new HashMap<>(proofs);
+      proofs.keySet().removeAll(reserved);
+    }
     ontology = new RowModelOntology(proofs);
     publication = base.publication;
     local = base.local;
@@ -102,6 +185,9 @@ public final class RowModelIndex {
   public RowModelIndex(OntopiaMirrorProvider mirror, CodelistValues.LinkedFacts linked) {
     this.mirrorIndex = this;
     this.localValues = null;
+    publishedCount = 0;
+    reserved = Set.of();
+    conflicts = Map.of();
     publication = Map.of();
     local = Map.of();
     this.linked = Objects.requireNonNull(linked);
@@ -147,10 +233,14 @@ public final class RowModelIndex {
   }
 
   private OntopiaIndex.Entry entry(String kind, String iri, boolean publishedOnly) {
-    var entry = publishedOnly ? null : terms.get(kind).get(iri);
-    if (entry == null && (publishedOnly || "PROPERTY".equals(kind) || "CLASS".equals(kind))
-        && local.containsKey(iri) && publication.get(iri).kind().equals(kind)) return local.get(iri);
-    return entry;
+    // Resolve the identity before its kind. A shadowed mirror property cannot survive as a second answer.
+    boolean schema = "PROPERTY".equals(kind) || "CLASS".equals(kind);
+    if (publishedOnly || schema && reserved.contains(iri)) {
+      var row = publication.get(iri);
+      return row != null && kind.equals(row.kind()) ? local.get(iri) : null;
+    }
+    if (schema && terms.get("CLASS").containsKey(iri) && terms.get("PROPERTY").containsKey(iri)) return null;
+    return terms.get(kind).get(iri);
   }
 
   private OntopiaIndex.Entry active(String kind, String iri, boolean publishedOnly) {

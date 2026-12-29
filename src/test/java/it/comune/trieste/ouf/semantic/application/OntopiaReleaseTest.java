@@ -111,6 +111,16 @@ class OntopiaReleaseTest {
         .isInstanceOf(RowModelIndex.Violation.class);
   }
 
+  @Test void oneAmbiguousMirrorIdentityDoesNotStopTheRelease() throws Exception {
+    var provider = RowModelMirror.load(temp.resolve("mixed"), TTL + """
+        x:Ambigua a owl:Class, owl:DatatypeProperty ; rdfs:isDefinedBy x: .
+        """);
+    var plan = OntopiaRelease.prepare(provider);
+    assertThat(plan.get(A+"Ambigua").reason()).isEqualTo("ONTOPIA_AMBIGUOUS_IDENTITY");
+    assertThat(plan.get(A+"focale").reason()).isNull();
+    assertThat(plan.get(B+"strumento").reason()).isNull();
+  }
+
   @Test void originalAndProvenDomainsOnly() throws Exception {
     var provider = RowModelMirror.load(temp.resolve("first"), TTL);
     var plan = OntopiaRelease.prepare(provider);
@@ -245,6 +255,7 @@ class OntopiaReleaseTest {
       assertThat(worker.poll()).isSameAs(base);
       assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.REJECTED);
       verify(attempts).failed(attempt,interruption);
+      assertThat(health.health().getDetails()).containsEntry("publicationCause",interruption);
       serving.run();
       assertThat(worker.poll()).isNotSameAs(base);
       assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);

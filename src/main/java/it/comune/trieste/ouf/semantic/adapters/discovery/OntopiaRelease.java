@@ -57,9 +57,11 @@ public final class OntopiaRelease {
             || !entry.definition().sourceFile().startsWith("Ontologie/")) continue;
         var prior = sources.get(iri);
         if (prior != null) {
+          // PROPERTY and RELATIONSHIP are two projections of the same object property.
           if (!kind.equals("RELATIONSHIP") || prior.entry.definition().type() != OntopiaSnapshot.Kind.PROPERTY)
-            throw new IllegalStateException("ONTOPIA_AMBIGUOUS_IDENTITY");
-          continue; // One PROPERTY projection of each owl:ObjectProperty, as in CSV adoption.
+            sources.put(iri,new Source(prior.entry,prior.namespace,prior.name,prior.count,
+                "ONTOPIA_AMBIGUOUS_IDENTITY",prior.domain,prior.range,true));
+          continue;
         }
         var model = ModelFactory.createDefaultModel();
         try {

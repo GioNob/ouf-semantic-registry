@@ -188,8 +188,9 @@ public class ColumnSearch implements AutoCloseable {
     db.query(SOURCES,(RowCallbackHandler) row -> {
       String iri = row.getString("semantic_id");
       UUID revision = row.getObject("revision_id",UUID.class);
-      if (!revision.equals(key.revisions.get(iri))) return;
-      seen.add(iri);
+      // Only the active, authorized member can supply this IRI. An invalid projection still
+      // counts as observed for the fence, but cannot be replaced with a mirror candidate.
+      if (revision == null || !revision.equals(key.revisions.get(iri)) || !seen.add(iri)) return;
       String type = row.getString("artifact_type");
       String proof = row.getString("proof");
       String hash = row.getString("content_hash");
@@ -202,7 +203,11 @@ public class ColumnSearch implements AutoCloseable {
               proof==null ? null : json.readValue(proof,TableOntology.Proof.class),key.revisions.keySet(),schemes);
           if (term!=null) terms.put(iri,term);
         } finally { model.close(); }
-      } catch (java.io.IOException malformed) { throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID"); }
+      } catch (java.io.IOException malformed) {
+        CatalogTerm.exclude(revision,"SEM_READ_JSON_INVALID");
+      } catch (RuntimeException failure) {
+        CatalogTerm.malformed(revision,failure);
+      }
     },key.set);
     if (!seen.equals(key.revisions.keySet())) throw new RowModelRemote.Stale();
     return new ColumnIndex(terms,generics);

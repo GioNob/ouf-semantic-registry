@@ -62,7 +62,12 @@ final class PublishedClassHierarchy {
         left join ouf_sem.external_semantic_origin o on o.origin_id=s.origin_id and o.artifact_id=a.artifact_id
         """ + CLASSES + " and r.revision_id in (:ids)")
           .param("ids",missing).query((org.springframework.jdbc.core.RowCallbackHandler)row->{
-            var edges=parents(row);
+            Parents edges;
+            try { edges=parents(row); }
+            catch (RuntimeException failure) {
+              CatalogTerm.malformed(row.getObject("revision_id",UUID.class),failure);
+              return;
+            }
             result.put(edges.child(),edges);
             remember(row.getObject("revision_id",UUID.class),edges);
           });

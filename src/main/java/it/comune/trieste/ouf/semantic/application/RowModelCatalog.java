@@ -168,7 +168,7 @@ public final class RowModelCatalog {
 
   private byte[] manifest(Pins pins) throws IOException {
     byte[] bytes = bounded(catalogFile, RowModelRemote.LIMIT);
-    if (!hash(read(bytes)).equals(pins.catalogHash())) throw new Unavailable();
+    if (!hash(read(bytes)).equals(pins.catalogHash())) throw new IllegalStateException("SEM_CATALOG_HASH_MISMATCH");
     if (!pins.equals(readPins())) throw attempts == null ? new Unavailable() : new Temporary();
     return bytes;
   }
@@ -295,6 +295,8 @@ public final class RowModelCatalog {
 
   OntopiaPublicationWorker.Phase publicationPhase() { return publication == null ? null : publication.phase(); }
 
+  String publicationCause() { return publication == null ? null : publication.cause(); }
+
   private Release loadCatalog() {
     if (attempts == null) return snapshot();
     Release ready = null;
@@ -330,6 +332,7 @@ public final class RowModelCatalog {
       throw paused;
     } catch (RuntimeException error) {
       if (!(classify(error) instanceof Temporary)) {
+        if (!(error instanceof Unavailable)) waiting(error,Instant.EPOCH);
         state.set(new State(Phase.BLOCKED, null, Instant.EPOCH));
         throw new Unavailable();
       }
@@ -443,6 +446,7 @@ public final class RowModelCatalog {
       var evaluator = new RowModelAssessmentService(prepared.evaluator(),null,rows);
       result.set(new Release(prepared.pins(),prepared.view(),prepared.manifest(),evaluator,installed,live));
     }
+    var publicationPlan = plan == null ? null : plan.withConflicts(result.get().evaluator().second().conflicts());
     budget.publish(attempt, () -> {
       if (live != null) {
         if (plan != null) live.publisher.boundTransaction();
@@ -455,7 +459,7 @@ public final class RowModelCatalog {
         }
       }
       if (plan != null) {
-        live.publisher.publish(plan, attempt.number());
+        live.publisher.publish(publicationPlan, attempt.number());
         outbox.observePublication(prepared);
       } else outbox.observe(prepared);
       boolean registered = live != null && (plan != null || head.target() != null);

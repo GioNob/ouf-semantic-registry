@@ -64,12 +64,12 @@ public class OntopiaPublicationStatus {
         """, release.set());
     // A term still present but no longer admissible is retired with its exclusion reason.
     var excluded = db.query("""
-        select semantic_id,outcome,reason from ouf_sem.ontopia_result
+        select semantic_id,reason from ouf_sem.ontopia_result
         where publication_set_id=? and (outcome in ('EXCLUDED','CONFLICT')
           or (outcome='RETIRED' and reason<>'REMOVED'))
         order by semantic_id collate "C" limit ?
         """, (rs,i) -> Map.of("iri",rs.getString(1),"reason",
-            "CONFLICT".equals(rs.getString(2)) ? "IRI già presente nel catalogo" : reason(rs.getString(3))),
+            reason(rs.getString(2))),
         release.set(), MAX_EXCLUDED + 1);
     if (excluded.size() > MAX_EXCLUDED) throw new RowModelCatalog.Unavailable();
     var result = new LinkedHashMap<String,Object>();
@@ -125,8 +125,14 @@ public class OntopiaPublicationStatus {
         "reason",reason == null ? "PUBLICATION_PAUSED" : reason,"retryAt",next.toString(),"incidentOpen",open);
   }
 
-  private static String reason(String code) {
+  static String reason(String code) {
     return switch (code) {
+      case "EXISTING_IDENTITY" -> "IRI già presente nel catalogo";
+      case "PUBLISHED_IDENTITY" -> "Resta la revisione del Comune. OntoPiA propone lo stesso IRI";
+      case "PUBLISHED_KIND_CONFLICT" -> "Resta la revisione del Comune. OntoPiA propone un tipo di termine diverso (classe o proprietà)";
+      case "PUBLISHED_PROPERTY_CONFLICT" -> "Resta la revisione del Comune. OntoPiA propone un tipo di proprietà diverso";
+      case "PUBLISHED_DATATYPE_CONFLICT" -> "Resta la revisione del Comune. OntoPiA propone un tipo di dato diverso";
+      case "ONTOPIA_AMBIGUOUS_IDENTITY" -> "OntoPiA dichiara lo stesso IRI come classe e proprietà";
       case "DOMAIN_MISSING" -> "Dominio mancante";
       case "RANGE_MISSING" -> "Codominio mancante";
       case "DOMAIN_EXPRESSION_UNRESOLVED" -> "Dominio non risolto";

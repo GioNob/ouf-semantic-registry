@@ -88,6 +88,94 @@ class LiveCatalogTest {
     verify(outbox, never()).observe(any());
   }
 
+  @Test void approvedRevisionsSurviveTheArrivalOfTheirIrisInTheMirror() {
+    String instrument = NS+"Strumento", property = NS+"focale";
+    var local = publishedClass(instrument);
+    var literal = new RowModelIndex.Published(property,"PROPERTY",UUID.randomUUID(),"1.0.0","""
+        <%1$s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#DatatypeProperty> .
+        <%1$s> <http://www.w3.org/2000/01/rdf-schema#domain> <%2$s> .
+        <%1$s> <http://www.w3.org/2000/01/rdf-schema#range> <http://www.w3.org/2001/XMLSchema#string> .
+        """.formatted(property,instrument));
+    when(source.published(first)).thenReturn(List.of(local,literal));
+    var worker = new RowModelCatalog(pins,catalog,config,outbox,null,attempts,source);
+    var index = worker.poll().evaluator().second();
+    assertThat(index.conflicts()).containsEntry(instrument,"PUBLISHED_IDENTITY")
+        .containsEntry(property,"PUBLISHED_DATATYPE_CONFLICT");
+    assertThat(OntopiaPublicationStatus.reason(index.conflicts().get(property)))
+        .contains("Comune","OntoPiA","tipo di dato diverso");
+    assertThat(index.revision(instrument)).isEqualTo(local.revision());
+    assertThat(index.revision(property)).isEqualTo(literal.revision());
+    index.checkClass(instrument);
+    var unrelated = new TableOntology.Proof(UUID.randomUUID(),ClassExpressions.named(Set.of(instrument)),
+        ClassExpressions.named(Set.of(CsvReaderProofs.XSD+"integer")),Map.of());
+    for (var view : List.of(index,index.forV2(Map.of(property,unrelated))))
+      assertThat(view.literalGroups(property,new RowModelIndex.Subject(instrument,false),false))
+          .containsExactly(Set.of(CsvReaderProofs.XSD+"string"));
+  }
+
+  private static RowModelIndex.Published publishedClass(String iri) {
+    return new RowModelIndex.Published(iri,"CLASS",UUID.randomUUID(),"1.0.0",
+        "<"+iri+"> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Class> .");
+  }
+
+  @Test void incompatibleKindsCannotLeakFromTheMirrorOrMutateAnotherRelease() {
+    var base = new RowModelIndex(new OntopiaMirrorProvider(config));
+    String iri = NS+"focale";
+    var local = publishedClass(iri);
+    var index = base.published(List.of(local,local)).forV2(Map.of());
+    var owner = new RowModelIndex.Subject(NS+"Strumento",false);
+    index.checkClass(iri);
+    assertThat(index.conflicts()).containsEntry(iri,"PUBLISHED_KIND_CONFLICT");
+    assertThatThrownBy(() -> index.literalGroups(iri,owner,false))
+        .isInstanceOfSatisfying(RowModelIndex.Violation.class,e -> assertThat(e.code).isEqualTo("PROPERTY_UNRESOLVED"));
+    var next = index.published(List.of()).forV2(Map.of());
+    assertThat(next.revision(iri)).isNull();
+    assertThat(next.literalGroups(iri,owner,false)).containsExactly(Set.of(CsvReaderProofs.XSD+"integer"));
+    assertThat(index.revision(iri)).isEqualTo(local.revision());
+  }
+
+  @Test void badOrAmbiguousTermsAreIsolatedRegardlessOfOrderAndStillFenced() {
+    var valid = publishedClass(NS+"Locale");
+    String ambiguous = NS+"Strumento";
+    var rows = List.of(valid,publishedClass(ambiguous),publishedClass(ambiguous),
+        new RowModelIndex.Published(NS+"Occultazione","CLASS",UUID.randomUUID(),"1","invalid RDF"));
+    for (var input : List.of(rows,rows.reversed())) {
+      when(source.published(first)).thenReturn(input);
+      var worker = new RowModelCatalog(pins,catalog,config,outbox,null,attempts,source);
+      var index = worker.poll().evaluator().second();
+      assertThat(index.publishedCount()).isEqualTo(rows.size());
+      index.checkClass(valid.iri());
+      assertThat(index.revision(valid.iri())).isEqualTo(valid.revision());
+      for (String id : List.of(ambiguous,NS+"Occultazione")) {
+        assertThat(index.revision(id)).isNull();
+        assertThatThrownBy(() -> index.checkClass(id)).isInstanceOf(RowModelIndex.Violation.class);
+      }
+    }
+  }
+
+  @Test void changedCatalogDigestStillBlocksAdmission() throws Exception {
+    var data = read(Files.readAllBytes(catalog)).put("version","changed");
+    Files.writeString(catalog,canonical(data));
+    var worker = new RowModelCatalog(pins,catalog,config,outbox,null,attempts,source);
+    assertThatThrownBy(worker::poll).isInstanceOf(Unavailable.class);
+    assertThat(worker.cause()).isEqualTo("SEM_CATALOG_HASH_MISMATCH");
+    verify(outbox,never()).observe(any());
+  }
+
+  @Test void knownFailureCodesReachReadinessWithoutProviderMessages() {
+    var app = mock(org.springframework.boot.availability.ApplicationAvailability.class);
+    when(app.getReadinessState()).thenReturn(org.springframework.boot.availability.ReadinessState.ACCEPTING_TRAFFIC);
+    for (String code : List.of("SEM_BATCH_CATALOG_INVALID","ONTOPIA_PIN_CHANGED")) {
+      doThrow(new IllegalStateException("private",new IllegalStateException(code))).when(source).published(first);
+      var worker = new RowModelCatalog(pins,catalog,config,outbox,null,attempts,source);
+      assertThatThrownBy(worker::poll).isInstanceOf(Unavailable.class);
+      var health = new RowModelRemoteConfiguration().readinessStateHealthIndicator(worker,app).health();
+      assertThat(health.getDetails()).containsEntry("cause",code).doesNotContainValue("private");
+    }
+    for (String unsafe : List.of("ONTOPIA_PIN_CHANGED private","SEM_PRIVATE_TOKEN","private"))
+      assertThat(RowModelFailure.code(new IllegalStateException(unsafe))).isEqualTo("IllegalStateException");
+  }
+
   @Test void publishedMapIsPinnedInTheAdmittedManifest() {
     var revision = UUID.randomUUID();
     var definition = JSON.createObjectNode().put("targetVocabulary","urn:ouf:palette@"+first);

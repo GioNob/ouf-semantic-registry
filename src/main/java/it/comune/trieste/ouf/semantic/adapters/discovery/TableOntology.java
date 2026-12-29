@@ -20,6 +20,15 @@ public class TableOntology {
   private final boolean live;
   public record Proof(UUID revision, ClassExpressions domain, ClassExpressions range,
                       Map<String,List<String>> derivation) {
+    public boolean valid() {
+      return revision != null && resolved(domain) && resolved(range) && derivation != null
+          && derivation.values().stream().allMatch(steps -> steps != null && steps.stream().allMatch(Objects::nonNull));
+    }
+    private static boolean resolved(ClassExpressions role) {
+      return role != null && role.problem() == null && role.named() != null && role.declarations() != null
+          && role.declarations().stream().allMatch(group -> group != null && !group.isEmpty()
+              && group.stream().allMatch(Objects::nonNull));
+    }
     public boolean columnRule() { return unrestricted() || derivation.containsKey("intersection"); }
     public boolean unrestricted() {
       return ClassExpressions.NONE.equals(domain)

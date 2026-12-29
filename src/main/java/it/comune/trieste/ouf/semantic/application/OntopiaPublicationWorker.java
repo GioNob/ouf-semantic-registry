@@ -17,7 +17,15 @@ final class OntopiaPublicationWorker {
   private final OntopiaPublication publisher;
   private final OntopiaMirrorProvider discovery;
   private final RowModelCatalogAttempts loads;
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(OntopiaPublicationWorker.class);
   private volatile Phase phase = Phase.PENDING;
+  private volatile String cause;
+  String cause() { return phase == Phase.REJECTED || phase == Phase.PAUSED ? cause : null; }
+
+  private void failed(Throwable failure) {
+    cause = RowModelFailure.code(failure);
+    log.warn("OntoPiA publication not ready cause={} next={}",cause,next);
+  }
   private Instant next = Instant.EPOCH;
   private int storageFailures;
 
@@ -39,6 +47,7 @@ final class OntopiaPublicationWorker {
         case PENDING, FOLLOWING, WAITING_FOR_FRAME -> { }
         case PREPARING, PUBLISHING -> { return ready; }
       }
+      cause = null;
       // A successor may start before D-141 activation. Reserve only after binding its frame.
       long generation = publisher.checkFrame();
       var identity = publisher.identity();
@@ -61,6 +70,7 @@ final class OntopiaPublicationWorker {
       storageFailures = temporary ? Math.min(storageFailures + 1, RowModelFailure.DELAYS.length)
           : RowModelFailure.DELAYS.length;
       next = RowModelCatalogAttempts.retryAt(loads.now(), storageFailures);
+      failed(unavailable);
       phase = temporary ? Phase.PAUSED : Phase.REJECTED;
     }
     return ready;
@@ -99,6 +109,7 @@ final class OntopiaPublicationWorker {
       else if (failure instanceof Temporary wait && !wait.next.equals(Instant.EPOCH))
         next = budget.failed(ticket, null, wait.next);
       else next = budget.failed(ticket, transientFailure ? null : rejection(failure));
+      failed(failure);
       phase = transientFailure ? Phase.PAUSED : Phase.REJECTED;
       return ready;
     }

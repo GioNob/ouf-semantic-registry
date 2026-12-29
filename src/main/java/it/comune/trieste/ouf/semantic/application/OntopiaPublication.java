@@ -29,7 +29,14 @@ final class OntopiaPublication {
     this.scope = JSON.valueToTree(OntopiaRelease.namespaces(config)).toString();
   }
 
-  record Plan(UUID set, String manifest, String commit, String data, long generation) {}
+  record Plan(UUID set, String manifest, String commit, String data, long generation, String conflicts) {
+    Plan(UUID set, String manifest, String commit, String data, long generation) {
+      this(set,manifest,commit,data,generation,"{}");
+    }
+    Plan withConflicts(Map<String,String> reasons) {
+      return reasons.isEmpty() ? this : new Plan(set,manifest,commit,data,generation,JSON.valueToTree(reasons).toString());
+    }
+  }
 
   String identity() {
     return identity(config.manifestSha256().strip().toLowerCase(Locale.ROOT), scope, columns);
@@ -143,15 +150,18 @@ final class OntopiaPublication {
   Map<String,TableOntology.Proof> proofs(UUID set) {
     var proofs = new HashMap<String,TableOntology.Proof>();
     db.query("""
-        select m.semantic_id,(o.proof || jsonb_build_object('revision',m.revision_id))::text
+        select m.semantic_id,(o.proof || jsonb_build_object('revision',m.revision_id))::text,m.revision_id
         from ouf_sem.semantic_publication_member m join ouf_sem.ontopia_revision o using(revision_id)
         where m.publication_set_id=? and o.proof<>'{}'::jsonb
         """, rs -> {
           try {
             var proof = JSON.readValue(rs.getString(2), TableOntology.Proof.class);
-            if (columns || !proof.columnRule()) proofs.put(rs.getString(1), proof);
-          }
-          catch (java.io.IOException invalid) { throw new IllegalStateException("ONTOPIA_PROOF_INVALID"); }
+            if (proof != null && proof.valid()) {
+              if (columns || !proof.columnRule()) proofs.put(rs.getString(1), proof);
+              return;
+            }
+          } catch (java.io.IOException malformed) { /* Discard this derivation only. */ }
+          CatalogTerm.exclude(rs.getObject(3,UUID.class),"ONTOPIA_PROOF_INVALID");
         }, set);
     return Map.copyOf(proofs);
   }
@@ -175,11 +185,11 @@ final class OntopiaPublication {
         """, plan.set);
     db.update("""
         create temporary table d180_input on commit drop as
-        select iri,kind,reason,ns,localname,statements,definition,proof,labels,descriptions,
+        select iri,kind,reason,?::jsonb ->> iri as conflict_reason,ns,localname,statements,definition,proof,labels,descriptions,
                decode(rdf,'base64') rdf,decode(companion,'base64') companion
         from jsonb_to_recordset(?::jsonb) i(iri text,kind text,reason text,ns text,localname text,
              statements bigint,definition jsonb,proof jsonb,labels jsonb,descriptions jsonb,rdf text,companion text)
-        """, plan.data);
+        """, plan.conflicts, plan.data);
     try {
       db.execute(new org.springframework.core.io.ClassPathResource("ontopia-publication.sql")
           .getContentAsString(java.nio.charset.StandardCharsets.UTF_8));

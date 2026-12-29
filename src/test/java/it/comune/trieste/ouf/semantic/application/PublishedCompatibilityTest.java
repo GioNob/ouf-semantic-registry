@@ -205,6 +205,58 @@ class PublishedCompatibilityTest {
     assertThat(search.search(List.of(intent(null,NS+"Child")),1,id -> true).results().getFirst().hits()).hasSize(1);
   }
 
+  @Test void columnProjectionKeepsOnlyTheAuthorizedPinAndSkipsBrokenTerms() throws Exception {
+    var revisions = new HashMap<String,UUID>();
+    var rows = new ArrayList<ResultSet>();
+    for (String iri : List.of(ID,NS+"version",NS+"labels",NS+"proof",ID)) {
+      var candidate = mock(ResultSet.class);
+      var revision = UUID.randomUUID();
+      revisions.putIfAbsent(iri,revision);
+      when(candidate.getObject("revision_id",UUID.class)).thenReturn(revision);
+      when(candidate.getString("semantic_id")).thenReturn(iri);
+      when(candidate.getString("artifact_type")).thenReturn("CLASS");
+      when(candidate.getString("semantic_version")).thenReturn(iri.endsWith("version") ? "" : "1.0.0");
+      when(candidate.getString("definition_json")).thenReturn("{}");
+      when(candidate.getString("label_json")).thenReturn(iri.endsWith("labels") ? "invalid" : "{\"it\":\"Locale\"}");
+      if (iri.endsWith("proof")) when(candidate.getString("proof")).thenReturn(JSON.writeValueAsString(
+          new TableOntology.Proof(UUID.randomUUID(),ClassExpressions.NONE,ClassExpressions.NONE,Map.of())));
+      rows.add(candidate);
+    }
+    doAnswer(call -> {
+      var callback = call.getArgument(1,RowCallbackHandler.class);
+      for (var candidate : rows) callback.processRow(candidate);
+      return null;
+    }).when(db).query(anyString(),any(RowCallbackHandler.class),eq(set));
+    var generics = ColumnMeasureTest.GENERICS;
+    try (var service = new ColumnSearch(db,JSON,Optional.empty(),generics.name(),generics.identifier(),false)) {
+      for (int pass=0; pass<2; pass++) {
+        var index = service.load(new ColumnSearch.Key(set,"generation",revisions));
+        assertThat(index.terms).containsOnlyKeys(ID);
+        assertThat(index.terms.get(ID).revision()).isEqualTo(revisions.get(ID));
+        Collections.reverse(rows);
+      }
+    }
+  }
+
+  @Test void malformedAndRepeatedRowsDoNotCreateAmbiguityOrHideTheOnlyMatch() throws Exception {
+    candidate(1);
+    var revision = UUID.randomUUID();
+    when(row.getObject("revision_id",UUID.class)).thenReturn(revision);
+    when(row.getString("semantic_version")).thenReturn("a".repeat(129),"1.0.0");
+    when(row.getString("definition")).thenReturn("invalid", "{\"datatype\":\""+X+"string\"}");
+    doAnswer(call -> {
+      var callback = call.getArgument(1,RowCallbackHandler.class);
+      index = 1;
+      for (int i=0; i<4; i++) callback.processRow(row);
+      return null;
+    }).when(db).query(any(PreparedStatementCreator.class),any(RowCallbackHandler.class));
+    var search = new PublishedBatchSearch(db,JSON,true,Optional.empty(),Optional.empty());
+    var result = search.search(List.of(intent(null,X+"string")),1,id -> true,set).results().getFirst();
+    assertThat(result.state()).isEqualTo(State.MATCH);
+    assertThat(result.hasMore()).isFalse();
+    assertThat(result.hits()).extracting(Hit::revisionId).containsExactly(revision);
+  }
+
   @Test void invalidSnapshotCannotFallBackToNamedReferences(@TempDir Path temp) throws Exception {
     var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"),TREE),true);
     var search = new PublishedBatchSearch(db,JSON,true,Optional.of(table),Optional.empty());

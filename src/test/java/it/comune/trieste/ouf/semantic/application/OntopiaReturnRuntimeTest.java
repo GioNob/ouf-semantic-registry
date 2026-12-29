@@ -123,6 +123,9 @@ class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
     var change = worker(second,2,queue());
     acknowledgeBase(change,gateway);
     var updated = published(change);
+    assertThat(change.snapshot().evaluator().second().revision(LOCAL)).isEqualTo(local);
+    assertThat(publication(second)).containsEntry("excluded",List.of(Map.of("iri",LOCAL,
+        "reason","Resta la revisione del Comune. OntoPiA propone lo stesso IRI")));
     var pin = member(updated,NEW);
     var history = reads.resolve(NEW,pin,updated);
     assertThat(history).containsEntry("status","ACTIVE").containsKey("rdf_snapshot");

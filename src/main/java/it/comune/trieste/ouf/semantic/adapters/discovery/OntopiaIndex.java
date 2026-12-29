@@ -76,7 +76,13 @@ final class OntopiaIndex {
       var definition = definitions.get(i);
       String next = i + 1 < definitions.size() ? definitions.get(i + 1).ontologyRdf() : null;
       var key = new OntopiaSnapshot.Key(definition.uri(), definition.type());
-      var entry = project(definition, historical.get(key), metadata, next);
+      Entry entry;
+      try { entry = project(definition, historical.get(key), metadata, next); }
+      catch (org.apache.jena.riot.RiotException malformed) {
+        org.slf4j.LoggerFactory.getLogger(OntopiaIndex.class).warn(
+            "mirror term excluded position={} cause=ONTOPIA_TERM_RDF_INVALID",i);
+        continue;
+      }
       kinds.computeIfAbsent(definition.type(), ignored -> new ArrayList<>()).add(entry);
       if (definition.type() == CLASS) {
         classEntries.put(entry.uri(), entry);
@@ -318,6 +324,7 @@ final class OntopiaIndex {
   }
 
   private static void parse(Model model, String triples) {
-    RDFParser.fromString(triples).lang(Lang.NTRIPLES).parse(model);
+    RDFParser.fromString(triples).lang(Lang.NTRIPLES)
+        .errorHandler(org.apache.jena.riot.system.ErrorHandlerFactory.errorHandlerNoLogging).parse(model);
   }
 }

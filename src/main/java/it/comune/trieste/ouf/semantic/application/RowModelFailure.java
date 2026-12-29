@@ -153,8 +153,22 @@ public final class RowModelFailure {
     };
   }
 
+  // Exact public codes only. Even a single uppercase token can contain private data.
+  private static final Set<String> CATALOG_CODES = Set.of(
+      "SEM_BATCH_CATALOG_INVALID", "SEM_BATCH_CONFIG_INVALID", "SEM_DISCOVERY_MIRROR_UNAVAILABLE", "SEM_READ_RDF_SNAPSHOT_MISMATCH",
+      "SEM_READ_JSON_INVALID", "SEM_READ_RDF_SIZE_LIMIT", "SEM_CATALOG_HASH_MISMATCH",
+      "ONTOPIA_POLICY_REQUIRED", "ONTOPIA_NAMESPACE_REQUIRED", "ONTOPIA_SCOPE_CHANGED", "ONTOPIA_SUPERSEDED", "ONTOPIA_EMPTY_SCOPE", "ONTOPIA_NOT_VERIFIED",
+      "ONTOPIA_PIN_CHANGED", "ONTOPIA_AMBIGUOUS_IDENTITY", "ONTOPIA_PROOF_INVALID", "ONTOPIA_SQL_MISSING",
+      "ONTOPIA_SNAPSHOT_REJECTED", "ONTOPIA_SNAPSHOT_UNAVAILABLE", "ONTOPIA_SNAPSHOT_TOP_CONCEPT_REBUILD_REQUIRED");
+
   /** Codes only. Never a message, which could carry provider content. */
   static String code(Throwable failure) {
+    Throwable nested = failure;
+    for (int i = 0; nested != null && i < MAX_CAUSES; i++, nested = nested.getCause()) {
+      if ((nested instanceof IllegalStateException || nested instanceof IllegalArgumentException
+          || nested instanceof GovernanceService.Conflict) && CATALOG_CODES.contains(Objects.toString(nested.getMessage(),"")))
+        return nested.getMessage();
+    }
     if (failure instanceof RowModelGatewayClient.CredentialFailure token) return token.getMessage();
     if (failure instanceof RowModelGateway.Rejected) return "REJECTED_BY_RECIPIENT";
     if (failure instanceof RowModelGateway.Unavailable) return Objects.requireNonNullElse(failure.getMessage(), "RECIPIENT_UNAVAILABLE");

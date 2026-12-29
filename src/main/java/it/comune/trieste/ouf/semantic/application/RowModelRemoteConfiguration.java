@@ -74,6 +74,8 @@ public class RowModelRemoteConfiguration {
         super.doHealthCheck(builder);
         var phase = catalog.phase();
         builder.withDetail("catalog", phase);
+        String publicationCause = catalog.publicationCause();
+        if (publicationCause != null) builder.withDetail("publicationCause",publicationCause);
         if (phase != RowModelCatalog.Phase.READY)
           builder.down().withDetail("cause", catalog.cause());
       }

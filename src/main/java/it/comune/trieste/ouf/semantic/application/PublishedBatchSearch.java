@@ -167,19 +167,34 @@ public class PublishedBatchSearch {
     final Intent intent;
     final int limit;
     final List<Ranked> best = new ArrayList<>();
-    int strong;
+    String strong;
+    boolean ambiguous;
     boolean more;
     Ranking(Intent intent, int limit) { this.intent = intent; this.limit = limit; }
 
     void consider(ResultSet row, PublishedReferences refs) throws SQLException {
+      // CURRENT_PUBLISHED and the unique publication member select the revision before ranking.
+      // V1 also accepts opaque semantic IDs. Invalid evidence never counts towards ambiguity.
+      String id = row.getString("semantic_id"), version = row.getString("semantic_version");
+      var revision = row.getObject("revision_id",UUID.class);
+      if (!boundedText(id,2048) || id.isBlank() || !CatalogTerm.validVersion(revision,version)) {
+        CatalogTerm.exclude(revision,"SEM_TERM_IDENTITY_INVALID");
+        return;
+      }
       var filter = intent.filter();
-      var match = refs == null ? AssessmentRules.Match.UNFILTERED : refs.match(row,filter.domain(),filter.range());
+      AssessmentRules.Match match;
+      try {
+        match = refs == null ? AssessmentRules.Match.UNFILTERED : refs.match(row,filter.domain(),filter.range());
+      } catch (RuntimeException failure) {
+        CatalogTerm.malformed(revision,failure);
+        return;
+      }
       if (match == null) return;
       int score = row.getInt("score"), language = row.getInt("preference");
-      if (score >= 95 && strong < 2) strong++;
-      String id = row.getString("semantic_id"), version = row.getString("semantic_version");
-      if (!boundedText(id,2048) || !boundedText(version,128))
-        throw new IllegalStateException("SEM_BATCH_CATALOG_INVALID");
+      if (score >= 95) {
+        if (strong == null) strong = id;
+        else if (!strong.equals(id)) ambiguous = true;
+      }
       String evidence = switch (score) {
         case 100 -> "EXACT_LABEL";
         case 95 -> "EXACT_LOCAL_NAME";
@@ -187,16 +202,23 @@ public class PublishedBatchSearch {
       };
       var reasons = intent.filter().hasContext() ? List.of(evidence,"PREFERRED_LANGUAGE","CONTEXT_MATCH")
           : List.of(evidence,"PREFERRED_LANGUAGE");
-      var hit = new Hit(id, version, row.getObject("revision_id",UUID.class),
+      var hit = new Hit(id, version, revision,
           row.getObject("publication_set_id",UUID.class), score, reasons);
       var ranked = new Ranked(hit,language,match.domain(),match.range(),id.getBytes(StandardCharsets.UTF_8));
+      for (int i=0; i<best.size(); i++) {
+        var prior = best.get(i);
+        if (!id.equals(prior.hit.semanticId())) continue;
+        if (ORDER.compare(prior,ranked)<=0) return;
+        best.remove(i);
+        break;
+      }
       int position = Collections.binarySearch(best, ranked, ORDER);
       best.add(-position - 1, ranked);
       if (best.size() > limit) { best.removeLast(); more = true; }
     }
 
     Result result() {
-      var state = best.isEmpty() ? State.NONE : strong == 1 ? State.MATCH : State.AMBIGUOUS;
+      var state = best.isEmpty() ? State.NONE : strong != null && !ambiguous ? State.MATCH : State.AMBIGUOUS;
       return new Result(intent.id(),state,more,best.stream().map(Ranked::hit).toList());
     }
   }

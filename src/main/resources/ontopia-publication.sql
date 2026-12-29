@@ -31,7 +31,8 @@ with latest as (
            when p.active_id is null then 'ADDED'
            when p.content_hash=i.definition #>> '{adoptionProvenance,rdfSha256}' and p.proof=i.proof then 'UNCHANGED'
            else 'CHANGED' end as outcome,
-         case when i.iri is null then 'REMOVED' else i.reason end as reason
+         case when i.iri is null then 'REMOVED' else i.reason end as reason,
+         case when p.active_id is not null then i.conflict_reason end as conflict_reason
   from d180_input i full join previous p on p.semantic_id=i.iri
   where i.iri is not null or (p.owned and p.active_id is not null)
 )
@@ -115,7 +116,7 @@ from d180_delta d where d.outcome='RETIRED' and r.revision_id=d.old_id;
 
 insert into ouf_sem.ontopia_result
 select c.publication_set_id,d.semantic_id,d.outcome,
-       case when d.outcome='CONFLICT' then 'EXISTING_IDENTITY' else d.reason end,
+       case when d.outcome='CONFLICT' then coalesce(d.conflict_reason,'EXISTING_IDENTITY') else d.reason end,
        d.old_id,d.new_id,d.consumer_count from d180_delta d cross join d180_context c;
 
 insert into ouf_sem.audit_event
