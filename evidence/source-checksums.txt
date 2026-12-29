@@ -1,5 +1,5 @@
 acd1e8302d733f7313d658039bc6107ab3e8e0641caf26d88e6a53644f78d7fd  .dockerignore
-79c9decd3f6a1aab2f38fac6ce6a402fe3a53ff71347cf5f6d64b7f3c1bbb701  .gitattributes
+037fe8a3e7e6a2d4fcf1656b52c247e7352a55f76014fbfea1cd9221a4cb7c75  .gitattributes
 7d552333c79ef9453d892d68f2db36666a1ea15f2132c2456a7e6524b423d972  .github/workflows/m2-workload-credential-native.yml
 56c3624f8bf3f974178583665fa3ccf8f8d33da3c6a4c08b234dc91dd634744d  .github/workflows/module-ci.yml
 69c8666feaaf2a1a64402587f0775187f7c04015e26363c1d028da0594c52a45  .github/workflows/pairwise.yml
@@ -197,8 +197,8 @@ b9c6e105d69b9fddeedf09258ea58392949a5e717a89baf087b7734a0e48b27e  src/main/java/
 c3167a13129a478ff5004997ca5254de7cfdc277eeb27ea11fa1f7235f718b6b  src/main/java/it/comune/trieste/ouf/semantic/api/DiscoveryVisibility.java
 d39bbeb0eaf83db9b6bc40343c6a8147862c10ff76879af407b52ca6f67d7e6c  src/main/java/it/comune/trieste/ouf/semantic/api/GovernanceApi.java
 f3621f07c6934e14324cd26f9e14ce51f8f4d42ae2e5dd2445c4fe374200a447  src/main/java/it/comune/trieste/ouf/semantic/api/InterchangeApi.java
-577efdcd66a5eeddd871f68473cdb3069103deede49929955487d270f09e8818  src/main/java/it/comune/trieste/ouf/semantic/api/ProblemHandler.java
-ffbc4956993aa0e7a3b8515e7cb2cf628a6ef96291cbb1a48e34844f7531b14a  src/main/java/it/comune/trieste/ouf/semantic/api/ProposalCommandApi.java
+09a295be638add50f7e5f633df06b565b9509434e43942942f1a1cf74d39bedc  src/main/java/it/comune/trieste/ouf/semantic/api/ProblemHandler.java
+c07b00daada316239bd29f60b05f8a2c8466d8f33f38f41f63f56575bf2d5f3c  src/main/java/it/comune/trieste/ouf/semantic/api/ProposalCommandApi.java
 38b326aee746baa7da74c2b53db4db326c9c8323363cd9a8a31a495b9be396f0  src/main/java/it/comune/trieste/ouf/semantic/api/PublishedBatchApi.java
 f127bb5ab8e05ff68f40723ac83b35704009103c363320371500ee38039ae558  src/main/java/it/comune/trieste/ouf/semantic/api/ReferenceBatchBody.java
 8112bc648c0f4e648eb9d4a4e830a681f3a7d9e35cea671445e7fc579affb39c  src/main/java/it/comune/trieste/ouf/semantic/api/RequestObservabilityFilter.java
@@ -287,7 +287,8 @@ b484509933f4223a762d77e26b4e6d068a6a1ed2555185d0a4718af36389e0eb  src/main/java/
 388629a8ce66afb0bc9b4cec5bd526e415428ac3950e5861ad619ebff38eabe5  src/main/java/it/comune/trieste/ouf/semantic/application/ReferenceBatchService.java
 30c607076419011832323fe094465a9ea8c0c387e5c83b315acbabb2e51db2a7  src/main/java/it/comune/trieste/ouf/semantic/application/ReviewBatchCard.java
 45d225767c5fab6f00a7d111ce5756f604adeb4b0aa4e6440ff3e2eb1ff29dcc  src/main/java/it/comune/trieste/ouf/semantic/application/ReviewBatchGovernance.java
-2db84f800d2e68916fa68e0ca6242ae47370e445cc5f3ebaf8822035d6739d3b  src/main/java/it/comune/trieste/ouf/semantic/application/ReviewBatchService.java
+ed5350efd5f3fdfbea052c10cc7ad32f341c728f39fcade86597a179055af167  src/main/java/it/comune/trieste/ouf/semantic/application/ReviewBatchProblem.java
+3741a2114b7227a2cc601c2f732bae38c05ec95ff91cfc7ce1748e85d0de07ab  src/main/java/it/comune/trieste/ouf/semantic/application/ReviewBatchService.java
 763bf8a500aa87ea60926ddea1be1e9eb7fde10ce5e5acd0e4f2c4a07c3883fc  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelAssessmentService.java
 29c142f8b681894cc8f72e18eafc90e4602247a867b3099e3b8ea7b4854c98e3  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelCatalog.java
 eee76c78d64ad72d5bee09dfb53da3b08b86856cb193e7e14c6b7a49dee5fada  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelCatalogAttempts.java
@@ -299,7 +300,7 @@ c952f014dfd68688b322a46d4ff4452e97cb6937f9392ba9127795c76565b44d  src/main/java/
 1db9443e710deb73a94cb1bb0dc297bb690c2927f9d01f771bc78bf0d8f9a97d  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelLimits.java
 8d65c922d7da7a4e15f36be0b5b3430c6009c958cda352fc060d029da8427c09  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelNegotiation.java
 f7fd7bc0819ea118c6fed55597882f5f52fca14225bd115bc39b02f09ed6f826  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelOutbox.java
-d72ccbf074b3cab4335cf99bff88f800a0f7e766d108ddf9e95d24d1847019ce  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelPins.java
+7628f41041c2b1e85637773dbfaa8b3a0f34f1930c1874fe9e1f3b9886a6f91c  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelPins.java
 06679211c9a1e11c460d2422e1c5f2509b42efeb399a3f3f1681b5e7f715db50  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelProfile.java
 376e9d89ef8ef1682ec0679b96be3e9095d7d8e535bb13b02dce85572c970d00  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelProofs.java
 0ae58350abb9cd564c1e6f4b7bf2bdd8c82105be54ed529bbcc467e82a157397  src/main/java/it/comune/trieste/ouf/semantic/application/RowModelRemote.java
@@ -393,6 +394,7 @@ be93f3582e521db01a39ddfb3fb0e46f376bacb53dd7c37a1f526826ac9d7be5  src/test/java/
 e64f74501942fdd53023bb938cb943ac527c9789195aafd0f903057a6f671719  src/test/java/it/comune/trieste/ouf/semantic/OpenApiBoundaryTest.java
 ae60c3c8e46135e7cac21617ad144133bdb6b199a35958c141bb670cb7e4f58c  src/test/java/it/comune/trieste/ouf/semantic/Postgres17RuntimeTest.java
 cb5d339fa63758ad74f1ed64eb8179c4d8f6a89e8f684ed0f0dcbef5d52de86c  src/test/java/it/comune/trieste/ouf/semantic/ProposalCommandRuntimeTest.java
+39664ab540bf36744f5c44e14535d7b48d0bfe0bab0b6fd6596493a9fc0fd20c  src/test/java/it/comune/trieste/ouf/semantic/ReviewBatchRuntimeTest.java
 bafd58bff3cab1406bf48682c178455a7dce9a1bc72fbb264e9c4f6a395ffa2a  src/test/java/it/comune/trieste/ouf/semantic/SemanticDiscoveryMcpTest.java
 e44c1bacf6f93593411bc6fe196946533adac80b36f0a4a87e0cab5b81828735  src/test/java/it/comune/trieste/ouf/semantic/SemanticReadRuntimeTest.java
 0d70ef19ecc1bbbf55ffffa1a9e01964c90d2543ecc81621ce75008639efc596  src/test/java/it/comune/trieste/ouf/semantic/StructuredDatatypeRuntimeTest.java
@@ -457,12 +459,14 @@ d231ad70db4881c8a2b73762e6eeffb058f30e37b5ec3a3dc401d38cbc6ef6d6  src/test/java/
 d008a06190ce91faef7a5861d2f08e284d777472abe02b08598df86737f13c68  src/test/java/it/comune/trieste/ouf/semantic/application/DiscoveryCandidatePageRuntimeTest.java
 a774c3bf591dad5cb2557186a8202a600cffb83579d4570b9ff5e4bed1abdbb5  src/test/java/it/comune/trieste/ouf/semantic/application/DiscoveryCatalogRoundTest.java
 bb5697cdca21753aa97f7bb8d0db02920911c4dc349dd5f27212e271dd2c000b  src/test/java/it/comune/trieste/ouf/semantic/application/DiscoveryFixtures.java
+cb1e3f464386bcbb2426877f85f59c93e32842801c264634f6a43aa4ed9f8966  src/test/java/it/comune/trieste/ouf/semantic/application/HumanCommandsTest.java
 5315e41b0fcbbaafc32d864141cfbeb5dd77d3fdcc243f425948426faaabd67b  src/test/java/it/comune/trieste/ouf/semantic/application/JsonbProjectionTest.java
 34fd5d815ba85a47fe749c5a84ddd0f6a9fd49a0283eb8e33091995edff90b8a  src/test/java/it/comune/trieste/ouf/semantic/application/LiveCatalogRuntimeTest.java
 a53b34c372dcd305342be7c360ff482cee0c303c6002d45c4c39e0e9222a939b  src/test/java/it/comune/trieste/ouf/semantic/application/LiveCatalogTest.java
 9ab32698a0d20b3e15835d01f3bc97d4595cb26c49324706011f372e6f7de058  src/test/java/it/comune/trieste/ouf/semantic/application/MemoryGuardTest.java
 1d699489a9288e75fa5ba5fb547a6edbe65000e565134d613f04a7e0b99c842e  src/test/java/it/comune/trieste/ouf/semantic/application/MirrorAdoptionTest.java
 6c43bc07959d5f005146e4b51522be5f1fe7bfdaf72aac2b46411cd537c096dd  src/test/java/it/comune/trieste/ouf/semantic/application/MirrorUpgradeRuntimeTest.java
+05ec4b9fdcbac19722274b4e77f3b285b6d6455236ac01053620e188cb0c277e  src/test/java/it/comune/trieste/ouf/semantic/application/OnboardingPinTest.java
 0a7d7ef3838ad34263425f476a0f04c81ca6ce27f3ac32209a36d69347790bd7  src/test/java/it/comune/trieste/ouf/semantic/application/OntopiaReleaseRuntimeTest.java
 cb6009674aee2eef09f3eed27462123989ea770b4dc65d1a3ba67dc37590dcc2  src/test/java/it/comune/trieste/ouf/semantic/application/OntopiaReleaseTest.java
 5214bf182e28656875edcff3cfa8858c9c0a2e3fad55958bc5f86ed85449f32e  src/test/java/it/comune/trieste/ouf/semantic/application/OntopiaReturnRuntimeTest.java
@@ -471,6 +475,7 @@ cb6009674aee2eef09f3eed27462123989ea770b4dc65d1a3ba67dc37590dcc2  src/test/java/
 466f200d1ad1a4c541a8bd1e8952faf8c95cb3f59ee0263bb8b7e875eaebc587  src/test/java/it/comune/trieste/ouf/semantic/application/ReaderUnionTest.java
 3f3087d5b26c86a8e03c859cce97d7f44f57e01a9dfed8afaf38b16704cfa934  src/test/java/it/comune/trieste/ouf/semantic/application/ReferenceBatchRuntimeTest.java
 f03aea113f6dd48199a71af405a348f68b5a2f99483f15a3a240d8961eb1f5f4  src/test/java/it/comune/trieste/ouf/semantic/application/ReservedCsvTest.java
+d292d62561303569a2012e710b83a289e01f24b9b0a7103adef80b4003aef3db  src/test/java/it/comune/trieste/ouf/semantic/application/ReviewBatchAdmissionTest.java
 30384252184fa623eabb67c1df1095d3c21ceeaeddbae5277244ab82be47e4fb  src/test/java/it/comune/trieste/ouf/semantic/application/RowModelAssessmentHttpTest.java
 ade1b4e8516828d9a04896649e3b041d8a0a4e2d9a8f7f3b93a86bcb665ed1f2  src/test/java/it/comune/trieste/ouf/semantic/application/RowModelAssessmentTest.java
 70102cf173716c16f0ea39a17e0c3064d3cc5840ee504b351b56f0c41b9851f9  src/test/java/it/comune/trieste/ouf/semantic/application/RowModelCatalogStartupTest.java
@@ -491,6 +496,7 @@ bfe373f7dfa95d708c1a95dbc928a9c956ed3e8c83ffc0655dd8a188a9f58d1f  src/test/java/
 307a9cd6fbabe4578148432970422bd2ed3681f823bb420f89699e6ea71f2db3  src/test/java/ouf/codelist/v3/G14Test.java
 0a479d34df3db4c6213f84ff38d063fed05f86b9736149326986622120398896  src/test/resources/column-request.json
 8860184edd4dfc07c6453a7c95c7abeee9a30e90b86b377c7941efaf3c99a465  src/test/resources/column-response.json
+0b52b169b830d35ba83bc55179a49215439b4391276104b687e8a689c712da38  src/test/resources/contracts/csv-chat-v1.json
 b3bc76ead833699243cb31ecd0a94bcdaadf15ad45a8055a56019248ccdbcde4  src/test/resources/discovery/csv-indexed.json
 b2f333b3899fe6f1813d1f35afd39629b7e24229dadbdc765d7bd948a16f1d1f  src/test/resources/discovery/generated-queries/profile-classes-culture.rq
 a692b9ad9e923d14be4abcb8ea4edb0dc47981117492cb2f30fe760bbd604860  src/test/resources/discovery/generated-queries/profile-classes-school.rq
@@ -503,6 +509,7 @@ a67beb8c7853e2b6fa9b47ab1f1419b70a6e69825442701d2737aa0ea9ed9031  src/test/resou
 9ee19839fde674a8fdb2e0e1d52c3500661cd3ae013aa2d90cfeda342d7f35d6  src/test/resources/discovery/predecessor-v32.env
 59c476563873b37ca9b719a180f55a5ba947fdd09c9f919d8c608a026a948990  src/test/resources/discovery/typed-r1.json
 1956950dba9fddd6d3035f4d15ae2a630373ef6bf156edcf976bbcb08547e6c2  src/test/resources/pairwise-catalog.yml
+3a8fb5346e3fad8b5d05d07390457a6fd79af0eefe73764d2c77cb71204b173d  src/test/resources/review-batch/human-commands.json
 376eb01ea40e2210189dc388f27e640eb2f2c9c17f73bbf5e522d8c14d2d1b83  src/test/resources/review-batch/term-details.json
 50d48bd9319a73f103dc54c5cf84e80e30b521c4470d0cd3e0b92f12a1548a89  src/test/resources/vettori/altra-installazione.pem
 301eafa202330a544913a4de02189b23b63f8d8132f0ccbc27d0be130e3de405  src/test/resources/vettori/altro-ruolo.pem

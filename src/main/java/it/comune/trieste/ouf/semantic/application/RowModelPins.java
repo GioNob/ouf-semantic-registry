@@ -149,7 +149,7 @@ public final class RowModelPins {
       byte[] raw = second ? gateway.verificationPinV2(profile, version, () -> {}, selectors)
           : gateway.verificationPin(profile, version, () -> {}, selectors);
       if (raw == null || raw.length == 0 || raw.length > RowModelRemote.LIMIT) return Citation.UNREACHABLE;
-      var pin = read(raw);
+      var pin = document(read(raw)).head();
       var hashes = pin.path("evidenceHashes");
       if (!tenant.equals(pin.path("tenant").textValue()) || !pin.path("state").isTextual() || !hashes.isArray()
           || !profile.toString().equals(pin.at("/unitProfileRef/profileId").textValue())
@@ -289,6 +289,28 @@ public final class RowModelPins {
         revision.intValue());
   }
 
+  private record Document(ObjectNode head,CsvDiscoveryProfile csv,CsvReaderProofs proofs) {}
+
+  // Only the authenticated Onboarding response can supply these projections.
+  // Bind them to one practice before any path interprets the technical head.
+  private Document document(ObjectNode raw) {
+    if (!raw.has("pin") && !raw.has("csvPin") && !raw.has("csvSource") && !raw.has("codelistSummaries"))
+      return new Document(raw,null,null);
+    require(raw.size()==3+(raw.has("codelistSummaries")?1:0) && raw.path("pin").isObject()
+        && raw.path("csvPin").isObject() && raw.path("csvSource").isObject(), CsvDiscoveryProfile.INVALID);
+    var head=(ObjectNode)raw.get("pin");
+    tenant(head.path("tenant").textValue());
+    require("table:0".equals(head.at("/unitProfileRef/unitRef").textValue()),CsvDiscoveryProfile.INVALID);
+    var csv=CsvDiscoveryProfile.read((ObjectNode)raw.get("csvPin"),raw.get("csvSource"),head,limits);
+    if (raw.has("codelistSummaries"))
+      csv.checkSummaries(raw.get("codelistSummaries"),head.at("/extensions/0").asText(""));
+    var proofs=csv.proofs()==null ? null : CsvReaderProofs.from(head,limits);
+    if (proofs!=null)
+      require(proofs.projection("sha256:"+csv.profile().profileDigest())
+          .equals(csv.proofs().transport()),CsvReaderProofs.MISMATCH);
+    return new Document(head,csv,proofs);
+  }
+
   static String stableDigest(ObjectNode pin) {
     var stable = pin.deepCopy();
     var hashes = stable.remove("evidenceHashes");
@@ -335,30 +357,20 @@ public final class RowModelPins {
         : technical || selectors != null ? gateway.verificationPin(profile, version, admission, selectors)
         : gateway.pin(profile, version, admission, durable);
     if (raw!=null && raw.length > RowModelRemote.LIMIT) throw new RowModelRemote.TooLarge();
-    ObjectNode pin;
+    ObjectNode response;
     try {
       if (raw==null || raw.length==0) throw new IllegalArgumentException();
-      pin = read(raw);
-      if (second && (!pin.has("extensions") || !pin.has("tenant"))) throw new IllegalArgumentException();
+      response = read(raw);
     } catch (IllegalArgumentException malformed) {
       if (second) throw new RowModelGateway.Unavailable(Duration.ZERO,"MALFORMED_RESPONSE","PIN");
       if (raw==null || raw.length==0) throw new RowModelGateway.Rejected();
       throw malformed;
     }
     // Keep the technical locator, its digest and all revocation fences identical across both projections.
-    CsvDiscoveryProfile csv=null;
-    if (pin.has("csvPin") || pin.has("csvSource")) {
-      require(!technical && !collection && pin.size()==3+(pin.has("codelistSummaries")?1:0)
-          && pin.path("pin").isObject()
-          && pin.path("csvPin").isObject() && pin.path("csvSource").isObject(), CsvDiscoveryProfile.INVALID);
-      var head=(ObjectNode)pin.get("pin");
-      tenant(head.path("tenant").textValue());
-      if (search) {
-        csv=CsvDiscoveryProfile.read((ObjectNode)pin.get("csvPin"),pin.get("csvSource"),head,limits);
-        if (pin.has("codelistSummaries")) csv.checkSummaries(pin.get("codelistSummaries"),head.at("/extensions/0").asText(""));
-      }
-      pin=head;
-    }
+    var document=document(response);
+    var pin=document.head();
+    if (second && (!pin.has("extensions") || !pin.has("tenant")))
+      throw new RowModelGateway.Unavailable(Duration.ZERO,"MALFORMED_RESPONSE","PIN");
     tenant(pin.path("tenant").textValue());
     var ref = pin.path("unitProfileRef");
     var serial = pin.path("version");
@@ -416,10 +428,9 @@ public final class RowModelPins {
     }
     new RowModelNegotiation(true, List.of(source)).source(source.sourceId(), source.profileHash());
     var candidate = new Pin(source, digest, practice, asset, pin.path("fileHash").textValue(),
-        serial.longValue(), codes ? pin.get("evidenceHashes") : null, typed ? CsvReaderProofs.from(pin, limits) : null, csv);
-    if (csv!=null && csv.proofs()!=null)
-      require(candidate.proofs().projection("sha256:"+csv.profile().profileDigest()).equals(csv.proofs().transport()),
-          CsvReaderProofs.MISMATCH);
+        serial.longValue(), codes ? pin.get("evidenceHashes") : null,
+        document.proofs()!=null ? document.proofs() : typed ? CsvReaderProofs.from(pin,limits) : null,
+        search ? document.csv() : null);
     // Discovery seeds the first codelist selector before VERIFYING. Never seed from another release.
     boolean active = "ACTIVE".equals(pin.get("state").textValue());
     if (active && (!JSON.valueToTree(release.view().catalog()).equals(pin.get("catalog"))

@@ -140,6 +140,39 @@ class ReviewBatchRuntimeTest {
     assertThat(matches.path(0).path("status").asText()).isEqualTo("ACTIVE");
   }
 
+  @Test void completeSubmissionChecksLockedMembersAndReplaysWithoutSubmittingTwice() throws Exception {
+    var ctx=context();
+    var first=draft();
+    var second=draft();
+    var batch=add(ctx,first);
+    var before=read(batch).get("version");
+    add(ctx,second);
+    var version=read(batch).get("version");
+    var root=json.createObjectNode().put("batchAction","SUBMIT").put("reviewContextRef",ctx)
+        .put("reviewBatchId",batch.toString()).put("requireComplete",true).put("expectedItemCount",2)
+        .put("expectedBatchVersion",before.toString());
+    var path="/api/semantic/v1/proposal-commands/review";
+    var caps=Set.of("ouf.semantic.approval.request");
+    var wrong=new Item(first.revisionId(),first.expectedRowVersion()+1,UUID.randomUUID());
+    root.set("expectedItems",json.valueToTree(List.of(second,wrong)));
+    var mismatch=post(path,root,caps,409);
+    assertThat(mismatch.path("code").asText()).isEqualTo("SEM_REVIEW_BATCH_CHANGED");
+    assertThat(mismatch.at("/missingItems/0/validationRunId").asText()).isEqualTo(wrong.validationRunId().toString());
+    assertThat(mismatch.at("/extraItems/0/validationRunId").asText()).isEqualTo(first.validationRunId().toString());
+    root.set("expectedItems",json.valueToTree(List.of(second,first)));
+    assertThat(post(path,root,caps,409).path("versionChanged").asBoolean()).isTrue();
+    assertThat(read(batch)).containsEntry("state","COLLECTING").containsEntry("version",version);
+    root.put("expectedBatchVersion",version.toString());
+    var request=json.treeToValue(root,Review.class);
+    String k=key();
+    var receipt=commands.reviewBatch(tenant,actor,"HUMAN",k,request,"test");
+    assertThat(commands.reviewBatch(tenant,actor,"HUMAN",k,request,"test")).isEqualTo(receipt);
+    root.set("expectedItems",json.valueToTree(List.of(second,wrong)));
+    assertThatThrownBy(()->commands.reviewBatch(tenant,actor,"HUMAN",k,json.treeToValue(root,Review.class),"test"))
+        .hasMessage("IDEMPOTENCY_KEY_REUSE");
+    assertThat(read(batch)).containsEntry("state","UNDER_REVIEW").containsEntry("itemCount",2);
+  }
+
   @Test void sixTermsOneDecisionAndPublishedDetails() throws Exception {
     var root="urn:terms:"+key()+":";
     var vector=fixture("term-details.json");
@@ -308,6 +341,27 @@ class ReviewBatchRuntimeTest {
         Map.of("revision_id",edited.revisionId(),"row_version",1L,"semantic_version","1.1.0"),
         Map.of("revision_id",other.revisionId(),"row_version",0L,"semantic_version","1.0.0"));
   }
+  @Test void completeResubmissionRequiresFreshAuthorityEvenWithTheSameContentHash() throws Exception {
+    String ctx=context();
+    var one=draft();
+    var two=draft();
+    var batch=add(ctx,one);
+    add(ctx,two);
+    shortSubmit(batch,"100 milliseconds");
+    waitForExpiry(batch);
+    var expired=read(batch);
+    var body=Map.of("batchAction","RESUBMIT","reviewBatchId",batch,"reviewContextRef",ctx,
+        "expectedItems",List.of(one,two),"expectedBatchVersion",expired.get("version"),"requireComplete",true);
+    var successor=post("/api/semantic/v1/proposal-commands/review",body,Set.of("ouf.semantic.approval.request"),200);
+    var next=id(successor.get("reviewBatchId").asText());
+    assertThat(next).isNotEqualTo(batch);
+    assertThat(read(batch)).containsEntry("successorBatchId",next);
+    assertThat(ths.card(next)).containsEntry("status","OPEN").containsEntry("itemCount",2)
+        .containsEntry("target_content_hash",ths.card(batch).get("target_content_hash"));
+    assertThat(rows(ths.card(next)).getFirst().get("challengeId"))
+        .isNotEqualTo(rows(ths.card(batch)).getFirst().get("challengeId"));
+  }
+
   @Test void expiredBatchReturnsAllDraftsAndCanResubmitOnceWithoutRevalidation() throws Exception {
     String ctx=context();Item one=draft(),two=draft();
     Item stale=draft();UUID batch=add(ctx,one);add(ctx,two);add(ctx,stale);shortSubmit(batch,"100 milliseconds");
@@ -320,6 +374,12 @@ class ReviewBatchRuntimeTest {
     db.sql("update ouf_sem.artifact_revision set row_version=row_version+1 where revision_id=:r").param("r",stale.revisionId()).update();
     var collection=add(ctx,two);
     var unrelated=draft();add(ctx,unrelated);
+    var complete=Map.of("batchAction","RESUBMIT","reviewBatchId",batch,"reviewContextRef",ctx,
+        "expectedItems",List.of(one,two,stale),"expectedBatchVersion",read(batch).get("version"),"requireComplete",true);
+    var refused=post("/api/semantic/v1/proposal-commands/review",complete,Set.of("ouf.semantic.approval.request"),409);
+    assertThat(refused.at("/missingItems/0/revisionId").asText()).isEqualTo(stale.revisionId().toString());
+    assertThat(read(batch)).doesNotContainKey("successorBatchId");
+    assertThat(read(collection)).containsEntry("itemCount",2);
     String retryKey=key();
     var next=command(retryKey,"RESUBMIT",ctx,batch,null);
     assertThat(command(retryKey,"RESUBMIT",ctx,batch,null)).isEqualTo(next);

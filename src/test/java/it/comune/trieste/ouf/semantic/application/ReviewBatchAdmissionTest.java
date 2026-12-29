@@ -14,12 +14,92 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 class ReviewBatchAdmissionTest {
+  @Test void completeSubmissionAcceptsExactAddMembersAndBindsTheObservedDigest() throws Exception {
+    var mapper=new ObjectMapper();
+    var member=new Item(UUID.randomUUID(),0L,UUID.randomUUID());
+    var body=mapper.createObjectNode().put("batchAction","SUBMIT").put("reviewContextRef","f".repeat(64))
+        .put("reviewBatchId",UUID.randomUUID().toString()).put("requireComplete",true)
+        .put("expectedItemCount",1).put("expectedBatchVersion","a".repeat(64));
+    body.putArray("expectedItems").add(mapper.valueToTree(member));
+    var type=it.comune.trieste.ouf.semantic.api.ProposalCommandApi.ReviewBody.class;
+    var request=(Review)mapper.treeToValue(body,type);
+    request.validateShape();
+    assertThat(mapper.valueToTree(request).path("expectedItems")).isEqualTo(body.get("expectedItems"));
+    var legacy=new Review(null,null,null,"SUBMIT",request.reviewContextRef(),request.reviewBatchId(),null);
+    assertThat(mapper.valueToTree(legacy).size()).isEqualTo(7);
+    var legacyBody=body.deepCopy().retain("batchAction","reviewBatchId","reviewContextRef");
+    var decoded=(Review)mapper.treeToValue(legacyBody,type);
+    decoded.validateShape();
+    assertThat(decoded).isEqualTo(legacy);
+    for(var field:java.util.List.of("validationRunId","expectedRowVersion","revisionId")) {
+      var malformed=body.deepCopy();
+      var row=(com.fasterxml.jackson.databind.node.ObjectNode)malformed.at("/expectedItems/0");
+      row.remove(field);
+      assertThatThrownBy(()->((Review)mapper.treeToValue(malformed,type)).validateShape()).isInstanceOf(Exception.class);
+    }
+    for(var invalid:java.util.List.of(body.deepCopy().put("expectedBatchVersion",7),
+        body.deepCopy().put("expectedItemCount","1"),body.deepCopy().put("requireComplete","true"),
+        body.deepCopy().putNull("expectedItems"),body.deepCopy().put("batchAction","ADD"))) {
+      assertThatThrownBy(()->((Review)mapper.treeToValue(invalid,type)).validateShape()).isInstanceOf(Exception.class);
+    }
+    body.withArray("expectedItems").add(mapper.valueToTree(member));
+    body.put("expectedItemCount",2);
+    assertThatThrownBy(()->((Review)mapper.treeToValue(body,type)).validateShape()).isInstanceOf(Exception.class);
+  }
+
+  @Test void manifestIsAnUnorderedSetOfTriplesAndNeverAllowsAPartialCard() throws Exception {
+    var mapper=new ObjectMapper();
+    var first=new Item(UUID.randomUUID(),2L,UUID.randomUUID());
+    var second=new Item(UUID.randomUUID(),3L,UUID.randomUUID());
+    var batch=UUID.randomUUID();
+    var ctx="a".repeat(64);
+    var body=mapper.createObjectNode().put("batchAction","SUBMIT").put("reviewBatchId",batch.toString())
+        .put("reviewContextRef",ctx);
+    body.set("expectedItems",mapper.valueToTree(java.util.List.of(second,first)));
+    var request=mapper.treeToValue(body,Review.class);
+    request.validateShape();
+    ReviewBatchService.checkManifest(request,java.util.List.of(first,second),false);
+    for(Item changed:java.util.List.of(new Item(first.revisionId(),3L,first.validationRunId()),
+        new Item(first.revisionId(),2L,UUID.randomUUID()),new Item(UUID.randomUUID(),2L,first.validationRunId()))) {
+      assertThatThrownBy(()->ReviewBatchService.checkManifest(request,java.util.List.of(changed,second),false))
+          .isInstanceOfSatisfying(ReviewBatchProblem.class,e->{
+            assertThat(e.status().value()).isEqualTo(409);
+            assertThat(e.fields().get("missingItems")).isEqualTo(java.util.List.of(first));
+            assertThat(e.fields().get("extraItems")).isEqualTo(java.util.List.of(changed));
+          });
+    }
+    assertThatThrownBy(()->ReviewBatchService.checkManifest(request,java.util.List.of(first,second),true))
+        .hasMessage("SEM_REVIEW_BATCH_CHANGED");
+    var db=mock(JdbcClient.class);
+    var locks=mock(ReviewBatchLocks.class);
+    var cards=mock(ReviewBatchCard.class);
+    var service=new ReviewBatchService(db,locks,new ReviewBatchProperties(true,2,java.time.Duration.ofHours(1),100),cards,null);
+    when(locks.lockMembers(batch)).thenReturn(2);
+    var query=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    var result=mock(JdbcClient.ResultQuerySpec.class);
+    when(db.sql(anyString())).thenReturn(query);
+    when(query.query()).thenReturn(result);
+    when(result.listOfRows()).thenReturn(java.util.List.of(java.util.Map.of("state","COLLECTING","context_ref",ctx)));
+    var items=mock(JdbcClient.MappedQuerySpec.class);
+    when(query.query(any(org.springframework.jdbc.core.RowMapper.class))).thenReturn(items);
+    when(items.list()).thenReturn(java.util.List.of(first),java.util.List.of(first,second));
+    assertThatThrownBy(()->service.command("tenant","actor",request,"test")).hasMessage("SEM_REVIEW_BATCH_CHANGED");
+    verifyNoInteractions(cards);
+    when(cards.prepare(batch,2)).thenReturn(new ReviewBatchCard.Prepared(1,"[]"));
+    assertThatThrownBy(()->service.command("tenant","actor",request,"test"))
+        .isInstanceOfSatisfying(ReviewBatchProblem.class,e->{
+          assertThat(e.status().value()).isEqualTo(422);
+          assertThat(e.getMessage()).isEqualTo("SEM_REVIEW_BATCH_TOO_LARGE");
+        });
+    verify(db,never()).sql(contains("submit_review_batch("));
+  }
+
   @Test void addClassAndPropertyWithOneContextWithoutAnAnalysisLookup() throws Exception {
     var db = mock(JdbcClient.class);
     var locks = mock(ReviewBatchLocks.class);
     var cards = mock(ReviewBatchCard.class);
     var service = new ReviewBatchService(db, locks,
-        new ReviewBatchProperties(true, 100, java.time.Duration.ofMinutes(15), 100), cards);
+        new ReviewBatchProperties(true, 100, java.time.Duration.ofMinutes(15), 100), cards, null);
     var context = "f".repeat(64);
     var batch = UUID.randomUUID();
     when(locks.revision(any(), eq("tenant"), eq("mapper"), eq(context), eq(true)))
@@ -90,7 +170,7 @@ class ReviewBatchAdmissionTest {
     var locks = mock(ReviewBatchLocks.class);
     var cards = mock(ReviewBatchCard.class);
     var service = new ReviewBatchService(db,locks,
-        new ReviewBatchProperties(true,3,java.time.Duration.ofMinutes(15),100),cards);
+        new ReviewBatchProperties(true,3,java.time.Duration.ofMinutes(15),100),cards,null);
     var id = UUID.randomUUID();
     var context = "f".repeat(64);
     when(locks.lockMembers(id)).thenReturn(4);

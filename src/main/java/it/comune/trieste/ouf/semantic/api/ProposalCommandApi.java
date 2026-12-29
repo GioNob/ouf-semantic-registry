@@ -92,7 +92,8 @@ public class ProposalCommandApi {
       @NotNull UUID validationRunId) implements ReviewBody {
     @com.fasterxml.jackson.annotation.JsonAnySetter
     public void unknown(String field,Object value) {
-      if(Set.of("batchAction","reviewContextRef","reviewBatchId","item","itemsOffset").contains(field))
+      if(Set.of("batchAction","reviewContextRef","reviewBatchId","item","itemsOffset",
+          "requireComplete","expectedItemCount","expectedBatchVersion","expectedItems").contains(field))
         throw new IllegalArgumentException("SEM_REQUEST_INVALID");
     }
   }
@@ -109,11 +110,37 @@ public class ProposalCommandApi {
     @com.fasterxml.jackson.annotation.JsonAnySetter
     public void unknown(String field,Object value){throw new IllegalArgumentException("SEM_REQUEST_INVALID");}
   }
+  // Jackson invokes the null provider for missing record components as well.
+  // Only an absent manifest may select the legacy, splittable path.
+  public static final class ExpectedItems extends com.fasterxml.jackson.databind.JsonDeserializer<List<Item>> {
+    @Override public List<Item> getAbsentValue(com.fasterxml.jackson.databind.DeserializationContext context) { return null; }
+    @Override public List<Item> getNullValue(com.fasterxml.jackson.databind.DeserializationContext context) {
+      return List.of();
+    }
+    @Override public List<Item> deserialize(com.fasterxml.jackson.core.JsonParser parser,
+        com.fasterxml.jackson.databind.DeserializationContext context) throws java.io.IOException {
+      if(!parser.isExpectedStartArrayToken()) return context.reportInputMismatch(List.class,"Expected an array of members.");
+      var items=new ArrayList<Item>();
+      while(parser.nextToken()!=com.fasterxml.jackson.core.JsonToken.END_ARRAY) {
+        if(items.size()>=4096 || !parser.isExpectedStartObjectToken())
+          return context.reportInputMismatch(List.class,"Invalid review batch members.");
+        items.add(context.readValue(parser,Item.class));
+      }
+      return List.copyOf(items);
+    }
+  }
   public record Review(UUID revisionId,@Min(0) Long expectedRowVersion,UUID validationRunId,String batchAction,
       @Pattern(regexp="[a-f0-9]{64}") String reviewContextRef,UUID reviewBatchId,@Valid Item item,
-      @com.fasterxml.jackson.annotation.JsonProperty(access=com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY) String commandKey) implements ReviewBody {
+      @com.fasterxml.jackson.annotation.JsonProperty(access=com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY) String commandKey,
+      // Absent extensions must not change the stored request hash of a legacy command.
+      @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode requireComplete,
+      @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode expectedItemCount,
+      @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode expectedBatchVersion,
+      @JsonInclude(JsonInclude.Include.NON_NULL) @Valid
+      @com.fasterxml.jackson.databind.annotation.JsonDeserialize(using=ExpectedItems.class)
+      List<Item> expectedItems) implements ReviewBody {
     public Review(UUID revisionId,Long expectedRowVersion,UUID validationRunId,String batchAction,String reviewContextRef,UUID reviewBatchId,Item item) {
-      this(revisionId,expectedRowVersion,validationRunId,batchAction,reviewContextRef,reviewBatchId,item,null);
+      this(revisionId,expectedRowVersion,validationRunId,batchAction,reviewContextRef,reviewBatchId,item,null,null,null,null,null);
     }
     @com.fasterxml.jackson.annotation.JsonAnySetter
     public void unknown(String field,Object value) {
@@ -132,7 +159,20 @@ public class ProposalCommandApi {
             case "SUBMIT","RESUBMIT" -> reviewBatchId!=null && item==null;
             default -> false;
           };
-      if(!valid) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+      if(!valid || !validManifest()) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
+    }
+    private boolean validManifest() {
+      if(expectedItems==null && requireComplete==null && expectedItemCount==null && expectedBatchVersion==null) return true;
+      if(!"SUBMIT".equals(batchAction) && !"RESUBMIT".equals(batchAction) || expectedItems==null
+          || expectedItems.isEmpty() || expectedItems.size()>4096
+          || requireComplete!=null && (!requireComplete.isBoolean() || !requireComplete.booleanValue())
+          || expectedItemCount!=null && (!expectedItemCount.isIntegralNumber() || !expectedItemCount.canConvertToInt()
+              || expectedItemCount.intValue()!=expectedItems.size())
+          || expectedBatchVersion!=null && (!expectedBatchVersion.isTextual() ||
+              !expectedBatchVersion.textValue().matches("[a-f0-9]{64}"))) return false;
+      var ids=new HashSet<UUID>();
+      return expectedItems.stream().allMatch(i->i!=null && i.revisionId()!=null && ids.add(i.revisionId())
+          && i.expectedRowVersion()!=null && i.expectedRowVersion()>=0 && i.validationRunId()!=null);
     }
   }
   public record Read(@Pattern(regexp="[A-Za-z0-9_:.-]{1,128}") String commandKey,

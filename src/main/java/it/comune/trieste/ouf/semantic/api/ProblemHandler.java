@@ -57,8 +57,17 @@ public class ProblemHandler {
   @ExceptionHandler(it.comune.trieste.ouf.semantic.application.ReviewBatchProblem.class)
   ResponseEntity<ProblemDetail> reviewBatch(it.comune.trieste.ouf.semantic.application.ReviewBatchProblem e,HttpServletRequest r) {
     var response=problem(e.status(),e.getMessage(),r);
-    if (!"SEM_REVIEW_BATCH_ENUM_INCOMPLETE".equals(e.getMessage()))
-      response.getBody().setDetail("The requested review batch operation could not be completed.");
+    switch(e.getMessage()) {
+      case "SEM_REVIEW_BATCH_CHANGED" -> response.getBody().setDetail(
+          "Il gruppo è cambiato. Mancano %d voci attese e ci sono %d voci inattese. Rileggi il gruppo prima di inviarlo."
+              .formatted(((java.util.List<?>)e.fields().get("missingItems")).size(),
+                  ((java.util.List<?>)e.fields().get("extraItems")).size()));
+      case "SEM_REVIEW_BATCH_TOO_LARGE" -> response.getBody().setDetail(
+          "Le %s voci non entrano in una sola scheda. Con queste definizioni ne entrano %s."
+              .formatted(e.fields().get("itemCount"),e.fields().get("fittingItemCount")));
+      case "SEM_REVIEW_BATCH_ENUM_INCOMPLETE" -> { }
+      default -> response.getBody().setDetail("The requested review batch operation could not be completed.");
+    }
     e.fields().forEach(response.getBody()::setProperty);
     return response;
   }

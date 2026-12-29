@@ -14,7 +14,10 @@ public class ReviewBatchService {
   private final ReviewBatchLocks locks;
   private final ReviewBatchProperties config;
   private final ReviewBatchCard cards;
-  ReviewBatchService(JdbcClient db,ReviewBatchLocks locks,ReviewBatchProperties config,ReviewBatchCard cards) {
+  private final ReviewBatchObservation observations;
+  ReviewBatchService(JdbcClient db,ReviewBatchLocks locks,ReviewBatchProperties config,ReviewBatchCard cards,
+      ReviewBatchObservation observations) {
+    this.observations=observations;
     this.cards=cards;
     this.db=db;this.locks=locks;this.config=config;
   }
@@ -177,6 +180,28 @@ public class ReviewBatchService {
     }
   }
 
+  // Compare the ADD triples, independent of order. Positions belong to the submitted card.
+  static void checkManifest(Review cmd,List<Item> actual,boolean stale) {
+    var missing=new LinkedHashSet<>(cmd.expectedItems());
+    var extra=new ArrayList<Item>();
+    for(var item:actual) if(!missing.remove(item)) extra.add(item);
+    if(stale || !missing.isEmpty() || !extra.isEmpty())
+      throw new ReviewBatchProblem("CHANGED",Map.of("reviewBatchId",cmd.reviewBatchId(),
+          "missingItems",List.copyOf(missing),"extraItems",extra,"versionChanged",stale));
+  }
+
+  private void checkCollection(String tenant,String actor,Review cmd,UUID collection) {
+    if(cmd.expectedItems()==null) return;
+    var actual=db.sql("""
+        select revision_id,expected_row_version,validation_run_id from ouf_sem.review_batch_item
+        where review_batch_id=:id order by added_at,revision_id
+        """).param("id",collection).query((rs,n)->new Item(rs.getObject(1,UUID.class),rs.getLong(2),
+            rs.getObject(3,UUID.class))).list();
+    boolean stale=cmd.expectedBatchVersion()!=null && !cmd.expectedBatchVersion().textValue().equals(
+        observations.read(tenant,actor,null,cmd.reviewBatchId(),0,null).get("version"));
+    checkManifest(cmd,actual,stale);
+  }
+
   private UUID submit(String tenant,String actor,Review cmd,String correlation) {
     UUID id=cmd.reviewBatchId();
     boolean resubmit="RESUBMIT".equals(cmd.batchAction());
@@ -196,12 +221,16 @@ public class ReviewBatchService {
     if((!resubmit || locked.expiryDue()) && locks.expire(id)) state="EXPIRED";
     if(!cmd.reviewContextRef().equals(parent.get("context_ref")) || !(resubmit?"EXPIRED":"COLLECTING").equals(state))
       throw new ReviewBatchProblem("NOT_COLLECTING",Map.of("reviewBatchId",id,"state",state));
+    checkCollection(tenant,actor,cmd,id);
     if(!resubmit && memberCount==0) throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
     if(resubmit) {
       var successor=db.sql("select review_batch_id from ouf_sem.review_batch where resubmitted_from=:id")
           .param("id",id).query(UUID.class).optional();
       if(successor.isPresent()) throw new ReviewBatchProblem("ALREADY_RESUBMITTED",Map.of("reviewBatchId",id,"successorBatchId",successor.get()));
-      if(memberCount==0) throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
+      if(memberCount==0) {
+        if(cmd.expectedItems()!=null) checkManifest(cmd,List.of(),false);
+        throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
+      }
       UUID next=db.sql("""
           insert into ouf_sem.review_batch(tenant_id,principal_id,context_ref,resubmitted_from,resubmission_readiness)
           select :t,:a,:c,:id,jsonb_object_agg(revision_id::text,jsonb_build_object('rowVersion',row_version,'reason',reason))
@@ -214,14 +243,19 @@ public class ReviewBatchService {
           select :next,revision_id,artifact_id,added_at,expected_row_version,validation_run_id,request_id,supersedes_batch_id,supersedes_position
           from ouf_sem.review_batch_readiness where review_batch_id=:id and revision_id in (:revisions) and reason is null
           """).param("id",id).param("next",next).param("revisions",locked.revisions()).update();
-      if(n==0) throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
       var ready=db.sql("select revision_id from ouf_sem.review_batch_item where review_batch_id=:id")
           .param("id",next).query(UUID.class).set();
+      if(cmd.expectedItems()!=null && n!=cmd.expectedItems().size())
+        checkManifest(cmd,cmd.expectedItems().stream().filter(i->ready.contains(i.revisionId())).toList(),false);
+      if(n==0) throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
       requireWholeEnums(db,id,(i,revision)->ready.contains(revision));
       memberCount=n;
       id=next;
     }
     var prepared=cards.prepare(id,resubmit?100:config.maxItems());
+    if(cmd.expectedItems()!=null && prepared.size()!=memberCount)
+      throw new ReviewBatchProblem("TOO_LARGE",Map.of("reviewBatchId",cmd.reviewBatchId(),
+          "itemCount",memberCount,"fittingItemCount",prepared.size()));
     if(prepared.size()<memberCount) requireWholeEnums(db,id,(i,revision)->i<prepared.size());
     var failures=db.sql("""
         select revision_id as "revisionId",reason,row_version as "rowVersion" from
