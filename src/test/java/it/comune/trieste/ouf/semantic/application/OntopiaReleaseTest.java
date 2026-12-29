@@ -376,7 +376,7 @@ class OntopiaReleaseTest {
       assertThat(worker.advance(catalog,ready)).isSameAs(ready);
       assertThat(count.get()).isEqualTo(before + 1);
       assertThat(worker.phase()).isEqualTo(OntopiaPublicationWorker.Phase.PAUSED);
-      assertThat(next.get()).isAfter(now.get()).isBeforeOrEqualTo(now.get().plusSeconds(1080));
+      assertThat(next.get()).isAfter(now.get()).isBeforeOrEqualTo(now.get().plusSeconds(900));
       if (count.get() >= 5) assertThat(next.get()).isAfterOrEqualTo(now.get().plusSeconds(900));
       if (count.get() == 128) worker = new OntopiaPublicationWorker(live,loads,null);
       now.set(next.get().minusMillis(1));

@@ -17,7 +17,7 @@ public abstract class DiscoveryInstallation extends IsolatedDiscoveryContext {
   @Autowired private DiscoveryService service;
 
   @BeforeEach protected void freshInstallation() throws SQLException {
-    install("56");
+    install("latest");
   }
 
   protected void install(String version) throws SQLException {

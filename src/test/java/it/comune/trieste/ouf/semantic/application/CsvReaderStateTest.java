@@ -55,7 +55,7 @@ class CsvReaderStateTest {
     assertThat(RowModelFailure.readerRetry(new RowModelGateway.Unavailable(Duration.ZERO, code))).isNull();
   }
 
-  @Test void unknownFailureExhaustsTheSameBudget() {
+  @Test void unknownFailureKeepsOneIncident() {
     var first = store.open("scope", CsvReaderRecovery.PREFIX + "intent");
     var last = new RowModelCsvStore.Claim(first.scope(), first.pin(), first.session(), 128,
         first.deadline(), first.cursor());
@@ -66,18 +66,20 @@ class CsvReaderStateTest {
     verify(db).update(contains("insert into ouf_sem.csv_reader_window"), any(Object[].class));
   }
 
-  @Test void expiredUnknownPauseNeverConsultsAPositiveProbe() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"UNKNOWN_INTERNAL", "SEM_CODELIST_MEMORY_BUSY", "SEM_CODELIST_MEMORY_LIMIT"})
+  void unprobeablePauseRetriesTheReadInsteadOfConsultingAnUnrelatedRoute(String cause) throws Exception {
     var gateway = mock(RowModelGateway.class);
     when(gateway.readerProbe(anyString(),anyString())).thenReturn(true);
     var row = mock(java.sql.ResultSet.class);
     when(row.getString(1)).thenReturn("scope");
-    when(row.getString(2)).thenReturn("UNKNOWN_INTERNAL");
+    when(row.getString(2)).thenReturn(cause);
     when(db.query(contains("skip locked"), any(RowMapper.class), any(Object[].class)))
         .thenAnswer(call -> List.of(call.<RowMapper<?>>getArgument(1).mapRow(row,0)));
     var now = Instant.parse("2026-12-22T00:00:00Z");
     restart(now).readers.poll(gateway,null);
     verifyNoInteractions(gateway);
-    verify(db).update(contains("reader_daily=true"), eq(java.sql.Timestamp.from(now.plus(Duration.ofDays(1)))), eq("scope"));
+    verify(db).update(contains("reader_daily=true"), eq(java.sql.Timestamp.from(now.plus(Duration.ofMinutes(15)))), eq("scope"));
     verify(db, never()).update(contains("recovered_at"), any(Object[].class));
     assertThat(store.open("other",CsvReaderRecovery.PREFIX+"other").attempt()).isOne();
   }
@@ -87,9 +89,9 @@ class CsvReaderStateTest {
         new SecretKeySpec(new byte[32], "AES"), Clock.fixed(time, ZoneOffset.UTC));
   }
 
-  @Test void dailyAttemptSurvivesLeaseLossAndOnlyCompletionClosesTheIncident() throws Exception {
+  @Test void slowAttemptSurvivesLeaseLossAndOnlyCompletionClosesTheIncident() throws Exception {
     var due = Instant.parse("2026-12-22T00:00:00Z");
-    var day = Duration.ofDays(1);
+    var interval = Duration.ofMinutes(15);
     var row = mock(java.sql.ResultSet.class);
     var pin = CsvReaderRecovery.PREFIX+"snapshot";
     var session = java.util.UUID.randomUUID();
@@ -100,23 +102,23 @@ class CsvReaderStateTest {
     when(row.getBoolean("reader_daily")).thenReturn(true);
     when(row.getString("reader_state")).thenReturn("EXHAUSTED");
     when(row.getTimestamp("next_at")).thenReturn(java.sql.Timestamp.from(due));
-    when(row.getTimestamp("deadline")).thenReturn(java.sql.Timestamp.from(due.minus(day)));
+    when(row.getTimestamp("deadline")).thenReturn(java.sql.Timestamp.from(due.minus(Duration.ofHours(48))));
     when(db.query(contains("where scope_hash=? for update"), any(RowMapper.class), eq("scope")))
         .thenAnswer(call -> List.of(call.<RowMapper<?>>getArgument(1).mapRow(row,0)));
     assertThatThrownBy(() -> restart(due.minusSeconds(1)).open("scope",pin))
         .isInstanceOf(RowModelGateway.Unavailable.class);
     var lost = restart(due).open("scope",pin);
-    assertThat(lost.deadline()).isEqualTo(due.plus(day));
+    assertThat(lost.deadline()).isEqualTo(due.plus(interval));
     when(row.getString("reader_state")).thenReturn("READING");
     when(row.getTimestamp("deadline")).thenReturn(java.sql.Timestamp.from(lost.deadline()));
     when(row.getTimestamp("next_at")).thenReturn(java.sql.Timestamp.from(due.plusSeconds(30)));
-    assertThatThrownBy(() -> restart(due.plus(day).minusSeconds(1)).open("scope",pin))
+    assertThatThrownBy(() -> restart(due.plus(interval).minusSeconds(1)).open("scope",pin))
         .isInstanceOf(RowModelGateway.Unavailable.class);
-    var retry = restart(due.plus(day));
+    var retry = restart(due.plus(interval));
     var claim = retry.open("scope",pin);
     assertThat(claim.attempt()).isEqualTo(128);
     assertThatThrownBy(() -> retry.attempt(claim, () -> { throw new RuntimeException(); }))
-        .isInstanceOfSatisfying(RowModelGateway.Unavailable.class, e -> assertThat(e.retryAfter).isEqualTo(day));
+        .isInstanceOfSatisfying(RowModelGateway.Unavailable.class, e -> assertThat(e.retryAfter).isEqualTo(interval));
     verify(db, never()).update(contains("csv_reader_window"), any(Object[].class));
     when(row.getString("reader_state")).thenReturn("EXHAUSTED");
     when(row.getTimestamp("next_at")).thenReturn(java.sql.Timestamp.from(due.plus(Duration.ofDays(2))));

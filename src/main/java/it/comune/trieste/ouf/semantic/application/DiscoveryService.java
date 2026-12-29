@@ -557,6 +557,11 @@ public class DiscoveryService {
     var resume=open.stream().filter(Open::parked).toList();
     var lost=open.stream().filter(a->!a.parked()).toList();
     machine.closeOpen(previous,lost,"SEM_DISCOVERY_WORKER_STOPPED");
+    if(Boolean.TRUE.equals(previous.row().get("slow")) && lost.stream().anyMatch(a->!a.reserved())){
+      machine.closeOpen(previous,resume,"SEM_DISCOVERY_WORKER_STOPPED");
+      machine.stop(previous,null);
+      return new Run(null,null);
+    }
     boolean continuing=plan.liveRound() && !lost.isEmpty() && Boolean.TRUE.equals(previous.row().get("started_round"))
         || resume.stream().anyMatch(a->!a.reserved()) || (Boolean.TRUE.equals(previous.row().get("started_round"))
         && lost.stream().allMatch(Open::reserved));
@@ -638,7 +643,7 @@ public class DiscoveryService {
       }
     }
     var next=remaining.getFirst();
-    return machine.admit(job,List.of(next.providerId()),resume,next instanceof SemanticDiscoveryProvider.GatewayCatalog);
+    return machine.admit(job,List.of(next.providerId()),resume,next instanceof SemanticDiscoveryProvider.HealthProbe);
   }
 
   private Lease advance(Job job,Plan plan){
@@ -750,7 +755,8 @@ public class DiscoveryService {
           DiscoveryRecovery.started(db,recovery,lease,true);
           var outcome=finishProvider(lease,decision);
           machine.recordFailureRoute(lease,traffic.operation());
-          rememberDelay(lease.job(),lease.provider(),outcome.get("state").toString());
+          rememberDelay(lease.job(),lease.provider(),decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT
+              ?"RETRY_WAIT":outcome.get("state").toString());
           machine.pause(lease.job(),outcome.get("state").toString(),(String)outcome.get("code"),retryAt(outcome.get("next")));
         });
         return;
@@ -775,6 +781,7 @@ public class DiscoveryService {
   }
 
   private void completeReading(Lease lease,SemanticDiscoveryProvider provider,JobDiscoveryTraffic traffic,Reading reading){
+    machine.slotRecovered(lease);
     if(reading.optionalFailure()!=null || !(provider instanceof SemanticDiscoveryProvider.GatewayCatalog gateway)
         || !machine.releaseUnproven(lease,route->traffic.covers(gateway.requiredRoutes(route))))
       finishProvider(lease,reading.optionalFailure());
@@ -969,11 +976,17 @@ public class DiscoveryService {
     var row=job.row();
     var query=new SemanticDiscoveryProvider.Query(row.get("requested_artifact_type").toString(),row.get("intent").toString(),
         languages(row.get("preferred_languages")),started.plusMillis(remaining),discoveryContext(row.get("provider_policy")));
+    if(gateway && read(row.get("provider_policy").toString()).get("globalSearchOnly") instanceof Map<?,?> limited)
+      traffic.globalSearchOnly(Boolean.TRUE.equals(limited.get(lease.provider())));
     var response=provider instanceof NamespaceFilteredDiscoveryProvider filtered
         ?filtered.searchWithNamespaceFilter(query,traffic)
         :new NamespaceFilteredDiscoveryProvider.FilteredResult(provider.searchWithExclusions(query),0);
     if(gateway)transition(lease,()->DiscoveryRecovery.started(db,recovery,lease,true));
     var result=response.fetched();
+    if(gateway && result.diagnostics()!=null && "SPARQL_QUERY_BUDGET_EXHAUSTED".equals(result.diagnostics().code()))
+      throw new it.comune.trieste.ouf.semantic.adapters.discovery.BoundedGatewayClient.ProviderFailure(
+          new ProviderFailurePolicy.Decision(ProviderFailurePolicy.Kind.TRANSIENT,result.diagnostics().code(),
+              java.time.Duration.ofMinutes(15)));
     var candidates=new ArrayList<Map<String,Object>>();
     int invalid=result.rdfInvalid(),bound=result.rdfBound();
     if(result.candidates().size()>64)throw new IllegalArgumentException("candidate bound");
@@ -1028,6 +1041,16 @@ public class DiscoveryService {
         decision==null?"SUCCESS":decision.kind().name(),decision==null?null:decision.code(),
         decision==null?0:decision.retrySeconds());
     if(outcome==null)throw new JobDiscoveryTraffic.Stale();
+    // Otherwise a small allowance would pay for the same class lookup forever.
+    // The next window uses the existing global fallback, under the same per-provider cap.
+    if(decision!=null && "SPARQL_QUERY_BUDGET_EXHAUSTED".equals(decision.code())){
+      db.sql("""
+          update ouf_sem.discovery_request set provider_policy=jsonb_set(provider_policy,'{globalSearchOnly}',
+            coalesce(provider_policy->'globalSearchOnly','{}'::jsonb) || jsonb_build_object(cast(? as text),true))
+          where request_id=? and worker_generation=?
+          """).param(lease.provider()).param(lease.job().id()).param(lease.job().generation()).update();
+      DiscoveryRecovery.seal(db,lease.job().id());
+    }
     return outcome;
   }
 

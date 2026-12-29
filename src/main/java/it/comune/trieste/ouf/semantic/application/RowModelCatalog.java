@@ -78,11 +78,6 @@ public final class RowModelCatalog {
     Temporary(Instant next) { this.next = next; }
     public long retrySeconds() { return Math.max(5, Duration.between(Instant.now(), next).toSeconds() + 1); }
   }
-  static final class Exhausted extends Unavailable {
-    final Instant next;
-    Exhausted() { this(RowModelCatalogAttempts.retryAt(Instant.now(), RowModelFailure.DELAYS.length)); }
-    Exhausted(Instant next) { this.next = next; }
-  }
   static final class Rejected extends Unavailable {
     final Instant next;
     Rejected(Instant next) { this.next = next; }
@@ -93,7 +88,7 @@ public final class RowModelCatalog {
    * BUILDING -> READY, else PAUSED until next. BLOCKED means that the installed files were refused, and every
    * poll asks again: the durable reservation decides when. Only READY, or a live release still admitted, serves.
    */
-  enum Phase { BUILDING, READY, PAUSED, BLOCKED, EXHAUSTED }
+  enum Phase { BUILDING, READY, PAUSED, BLOCKED }
   private record State(Phase phase, Release release, Instant next) {}
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(RowModelCatalog.class);
   private final AtomicReference<State> state = new AtomicReference<>(new State(Phase.BUILDING, null, Instant.EPOCH));
@@ -206,7 +201,6 @@ public final class RowModelCatalog {
   Release snapshot() {
     var seen = state.get();
     if (attempts != null && seen.phase != Phase.READY && seen.release == null) {
-      if (seen.phase == Phase.EXHAUSTED) throw new Exhausted(seen.next);
       if (seen.phase == Phase.BLOCKED) throw new Unavailable();
       throw new Temporary(seen.next);
     }
@@ -307,7 +301,6 @@ public final class RowModelCatalog {
     }
     var seen = state.get();
     if (Instant.now().isBefore(seen.next)) {
-      if (seen.phase == Phase.EXHAUSTED) throw new Exhausted(seen.next);
       throw new Temporary(seen.next);
     }
     try {
@@ -322,10 +315,6 @@ public final class RowModelCatalog {
         if (head.target().equals(ready.view().catalog().publicationSetId())) return ready;
       }
       return build(head);
-    } catch (Exhausted spent) {
-      cause = "RETRY_EXHAUSTED";
-      state.set(new State(Phase.EXHAUSTED, null, spent.next));
-      throw spent;
     } catch (Temporary paused) {
       // Another replica may hold the reservation. Keep serving only the fenced, admitted release.
       state.updateAndGet(s -> new State(Phase.PAUSED, live == null ? null : s.release, paused.next));
@@ -340,12 +329,7 @@ public final class RowModelCatalog {
       var now = Instant.now();
       if (storageFailures == 0) storageDeadline = now.plus(Duration.ofHours(24));
       var next = RowModelCatalogAttempts.retryAt(now, ++storageFailures);
-      if (storageFailures >= 128 || !now.isBefore(storageDeadline)) {
-        cause = "RETRY_EXHAUSTED";
-        next = RowModelCatalogAttempts.retryAt(now, RowModelFailure.DELAYS.length);
-        state.set(new State(Phase.EXHAUSTED, null, next));
-        throw new Exhausted(next);
-      }
+      if (!now.isBefore(storageDeadline)) next = now.plus(RowModelFailure.SLOW);
       waiting(error, next);
       state.set(new State(Phase.PAUSED, null, next));
       throw new Temporary(next);
@@ -408,10 +392,7 @@ public final class RowModelCatalog {
         retry = attempts.refusedFile(attempt, key);
       }
       waiting(error, retry);
-      if (failure instanceof Temporary) {
-        if (attempt != null && attempt.expired(Instant.now())) throw new Exhausted(retry);
-        throw new Temporary(retry);
-      }
+      if (failure instanceof Temporary) throw new Temporary(retry);
       throw failure;
     }
   }

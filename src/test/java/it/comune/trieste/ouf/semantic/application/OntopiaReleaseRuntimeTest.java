@@ -137,7 +137,8 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
     RowModelMirror.load(other, TTL.replace("Focale","Nuova"));
     assertThat(publication(other)).isEqualTo(Map.of("status","PENDING"));
     db.update("update ouf_sem.row_model_catalog_load set state='EXHAUSTED',rejected_pin=null where tenant_id=?",TENANT);
-    assertThat(publication(other)).isEqualTo(Map.of("status","REJECTED","reason","RETRY_EXHAUSTED"));
+    assertThat(publication(other)).containsEntry("status","WAITING").containsEntry("reason","CATALOG_PAUSED")
+        .containsEntry("incidentOpen",true).containsKey("retryAt");
   }
 
   @Test void restartFencesRollbackDeltaHistoryAndOneNotification() throws Exception {

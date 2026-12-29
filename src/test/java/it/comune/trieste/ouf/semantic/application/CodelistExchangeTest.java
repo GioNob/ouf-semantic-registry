@@ -45,11 +45,11 @@ public class CodelistExchangeTest {
     when(rejected.getMessage()).thenReturn("GATEWAY_TOKEN_REJECTED");
     for (String state : List.of("RUNNING","OPEN")) {
       var attempt = new CodelistSessions.Claim("tenant-a","verify",1,2,2,2,
-          clock.instant().plusSeconds(3600),state,Instant.MAX);
+          clock.instant().minusSeconds(48 * 3600),state,Instant.MAX);
       assertSame(rejected,sessions.failed(attempt,rejected));
     }
     verify(db,times(2)).update(contains("update ouf_sem.codelist_session"),eq("OPEN"),
-        eq(java.sql.Timestamp.from(clock.instant().plusSeconds(86400))),eq("OPEN"),
+        eq(java.sql.Timestamp.from(clock.instant().plusSeconds(900))),eq("OPEN"),
         eq("CREDENTIAL"),eq("CREDENTIAL"),eq("tenant-a"),eq("verify"),eq(1L),eq(2L));
     verify(db,never()).update(contains("delete"),any(Object[].class));
     var denial = new SecurityException();

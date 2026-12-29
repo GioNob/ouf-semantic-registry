@@ -208,6 +208,14 @@ class LiveCatalogHLazyTest {
     assertThat(result.candidates()).isEmpty();
     assertThat(result.diagnostics().sparqlQueries()).isEqualTo(2);
     assertThat(result.diagnostics().code()).isEqualTo("SPARQL_QUERY_BUDGET_EXHAUSTED");
+    clock.advance(Duration.ofHours(48));
+    queries.clear();
+    var resumed=provider(1,List.of(NS)).searchWithNamespaceFilter(column("codice_meccanografico",List.of()),
+        new it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic(){
+          @Override public boolean globalSearchOnly(){return true;}
+        });
+    assertThat(queries).singleElement().satisfies(q->assertThat(q).doesNotContain(" bif:contains "));
+    assertThat(resumed.fetched().diagnostics().code()).isNotEqualTo("SPARQL_QUERY_BUDGET_EXHAUSTED");
   }
 
   static Stream<ProviderFailurePolicy.Decision> failuresWithoutDialectFallback(){

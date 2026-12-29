@@ -158,7 +158,7 @@ class CodelistPinClientTest {
       assertThrows(RowModelGateway.Rejected.class, () -> RowModelGatewayClient.acceptPin(response));
     }
     when(response.statusCode()).thenReturn(503);
-    for (int seconds : List.of(1,86400)) {
+    for (int seconds : List.of(1,86400,86401,172800)) {
       when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of(Integer.toString(seconds))),(k,v)->true));
       assertEquals(seconds,assertThrows(RowModelGateway.Unavailable.class,
           () -> RowModelGatewayClient.acceptPin(response)).retryAfter.getSeconds());
@@ -189,7 +189,6 @@ class CodelistPinClientTest {
   }
 
   private static List<List<String>> invalidDelays() {
-    return List.of(List.of(),List.of("0"),List.of("60","120"),List.of("date"),List.of("9".repeat(30)),
-        List.of("Fri, 01 Jan 2100 00:00:00 GMT"),List.of("86401"));
+    return List.of(List.of(),List.of("0"),List.of("60","120"),List.of("date"),List.of("9".repeat(30)));
   }
 }

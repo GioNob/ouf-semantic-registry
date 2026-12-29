@@ -202,7 +202,8 @@ public class DiscoveryJobService {
     var row=rows.getFirst();var out=new LinkedHashMap<String,Object>();
     out.put("requestId",row.get("request_id"));out.put("state",row.get("state"));out.put("attemptCount",row.get("attempt_count"));
     out.put("recoveryState",row.get("recovery_state"));
-    boolean paused=List.of("BLOCKED","PAUSED_EXHAUSTED").contains(row.get("recovery_state"));
+    boolean paused="BLOCKED".equals(row.get("recovery_state"))
+        || "PAUSED_EXHAUSTED".equals(row.get("recovery_state")) && !"PENDING".equals(row.get("state"));
     out.put("nextAttemptAt",paused?null:row.get("next_attempt_at"));out.put("budgetDeadline",row.get("budget_deadline"));
     out.put("createdAt",row.get("created_at"));out.put("completedAt",row.get("completed_at"));out.put("candidateCount",row.get("candidate_count"));
     if(row.get("completed_candidate_count")!=null)out.put("completedCandidateCount",row.get("completed_candidate_count"));
@@ -258,8 +259,8 @@ public class DiscoveryJobService {
     var recovery=RecoveryState.valueOf((String)row.get("recovery_state"));
     WorkflowAction action=switch(state) {
       case PENDING, RUNNING -> switch(recovery) {
-        case ACTIVE, RETRY_WAIT -> POLL_DISCOVERY;
-        case PAUSED_EXHAUSTED, BLOCKED, CANCELLED -> NONE;
+        case ACTIVE, RETRY_WAIT, PAUSED_EXHAUSTED -> POLL_DISCOVERY;
+        case BLOCKED, CANCELLED -> NONE;
       };
       case SUCCEEDED -> ((Number)row.get("candidate_count")).longValue()>0 ? LIST_CANDIDATES : NONE;
       case FAILED, CANCELLED -> NONE;

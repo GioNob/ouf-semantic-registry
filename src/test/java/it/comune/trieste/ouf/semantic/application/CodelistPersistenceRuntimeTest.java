@@ -278,20 +278,20 @@ class CodelistPersistenceRuntimeTest {
     restart(86400).failed(probe,rejected);
     assertEquals("CREDENTIAL",db.queryForObject(
         "select reason from ouf_sem.codelist_session where tenant_id=?",String.class,tenant));
-    assertNull(restart(172799).due(tenant));
-    assertArrayEquals(new byte[]{1},restart(172800).due(tenant).sealed());
-    var daily = restart(172800).reserve(tenant,"verify");
-    assertEquals("OPEN",daily.state());
+    assertNull(restart(87299).due(tenant));
+    assertArrayEquals(new byte[]{1},restart(87300).due(tenant).sealed());
+    var slow = restart(87300).reserve(tenant,"verify");
+    assertEquals("OPEN",slow.state());
     // Simulate a crash before recording the probe result.
-    assertNull(restart(259199).due(tenant));
-    assertThrows(RowModelGateway.Unavailable.class, () -> restart(259199).reserve(tenant,"verify"));
-    assertNotNull(restart(259200).due(tenant));
-    // The issuer answers again but the owner is down: back to the hourly probe, even after another crash.
-    restart(259200).failed(restart(259200).reserve(tenant,"verify"),new RowModelGateway.Unavailable(Duration.ZERO));
+    assertNull(restart(88199).due(tenant));
+    assertThrows(RowModelGateway.Unavailable.class, () -> restart(88199).reserve(tenant,"verify"));
+    assertNotNull(restart(88200).due(tenant));
+    // The issuer answers again but the owner is down: back to the quarter-hour probe, even after another crash.
+    restart(88200).failed(restart(88200).reserve(tenant,"verify"),new RowModelGateway.Unavailable(Duration.ZERO));
     assertNotEquals("CREDENTIAL",db.queryForObject(
         "select reason from ouf_sem.codelist_session where tenant_id=?",String.class,tenant));
-    restart(262800).reserve(tenant,"verify");
-    assertNotNull(restart(266400).due(tenant));
+    restart(89100).reserve(tenant,"verify");
+    assertNotNull(restart(90000).due(tenant));
   }
 
   @Test void V30AttemptLimitAndSingleIncident() {

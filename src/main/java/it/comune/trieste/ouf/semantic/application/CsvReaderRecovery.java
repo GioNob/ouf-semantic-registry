@@ -7,7 +7,7 @@ import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** D-174. An HTTP replay cannot grant itself another window. Only one probe per hour and scope. */
+/** D-174. One fenced probe per scope. reader_daily is the legacy flag for retrying the actual read. */
 final class CsvReaderRecovery {
   static final String PREFIX = "csv-reader-v1:";
   private final JdbcTemplate db;
@@ -41,7 +41,7 @@ final class CsvReaderRecovery {
         update ouf_sem.row_model_csv_checkpoint set reader_state='SUPERSEDED',reader_probe=null
         where scope_hash=? and reader_state=?
         """, scope, previous.name()) != 1) throw new RowModelRemote.Stale();
-    // A daily attempt can still have an open incident while READING or BLOCKED.
+    // A slow attempt can still have an open incident while READING or BLOCKED.
     int retired = db.update("""
           update ouf_sem.csv_reader_window set superseded_at=?
           where scope_hash=? and superseded_at is null and recovered_at is null
@@ -49,11 +49,20 @@ final class CsvReaderRecovery {
     if (previous == RowModelCsvStore.Checkpoint.EXHAUSTED && retired != 1) throw new RowModelRemote.Stale();
   }
 
+  // Only these dependencies implement the scoped readiness protocol. Local memory
+  // pressure, in particular, cannot be cleared by a remote HEAD.
+  private static boolean retryRead(String dependency) {
+    return switch (dependency) {
+      case "DATABASE", "CATALOG", "EVIDENCE", "PIN", "ATTEST" -> false;
+      default -> true;
+    };
+  }
+
   Duration pause(RowModelCsvStore.Claim claim, String dependency, Duration delay) {
     var now = clock.instant();
     boolean stop = claim.daily() || exhausted(claim, now.plus(delay));
-    boolean daily = claim.daily() || stop && RowModelFailure.UNKNOWN.equals(dependency);
-    var wait = daily && delay.compareTo(Duration.ofDays(1)) < 0 ? Duration.ofDays(1) : delay;
+    boolean daily = claim.daily() || stop && retryRead(dependency);
+    var wait = stop && delay.compareTo(RowModelFailure.SLOW) < 0 ? RowModelFailure.SLOW : delay;
     var next = now.plus(wait);
     tx.executeWithoutResult(status -> {
       if (db.update("""
@@ -97,25 +106,36 @@ final class CsvReaderRecovery {
           where scope_hash=? and reader_state<>'EXHAUSTED'
           """, p.cause, Timestamp.from(now), p.scope);
       // The window may expire during a pause or after a worker crash.
-      if (RowModelFailure.UNKNOWN.equals(p.cause)) {
+      if (retryRead(p.cause)) {
         db.update("""
             update ouf_sem.row_model_csv_checkpoint set reader_state='EXHAUSTED',reader_daily=true,
               reader_probe=null,next_at=? where scope_hash=?
-            """, Timestamp.from(now.plus(Duration.ofDays(1))), p.scope);
+            """, Timestamp.from(now.plus(RowModelFailure.SLOW)), p.scope);
         return null;
       }
       db.update("""
           update ouf_sem.row_model_csv_checkpoint set reader_state='EXHAUSTED',reader_probe=?,next_at=? where scope_hash=?
-          """, p.token, Timestamp.from(now.plusSeconds(3600)), p.scope);
+          """, p.token, Timestamp.from(now.plus(RowModelFailure.SLOW)), p.scope);
       return p;
     });
     if (probe == null) return;
-    boolean ready = switch (probe.cause) {
-      case "DATABASE" -> db.queryForObject("select 1 from ouf_sem.row_model_csv_checkpoint where scope_hash=?",
-          Integer.class, probe.scope) == 1;
-      case "CATALOG" -> catalog.snapshot() != null;
-      default -> gateway.readerProbe(probe.scope, probe.cause);
-    };
+    boolean ready;
+    try {
+      ready = switch (probe.cause) {
+        case "DATABASE" -> db.queryForObject("select 1 from ouf_sem.row_model_csv_checkpoint where scope_hash=?",
+            Integer.class, probe.scope) == 1;
+        case "CATALOG" -> catalog.snapshot() != null;
+        default -> gateway.readerProbe(probe.scope, probe.cause);
+      };
+    } catch (RowModelGateway.Unavailable delayed) {
+      var now = clock.instant();
+      if (delayed.retryAfter.compareTo(RowModelFailure.SLOW) > 0)
+        db.update("""
+            update ouf_sem.row_model_csv_checkpoint set next_at=greatest(next_at,?)
+            where scope_hash=? and reader_probe=? and reader_state='EXHAUSTED' and next_at>?
+            """, Timestamp.from(now.plus(delayed.retryAfter)), probe.scope, probe.token, Timestamp.from(now));
+      return;
+    }
     if (!ready) return;
     tx.executeWithoutResult(status -> {
       var now = Timestamp.from(clock.instant());

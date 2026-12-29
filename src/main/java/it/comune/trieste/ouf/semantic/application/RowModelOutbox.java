@@ -252,9 +252,7 @@ public final class RowModelOutbox {
     } catch (RuntimeException failure) {
       var requested = RowModelFailure.retryAfter(failure);
       var delay = RowModelFailure.backoff(claim.attempts);
-      if (requested != null && requested.compareTo(delay) > 0)
-        // Honour the recipient, but a wait beyond a day would stop the stream for good.
-        delay = requested.compareTo(WINDOW) > 0 ? WINDOW : requested;
+      if (requested != null && requested.compareTo(delay) > 0) delay = requested;
       var next = clock.instant().plus(delay);
       var denial = failure instanceof RowModelGateway.Rejected rejected ? rejected.denial : null;
       String cause = denial != null ? "HELD_" + denial : RowModelFailure.code(failure);

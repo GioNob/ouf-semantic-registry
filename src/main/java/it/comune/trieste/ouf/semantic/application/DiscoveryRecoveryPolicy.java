@@ -50,6 +50,11 @@ public record DiscoveryRecoveryPolicy(
         Duration.parse(CAP), Double.parseDouble(JITTER), Duration.parse(LEASE), Duration.ofSeconds(1));
   }
 
+  // Keep the installed configuration identity stable even for older, higher caps.
+  @Override public Duration backoffCap() {
+    return backoffCap.compareTo(Duration.parse(CAP)) > 0 ? Duration.parse(CAP) : backoffCap;
+  }
+
   Long[] backoffSeconds() {
     return backoffSteps.stream().map(Duration::getSeconds).toArray(Long[]::new);
   }

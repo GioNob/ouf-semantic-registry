@@ -315,8 +315,8 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
     assertThat(((Number)jobs.status(request,actor).get("pollAfterSeconds")).longValue()).isBetween(160L,180L);
     db.sql("update ouf_sem.discovery_request set recovery_state='PAUSED_EXHAUSTED' where request_id=:id")
         .param("id",request).update();
-    assertThat(jobs.status(request,actor)).containsEntry("allowedActions",List.of(WorkflowAction.NONE))
-        .doesNotContainKey("pollAfterSeconds");
+    assertThat(jobs.status(request,actor)).containsEntry("allowedActions",List.of(WorkflowAction.POLL_DISCOVERY))
+        .containsKeys("pollAfterSeconds","nextAttemptAt");
 
     db.sql("update ouf_sem.discovery_request set state='SUCCEEDED',recovery_state='ACTIVE' where request_id=:id")
         .param("id",request).update();

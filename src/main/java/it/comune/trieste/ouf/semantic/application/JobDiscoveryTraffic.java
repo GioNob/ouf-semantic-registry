@@ -27,6 +27,10 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
   private Route operation;
   private final java.util.EnumSet<Route> successes=java.util.EnumSet.noneOf(Route.class);
 
+  private boolean globalOnly;
+  void globalSearchOnly(boolean limited){globalOnly=limited;}
+  @Override public boolean globalSearchOnly(){return globalOnly;}
+
   @Override public void succeeded(Route route){successes.add(route);}
   boolean covers(java.util.Set<Route> required){return successes.containsAll(required);}
 

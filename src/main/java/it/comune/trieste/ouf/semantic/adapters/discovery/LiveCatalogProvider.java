@@ -236,11 +236,12 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
 
     QueryCalls(Instant deadline,DiscoveryTraffic traffic){this.deadline=deadline;this.traffic=traffic;}
 
+    @Override public boolean globalOnly(){return traffic.globalSearchOnly();}
     @Override public int remaining(){return cfg.hLazy().maxQueries()-sent;}
     @Override public int sent(){return sent;}
 
     @Override public JsonNode fullText(Function<Boolean,String> query){
-      if(portableFullText)return select(query.apply(false));
+      if(portableFullText || globalOnly())return select(query.apply(false));
       String nativeQuery=query.apply(true);
       try{
         return select(nativeQuery);

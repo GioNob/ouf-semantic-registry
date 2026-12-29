@@ -163,13 +163,11 @@ final class CodelistSessions {
           update ouf_sem.codelist_session set state=?, attempts=attempts+?,
           cumulative=cumulative+case when joint_evidence then 1 else ? end,
           reason=case when state='RUNNING' then 'SOURCE_OUTCOME_UNKNOWN' else reason end,
-          fence=fence+1, next_at=case when not joint_evidence and reason='CREDENTIAL' then ?::timestamptz
-            when joint_evidence and ? then ?::timestamptz else ?::timestamptz end
+          fence=fence+1, next_at=?
           where tenant_id=? and operation=? and session_no=?
           """, probe ? "OPEN" : "RUNNING", probe ? 0 : 1, probe ? 0 : 1,
-          // Reserve the daily issuer probe before I/O, even if the worker dies before failed().
-          Timestamp.from(now.plus(Duration.ofDays(1))), probe, Timestamp.from(now.plus(RowModelFailure.backoff(128))),
-          Timestamp.from(now.plusSeconds(probe ? 3600 : 300)), tenant, operation, c.session());
+          // Reserve before I/O, including issuer probes and crashed workers.
+          Timestamp.from(now.plus(probe ? RowModelFailure.SLOW : Duration.ofMinutes(5))), tenant, operation, c.session());
       return current(tenant, operation);
     });
   }
@@ -195,7 +193,7 @@ final class CodelistSessions {
       String reason = db.queryForObject("""
           select reason from ouf_sem.codelist_session where tenant_id=? and operation=? and session_no=?
           """, String.class, c.tenant(), c.operation(), c.session());
-      if ("STORE_FULL".equals(reason) && !archive.room(db, c.tenant(), 1)) throw new RowModelGateway.Unavailable(Duration.ofHours(1),"STORE_FULL");
+      if ("STORE_FULL".equals(reason) && !archive.room(db, c.tenant(), 1)) throw new RowModelGateway.Unavailable(RowModelFailure.SLOW,"STORE_FULL");
       // Older sessions recorded exception names. Require the store probe for unclassified causes too.
       if (!"PIN".equals(reason) && !"CATALOG".equals(reason) && !"AUTHORITY".equals(reason)) {
         Boolean ready = db.queryForObject("""
@@ -205,7 +203,7 @@ final class CodelistSessions {
             left join ouf_sem.codelist_receipt r using (tenant_id,operation)
             where s.tenant_id=? and s.operation=? and s.state='OPEN'
             """, Boolean.class, c.tenant(), c.operation());
-        if (!Boolean.TRUE.equals(ready)) throw new RowModelGateway.Unavailable(Duration.ofHours(1));
+        if (!Boolean.TRUE.equals(ready)) throw new RowModelGateway.Unavailable(RowModelFailure.SLOW);
       }
       db.update("""
           update ouf_sem.codelist_session set state='RENEWED' where tenant_id=? and operation=? and session_no=?
@@ -283,11 +281,12 @@ final class CodelistSessions {
     var now = clock.instant();
     var wait = RowModelFailure.backoff(c.attempts());
     if (hint != null && hint.compareTo(wait) > 0) wait = hint;
-    boolean exhausted = c.attempts() >= 128 || !now.plus(wait).isBefore(c.deadline()) || "OPEN".equals(c.state());
-    if (second && exhausted && wait.toSeconds() < 900) wait = RowModelFailure.backoff(128);
-    if (!second && "OPEN".equals(c.state()) && wait.toSeconds() < 3600) wait = Duration.ofHours(1);
-    String state = hint == null ? "BLOCKED" : exhausted ? "OPEN" : "PAUSED";
     String reason = retry == null ? failure.getClass().getSimpleName() : retry.dependency();
+    // A refused credential is reported at once: waiting alone may not repair it.
+    boolean exhausted = c.attempts() >= 128 || !now.plus(wait).isBefore(c.deadline())
+        || "OPEN".equals(c.state()) || "CREDENTIAL".equals(reason);
+    if (exhausted && wait.compareTo(RowModelFailure.SLOW) < 0) wait = RowModelFailure.SLOW;
+    String state = hint == null ? "BLOCKED" : exhausted ? "OPEN" : "PAUSED";
     db.update("""
         update ouf_sem.codelist_session set state=?,next_at=?,
         reason=case when state='OPEN' and ?='OPEN' and reason <> 'CREDENTIAL' and ? <> 'CREDENTIAL'

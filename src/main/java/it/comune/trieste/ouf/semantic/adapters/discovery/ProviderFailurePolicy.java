@@ -40,13 +40,7 @@ public final class ProviderFailurePolicy {
   static Decision verification(int status, java.net.http.HttpHeaders headers) {
     if (!transientStatus(status))
       return blocked("PROVIDER_HTTP_" + status);
-    var hints = headers.allValues("Retry-After");
-    Duration delay = Duration.ZERO;
-    if (hints.size() == 1 && hints.getFirst().matches("[1-9][0-9]{0,4}")) {
-      int seconds = Integer.parseInt(hints.getFirst());
-      if (seconds <= 86400) delay = Duration.ofSeconds(seconds);
-    }
-    return new Decision(Kind.TRANSIENT,"PROVIDER_HTTP_" + status,delay);
+    return joint(status, headers);
   }
 
   static Decision joint(int status, java.net.http.HttpHeaders headers) {
@@ -81,7 +75,6 @@ public final class ProviderFailurePolicy {
         delay=Duration.ZERO; // A malformed hint cannot turn an outage into a refusal.
       }
     }
-    // The persistent scheduler decides exhaustion against its original budget.
     return new Decision(transientStatus?Kind.TRANSIENT:Kind.BLOCKED,"PROVIDER_HTTP_"+status,delay);
   }
 

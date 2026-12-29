@@ -25,9 +25,12 @@ public final class RowModelFailure {
 
   private RowModelFailure() {}
 
-  /** The waits grow up to 15 minutes, plus a jitter of at most one fifth. */
+  static final Duration SLOW = Duration.ofMinutes(15);
+
+  /** Jitter applies inside the ceiling. Only an explicit provider hint can extend it. */
   static Duration backoff(int attempt) {
     long base = DELAYS[Math.clamp(attempt, 1, DELAYS.length) - 1] * 1000L;
+    if (base >= SLOW.toMillis()) return SLOW;
     return Duration.ofMillis(base + java.util.concurrent.ThreadLocalRandom.current().nextLong(base / 5 + 1));
   }
 
@@ -110,7 +113,7 @@ public final class RowModelFailure {
       case RowModelRemote.PolicyUnavailable e -> new Retry("AUTHORITY",Duration.ZERO);
       case RowModelRemote.NotPermitted e -> e.retryAfter == null ? null : new Retry("AUTHORITY",e.retryAfter);
       case RowModelGatewayClient.CredentialFailure e ->
-          "GATEWAY_TOKEN_REJECTED".equals(e.getMessage()) ? new Retry("CREDENTIAL",Duration.ofDays(1)) : null;
+          "GATEWAY_TOKEN_REJECTED".equals(e.getMessage()) ? new Retry("CREDENTIAL",SLOW) : null;
       case SecurityException denied -> null;
       case RowModelGateway.Rejected rejected -> null;
       case RowModelRemote.Stale stale -> null;
@@ -125,7 +128,7 @@ public final class RowModelFailure {
   }
 
   // Only definite refusals, invalid content, custody or identity failures stop a
-  // reader. An unfamiliar provider code uses its own route and the finite budget.
+  // reader. An unfamiliar provider code uses its own route and the same incident.
   private static Retry classify(RuntimeException failure, boolean reader) {
     if (reader && (failure instanceof RowModelGateway.Unavailable || failure instanceof RowModelGatewayClient.CredentialFailure)
         && DEFINITIVE.contains(Objects.toString(failure.getMessage(), ""))) return null;

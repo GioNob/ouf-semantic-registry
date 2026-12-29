@@ -379,6 +379,8 @@ class DiscoveryProviderLeaseTest {
     drain();
     assertThat(legacyResume(incident,generation)).isEmpty();
     assertThat(candidateResume(incident,generation,previous.configurationDigest(),0)).isEmpty();
+    advance(31);
+    assertThat(db.sql("select ouf_sem.authorize_discovery_return(0,'stop-proof')").query(Boolean.class).single()).isTrue();
     previous.executeOne();
     var successor=workerWithLimit(same?1:4);
     assertThat(activate(successor.configurationDigest())).isTrue();
@@ -417,6 +419,8 @@ class DiscoveryProviderLeaseTest {
     long generation=count("select generation from ouf_sem.discovery_dependency");
     advance(10);
     drain();
+    advance(31);
+    assertThat(db.sql("select ouf_sem.authorize_discovery_return(0,'stop-proof')").query(Boolean.class).single()).isTrue();
     service.executeOne();
     assertThat(legacyResume(incident,generation)).isEmpty();
     assertThat(activate("LEGACY")).isTrue();
@@ -448,7 +452,7 @@ class DiscoveryProviderLeaseTest {
         DiscoverySourcePolicy.MIRROR_THEN_LIVE,policy);
   }
 
-  @Test void drainRetiresExhaustionButPreservesIncidentHoldAndCounters(){
+  @Test void onlyAuthorizedReturnRetiresWaitingReadsAndPreservesTheHold(){
     server.createContext("/search",x->{x.getResponseHeaders().set("Retry-After","90000");respond(x,true,false,429);});
     var active=worker();
     UUID id=queue(active,"scope");
@@ -461,13 +465,17 @@ class DiscoveryProviderLeaseTest {
     assertThat(active.executeOne()).isOne();
     assertThat(searches).hasValue(1);
     assertThat(db.sql("""
-        select r.attempt_count=0 and r.recovery_state='PAUSED_EXHAUSTED'
-          and r.provider_policy->>'deniedIncident'=d.incident_id::text
-          and r.provider_policy->>'deniedProvider'=d.provider_id
+        select r.attempt_count=0 and r.recovery_state='RETRY_WAIT'
+          and r.next_attempt_at>=d.retry_not_before and d.incident_id is not null
         from ouf_sem.discovery_request r join ouf_sem.discovery_dependency d
           on d.scope_subject=r.created_by_subject and d.provider_id='first' where r.request_id=?
         """).param(dependent).query(Boolean.class).single()).isTrue();
     drain();
+    active.executeOne();
+    assertThat(state(id)).isEqualTo("PENDING");
+    assertThat(state(dependent)).isEqualTo("PENDING");
+    advance(31);
+    assertThat(db.sql("select ouf_sem.authorize_discovery_return(0,'stop-proof')").query(Boolean.class).single()).isTrue();
     active.executeOne();
     active.executeOne();
     assertThat(state(dependent)).isEqualTo("FAILED");
@@ -478,7 +486,7 @@ class DiscoveryProviderLeaseTest {
     assertThat(db.sql("select * from ouf_sem.discovery_dependency").query().singleRow()).isEqualTo(before);
     assertThat(count("""
         select count(*) from ouf_sem.discovery_terminal_evidence e join ouf_sem.discovery_incident i using(incident_id)
-        where i.state='OPEN' and e.attempt_count=1 and e.recovery_state='PAUSED_EXHAUSTED'
+        where i.state='OPEN' and e.attempt_count=1 and e.recovery_state='RETRY_WAIT'
         """)).isOne();
   }
 
@@ -774,7 +782,7 @@ class DiscoveryProviderLeaseTest {
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})
-  void crashInsideDispatchConsumesTheOnlyAttemptEvenBeforeHttpAcceptance(boolean accepted){
+  void crashInsideDispatchSlowsTheSameReadEvenBeforeHttpAcceptance(boolean accepted){
     server.createContext("/search",x->{respond(x,true,false,200);entered.countDown();});
     var crash=new AssertionError("lost before dispatch returned");
     var first=worker(new BoundedGatewayClient(config.connectTimeout()){
@@ -809,12 +817,17 @@ class DiscoveryProviderLeaseTest {
     advance(301); // Both lease and slot have expired, the one-hour job budget has not.
     assertThat(worker().executeOne()).isOne();
     assertThat(db.sql("select recovery_state from ouf_sem.discovery_request").query(String.class).single())
-        .isEqualTo("PAUSED_EXHAUSTED");
+        .isEqualTo("RETRY_WAIT");
     assertThat(db.sql("select outcome,code from ouf_sem.discovery_attempt").query().singleRow())
         .containsEntry("outcome","LEASE_EXPIRED").containsEntry("code","PROVIDER_RESULT_UNPROVEN");
     assertThat(worker().executeOne()).isZero();
     assertThat(searches).hasValue(accepted?1:0);
     assertThat(count("select count(*) from ouf_sem.discovery_provider_owner")).isZero();
+    server.createContext("/fetch",x->respond(x,false,false,200));
+    advance(901);
+    assertThat(worker().executeOne()).isOne();
+    assertThat(state(id)).isEqualTo("SUCCEEDED");
+    assertThat(count("select attempt_count from ouf_sem.discovery_request")).isEqualTo(2);
   }
 
   @Test void stoppedBeforeFirstSendDoesNotSpendTheOnlyAttempt(){
@@ -918,7 +931,7 @@ class DiscoveryProviderLeaseTest {
   }
 
   @Test
-  void largeRetryAfterExhaustsTheBudgetWithReadableJobAndCandidatePage() {
+  void largeRetryAfterKeepsTheHoldWithReadableJobAndCandidatePage() {
     server.createContext("/search",exchange->{
       try(exchange){
         searches.incrementAndGet();
@@ -936,23 +949,53 @@ class DiscoveryProviderLeaseTest {
 
     assertThat(worker.executeOne()).isOne();
     assertThat(db.sql("""
-        select r.recovery_state='PAUSED_EXHAUSTED' and isfinite(r.next_attempt_at)
+        select r.recovery_state='RETRY_WAIT' and isfinite(r.next_attempt_at)
           and d.state='PAUSED_EXHAUSTED' and d.next_attempt_at is null and not isfinite(d.retry_not_before)
         from ouf_sem.discovery_request r join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject
         where r.request_id=? and d.provider_id='first'
         """).param(id).query(Boolean.class).single()).isTrue();
     var status=jobs.status(id,actor);
-    assertThat(status).containsEntry("state","PENDING").containsEntry("recoveryState","PAUSED_EXHAUSTED")
+    assertThat(status).containsEntry("state","PENDING").containsEntry("recoveryState","RETRY_WAIT")
         .containsEntry("errorCode","SEM_DISCOVERY_RATE_LIMITED");
     assertThat(jobs.request("CLASS","term",List.of(),actor,key,CatalogFixture.terms("term"))).isEqualTo(status);
     var page=jobs.candidatePage(id,actor,1,false,null);
-    assertThat(page.recoveryState()).isEqualTo(DiscoveryJobService.RecoveryState.PAUSED_EXHAUSTED);
+    assertThat(page.recoveryState()).isEqualTo(DiscoveryJobService.RecoveryState.RETRY_WAIT);
     assertThat(page.candidates()).isEmpty();
     assertThat(worker.executeOne()).isZero();
     assertThat(searches).hasValue(1);
   }
 
-  @ParameterizedTest @CsvSource({"false,2","true,2","false,3601","false,86401"})
+  @Test void sameReadAndOneIncidentAfter48HoursWithoutAProbe(){
+    var calls=new AtomicInteger();
+    var provider=new SemanticDiscoveryProvider(){
+      public String providerId(){return "first";}
+      public List<Candidate> search(Query query){
+        if(calls.incrementAndGet()<=193)throw new BoundedGatewayClient.ProviderFailure("PROVIDER_HTTP_503");
+        return List.of();
+      }
+    };
+    java.util.function.Supplier<DiscoveryService> restart=()->new DiscoveryService(db,List.of(provider),new SafeRdfParser(),
+        json,tx,null,new ProviderCapacityProfile("default","first","1",1,1,60,300,30),
+        DiscoverySourcePolicy.MIRROR_THEN_LIVE,new DiscoveryRecoveryPolicy(Duration.ofHours(24),1,
+            List.of(Duration.ofSeconds(5)),Duration.ofMinutes(15),0,Duration.ofMinutes(2),Duration.ofSeconds(1)));
+    var id=queue(restart.get(),"scope");
+    for(int i=0;i<=192;i++){
+      assertThat(restart.get().executeOne()).isOne();
+      assertThat(calls).hasValue(i+1);
+      assertThat(state(id)).isEqualTo("PENDING");
+      assertThat(count("select count(*) from ouf_sem.discovery_incident where state='OPEN'")).isOne();
+      assertThat(count("select count(*) from ouf_sem.discovery_request where recovery_state='RETRY_WAIT' and next_attempt_at between clock_timestamp()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'")).isOne();
+      advance(900);
+    }
+    assertThat(restart.get().executeOne()).isOne();
+    assertThat(state(id)).isEqualTo("SUCCEEDED");
+    assertThat(count("select count(*) from ouf_sem.discovery_incident")).isOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_incident where state='RESOLVED'")).isOne();
+    assertThat(count("select count(*) from ouf_sem.discovery_recovery_session")).isZero();
+    assertThat(count("select cumulative_attempts from ouf_sem.discovery_dependency")).isEqualTo(194);
+  }
+
+  @ParameterizedTest @CsvSource({"false,2","true,2","false,3601","false,172800"})
   @DisplayName("SEM-55F-01 denied GET consumes no fetch quota")
   void deniedFetch(boolean waitExceedsBudget,int downtime) throws Exception {
     var fetchReady=new CountDownLatch(1);
@@ -994,51 +1037,26 @@ class DiscoveryProviderLeaseTest {
       assertThat(new DiscoveryJobService(db,a,List.of(),json).status(original,"tenant-a/subject-a"))
           .containsEntry("errorCode","SEM_DISCOVERY_PROVIDER_SLOT_BUSY");
       assertThat(metric("slotWaits")).isOne();
+      assertThat(count("select count(*) from ouf_sem.discovery_incident where code='SEM_DISCOVERY_PROVIDER_SLOT_BUSY' and state='OPEN'")).isOne();
       assertThat(count("select count(*) from ouf_sem.discovery_fetch_traffic")).isZero();
-      if(waitExceedsBudget){
-        assertThat(db.sql("""
-            select r.recovery_state='PAUSED_EXHAUSTED' and r.attempt_count=128 and a.outcome='DEFERRED'
-              and a.completed_at is not null and d.active_request is null and d.request_generation is null
-              and d.state='RETRY_WAIT' and d.attempts=1 and d.budget_deadline is null
-              and r.provider_policy->'deferredSlots'->0->>'budget_deadline' is not null
-              and not exists(select from ouf_sem.discovery_provider_owner where request_id=r.request_id)
-            from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
-            join ouf_sem.discovery_dependency d using(scope_subject,provider_id,generation) where r.request_id=?
-            """).param(original).query(Boolean.class).single()).isTrue();
-      }else{
-        assertThat(db.sql("""
-            select r.attempt_count=128 and r.recovery_state='RETRY_WAIT' and r.last_error_code='SEM_DISCOVERY_PROVIDER_SLOT_BUSY'
-              and r.next_attempt_at<=clock_timestamp()+interval '1.2 seconds' and a.outcome is null
-              and d.busy_until is null and r.lease_until is null and d.attempts=1
-            from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
-            join ouf_sem.discovery_dependency d using(scope_subject,provider_id) where r.request_id=?
-            """).param(original).query(Boolean.class).single()).isTrue();
-      }
+      assertThat(db.sql("""
+          select r.attempt_count=128 and r.recovery_state='RETRY_WAIT' and r.last_error_code='SEM_DISCOVERY_PROVIDER_SLOT_BUSY'
+            and r.next_attempt_at between clock_timestamp()+interval '14 minutes' and clock_timestamp()+interval '15 minutes'
+            and a.completed_at is null and a.outcome is null and d.active_request=r.request_id
+            and d.busy_until is null and r.lease_until is null and d.attempts=1
+          from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+          join ouf_sem.discovery_dependency d using(scope_subject,provider_id) where r.request_id=?
+          """).param(original).query(Boolean.class).single()).isTrue();
     }finally{allowFetch.countDown();release.countDown();}
     assertThat(second.get(10,TimeUnit.SECONDS)).isOne();
     advance(downtime);
-    if(downtime>Duration.ofHours(24).toSeconds()){
+    if(downtime<900){
       assertThat(a.executeOne()).isZero();
-      assertThat(db.sql("""
-          select r.recovery_state,r.attempt_count,a.outcome,d.state,d.budget_deadline,d.active_request,d.cumulative_attempts
-          from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
-          join ouf_sem.discovery_dependency d using(scope_subject,provider_id,generation) where r.request_id=?
-          """).param(original).query().singleRow()).containsEntry("recovery_state","PAUSED_EXHAUSTED")
-          .containsEntry("attempt_count",128).containsEntry("outcome","DEFERRED").containsEntry("state","RETRY_WAIT")
-          .containsEntry("budget_deadline",null).containsEntry("active_request",null).containsEntry("cumulative_attempts",1L);
-      assertThat(count("select count(*) from ouf_sem.discovery_incident")).isZero();
-      assertThat(count("select count(*) from ouf_sem.discovery_provider_owner")).isZero();
-      UUID next=queue(a,"tenant-a/subject-a");
-      assertThat(a.executeOne()).isOne();
-      assertThat(state(next)).isEqualTo("SUCCEEDED");
-      return;
-    }
-    if(waitExceedsBudget){
-      assertThat(a.executeOne()).isZero();
-      return;
+      advance(900-downtime);
     }
     assertThat(a.executeOne()).isOne();
     assertThat(state(original)).isEqualTo("SUCCEEDED");
+    assertThat(count("select count(*) from ouf_sem.discovery_incident where code='SEM_DISCOVERY_PROVIDER_SLOT_BUSY' and state='RESOLVED'")).isOne();
     assertThat(db.sql("select attempt_count from ouf_sem.discovery_request where request_id=?")
         .param(original).query(Integer.class).single()).isEqualTo(128);
     assertThat(db.sql("select cumulative_attempts from ouf_sem.discovery_dependency where active_request is null and scope_subject=?")

@@ -73,7 +73,7 @@ class RowModelUnattendedRecoveryTest {
   void announcementOutlivesMoreThanADayOfFaults(RuntimeException cause) {
     fault = cause;
     long now = 0;
-    for (; now < 3 * 86400; now += 1081) queue(now).deliver(owner, release(2).revision());
+    for (; now < 3 * 86400; now += 900) queue(now).deliver(owner, release(2).revision());
     assertThat(sent).hasSizeGreaterThan(200).containsOnly(event(2));
     assertThat(state(2)).isEqualTo("READY");
     assertThat(db.queryForObject("select previous_attempts+attempts from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2",
@@ -81,7 +81,7 @@ class RowModelUnattendedRecoveryTest {
     assertThat(db.queryForObject("""
         select last_error is not null and failing_since=? and next_at>? from ouf_sem.row_model_catalog_outbox
         where tenant_id=? and epoch=2
-        """, Boolean.class, java.sql.Timestamp.from(start), java.sql.Timestamp.from(start.plusSeconds(now - 1081)), tenant)).isTrue();
+        """, Boolean.class, java.sql.Timestamp.from(start), java.sql.Timestamp.from(start.plusSeconds(now - 900)), tenant)).isTrue();
     fault = null;
     queue(now).deliver(owner, release(2).revision());
     int total = sent.size();
@@ -105,11 +105,12 @@ class RowModelUnattendedRecoveryTest {
     int calls = sent.size();
     queue(now + 17999).deliver(owner, release(2).revision());
     assertThat(sent).hasSize(calls);
-    // Honoured within reason: an endless wait would be a permanent stop.
-    fault = new RowModelGateway.Unavailable(Duration.ofDays(100_000_000));
+    fault = new RowModelGateway.Unavailable(Duration.ofHours(48));
     queue(now + 18000).deliver(owner, release(2).revision());
     fault = null;
-    queue(now + 18000 + 86400).deliver(owner, release(2).revision());
+    queue(now + 18000 + 172799).deliver(owner, release(2).revision());
+    assertThat(state(2)).isEqualTo("READY");
+    queue(now + 18000 + 172800).deliver(owner, release(2).revision());
     assertThat(state(2)).isEqualTo("ACKED");
   }
 
@@ -210,7 +211,7 @@ class RowModelUnattendedRecoveryTest {
   @Test void catalogLoadOutlivesMoreThanADayOfFaults() {
     long now = 0;
     int builds = 0;
-    for (; now < 3 * 86400; now += 1081, builds++) {
+    for (; now < 3 * 86400; now += 900, builds++) {
       var attempt = loads(now).begin("pins");
       loads(now).failed(attempt, null);
     }

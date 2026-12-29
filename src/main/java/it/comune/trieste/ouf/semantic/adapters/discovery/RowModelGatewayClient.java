@@ -170,12 +170,16 @@ public final class RowModelGatewayClient implements RowModelGateway {
     try {
       var response = readerProbe(route.uri(), route.tokens(), scope, cause).gateway();
       var headers = response.headers();
+      var decision = ProviderFailurePolicy.verification(response.statusCode(),headers);
+      if (!decision.retryAfter().isZero()) throw new Unavailable(decision.retryAfter(),decision.code(),cause);
       return response.statusCode() == 204
           && headers.allValues("OUF-Ready-Scope").equals(java.util.List.of(scope))
           && headers.allValues("OUF-Ready-Cause").equals(java.util.List.of(cause))
           && headers.allValues("OUF-Ready-Profile").equals(java.util.List.of("ouf.csv-reader-proofs.v1"))
           && headers.allValues("OUF-Ready-Epoch").size() == 1
           && headers.firstValueAsLong("OUF-Ready-Epoch").orElse(0) > 0;
+    } catch (Unavailable delayed) {
+      throw delayed;
     } catch (InterruptedException stopped) {
       Thread.currentThread().interrupt();
       return false;

@@ -95,14 +95,13 @@ public class OntopiaPublicationStatus {
     if (progress != null) return progress;
 
     return db.query("""
-        select state,next_at,rejected_pin from ouf_sem.row_model_catalog_load where tenant_id=?
+        select state,next_at,rejected_pin,attempts,deadline<=now() from ouf_sem.row_model_catalog_load where tenant_id=?
         """, rs -> {
           if (rs.next()) {
             String state = rs.getString(1);
-            if ("PAUSED".equals(state))
-              return Map.of("status","WAITING","reason","CATALOG_PAUSED","retryAt",rs.getTimestamp(2).toInstant().toString());
-            if ("EXHAUSTED".equals(state))
-              return Map.of("status","REJECTED","reason","RETRY_EXHAUSTED");
+            if ("PAUSED".equals(state) || "EXHAUSTED".equals(state))
+              return Map.of("status","WAITING","reason","CATALOG_PAUSED","retryAt",rs.getTimestamp(2).toInstant().toString(),
+                  "incidentOpen",rs.getInt(4)>=128 || rs.getBoolean(5) || "EXHAUSTED".equals(state));
             // BLOCKED is specific to the serialized RowModelCatalog.Pins. Backoff is tenant-wide.
             String rejected = rs.getString(3);
             if ("BLOCKED".equals(state) && rejected != null &&

@@ -35,6 +35,7 @@ final class LiveCatalogHLazy {
   interface Queries {
     JsonNode fullText(Function<Boolean,String> query);
     JsonNode select(String query);
+    default boolean globalOnly(){return false;}
     int remaining();
     int sent();
   }
@@ -64,7 +65,7 @@ final class LiveCatalogHLazy {
     boolean limited=false;
     boolean classUnresolved=false;
     try{
-      String rowClass=resolveClass(context,dataColumn,calls);
+      String rowClass=calls.globalOnly()?null:resolveClass(context,dataColumn,calls);
       classUnresolved=context.rowClass()!=null && rowClass==null;
       var profile=rowClass==null?Profile.EMPTY:profile(rowClass,dataColumn,calls);
       profileKnown=rowClass!=null;

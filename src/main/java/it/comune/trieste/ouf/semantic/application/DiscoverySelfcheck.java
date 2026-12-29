@@ -146,10 +146,9 @@ final class DiscoverySelfcheck {
       var a=last.get();
       if(!a.matches() || a.number()<1)return new Result("FAILING","CONFIG_DRIFT");
       if("SUCCEEDED".equals(a.state()) && a.passed())return new Result("PASSED","VERIFIED");
-      boolean exhausted="PAUSED_EXHAUSTED".equals(a.recovery());
-      if(!exhausted && ("PENDING".equals(a.state()) || "RUNNING".equals(a.state())))
-        return new Result("WAITING","RETRY_WAIT".equals(a.recovery())?"RETRY_WAIT":a.state());
-      String cause=exhausted?a.recovery():"SUCCEEDED".equals(a.state())?"PROOF_MISSING":a.state();
+      if("PENDING".equals(a.state()) || "RUNNING".equals(a.state()))
+        return new Result("WAITING","ACTIVE".equals(a.recovery())?a.state():"RETRY_WAIT");
+      String cause="SUCCEEDED".equals(a.state())?"PROOF_MISSING":a.state();
       if(a.age()<delay(a.number(),digest))return new Result("FAILING",cause);
       number=Math.incrementExact(a.number());
     }
@@ -158,7 +157,7 @@ final class DiscoverySelfcheck {
     return new Result("WAITING","PENDING");
   }
 
-  // Stable jitter across replicas and restarts. The worker keeps its own finite budget.
+  // Stable jitter across replicas and restarts.
   static double delay(long number,String digest){
     var steps=DEFAULTS.backoffSteps();
     long seconds=steps.get((int)Math.min(number,steps.size())-1).getSeconds();

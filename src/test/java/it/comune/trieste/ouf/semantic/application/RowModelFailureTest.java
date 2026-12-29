@@ -24,6 +24,21 @@ import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class RowModelFailureTest {
+  @Test void everySlowRetryStaysWithinFifteenMinutesAcrossRestarts() {
+    var start = java.time.Instant.parse("2026-12-01T00:00:00Z");
+    var clock = java.time.Clock.fixed(start, java.time.ZoneOffset.UTC);
+    for (int attempt = 128; attempt < 320; attempt++) {
+      var due = RowModelCatalogAttempts.retryAt(clock.instant(), attempt);
+      assertThat(Duration.between(clock.instant(), due)).isEqualTo(Duration.ofMinutes(15));
+      clock = java.time.Clock.fixed(due, clock.getZone());
+    }
+    assertThat(clock.instant()).isEqualTo(start.plus(Duration.ofHours(48)));
+    var policy = DiscoveryRecoveryPolicy.defaults();
+    var legacy = new DiscoveryRecoveryPolicy(policy.budget(),policy.maxAttempts(),policy.backoffSteps(),
+        Duration.ofHours(24),policy.jitter(),policy.workerLease(),policy.slotRetry());
+    assertThat(legacy.backoffCap()).isEqualTo(Duration.ofMinutes(15));
+  }
+
   private static RuntimeException translated(SQLException failure) {
     return new SQLExceptionSubclassTranslator().translate("fixture", "select 1", failure);
   }

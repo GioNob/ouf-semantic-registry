@@ -79,7 +79,7 @@ final class RowModelCsvStore {
   static String intent(com.fasterxml.jackson.databind.JsonNode content) { return CURRENT + RowModelJson.hash(content); }
 
   // The checkpoint is the only lease and capacity reservation, also while delivering.
-  // Only READY renews a budget. A daily attempt keeps the exhausted window open.
+  // Only READY renews a budget. A slow attempt keeps the exhausted window open.
   // SUPERSEDED retains the evidence and can never be claimed again.
   // A sealed review with a stopped checkpoint is RECONCILE (see TABLE_DISCOVERY).
   enum Checkpoint {
@@ -88,10 +88,10 @@ final class RowModelCsvStore {
     boolean renewReader(Claim old, Instant now) {
       return switch (this) {
         case SUPERSEDED, BLOCKED -> throw new RowModelRemote.Stale();
-        case EXHAUSTED -> throw new RowModelGateway.Unavailable(Duration.ofHours(1));
+        case EXHAUSTED -> throw new RowModelGateway.Unavailable(RowModelFailure.SLOW);
         case READY -> true;
         case READING, PAUSED -> {
-          if (CsvReaderRecovery.exhausted(old, now)) throw new RowModelGateway.Unavailable(Duration.ofHours(1));
+          if (CsvReaderRecovery.exhausted(old, now)) throw new RowModelGateway.Unavailable(RowModelFailure.SLOW);
           yield false;
         }
       };
@@ -103,7 +103,8 @@ final class RowModelCsvStore {
     // Neither takes the place of the others.
     static final String WORKING = """
         (coalesce(reader_state,state)='READING' and (not reader_daily or next_at>observed_at)
-         or coalesce(reader_state,state)='PAUSED' and next_at<=observed_at + interval '15 minutes' and attempt<
+         or coalesce(reader_state,state)='PAUSED' and deadline>observed_at
+             and next_at<=observed_at + interval '15 minutes' and attempt<
         """
         + RowModelFailure.DELAYS.length + ")";
   }
@@ -187,7 +188,7 @@ final class RowModelCsvStore {
     }
     if (start.isBefore(row.next))
       throw new RowModelGateway.Unavailable(Duration.between(start, row.next));
-    // The lease can expire after a crash. Its deadline still fences the full day.
+    // A crashed slow attempt keeps its fence until the next quarter-hour.
     if (old.daily && row.state == Checkpoint.READING && start.isBefore(old.deadline))
       throw new RowModelGateway.Unavailable(Duration.between(start, old.deadline));
     boolean renewed = old.typed() && !old.daily && row.state.renewReader(old, start);
@@ -217,7 +218,7 @@ final class RowModelCsvStore {
     boolean renew = old.attempt >= ATTEMPTS || !start.isBefore(old.deadline);
     int attempt = old.daily ? old.attempt : renewed ? 1 :
         (renew ? Math.min(old.attempt, RowModelFailure.DELAYS.length) : old.attempt) + 1;
-    var deadline = old.daily || renew || renewed ? start.plus(WINDOW) : old.deadline;
+    var deadline = old.daily ? start.plus(RowModelFailure.SLOW) : renew || renewed ? start.plus(WINDOW) : old.deadline;
     var session = restart ? UUID.randomUUID() : old.session;
     var cursor = restart ? new Cursor(0, 0, 0) : old.cursor;
     String next = !sealed ? pin : old.bare() ? INHERITED + old.pin : old.pin;
@@ -587,7 +588,7 @@ final class RowModelCsvStore {
 
   Duration pause(Claim claim, Duration requested) {
     var delay = RowModelFailure.backoff(claim.attempt);
-    if (requested.compareTo(delay) > 0) delay = requested.compareTo(WINDOW) > 0 ? WINDOW : requested;
+    if (requested.compareTo(delay) > 0) delay = requested;
     if (claim.typed()) throw new RowModelRemote.Stale();
     update(claim, "state='PAUSED',next_at=?", Timestamp.from(clock.instant().plus(delay)));
     return delay;
@@ -618,13 +619,13 @@ final class RowModelCsvStore {
 
   int paused() {
     return db.queryForObject("""
-        select count(*) from ouf_sem.row_model_csv_checkpoint where coalesce(reader_state,state)='PAUSED'
+        select count(*) from ouf_sem.row_model_csv_checkpoint where coalesce(reader_state,state) in ('PAUSED','EXHAUSTED')
         """, Integer.class);
   }
 
   int stopped() {
     return db.queryForObject("""
-        select count(*) from ouf_sem.row_model_csv_checkpoint where coalesce(reader_state,state) in ('EXHAUSTED','BLOCKED')
+        select count(*) from ouf_sem.row_model_csv_checkpoint where coalesce(reader_state,state)='BLOCKED'
         """, Integer.class);
   }
 
@@ -633,7 +634,10 @@ final class RowModelCsvStore {
     var time = now();
     tx.executeWithoutResult(status -> db.queryForList("""
         select scope_hash from ouf_sem.row_model_csv_checkpoint c
-        where %s and deadline<=? and next_at<=? and not exists (select 1 from ouf_sem.row_model_csv_review r
+        where %s and deadline<=? and next_at<=?
+          and (state='READING' or exists (select from ouf_sem.row_model_csv_review sent
+            where sent.scope_hash=c.scope_hash and sent.state='SENDING'))
+          and not exists (select 1 from ouf_sem.row_model_csv_review r
           where r.scope_hash=c.scope_hash and r.state='SENDING' and r.destination_hash=?) for update skip locked
         """.formatted(Checkpoint.ACTIVE), String.class, time, time, destination)
         .forEach(scope -> stop(scope, Checkpoint.EXHAUSTED)));

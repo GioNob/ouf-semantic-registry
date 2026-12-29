@@ -16,6 +16,7 @@ public interface DiscoveryTraffic {
   }
 
   default Reservation acquire() { return new Reservation() {}; }
+  default boolean globalSearchOnly() { return false; }
   default void operation(Route route) {}
   default void succeeded(Route route) {}
   default void optionalBackoff(String code, java.time.Duration retryAfter) {}

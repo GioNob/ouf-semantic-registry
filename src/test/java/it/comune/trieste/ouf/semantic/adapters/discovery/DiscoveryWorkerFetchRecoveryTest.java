@@ -527,6 +527,9 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     db.sql("update ouf_sem.discovery_dependency set busy_until=now() where active_request=?").param(abandoned).update();
     assertThat(db.sql("select ouf_sem.begin_discovery_drain(1,30,'fixture')").query(Boolean.class).single()).isTrue();
     assertThat(next.executeOne()).isZero();
+    db.sql("update ouf_sem.discovery_frame set deadline=now() where generation=1").update();
+    assertThat(db.sql("select ouf_sem.authorize_discovery_return(1,'stop-proof')").query(Boolean.class).single()).isTrue();
+    assertThat(next.executeOne()).isZero();
     assertThat(db.sql("select deferred_generation from ouf_sem.discovery_dependency").query(Long.class).single()).isEqualTo(3L);
     assertThat(db.sql("select ouf_sem.activate_discovery_frame(1,'LEGACY','fixture-return')").query(Boolean.class).single()).isTrue();
     UUID legacy=legacyRequest();
@@ -753,7 +756,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     boolean pure=mode.equals("limit") || mode.equals("deadline") || repeated;
     gateway.verifySearches(pure?1:0);
     if(pure)assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED");
-    else assertThat(jobs.status(next,actor)).containsEntry("recoveryState","PAUSED_EXHAUSTED");
+    else assertThat(jobs.status(next,actor)).containsEntry("recoveryState","RETRY_WAIT");
     assertThat(db.sql("select count(*) from ouf_sem.discovery_incident where scope_subject=? and provider_id=?")
         .param(actor).param(provider).query(Long.class).single()).isEqualTo(pure?0L:1L);
     long charged=previous || repeated?2L:1L;
@@ -1280,7 +1283,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     }
   }
 
-  @Test void freshJobWaitsForProofWithoutRenewingTheExhaustedJob(){
+  @Test void freshJobWaitsForProofAndOriginalResumes(){
     var gateway=new LiveCatalogFetchFixture(1,VALID);
     gateway.failFirstSearch(ProviderFailurePolicy.http(503,null,Clock.systemUTC()));
     gateway.describe(VALID,"<"+VALID+"> a <urn:property> .");
@@ -1301,7 +1304,10 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     assertThat(worker.executeOne()).isOne();
     gateway.verifySearches(3);
     assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED");
-    assertThat(jobs.status(original,actor)).containsEntry("recoveryState","PAUSED_EXHAUSTED").containsEntry("attemptCount",1);
+    assertThat(jobs.status(original,actor)).containsEntry("recoveryState","RETRY_WAIT").containsEntry("attemptCount",1);
+    db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(original).update();
+    assertThat(worker.executeOne()).isOne();
+    assertThat(jobs.status(original,actor)).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",2);
   }
 
   @Test void persistentRdfOutageSurvivesRestartAndIdleProbe(){
@@ -1427,7 +1433,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
         .containsEntry("nextAttemptAt",null).doesNotContainKey("pollAfterSeconds");
   }
 
-  @Test void retryAfterBeyondBudgetPausesWithoutSchedulingAnotherAttempt(){
+  @Test void retryAfterBeyondBudgetSchedulesTheSameRequest(){
     var calls=new AtomicInteger();
     var provider=new SemanticDiscoveryProvider(){
       public String providerId(){return "TEST";}
@@ -1441,8 +1447,8 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     assertThat(worker.executeOne()).isOne();
     var jobs=new DiscoveryJobService(db,worker,List.of(provider),json);
     assertThat(jobs.status(request,actor)).containsEntry("state","PENDING")
-        .containsEntry("recoveryState","PAUSED_EXHAUSTED").containsEntry("errorCode","SEM_DISCOVERY_RATE_LIMITED")
-        .doesNotContainKey("pollAfterSeconds");
+        .containsEntry("recoveryState","RETRY_WAIT").containsEntry("errorCode","SEM_DISCOVERY_RATE_LIMITED")
+        .containsKey("pollAfterSeconds");
     assertThat(db.sql("""
         select d.state='PAUSED_EXHAUSTED' and d.next_attempt_at is null and d.retry_not_before>d.budget_deadline
         from ouf_sem.discovery_dependency d where d.scope_subject=?
@@ -1767,7 +1773,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     assertThat(restart.get().executeOne()).isZero();
     // Even an early scheduler wakeup cannot renew the window before Retry-After.
     db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
-    assertThat(restart.get().executeOne()).isZero();
+    assertThat(restart.get().executeOne()).isEqualTo(cancel?0:1);
     assertThat(db.sql("select recovery_attempt_limit from ouf_sem.discovery_request where request_id=?")
         .param(id).query(Integer.class).single()).isOne();
     first.verifySearches(1);
@@ -1785,7 +1791,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     }
     var status=new DiscoveryJobService(db,resumed,configured,json).status(id,actor);
     assertThat(db.sql("select recovery_attempt_limit from ouf_sem.discovery_request where request_id=?")
-        .param(id).query(Integer.class).single()).isEqualTo(cancel?1:2);
+        .param(id).query(Integer.class).single()).isOne();
     assertThat(db.sql("""
         select count(*) from ouf_sem.discovery_attempt a join ouf_sem.discovery_incident i
           on i.scope_subject=a.scope_subject and i.provider_id=a.provider_id and i.state='RESOLVED'
@@ -1953,9 +1959,9 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
           from ouf_sem.discovery_incident where scope_subject=? and provider_id='first' and state='OPEN'
           """).param(seconds).param(actor).query(Boolean.class).single()).isTrue();
       db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
-      db.sql("update ouf_sem.discovery_incident set catalog_probe_after=now() where scope_subject=? and provider_id='first'")
+      db.sql("update ouf_sem.discovery_incident set last_seen_at=now()-interval '15 minutes',catalog_probe_after=now() where scope_subject=? and provider_id='first'")
           .param(actor).update();
-      assertThat(restart.get().executeOne()).isZero();
+      assertThat(restart.get().executeOne()).isOne();
       assertThat(db.sql("select recovery_attempt_limit=1 and attempt_count=1 and recovery_state='RETRY_WAIT' from ouf_sem.discovery_request where request_id=?")
           .param(id).query(Boolean.class).single()).isTrue();
     }

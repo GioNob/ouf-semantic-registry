@@ -188,9 +188,9 @@ class RowModelCsvStoreRuntimeTest {
     org.mockito.Mockito.verify(gateway).readerProbe(scope,"EVIDENCE");
     assertThatThrownBy(() -> due.open(scope,intent)).isInstanceOf(RowModelGateway.Unavailable.class);
     org.mockito.Mockito.when(gateway.readerProbe(scope,"EVIDENCE")).thenReturn(true);
-    restart(93599).readers.poll(gateway,null);
+    restart(90899).readers.poll(gateway,null);
     org.mockito.Mockito.verify(gateway).readerProbe(scope,"EVIDENCE");
-    var recovered = restart(93600);
+    var recovered = restart(90900);
     recovered.readers.poll(gateway,null);
     var next = recovered.open(scope,intent);
     assertThat(next.attempt()).isOne();
@@ -205,15 +205,15 @@ class RowModelCsvStoreRuntimeTest {
     assertThatThrownBy(() -> restart(200000).open(scope,intent)).isInstanceOf(RowModelRemote.Stale.class);
   }
 
-  @Test void unknownIncidentSurvivesPositiveProbesRestartsAndDailyFailuresUntilSuccess() {
+  @Test void unknownIncidentSurvivesPositiveProbesRestartsAndSlowFailuresUntilSuccess() {
     var gateway = org.mockito.Mockito.mock(RowModelGateway.class);
     org.mockito.Mockito.when(gateway.readerProbe(org.mockito.Mockito.anyString(),org.mockito.Mockito.anyString()))
         .thenReturn(true);
     String intent = CsvReaderRecovery.PREFIX+"snapshot";
     restart(0).open(scope,intent);
     db.update("update ouf_sem.row_model_csv_checkpoint set attempt=126 where scope_hash=?",scope);
-    long day = 86400;
-    for (long time : new long[]{31, 1200, 1200+day, 1200+2*day}) {
+    long interval = 900;
+    for (long time : new long[]{31, 1200, 1200+interval, 1200+48*3600}) {
       var current = restart(time);
       current.readers.poll(gateway,null);
       var claim = current.open(scope,intent);
@@ -223,7 +223,7 @@ class RowModelCsvStoreRuntimeTest {
         assertThat(state()).isEqualTo("PAUSED/127/0");
         continue;
       }
-      for (long offset : new long[]{3600,day-1}) {
+      for (long offset : new long[]{30,interval-1}) {
         var early = restart(time+offset);
         early.readers.poll(gateway,null);
         assertThatThrownBy(() -> early.open(scope,intent)).isInstanceOf(RowModelGateway.Unavailable.class);
@@ -234,11 +234,11 @@ class RowModelCsvStoreRuntimeTest {
           """,Integer.class,scope)).isOne();
     }
     org.mockito.Mockito.verifyNoInteractions(gateway);
-    var recovered = restart(1200+3*day);
+    var recovered = restart(1200+48*3600+interval);
     var success = recovered.open(scope,intent);
     recovered.attempt(success, () -> { recovered.complete(success); return true; });
     assertThat(db.queryForObject("select recovered_at from ouf_sem.csv_reader_window where scope_hash=?",
-        java.sql.Timestamp.class,scope).toInstant()).isEqualTo(start.plusSeconds(1200+3*day));
+        java.sql.Timestamp.class,scope).toInstant()).isEqualTo(start.plusSeconds(1200+48*3600+interval));
   }
 
   @Test void typedAttemptLimitCannotBeResetByRestart() {
@@ -671,12 +671,13 @@ class RowModelCsvStoreRuntimeTest {
   @Test void longRecipientWaitKeepsThePrefixBeyondTheWindow() {
     var first = restart(0).open(scope, "a");
     restart(0).append(first, first.cursor(), 1, page);
-    // A recipient cannot ask for more than a day: the hold ends just after the window of the first admission.
-    assertThat(restart(20).pause(first, Duration.ofDays(3650))).isEqualTo(Duration.ofDays(1));
+    assertThat(restart(20).pause(first, Duration.ofHours(48))).isEqualTo(Duration.ofHours(48));
     restart(86401).expire();
     assertThatThrownBy(() -> restart(86401).open(scope, "a")).isInstanceOf(RowModelGateway.Unavailable.class);
-    var resumed = restart(86420).open(scope, "a");
-    assertThat(restart(86420).load(resumed, 0)).isEqualTo(page);
+    restart(172820).expire();
+    var resumed = restart(172820).open(scope, "a");
+    assertThat(resumed.session()).isEqualTo(first.session());
+    assertThat(restart(172820).load(resumed, 0)).isEqualTo(page);
   }
 
   @Test void longHoldsOfTheRecipientDoNotTakeThePlaceOfTheOthers() {

@@ -133,7 +133,7 @@ class DiscoverySelfcheckRuntimeTest extends SelfcheckInstallation {
 
 @SpringBootTest(properties="ouf.semantic.discovery-worker.enabled=false")
 class DiscoverySelfcheckStoppedRuntimeTest extends SelfcheckInstallation {
-  @Test void ordinaryPollerIsIndispensableAndExhaustionKeepsItsHistory() throws Exception {
+  @Test void ordinaryPollerIsIndispensableAndSlowWaitKeepsItsIdentity() throws Exception {
     await().atMost(Duration.ofSeconds(20)).untilAsserted(()->assertThat(count()).isOne());
     await().atMost(Duration.ofSeconds(5)).untilAsserted(()->state("WAITING"));
     assertThat(db.sql("""
@@ -158,15 +158,15 @@ class DiscoverySelfcheckStoppedRuntimeTest extends SelfcheckInstallation {
     var first=replica(service);
     var other=replica(service);
     first.poll();
-    assertThat(first.result().cause()).isEqualTo("PAUSED_EXHAUSTED");
-    db.sql("update ouf_sem.discovery_request set next_attempt_at=clock_timestamp()-interval '6 hours' where recovery_state='PAUSED_EXHAUSTED'").update();
+    assertThat(first.result().cause()).isEqualTo("RETRY_WAIT");
+    db.sql("update ouf_sem.discovery_request set next_attempt_at=clock_timestamp()-interval '48 hours' where recovery_state='PAUSED_EXHAUSTED'").update();
     try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
       var a=pool.submit(first::poll);
       var b=pool.submit(other::poll);
       a.get();
       b.get();
     }
-    assertThat(count()).isEqualTo(2);
+    assertThat(count()).isOne();
     assertThat(db.sql("""
         select bool_and(idempotency_key_hash=encode(sha256(convert_to(
           'selfcheck:v1:'||(provider_policy->'selfcheck'->>'digest')||':'||(provider_policy->'selfcheck'->>'attempt'),
@@ -174,9 +174,9 @@ class DiscoverySelfcheckStoppedRuntimeTest extends SelfcheckInstallation {
         """).param(ACTOR).query(Boolean.class).single()).isTrue();
     assertThat(db.sql("""
         select count(*) from ouf_sem.discovery_request where created_by_subject=? and state='PENDING'
-        and ((recovery_state='PAUSED_EXHAUSTED' and attempt_count=128)
-          or (recovery_state='ACTIVE' and worker_generation=0))
-        """).param(ACTOR).query(Integer.class).single()).isEqualTo(2);
+        and recovery_state='PAUSED_EXHAUSTED' and attempt_count=128
+        """).param(ACTOR).query(Integer.class).single()).isOne();
+    db.sql("update ouf_sem.discovery_request set recovery_state='ACTIVE' where created_by_subject=?").param(ACTOR).update();
     for(String terminal:new String[]{"FAILED","CANCELLED","SUCCEEDED"}){
       assertThat(db.sql("""
           update ouf_sem.discovery_request set state=?,completed_at=clock_timestamp()-interval '1 day',
@@ -185,7 +185,7 @@ class DiscoverySelfcheckStoppedRuntimeTest extends SelfcheckInstallation {
       uncertain.poll();
       replica(service).poll();
     }
-    assertThat(count()).isEqualTo(5);
+    assertThat(count()).isEqualTo(4);
     assertThat(uncertain.result().state()).isEqualTo("WAITING");
   }
 }

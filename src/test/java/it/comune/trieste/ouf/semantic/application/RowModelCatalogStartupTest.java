@@ -280,14 +280,14 @@ class RowModelCatalogStartupTest {
     return new RowModelCatalog(temp.resolve("release"), temp.resolve("catalog"), settings, outbox, null, attempts);
   }
 
-  @Test void exhaustedLoadRemainsVisibleWithoutRepeatedReservations() {
+  @Test void longOutageRemainsTemporaryWithoutRepeatedReservations() {
     var attempts = mock(RowModelCatalogAttempts.class);
-    when(attempts.begin(anyString())).thenThrow(new RowModelCatalog.Exhausted());
+    when(attempts.begin(anyString())).thenThrow(new RowModelCatalog.Temporary(Instant.now().plusSeconds(900)));
     var catalog = catalog(attempts);
     for (int i = 0; i < 2; i++)
-      assertThatThrownBy(catalog::poll).isInstanceOf(RowModelCatalog.Exhausted.class);
-    assertThat(catalog.phase()).isEqualTo(RowModelCatalog.Phase.EXHAUSTED);
-    assertThat(catalog.cause()).isEqualTo("RETRY_EXHAUSTED");
+      assertThatThrownBy(catalog::poll).isInstanceOf(RowModelCatalog.Temporary.class);
+    assertThat(catalog.phase()).isEqualTo(RowModelCatalog.Phase.PAUSED);
+    assertThat(catalog.cause()).isNotEqualTo("RETRY_EXHAUSTED");
     verify(attempts).begin(anyString());
     verify(outbox, never()).observe(any());
   }
@@ -460,7 +460,7 @@ class RowModelCatalogStartupTest {
       var ticket = attempts.begin("pins");
       assertThat(ticket.number()).isEqualTo(expected);
       assertThat(ticket.next()).isEqualTo(now.plusSeconds(300));
-      assertThat(attempts.failed(ticket, null)).isBetween(now.plusSeconds(900), now.plusSeconds(1080));
+      assertThat(attempts.failed(ticket, null)).isEqualTo(now.plusSeconds(900));
     }
     var overdue = attempts.begin("pins");
     assertThat(attempts.failed(overdue, null, hold)).isEqualTo(hold);

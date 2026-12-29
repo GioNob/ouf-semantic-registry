@@ -158,7 +158,7 @@ class DiscoveryOperationsRuntimeTest {
     var provider=new SemanticDiscoveryProvider(){
       public String providerId(){return "OPS_TEST";}
       public List<Candidate> search(Query query){
-        calls.incrementAndGet();
+        if(calls.incrementAndGet()>4)return List.of();
         throw new ProviderFailure(ProviderFailurePolicy.http(503,null,Clock.systemUTC()));
       }
     };
@@ -193,8 +193,17 @@ class DiscoveryOperationsRuntimeTest {
           floor(extract(epoch from budget_deadline-budget_started_at))::bigint as budget_seconds
         from ouf_sem.discovery_request where request_id=:r
         """).param("r",request).query().singleRow())
-        .containsEntry("state","PENDING").containsEntry("recovery_state","PAUSED_EXHAUSTED")
+        .containsEntry("state","PENDING").containsEntry("recovery_state","RETRY_WAIT")
         .containsEntry("attempt_count",4).containsEntry("budget_seconds",70L);
+    age("48 hours");
+    db.sql("update ouf_sem.discovery_request set budget_deadline=now()-interval '24 hours',next_attempt_at=now() where request_id=?")
+        .param(request).update();
+    assertThat(worker(provider).executeOne()).isOne();
+    assertThat(calls).hasValue(5);
+    assertThat(db.sql("select state from ouf_sem.discovery_request where request_id=?").param(request)
+        .query(String.class).single()).isEqualTo("SUCCEEDED");
+    assertThat(db.sql("select state from ouf_sem.discovery_incident where scope_subject=?").param(caller)
+        .query(String.class).single()).isEqualTo("RESOLVED");
   }
 
   private void age(String interval) {
@@ -355,7 +364,7 @@ class DiscoveryOperationsRuntimeTest {
         .param(incident).query(Long.class).single()).isOne();
   }
 
-  @Test void workerCrashAfterResumeExhaustsNewBudgetWithoutReusingThe400() throws Exception {
+  @Test void workerCrashAfterResumeKeepsEvidenceWithoutReusingThe400() throws Exception {
     var calls=new AtomicInteger();
     var provider=new SemanticDiscoveryProvider(){
       public String providerId(){return "OPS_TEST";}
@@ -388,7 +397,7 @@ class DiscoveryOperationsRuntimeTest {
     assertThat(worker(provider).executeOne()).isZero();
     assertThat(calls).hasValue(1);
     assertThat(db.sql("select state,recovery_state,attempt_count,worker_generation from ouf_sem.discovery_request where request_id=?")
-        .param(job).query().singleRow()).containsEntry("state","PENDING").containsEntry("recovery_state","PAUSED_EXHAUSTED")
+        .param(job).query().singleRow()).containsEntry("state","PENDING").containsEntry("recovery_state","RETRY_WAIT")
         .containsEntry("attempt_count",1).containsEntry("worker_generation",workerGeneration+1);
     assertThat(db.sql("select outcome,code from ouf_sem.discovery_attempt where request_id=?")
         .param(job).query().singleRow()).containsEntry("outcome","LEASE_EXPIRED").containsEntry("code","PROVIDER_RESULT_UNPROVEN");

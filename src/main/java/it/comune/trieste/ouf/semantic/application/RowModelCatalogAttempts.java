@@ -96,10 +96,6 @@ final class RowModelCatalogAttempts {
             if (generation != null) throw new RowModelCatalog.Rejected(prior.next);
             if (pins.equals(prior.rejected)) throw new RowModelCatalog.Unavailable();
           }
-          case "EXHAUSTED" -> {
-            if (generation == null) throw new RowModelCatalog.Exhausted(prior.next);
-            throw new RowModelCatalog.Temporary(prior.next);
-          }
           default -> throw new RowModelCatalog.Temporary(prior.next);
         }
       }
@@ -151,11 +147,10 @@ final class RowModelCatalogAttempts {
 
   Instant failed(Attempt attempt, String rejected, Instant minimum) {
     var now = clock.instant();
-    boolean exhausted = generation == null && attempt.expired(now);
-    boolean slow = exhausted || generation != null && (rejected != null || !now.isBefore(attempt.deadline));
+    boolean slow = attempt.expired(now) || generation != null && rejected != null;
     var next = retryAt(now, slow ? RowModelFailure.DELAYS.length : attempt.number);
     if (minimum != null && minimum.isAfter(next)) next = minimum;
-    String state = rejected != null ? "BLOCKED" : exhausted ? "EXHAUSTED" : "PAUSED";
+    String state = rejected != null ? "BLOCKED" : "PAUSED";
     if (db.update(sql("""
         update %s set state=?, next_at=?, rejected_pin=?
           where %s=? and token=? and state='BUILDING' and next_at>?

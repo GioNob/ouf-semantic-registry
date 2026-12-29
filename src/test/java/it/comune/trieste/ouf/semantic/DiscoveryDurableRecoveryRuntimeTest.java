@@ -66,7 +66,7 @@ class DiscoveryDurableRecoveryRuntimeTest extends DiscoveryInstallation {
     assertThat(db.sql("select count(*) from ouf_sem.discovery_incident where scope_subject=:a").param("a",actor).query(Long.class).single()).isEqualTo(1);
     assertThat(dependency("TEST")).containsEntry("attempts",2).containsEntry("cumulative_attempts",2L);
   }
-  @Test void newJobAndRestartCannotBypassExhaustionButIndependentProviderContinues() throws Exception {
+  @Test void newJobAndRestartCannotBypassCooldownButIndependentProviderContinues() throws Exception {
     UUID a=request(true);long t=token(reserve(a,1,"TEST"));
     db.sql("update ouf_sem.discovery_dependency set attempts=128 where scope_subject=:a and provider_id='TEST'").param("a",actor).update();
     assertThat(done(a,1,"TEST",t,"TRANSIENT","PROVIDER_TIMEOUT",0)).isTrue();
@@ -75,9 +75,16 @@ class DiscoveryDurableRecoveryRuntimeTest extends DiscoveryInstallation {
     assertThat(reserve(b,1,"INDEPENDENT")).containsEntry("admitted",true);
     var jobs=new DiscoveryJobService(db,new DiscoveryService(db,List.of(),parser,json,publicationTx),List.of(),json);
     assertThat(jobs.providerStatus("TEST",true,actor)).containsEntry("recoveryState","PAUSED_EXHAUSTED");
+    db.sql("update ouf_sem.discovery_incident set last_seen_at=now()-interval '48 hours' where scope_subject=?")
+        .param(actor).update();
+    ready("TEST");
+    long resumed=token(reserve(b,1,"TEST"));
+    assertThat(done(b,1,"TEST",resumed,"SUCCESS",null,0)).isTrue();
+    assertThat(db.sql("select state from ouf_sem.discovery_incident where scope_subject=?")
+        .param(actor).query(String.class).single()).isEqualTo("RESOLVED");
     assertThat(jobs.providerStatus("TEST",true,"other-"+actor)).containsEntry("recoveryState","NOT_OBSERVED");
   }
-  @Test void retryAfterBeyondDeadlineExhaustsInsteadOfSchedulingEarly(){
+  @Test void retryAfterBeyondDeadlineIsNeverShortened(){
     UUID id=request(true);long t=token(reserve(id,1,"TEST"));
     assertThat(done(id,1,"TEST",t,"TRANSIENT","PROVIDER_HTTP_429",90000)).isTrue();
     assertThat(dependency("TEST")).containsEntry("state","PAUSED_EXHAUSTED");
@@ -152,8 +159,10 @@ class DiscoveryDurableRecoveryRuntimeTest extends DiscoveryInstallation {
   @Test void jobBudgetSurvivesClaimExpiryAndOldCompletionIsFenced(){
     UUID id=request(false);
     db.sql("update ouf_sem.discovery_request set attempt_count=128 where request_id=:r").param("r",id).update();
-    db.sql("select count(*) from ouf_sem.claim_discovery_job('budget-test',120)").query(Long.class).single();
-    assertThat(db.sql("select recovery_state from ouf_sem.discovery_request where request_id=:r").param("r",id).query(String.class).single()).isEqualTo("PAUSED_EXHAUSTED");
+    assertThat(db.sql("select request_id from ouf_sem.claim_discovery_job('budget-test',120)").query(UUID.class).single())
+        .isEqualTo(id);
+    assertThat(db.sql("select attempt_count from ouf_sem.discovery_request where request_id=?")
+        .param(id).query(Integer.class).single()).isEqualTo(129);
     assertThat(finish(id,1,"SUCCESS",candidate())).isFalse();
   }
   @Test void unversionedCompletionIsDenied(){UUID id=request(true);assertThatThrownBy(()->db.sql("select ouf_sem.complete_discovery_job(:r,true,null)").param("r",id).query().singleRow()).isInstanceOf(org.springframework.dao.DataAccessException.class);}

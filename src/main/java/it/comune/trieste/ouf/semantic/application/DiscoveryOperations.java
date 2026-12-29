@@ -37,7 +37,7 @@ public class DiscoveryOperations {
     var rows = db.sql("""
         select d.dependency_id,d.provider_id,d.state,d.generation,d.attempts,d.cumulative_attempts,
           case when d.state='RETRY_WAIT' then coalesce(d.next_attempt_at,%s)
-            when d.state in ('PAUSED_EXHAUSTED','BLOCKED') and %s then %s end as next_attempt_at,
+            when (d.state='PAUSED_EXHAUSTED' and ouf_sem.discovery_slow_read(i.code) or d.state='BLOCKED' and %s) then %s end as next_attempt_at,
           d.budget_deadline,i.incident_id,i.code,i.first_seen_at,i.last_seen_at,
           case when isfinite(d.retry_not_before) then d.retry_not_before end as retry_not_before,
           coalesce(not isfinite(d.retry_not_before),false) as retry_hold_indefinite,
