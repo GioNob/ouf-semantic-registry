@@ -150,8 +150,23 @@ class RowModelCsvKeyTest {
     boolean allHeld = held.size() == input.get("rows").size() - page.get("notRecords").size();
     String outcome = !issues.isEmpty() ? "REJECT" : allHeld ? "HELD" : "PASS";
     String code = !issues.isEmpty() ? issues.getFirst() : allHeld ? "NO_RECORD_GROUP" : null;
-    assertThat(JSON.<JsonNode>valueToTree(issues)).isEqualTo(expected.required("issues"));
     assertThat(JSON.<JsonNode>valueToTree(held)).isEqualTo(expected.required("held"));
+    // The frozen v1 corpus predates D-202. Keep the identity verdict and check each link separately.
+    int links = switch (id) {
+      case "missing-destination", "optional-reference-empty", "wrong-group-destination",
+          "not-data-no-allowance", "held-destination" -> 1;
+      case "missing-twice", "missing-across-steps", "missing-across-groups", "incomplete-destination" -> 2;
+      default -> 0;
+    };
+    assertThat(checks == null ? 0 : checks.heldRelations()).isEqualTo(links);
+    if ("RECORD_REFERENCE_UNRESOLVED".equals(expected.path("code").textValue())) {
+      assertThat(links).isPositive();
+      assertThat(issues).isEmpty();
+      assertThat(outcome).isEqualTo("PASS");
+      assertThat(code).isNull();
+      return;
+    }
+    assertThat(JSON.<JsonNode>valueToTree(issues)).isEqualTo(expected.required("issues"));
     assertThat(outcome).isEqualTo(expected.required("outcome").asText());
     assertThat(code).isEqualTo(expected.required("code").textValue());
   }

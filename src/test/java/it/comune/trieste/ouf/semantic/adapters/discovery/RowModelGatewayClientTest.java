@@ -468,7 +468,7 @@ public class RowModelGatewayClientTest {
           else gateway.readerProbe("scope",route);
         }).isInstanceOfSatisfying(RowModelGateway.Unavailable.class, failure -> {
           assertThat(failure.retryAfter).isEqualTo(java.time.Duration.ofHours(6));
-          if(!route.equals("TLS")) assertThat(failure.route).isEqualTo(route);
+          assertThat(failure.route).isEqualTo(route.equals("TLS") ? "IAM" : route);
         });
     }
   }

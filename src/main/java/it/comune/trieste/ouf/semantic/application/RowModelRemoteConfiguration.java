@@ -29,6 +29,11 @@ public class RowModelRemoteConfiguration {
   @org.springframework.beans.factory.annotation.Autowired private StartupDatabase database;
   private boolean initializing() { return database != null && !database.started(); }
 
+  @Bean TlsProbeSchedule tlsProbeSchedule(JdbcTemplate db, PlatformTransactionManager manager,
+      RowModelRemoteProperties properties) {
+    return new TlsProbeSchedule(db, new TransactionTemplate(manager), properties);
+  }
+
   @Bean RowModelGateway rowModelGateway(RowModelRemoteProperties properties, ObjectMapper json,
       RowModelNegotiation negotiation) {
     if (negotiation.codelistV1Enabled() && properties.pinUri() == null)

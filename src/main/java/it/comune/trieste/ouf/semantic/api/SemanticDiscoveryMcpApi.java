@@ -96,7 +96,7 @@ public class SemanticDiscoveryMcpApi {
 
   private static AuthorizationPolicy.AuthorizationDecision authorize(HttpServletRequest request,String capability,
       PrincipalContext principal,UUID id) {
-    return OwnerAuthorization.bind(request).require(capability,
+    return TrustedActorResolver.requireOn(request,OwnerAuthorization.bind(request),capability,
         new ResourceContext("semantic.DiscoveryApi",id==null?null:id.toString(),principal.tenantId(),null,Map.of("module","SEMANTIC")));
   }
 

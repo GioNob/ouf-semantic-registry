@@ -33,7 +33,7 @@ public class TableDiscoveryApi {
   public RowClasses rowClasses(@RequestAttribute(TableDiscoveryRequestFilter.BODY) byte[] raw, HttpServletRequest request) {
     var delegated = input(raw, request, ROW_CLASSES, "READ");
     var args = TableDiscoveryDelegation.read(json, delegated.envelope().get("Arguments"), RowClassesRequest.class);
-    require(delegated.owner(), ROW_CLASSES, args.analysisId());
+    require(request, delegated.owner(), ROW_CLASSES, args.analysisId());
     return assessments.rowClasses(delegated.owner().principal(), args);
   }
 
@@ -43,11 +43,11 @@ public class TableDiscoveryApi {
     var arguments = delegated.envelope().get("Arguments");
     TableDiscoveryDelegation.requireCanonicalCandidateIds(arguments);
     var args = TableDiscoveryDelegation.read(json, arguments, AssessRequest.class);
-    require(delegated.owner(), ASSESS, args.analysisId());
+    require(request, delegated.owner(), ASSESS, args.analysisId());
     assessments.requireEnabled();
     var context = TableDiscoveryDelegation.read(json, delegated.envelope().get("TableContext"), AssessContext.class);
     if (args.candidate().requestId() != null)
-      require(delegated.owner(), "ouf.semantic.discovery.candidates", args.candidate().requestId().toString());
+      require(request, delegated.owner(), "ouf.semantic.discovery.candidates", args.candidate().requestId().toString());
     return assessments.assess(delegated.owner().principal(), TableDiscoveryDelegation.pinned(request),
         () -> TableDiscoveryDelegation.active(request), args, context);
   }
@@ -70,8 +70,8 @@ public class TableDiscoveryApi {
     return new Delegated(OwnerAuthorization.bind(request), envelope);
   }
 
-  private static void require(OwnerAuthorization owner, String capability, String resourceId) {
-    owner.require(capability, new ResourceContext("semantic.DiscoveryApi", resourceId, owner.principal().tenantId(),
+  private static void require(HttpServletRequest request, OwnerAuthorization owner, String capability, String resourceId) {
+    TrustedActorResolver.requireOn(request, owner, capability, new ResourceContext("semantic.DiscoveryApi", resourceId, owner.principal().tenantId(),
         null, Map.of("module", "SEMANTIC")));
   }
 

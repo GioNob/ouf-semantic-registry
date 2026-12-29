@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.semantic.application;
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.JSON;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
+import it.comune.trieste.ouf.semantic.domain.DiscoveryText;
 import java.util.*;
 import org.apache.jena.vocabulary.OWL;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -140,10 +141,18 @@ final class OntopiaPublication {
       var candidate = item.candidate();
       var row = rows.addObject().put("iri", iri).put("kind", candidate.artifactType()).put("reason", item.reason());
       row.put("source_path",item.sourceFile()).put("source_hash",item.fileHash());
+      // Even a rejected definition must have a representable provenance row.
+      if (!DiscoveryText.valid(item.sourceFile())) {
+        invalid.put(iri,"ONTOPIA_TERM_TEXT_INVALID");
+        row.remove("source_path");
+        row.put("reason",invalid.get(iri));
+        return;
+      }
       if (item.reason() != null) return;
       try {
         describe(row,iri,item);
-        return;
+        if (DiscoveryText.valid(row)) return;
+        invalid.put(iri,"ONTOPIA_TERM_TEXT_INVALID");
       } catch (SafeRdfParser.UnsafeRdf malformed) {
         invalid.put(iri,"ONTOPIA_TERM_RDF_INVALID");
       } catch (GovernanceService.Conflict metadata) {

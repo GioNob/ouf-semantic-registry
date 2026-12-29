@@ -74,6 +74,7 @@ public class OntopiaPublicationStatus {
     if (excluded.size() > MAX_EXCLUDED) throw new RowModelCatalog.Unavailable();
     // Only the latest release opens a warning. A clear definition or a proven
     // retirement closes it without changing the audit history of earlier sets.
+    // Private consumer counts must not influence public order or truncation.
     var retained = db.query("""
         select h.semantic_id,coalesce(nullif(v.label_json->>'it',''),h.semantic_id),h.reason,
                h.revision_id,origin.manifest_sha256,v.definition_json #>> '{adoptionProvenance,sourceLocation}',
@@ -82,7 +83,7 @@ public class OntopiaPublicationStatus {
         join ouf_sem.ontopia_revision o using(revision_id)
         join ouf_sem.ontopia_release origin on origin.publication_set_id=o.publication_set_id
         where h.publication_set_id=? and h.outcome='RETAINED'
-        order by h.consumer_count desc,h.semantic_id collate "C" limit ?
+        order by h.semantic_id collate "C" limit ?
         """, (rs,i) -> Map.of("iri",rs.getString(1),"name",rs.getString(2),
             "reason",reason(rs.getString(3)),"revisionId",rs.getString(4),
             "manifestSha256",rs.getString(5),"sourceLocation",rs.getString(6),"fileSha256",rs.getString(7)),
@@ -155,6 +156,7 @@ public class OntopiaPublicationStatus {
       case "PUBLISHED_DATATYPE_CONFLICT" -> "Resta la revisione del Comune. OntoPiA propone un tipo di dato diverso";
       case "ONTOPIA_AMBIGUOUS_IDENTITY" -> "Tipo del termine o dichiarazione di deprecazione ambigui";
       case "ONTOPIA_REMOVAL_UNPROVEN" -> "La nuova copia non dimostra il ritiro del termine";
+      case "ONTOPIA_TERM_TEXT_INVALID" -> "Testo del termine non rappresentabile nella nuova copia";
       case "ONTOPIA_TERM_RDF_INVALID" -> "Definizione RDF illeggibile nella nuova copia";
       case "CANDIDATE_METADATA_AMBIGUOUS" -> "Editore o licenza con più valori discordanti";
       case "CANDIDATE_METADATA_UNRESOLVED" -> "Editore o licenza non leggibili";

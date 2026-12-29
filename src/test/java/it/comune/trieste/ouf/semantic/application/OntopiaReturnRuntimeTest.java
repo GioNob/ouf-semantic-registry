@@ -66,6 +66,78 @@ abstract class OntopiaSwitchFixture extends OntopiaRuntimeFixture {
 
 }
 
+class OntopiaTextRuntimeTest extends OntopiaSwitchFixture {
+  @Test void nulInPublisherKeepsOnlyItsOwnOldRevisionAcrossRestart() throws Exception {
+    var first=temp.resolve("first");
+    var second=temp.resolve("bad-text");
+    RowModelMirror.load(first,LiveCatalogTest.TURTLE);
+    RowModelMirror.load(second,LiveCatalogTest.TURTLE.replace("Focale","Lunghezza focale")
+        + "x:Strumento dct:publisher \"Ente\\u0000Test\" .");
+    activate(first,0);
+    var original=published(worker(first,1,queue()));
+    activate(second,1);
+    var mixed=published(worker(second,2,queue()));
+    assertThat(member(mixed,A+"Strumento")).isEqualTo(member(original,A+"Strumento"));
+    assertThat(member(mixed,A+"focale")).isNotEqualTo(member(original,A+"focale"));
+    var status=publication(second);
+    assertThat(JSON.valueToTree(status).at("/retained/0/reason").asText()).contains("non rappresentabile");
+    assertThat(worker(second,2,queue()).poll().view().catalog().publicationSetId()).isEqualTo(mixed);
+    assertThat(publication(second)).isEqualTo(status);
+    assertThat(queue().pending()).isZero();
+  }
+}
+
+class OntopiaWarningOrderRuntimeTest extends OntopiaSwitchFixture {
+  @Test void privateUseCannotChangePublicWarnings() throws Exception {
+    var first=temp.resolve("first");
+    var second=temp.resolve("second");
+    RowModelMirror.load(first,LiveCatalogTest.TURTLE);
+    var mirror=RowModelMirror.load(second,LiveCatalogTest.TURTLE
+        + "x:Occultazione a owl:DatatypeProperty . x:Strumento a owl:DatatypeProperty .");
+    activate(first,0);
+    var original=published(worker(first,1,queue()));
+    activate(second,1);
+    var publisher=publisher(second);
+    var settings=RowModelMirror.settings(second);
+    var plan=publisher.prepare(new RowModelCatalog.Pins(2,"a".repeat(64),settings.manifestSha256()),
+        new LiveCatalog(db,TENANT,publisher).latest(),mirror);
+    var reader=new OntopiaPublicationStatus(db,settings,true,TENANT);
+    // Compare the same release twice, with the same visible revision identifiers.
+    var before=warnings(reader,publisher,plan);
+    String iri=A+"Strumento";
+    db.update("""
+        insert into ouf_sem.semantic_consumer_reference(consumer_type,consumer_id,semantic_id,revision_id,publication_set_id)
+        values ('PRACTICE','private',?,?,?)
+        """,iri,member(original,iri),original);
+    assertThat(warnings(reader,publisher,plan)).isEqualTo(before);
+    assertThat(before.getFirst()).containsEntry("retainedTruncated",false);
+    assertThat(JSON.valueToTree(before.getFirst()).path("retained").findValuesAsText("iri"))
+        .containsExactly(A+"Occultazione",iri);
+    assertThat(before.getLast()).containsEntry("retainedTruncated",true);
+    assertThat(JSON.valueToTree(before.getLast()).path("retained").findValuesAsText("iri"))
+        .hasSize(10_000).contains(A+"Occultazione").doesNotContain(iri);
+  }
+
+  private List<Map<String,Object>> warnings(OntopiaPublicationStatus reader, OntopiaPublication publisher,
+      OntopiaPublication.Plan plan) {
+    return tx.execute(status -> {
+      publisher.publish(plan,1);
+      var small=reader.read();
+      // Pad the projection only, putting Strumento immediately beyond the public limit.
+      db.update("""
+          insert into ouf_sem.ontopia_result(publication_set_id,semantic_id,outcome,reason,
+              previous_revision,revision_id,consumer_count)
+          select publication_set_id,'https://a.example/'||n,outcome,reason,previous_revision,revision_id,0
+          from ouf_sem.ontopia_result cross join generate_series(1,9999) n
+          where publication_set_id=? and semantic_id=?
+          """,plan.set(),A+"Occultazione");
+      var full=reader.read();
+      status.setRollbackOnly();
+      return List.of(small,full);
+    });
+  }
+}
+
 class OntopiaRetentionRuntimeTest extends OntopiaSwitchFixture {
   @Test void retainedAcrossRestartLocalPublicationReturnAndProvenRemoval() throws Exception {
     var first=temp.resolve("first");

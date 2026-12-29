@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.semantic.api;
 
 import it.comune.trieste.ouf.semantic.application.StartupDatabase;
+import it.comune.trieste.ouf.semantic.application.TlsProbeSchedule;
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import jakarta.servlet.Filter;
 import jakarta.servlet.http.*;
@@ -23,25 +24,8 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
   String renewer;
   @org.springframework.beans.factory.annotation.Autowired
   ObjectProvider<RowModelGateway> gateway;
-  private long nextProbe = System.nanoTime();
-
-  private synchronized long remaining() {
-    return Math.max(0, (nextProbe - System.nanoTime() + 999_999_999L) / 1_000_000_000L);
-  }
-
-  private synchronized void defer(java.time.Duration delay) {
-    if (delay.compareTo(java.time.Duration.ofSeconds(15)) > 0) {
-      long nanos = delay.getSeconds() >= Long.MAX_VALUE / 1_000_000_000L ? Long.MAX_VALUE - 1_000_000_000L : delay.toNanos();
-      nextProbe = System.nanoTime() + nanos;
-    }
-  }
-
-  private synchronized boolean admit() {
-    long now = System.nanoTime();
-    if (now - nextProbe < 0) return false;
-    nextProbe = now + java.time.Duration.ofSeconds(15).toNanos();
-    return true;
-  }
+  @org.springframework.beans.factory.annotation.Autowired
+  ObjectProvider<TlsProbeSchedule> schedules;
 
   private boolean authorized(HttpServletRequest request) {
     if (!request.isSecure() || renewer == null || !renewer.matches("[a-f0-9]{64}")
@@ -67,23 +51,27 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
       response.setStatus(400);
       return false;
     }
-    if (!admit()) {
-      response.setHeader("Retry-After", Long.toString(remaining()));
-      response.setStatus(429);
-      return false;
-    }
     try {
-      var proof = gateway.getObject().tlsProbe();
+      var schedule = schedules.getObject();
+      long remaining = schedule.reserve();
+      if (remaining > 0) {
+        response.setHeader("Retry-After", Long.toString(remaining));
+        response.setStatus(429);
+        return false;
+      }
+      RowModelGateway.TlsProof proof;
+      try {
+        proof = gateway.getObject().tlsProbe();
+      } catch (RowModelGateway.Unavailable delayed) {
+        response.setHeader("Retry-After", Long.toString(schedule.defer(delayed)));
+        response.setStatus(503);
+        return false;
+      }
       response.setHeader("OUF-TLS-iam", proof.iam());
       response.setHeader("OUF-TLS-gateway", proof.gateway());
       response.setHeader("OUF-TLS-ca", proof.authority());
       response.setHeader(CHALLENGE, nonce);
       return true;
-    } catch (RowModelGateway.Unavailable delayed) {
-      defer(delayed.retryAfter);
-      response.setHeader("Retry-After", Long.toString(remaining()));
-      response.setStatus(503);
-      return false;
     } catch (RuntimeException unavailable) {
       response.setStatus(503);
       return false;

@@ -1,8 +1,10 @@
 package it.comune.trieste.ouf.semantic;
 import static org.assertj.core.api.Assertions.*;
 import it.comune.trieste.ouf.semantic.api.TrustedActorResolver;
-import it.comune.trieste.ouf.authorization.TestAuthorization;
 import java.util.Set;
+import java.time.*;
+import it.comune.trieste.ouf.authorization.*;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
 class TrustedActorResolverTest {
@@ -53,6 +55,68 @@ class TrustedActorResolverTest {
      assertThatThrownBy(()->resolver.beforeCommit(tx)).hasMessage("SEM_AUTHORITY_CHANGED");
    } finally { org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes(); }
  }
+ static Runnable expiringPublish(MockHttpServletRequest request,String subject) throws Exception {
+   var now=Instant.parse("2026-01-01T10:00:00Z");
+   var clock=org.mockito.Mockito.mock(Clock.class);
+   org.mockito.Mockito.when(clock.instant()).thenReturn(now);
+   var runtime=new LocalAuthorization(clock,Duration.ofHours(1));
+   var caps=Set.of("ouf.semantic.approve","ouf.semantic.publish");
+   TestAuthorization.install(runtime,new PolicyBundle("fixture",1,now,
+       caps.stream().map(c->new CapabilityDescriptor(c,"EXECUTE",c,Set.of(PrincipalContext.ActorType.HUMAN))).toList(),
+       caps.stream().map(c->new Grant("grant:"+c,c,"tenant-a",subject,null,null,now.minusSeconds(1),
+           now.plusSeconds(c.endsWith("publish")?2:300))).toList()));
+   request.setUserPrincipal(TestAuthorization.principal(subject,"HUMAN",caps));
+   request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);
+   return ()->org.mockito.Mockito.when(clock.instant()).thenReturn(now.plusSeconds(3));
+ }
+
+ @org.junit.jupiter.params.ParameterizedTest
+ @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+ void onlyTheRequiredGrantsMustStillBeValidAtCommit(boolean publish) throws Exception {
+   var request=new MockHttpServletRequest();
+   var expire=expiringPublish(request,"human");
+   var actor=resolver.human(request);
+   resolver.require(actor,"ouf.semantic.approve");
+   if(publish)resolver.require(actor,"ouf.semantic.publish");
+   var tx=org.mockito.Mockito.mock(org.springframework.transaction.TransactionExecution.class);
+   org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+       new org.springframework.web.context.request.ServletRequestAttributes(request));
+   try {
+     resolver.beforeBegin(tx);
+     expire.run();
+     if(publish)assertThatThrownBy(()->resolver.beforeCommit(tx))
+         .hasMessage("SEM_CAPABILITY_REQUIRED:ouf.semantic.publish");
+     else resolver.beforeCommit(tx);
+   } finally {org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();}
+ }
+
+ @Test void aTimedDenialAppliesToTheOriginalResourceEvenIfTheRequestMovesOn() throws Exception {
+   var request=new MockHttpServletRequest();
+   var now=Instant.parse("2026-01-01T10:00:00Z");
+   var clock=org.mockito.Mockito.mock(Clock.class);
+   org.mockito.Mockito.when(clock.instant()).thenReturn(now);
+   var runtime=new LocalAuthorization(clock,Duration.ofHours(1));
+   String cap="ouf.semantic.publish";
+   var base=TestAuthorization.runtime("human","HUMAN",Set.of(cap)).currentSnapshot().bundle();
+   var allow=new Grant("allow",cap,"tenant-a","human",null,null,now,now.plusSeconds(600));
+   var deny=new Grant("deny",cap,"tenant-a","human",null,null,now.plusSeconds(2),now.plusSeconds(600),
+       new GrantConstraints("DENY",null,"batch","original",null,null,null,null,null,null));
+   TestAuthorization.install(runtime,new PolicyBundle("fixture",1,now,base.capabilities(),java.util.List.of(allow,deny)));
+   request.setUserPrincipal(TestAuthorization.principal("human","HUMAN",Set.of(cap)));
+   request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);
+   request.setAttribute(ServletAuthorization.RESOURCE,new ResourceContext("batch","original","tenant-a",null,null));
+   resolver.require(resolver.human(request),cap);
+   request.setAttribute(ServletAuthorization.RESOURCE,new ResourceContext("batch","other","tenant-a",null,null));
+   org.mockito.Mockito.when(clock.instant()).thenReturn(now.plusSeconds(3));
+   assertThat(ServletAuthorization.resolve(request).capabilities()).contains(cap);
+   var tx=org.mockito.Mockito.mock(org.springframework.transaction.TransactionExecution.class);
+   org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+       new org.springframework.web.context.request.ServletRequestAttributes(request));
+   try {
+     assertThatThrownBy(()->resolver.beforeCommit(tx)).hasMessage("SEM_CAPABILITY_REQUIRED:"+cap);
+   } finally {org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();}
+ }
+
  @Test void revocationAfterAdmissionRollsBackHumanWrites() throws Exception {
    var request=new MockHttpServletRequest();
    TestAuthorization.bind(request,"human","HUMAN",Set.of("ouf.semantic.publish"));

@@ -36,7 +36,9 @@ public class SemanticAuthorizationBoundary implements WebMvcConfigurer {
         && receipt.tableContext()!=null)id=receipt.analysisId();
     String type="semantic."+method.getBeanType().getSimpleName().replace("Api", "").toLowerCase(java.util.Locale.ROOT);
     var resource=new ResourceContext(type,id,owner.principal().tenantId(),null,Map.of("module","SEMANTIC"));
-    owner.require(rule.value(),resource);request.setAttribute(ServletAuthorization.RESOURCE,resource);return true;
+    TrustedActorResolver.requireOn(request,owner,rule.value(),resource);
+    request.setAttribute(ServletAuthorization.RESOURCE,resource);
+    return true;
    }catch(SecurityException denied){throw new Forbidden(request.getUserPrincipal()==null?"SEM_AUTHENTICATION_REQUIRED":"SEM_CAPABILITY_REQUIRED:"+rule.value());}
   }
  }).addPathPatterns("/api/semantic/v1/**");}

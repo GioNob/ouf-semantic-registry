@@ -27,7 +27,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.web.MockHttpServletRequest;
 
-class SemanticDiscoveryMcpTest {
+public class SemanticDiscoveryMcpTest {
+  public static JsonNode signedPage(Path directory, DiscoveryJobService jobs, Map<String,Object> args) throws Exception {
+    var fixture=new SemanticDiscoveryMcpTest();
+    fixture.tmp=directory;
+    return fixture.candidatesPage(jobs,fixture.json,args);
+  }
+
   final ObjectMapper json=new ObjectMapper();
   final String key="ab".repeat(32),prefix="/api/internal/v1/semantic/discovery/";
   @TempDir Path tmp;
@@ -368,6 +374,32 @@ class SemanticDiscoveryMcpTest {
     }
     verifyNoMoreInteractions(jobs);
   }
+  @Test void partialReasonIsVisibleThroughTheLastSignedPageAfterRestart() throws Exception {
+    var jobs=mock(DiscoveryJobService.class);
+    var id=UUID.randomUUID();
+    var expiry=Instant.now().plusSeconds(60).truncatedTo(ChronoUnit.MILLIS);
+    String reason="SPARQL_QUERY_BUDGET_EXHAUSTED";
+    var a=UUID.randomUUID();
+    var b=UUID.randomUUID();
+    var rows=List.of(Map.<String,Object>of("candidateId",a,"state","AVAILABLE"),
+        Map.<String,Object>of("candidateId",b,"state","AVAILABLE"));
+    when(jobs.candidatePage(eq(id),anyString(),eq(1),eq(true),isNull()))
+        .thenReturn(new CandidatePage(7,2,expiry,DiscoveryJobService.State.SUCCEEDED,
+            DiscoveryJobService.RecoveryState.ACTIVE,5,rows,List.of(),reason,List.of(),null));
+    var first=signedPage(tmp,jobs,Map.of("requestId",id,"limit",1,"projection","COMPACT","includeState",true));
+    var restarted=mock(DiscoveryJobService.class);
+    when(restarted.candidatePage(eq(id),anyString(),eq(1),eq(true),eq(new CandidatePosition(7,a,expiry))))
+        .thenReturn(new CandidatePage(7,2,expiry,DiscoveryJobService.State.SUCCEEDED,
+            DiscoveryJobService.RecoveryState.ACTIVE,5,List.of(rows.getLast()),List.of(),reason,List.of(),null));
+    var last=signedPage(tmp,restarted,Map.of("requestId",id,"limit",1,"cursor",first.required("nextCursor").asText()));
+    for(var response:List.of(first,last)){
+      assertThat(response.path("reasonCode").asText()).isEqualTo(reason);
+      assertThat(response.has("recoveryState")).isTrue();
+    }
+    assertThat(last.at("/candidates/0/candidateId").asText()).isEqualTo(b.toString());
+    assertThat(last.has("nextCursor")).isFalse();
+  }
+
   @Test void compactPageFitsTheWireBudgetAndContinuesAfterTheLastEmittedCandidate() throws Exception {
     var jobs=mock(DiscoveryJobService.class);
     var api=new SemanticDiscoveryMcpApi(verifier(),jobs,json);

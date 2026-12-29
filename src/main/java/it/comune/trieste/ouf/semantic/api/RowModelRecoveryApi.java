@@ -51,9 +51,10 @@ public final class RowModelRecoveryApi implements RowModelDatabaseErrors {
       var command = RowModelOutbox.retryCommand(request.getInputStream().readNBytes(8193));
       var resource = new ResourceContext("semantic.row-model", command.eventId().toString(),
           actor.tenantId(), null, Map.of("module", "SEMANTIC"));
-      owner.require(RETRY, resource);
+      TrustedActorResolver.requireOn(request, owner, RETRY, resource);
       outbox.renew(command.eventId(), command.reason(), actor.subjectId(), () -> {
-        if (!pinned.equals(TableDiscoveryDelegation.active(request))) throw new SecurityException();
+        if (!DiscoveryAssessmentService.currentAuthority(pinned, () -> TableDiscoveryDelegation.active(request)))
+          throw new TrustedActorResolver.AuthorityChanged();
         return owner.require(RETRY, resource).decisionRef();
       });
       return ResponseEntity.noContent().build();

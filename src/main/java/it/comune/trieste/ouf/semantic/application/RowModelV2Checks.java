@@ -60,8 +60,7 @@ final class RowModelV2Checks {
   private int[] owners;
   // Rows that cannot enter, as far as Semantic can tell. Only Onboarding decides.
   private final BitSet held = new BitSet();
-  private final Map<String, Set<Tuple>> missingDestinations = new HashMap<>();
-  private int missingCount;
+  private long heldRelations;
   private final Map<String, Object[]> converted = new HashMap<>();
   private final Map<String, Set<Tuple>> destinations = new HashMap<>();
   RowModelV2Checks(RowModelProfile profile) { this.profile = profile; }
@@ -69,6 +68,8 @@ final class RowModelV2Checks {
   List<Integer> heldPositions() { return held.stream().boxed().toList(); }
 
   int heldRows() { return held.cardinality(); }
+
+  long heldRelations() { return heldRelations; }
 
   private boolean text(String field) { return profile.columns.get(field).path("type").asText().equals("string"); }
 
@@ -294,7 +295,7 @@ final class RowModelV2Checks {
           held.set(row);
           continue;
         }
-        recordKey(population, group, key, row, node == null);
+        recordKey(population, group, key, row);
       } else if (empty) continue;
       if (node != null) {
         if (incompleteNode == null) incompleteNode = node;
@@ -311,6 +312,13 @@ final class RowModelV2Checks {
       if (profile.localKey) throw new Violation("GROUP_PARTITION", "CSV");
     }
     if (values != null) prepare(values, includedRows, columns);
+    // Only after all collisions (also across groups) and conversions are known
+    // can a record serve as the unique destination in its declared group.
+    if (!destinations.isEmpty()) for (var population : populations.values())
+      population.identities.forEach((tuple, origin) -> {
+        var index = destinations.get(origin.group);
+        if (index != null && !held.get(origin.row)) index.add(tuple);
+      });
     // The held row may be the one that needs every component.
     if (!gap && !unattributed) for (var population : populations.values()) {
       if (population.hasHeldRows) continue;
@@ -331,8 +339,7 @@ final class RowModelV2Checks {
     return true;
   }
 
-  private void recordKey(Population population, String group, List<String> key, int row,
-                         boolean completeNode) {
+  private void recordKey(Population population, String group, List<String> key, int row) {
     var identity = new ArrayList<Part>(key.size());
     for (String field : key) {
       var cell = profile.values.get(field).get(row);
@@ -345,9 +352,7 @@ final class RowModelV2Checks {
     }
     // References still select a group and check the reader tags against that group separately.
     population.keys.putIfAbsent(group, key);
-    var index = destinations.get(group);
     var tuple = new Tuple(identity);
-    if (completeNode && index != null) index.add(tuple);
     var first = population.identities.putIfAbsent(tuple, new Origin(row, group));
     if (first != null) {
       owners[row] = first.row;
@@ -421,18 +426,17 @@ final class RowModelV2Checks {
       for (int i = 0; i < key.size(); i++)
         if (!profile.leaves.get(key.get(i)).get("reader").equals(profile.leaves.get(names.get(i)).get("reader")))
           throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
+      // D-202: each admitted origin contributes one link per step, even for
+      // identical references. An unresolved link never invalidates its origin.
+      var index = destinations.get(target);
+      for (int row = represented.nextSetBit(0); row >= 0; row = represented.nextSetBit(row + 1))
+        if (!held.get(row) && !index.contains(tuple(key, row))) heldRelations++;
+      return;
     }
     var seen = new HashMap<Tuple, Integer>();
-    int allowance = heldRows();
     for (int row = represented.nextSetBit(0); row >= 0; row = represented.nextSetBit(row + 1)) {
       var tuple = tuple(key, row);
-      if (target != null) {
-        // A held row is one record: it explains one missing destination of the whole file.
-        if (!destinations.getOrDefault(target, Set.of()).contains(tuple)
-            && missingDestinations.computeIfAbsent(target, ignored -> new HashSet<>()).add(tuple)
-            && ++missingCount > allowance)
-          throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);
-      } else if (tuple != null) {
+      if (tuple != null) {
         var owner = seen.putIfAbsent(tuple, owners[row]);
         if (owner != null && owner != owners[row]) {
           onRepeated.run();

@@ -1205,9 +1205,7 @@ class RowModelV2Test {
     step.put("recordGroup", "all").put("optionalKey", false);
     assertThat(evaluate(population(List.of("1", "2"), List.of("M0", "M0"))).status())
         .isEqualTo(RowModelAssessmentService.Status.PASS);
-    assertThat(evaluate(population(List.of("1", "2"), List.of("M3", "M3"))).rules())
-        .extracting(RowModelAssessmentService.Rule::code).contains("RECORD_REFERENCE_UNRESOLVED")
-        .doesNotContain("NODE_KEY_REPEATED");
+    quarantined(evaluate(population(List.of("1", "2"), List.of("M3", "M3"))), 2);
     step.remove("recordGroup");
     step.putArray("key");
     step.put("optionalKey", false);
@@ -1222,10 +1220,8 @@ class RowModelV2Test {
     ((ObjectNode) basis.at("/plan/leaves/1/target")).put("propertyIri", "urn:fixture:prisma:titolo");
     ((ObjectNode) basis.at("/plan/leaves/2")).put("reader", "DECIMAL_DOT_V1");
     var result = evaluate(population(List.of(reference, "M1"), List.of("1", bad)));
-    var failures = result.rules().stream().filter(r -> r.status().equals("FAIL")).toList();
-    if (reference.equals("M3")) assertThat(failures).extracting(RowModelAssessmentService.Rule::code)
-        .containsExactlyInAnyOrder("RECORD_REFERENCE_UNRESOLVED", "OWNER_UNPROVEN", "TARGET_VALUES_INVALID");
-    else assertThat(failures).hasSize(1);
+    var failures = result.rules().stream().filter(r -> r.severity().equals("ERROR")).toList();
+    assertThat(failures).hasSize(1);
     assertThat(failures).filteredOn(r -> r.code().equals("TARGET_VALUES_INVALID")).singleElement()
         .satisfies(r -> assertThat(r.counterexample()).startsWith("titolo [2]:"));
   }
@@ -1272,11 +1268,8 @@ class RowModelV2Test {
     node.putArray("path").add(basis.at("/plan/nodes/0/path/0").deepCopy());
     ((ObjectNode) node.at("/path/0")).put("recordGroup", basis.at("/plan/groups/0/id").asText())
         .putArray("key").add(stepField());
-    // The held row explains one missing destination, not two.
-    assertThat(evaluate(population(Arrays.asList("1", "2", null), List.of("M2", "M2", "M0"))).status())
-        .isEqualTo(RowModelAssessmentService.Status.PASS);
-    assertThat(evaluate(population(Arrays.asList("1", "2", null), List.of("M2", "Z", "M0"))).rules())
-        .extracting(RowModelAssessmentService.Rule::code).contains("RECORD_REFERENCE_UNRESOLVED");
+    quarantined(evaluate(population(Arrays.asList("1", "2", null), List.of("M2", "M2", "M0"))), 2);
+    quarantined(evaluate(population(Arrays.asList("1", "2", null), List.of("M2", "Z", "M0"))), 2);
   }
 
   @Test void aHeldRowWithoutItsListDoesNotBlockTheOthers() throws Exception {
@@ -1309,18 +1302,16 @@ class RowModelV2Test {
 
   @Test void recordKeysAreComparedAfterTheirReader() throws Exception {
     linked("INTEGER_V1", "titolo").put("recordGroup", "all");
-    // As text these are two records. No row is held, so a missing destination is an error.
-    assertThat(evaluate(keyed("7", "07", "8", "7")).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
-    assertThat(evaluate(keyed("7", "07", "8", "9")).rules()).extracting(RowModelAssessmentService.Rule::code)
-        .contains("RECORD_REFERENCE_UNRESOLVED");
+    assertThat(evaluate(keyed("7", "07", "8", "7")).rules()).extracting(RowModelAssessmentService.Rule::code)
+        .doesNotContain("QUARANTINE_RELATION");
+    quarantined(evaluate(keyed("7", "07", "8", "9")), 3);
     // As numbers they are the same record: both rows are held, the others go on.
     for (int i : List.of(0, 2)) {
       ((ObjectNode) basis.at("/plan/leaves/" + i)).put("reader", "INTEGER_V1");
       ((ObjectNode) basis.at("/plan/leaves/" + i + "/target")).put("propertyIri", "urn:fixture:prisma:peso");
     }
     for (String reference : List.of("7", "007", "9"))
-      assertThat(evaluate(keyed("7", "07", "8", reference)).rules()).as(reference).filteredOn(r -> r.status().equals("FAIL"))
-          .extracting(RowModelAssessmentService.Rule::code).isEmpty();
+      quarantined(evaluate(keyed("7", "07", "8", reference)), 1);
   }
 
   /** Three rows that all refer to the same record. */
@@ -1475,15 +1466,13 @@ class RowModelV2Test {
     ((ArrayNode) basis.at("/plan/nodes/0/evidenceRefs")).add("proof");
     var groups = List.of("1", "2");
     assertThat(evaluate(population(groups, List.of("M1", "M1"))).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
-    assertThat(evaluate(population(groups, List.of("M0", "M0"))).rules())
-        .extracting(RowModelAssessmentService.Rule::code).contains("RECORD_REFERENCE_UNRESOLVED");
-    // The later occurrence is still a destination in the declared group. The pair explains two gaps.
+    quarantined(evaluate(population(groups, List.of("M0", "M0"))), 2);
+    // A collision across the shared scope disqualifies both copies as destinations and origins.
     var repeated = population(List.of("1", "2", "1", "1"), List.of("x", "y", "z", "x"));
     repeated.values.put(target.at("/key/0").asText(), List.of("x", "x", "a", "b"));
-    assertThat(evaluate(repeated).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    quarantined(evaluate(repeated), 2);
     repeated.values.put(stepField(), List.of("x", "y", "z", "w"));
-    assertThat(evaluate(repeated).rules()).extracting(RowModelAssessmentService.Rule::code)
-        .contains("RECORD_REFERENCE_UNRESOLVED");
+    quarantined(evaluate(repeated), 2);
     step.put("identityScope", "other");
     assertThatIllegalArgumentException().isThrownBy(() -> population(groups, groups)).withMessage("RECORD_GROUP_IDENTITY");
     step.remove("recordGroup");
@@ -1530,7 +1519,7 @@ class RowModelV2Test {
     new RowModelProfile(basis, Map.of());
   }
 
-  @Test void onlyHeldRowsAllowMissingDestinations() throws Exception {
+  @Test void missingDestinationsAreIndependentOfHeldRowsButIncompatibleReadersStillFail() throws Exception {
     var step = linked("INTEGER_V1");
     var field = stepField();
     var target = basis.at("/plan/groups/0/id").asText();
@@ -1555,8 +1544,7 @@ class RowModelV2Test {
         .isEqualTo(RowModelAssessmentService.Status.PASS);
     groups.addObject().put("id", "skip").put("action", "EXCLUDE").put("reason", "Fuori perimetro.")
         .putArray("when");
-    assertThat(evaluate(population(List.of("1", "2"), List.of("M1", "M0"))).rules())
-        .extracting(RowModelAssessmentService.Rule::code).contains("RECORD_REFERENCE_UNRESOLVED");
+    quarantined(evaluate(population(List.of("1", "2"), List.of("M1", "M0"))), 1);
   }
 
   @Test void excludingTheSecondRowBreaksAReciprocalReference() throws Exception {
@@ -1565,8 +1553,7 @@ class RowModelV2Test {
     var profile = population(List.of("1", "2"), List.of("M1", "M0"));
     assertThat(evaluate(profile).status()).isEqualTo(RowModelAssessmentService.Status.PASS);
     profile.notRecords.set(1);
-    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code)
-        .contains("RECORD_REFERENCE_UNRESOLVED");
+    quarantined(evaluate(profile), 1);
   }
 
   @Test void bothEqualKeysAreHeldByTheFullEvaluation() throws Exception {
@@ -1801,14 +1788,38 @@ class RowModelV2Test {
     assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code).contains("NODE_KEY_REPEATED");
   }
 
-  // Three missing destinations, one held row.
-  @Test void oneHeldRowDoesNotExcuseEveryMissingDestination() throws Exception {
+  private static void quarantined(RowModelAssessmentService.Result result, int occurrences) {
+    assertThat(result.status()).isEqualTo(RowModelAssessmentService.Status.PASS);
+    assertThat(result.rules()).filteredOn(rule -> rule.severity().equals("WARNING"))
+        .containsExactly(new RowModelAssessmentService.Rule("QUARANTINE_RELATION", "FAIL", "WARNING",
+            "SEMANTIC", "VALUES", List.of(), null, "heldRelations=" + occurrences, null));
+  }
+
+  @Test void theOwnerReceivesOnlyAnAggregateWarningOnAPassingModel() throws Exception {
+    linked("DECIMAL_DOT_V1","titolo").put("recordGroup","all");
+    expected.set("binding", JSON.valueToTree(RowModelAssessmentService.binding(basis)));
+    assertThat(assess().path("state").asText()).isEqualTo("PASS");
+    var result = sent.at("/model/result");
+    assertThat(result.toString()).doesNotContain("luce", "ombra", "M01", "M02");
+    assertThat(result.at("/rules").findValuesAsText("counterexample")).containsExactly("heldRelations=2");
+    assertThat(result.at("/rules").findValuesAsText("code")).containsOnlyOnce("QUARANTINE_RELATION");
+  }
+
+  @Test void missingAndAmbiguousLinksCountOnlyAdmittedOrigins() throws Exception {
+    linked("INTEGER_V1", "titolo").put("recordGroup", "all");
+    var profile = population(List.of("1","2","3","4","5","6"), List.of("X","X","A","A","secret","C"));
+    profile.values.put("sigla", List.of("A","A","B","C","D","E"));
+    var rules = new RowModelRules(release.evaluator().second(),profile,manifest);
+    quarantined(rules.evaluate(RowModelAssessmentService.binding(basis)), 3);
+    assertThat(rules.heldPositions()).containsExactly(0,1);
+  }
+
+  @Test void aHeldRowDoesNotSubtractFromTheRelationCount() throws Exception {
     var step = linked("INTEGER_V1");
     step.put("recordGroup", basis.at("/plan/groups/0/id").asText()).putArray("key").add(stepField());
     var profile = population(List.of("1", "2", "3", "4"), List.of("Z1", "Z2", "Z3", "Z4"));
     profile.values.put(basis.at("/plan/groups/0/key/0").asText(), Arrays.asList("M0", "M1", "M2", null));
-    assertThat(evaluate(profile).rules()).extracting(RowModelAssessmentService.Rule::code)
-        .contains("RECORD_REFERENCE_UNRESOLVED");
+    quarantined(evaluate(profile), 3);
   }
 
   // Onboarding represents a short or long row as empty cells.

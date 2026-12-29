@@ -70,7 +70,11 @@ final class RowModelRules {
     for (String id : profile.order) node(id, ++number);
     profile.leaves.forEach(this::leaf);
     if (profile.schema) obligations();
-    boolean failed = rules.stream().anyMatch(rule -> rule.status().equals("FAIL"));
+    // V2 permits a failed WARNING on a passing model. No cell, key or position leaves this check.
+    if (checks.heldRelations() > 0)
+      rules.add(new Rule("QUARANTINE_RELATION", "FAIL", "WARNING", "SEMANTIC", "VALUES",
+          List.of(), null, "heldRelations=" + checks.heldRelations(), null));
+    boolean failed = rules.stream().anyMatch(rule -> rule.status().equals("FAIL") && rule.severity().equals("ERROR"));
     return new Result(AssessmentRules.rowModelStatus(profile.schema, failed), binding, List.copyOf(rules));
   }
 

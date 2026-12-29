@@ -275,7 +275,11 @@ public class DiscoveryService {
     var head=db.sql("""
         select r.state,r.recovery_state,r.preferred_languages,
           (e.detail_json->'sourceProviderIds')::text as source_provider_ids,
-          r.provider_policy->>'noCandidateReason' as no_candidate_reason,
+          case when exists (
+            select from jsonb_each(r.provider_policy->'searchDiagnostics') diagnostic
+            where diagnostic.value->>'code'='SPARQL_QUERY_BUDGET_EXHAUSTED'
+          ) then 'SPARQL_QUERY_BUDGET_EXHAUSTED'
+          else r.provider_policy->>'noCandidateReason' end as page_reason,
           cast(r.provider_policy->>'continuationRequestId' as uuid) as continuation_id,
           array(select k from jsonb_object_keys(r.provider_policy->'catalogWaits') as k order by k) as missing,
           coalesce(h.evidence_version,0) as version,live.expires_at,
@@ -302,7 +306,7 @@ public class DiscoveryService {
             DiscoveryJobService.State.valueOf(rs.getString("state")),
             DiscoveryJobService.RecoveryState.valueOf(rs.getString("recovery_state")),rs.getLong("poll_after"),
             Arrays.asList((String[])rs.getArray("preferred_languages").getArray()),
-            sourceProviderIds(json,rs.getString("source_provider_ids")),rs.getString("no_candidate_reason"),
+            sourceProviderIds(json,rs.getString("source_provider_ids")),rs.getString("page_reason"),
             Arrays.asList((String[])rs.getArray("missing").getArray()),rs.getObject("continuation_id",UUID.class)))
         .optional().orElseThrow(()->new NoSuchElementException("SEM_DISCOVERY_REQUEST_NOT_FOUND"));
     // Use the original snapshot deadline with the same clock as the per-row filter.

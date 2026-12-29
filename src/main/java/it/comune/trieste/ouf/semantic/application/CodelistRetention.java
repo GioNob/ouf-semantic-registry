@@ -22,8 +22,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * CITED   in a model sent as accepted               final, never released
  * </pre>
  *
- * The lease and every answer are durable and fenced by used_at and asked_at, so that two processes, or one that
- * stops half way, cannot delete something that has been used in the meantime. No transaction is open while asking.
+ * Releasing requires both the original use and lease. A delay belongs to the lease even after reuse.
+ * No transaction is open while asking.
  */
 final class CodelistRetention {
   private static final org.slf4j.Logger log = LoggerFactory.getLogger(CodelistRetention.class);
@@ -120,10 +120,10 @@ final class CodelistRetention {
         db.update("""
             update ouf_sem.%s set denied_at=null,
               ask_not_before=greatest(ask_not_before,ouf_sem.discovery_retry_at(clock_timestamp(),?))
-            where tenant_id=? and %s=? and used_at=? and asked_at=? and %s
+            where tenant_id=? and %s=? and asked_at=? and %s
             """.formatted(kind.table,kind.id,kind.current),
             it.comune.trieste.ouf.semantic.adapters.discovery.ProviderFailurePolicy.retrySeconds(hold.retryAfter),
-            tenant,lease.id(),lease.used(),lease.asked());
+            tenant,lease.id(),lease.asked());
         break;
       }
       silent = answer == RowModelPins.Citation.UNREACHABLE ? silent + 1 : 0;

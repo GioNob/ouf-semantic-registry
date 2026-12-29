@@ -156,9 +156,10 @@ public final class RowModelGatewayClient implements RowModelGateway {
     var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5))
         .header("Cache-Control", "no-cache").method("HEAD", HttpRequest.BodyPublishers.noBody());
     if (cause != null) request.header("OUF-Ready-Scope", scope).header("OUF-Ready-Cause", cause);
-    String route = cause == null ? "EVIDENCE" : cause;
+    String route = cause == null ? "IAM" : cause;
     try {
       var iam = tokens.probePeer(System.nanoTime() + Duration.ofSeconds(5).toNanos());
+      if (cause == null) route = "EVIDENCE";
       var response = BoundedResponseBody.send(http, request.build(), 1024);
       var decision = ProviderFailurePolicy.verification(response.statusCode(), response.headers());
       if (!decision.retryAfter().isZero()) throw new Unavailable(decision.retryAfter(), decision.code(), route);

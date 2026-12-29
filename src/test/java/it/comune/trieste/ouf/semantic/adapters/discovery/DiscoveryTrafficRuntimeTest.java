@@ -113,7 +113,8 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
     assertThat(count(id,"getRepeated")).isEqualTo(repeated);
   }
 
-  @Test void aLocalQueryLimitLeavesTheNextSearchFreeToRun(){
+  @Test void aLocalQueryLimitLeavesTheNextSearchFreeToRun(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+      throws Exception {
     var defaults=CatalogFixture.DEFAULT;
     var settings=new LiveCatalogProperties.HLazy(defaults.graph(),defaults.profileTtl(),2,defaults.metadataPrefixes(),
         defaults.acceptThreshold(),defaults.localThreshold(),defaults.scoring());
@@ -126,22 +127,46 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
             "p":{"value":"http://www.w3.org/2000/01/rdf-schema#label"},
             "label":{"value":"Istituzione scolastica"}}]}}
           """);
+      else if(searches.get()==2)reply(x,"application/json","""
+          {"results":{"bindings":[
+            {"resource":{"value":"https://terms.example.test/a"},"t":{"value":"http://www.w3.org/2002/07/owl#DatatypeProperty"},
+             "p":{"value":"http://www.w3.org/2000/01/rdf-schema#label"},"label":{"value":"fixture"}},
+            {"resource":{"value":"https://terms.example.test/b"},"t":{"value":"http://www.w3.org/2002/07/owl#DatatypeProperty"},
+             "p":{"value":"http://www.w3.org/2000/01/rdf-schema#label"},"label":{"value":"fixture"}}]}}
+          """);
       else reply(x,"application/json","{\"results\":{\"bindings\":[]}}");
     });
+    gateway.createContext("/fetch",x->reply(x,"text/turtle","<"+resource(x)+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> ."));
+    var reader=it.comune.trieste.ouf.semantic.api.SemanticDiscoveryDelegation.jobSubject(
+        it.comune.trieste.ouf.authorization.TestAuthorization.principal("reader","HUMAN",Set.of()).context(),json);
     var service=worker();
     var context=CatalogFixture.context("fixture",new Context("School",List.of()));
-    var first=service.request("PROPERTY","fixture",List.of(),actor,context);
+    var first=service.request("PROPERTY","fixture",List.of(),reader,context);
     db.sql("update ouf_sem.discovery_request set created_at=timestamp '1799-01-01' where request_id=?").param(first).update();
     var next=queue(service);
     assertThat(service.executeOne()).isOne();
     var jobs=new DiscoveryJobService(db,service,service.providers(),json);
-    var result=jobs.status(first,actor);
+    var result=jobs.status(first,reader);
     assertThat(result).containsEntry("state","SUCCEEDED").doesNotContainKeys("errorCode","pollAfterSeconds");
     assertThat(result.get("searchDiagnostics").toString()).contains("SPARQL_QUERY_BUDGET_EXHAUSTED");
+    var page=it.comune.trieste.ouf.semantic.SemanticDiscoveryMcpTest.signedPage(dir,jobs,
+        Map.of("requestId",first,"projection","COMPACT","limit",1,"includeState",true));
+    var restarted=worker();
+    var later=it.comune.trieste.ouf.semantic.SemanticDiscoveryMcpTest.signedPage(dir,
+        new DiscoveryJobService(db,restarted,restarted.providers(),json),
+        Map.of("requestId",first,"cursor",page.required("nextCursor").asText(),"limit",1));
+    for(var response:List.of(page,later)){
+      assertThat(response.path("reasonCode").asText()).isEqualTo("SPARQL_QUERY_BUDGET_EXHAUSTED");
+      assertThat(response.path("candidateCount").asInt()).isEqualTo(2);
+      assertThat(response.path("candidates").size()).isOne();
+      assertThat(response.has("recoveryState")).isTrue();
+    }
+    assertThat(later.has("nextCursor")).isFalse();
+    assertThat(later.at("/candidates/0/candidateId")).isNotEqualTo(page.at("/candidates/0/candidateId"));
     assertThat(jobs.providerStatus("first",true,actor)).containsEntry("state","HEALTHY").containsEntry("incident_id",null);
     assertThat(service.executeOne()).isOne();
     assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED");
-    counts(first,2,0,0,0,0);
+    counts(first,2,2,0,2,0);
     counts(next,1,0,0,0,0);
   }
 

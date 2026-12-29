@@ -111,6 +111,24 @@ class OntopiaReleaseTest {
         .isInstanceOf(RowModelIndex.Violation.class);
   }
 
+  @Test void anUnrepresentablePublisherIsLocalToItsTerm() throws Exception {
+    RowModelMirror.load(temp.resolve("bad-text"), LiveCatalogTest.TURTLE
+        + "x:Strumento dct:publisher \"Ente\\u0000Test\" .");
+    var revision = UUID.randomUUID();
+    var plan = prepareActive(temp.resolve("bad-text"),A+"Strumento","CLASS",revision);
+    assertThat(plan.retained()).containsExactly(entry(revision,"ONTOPIA_TERM_TEXT_INVALID"));
+    assertThat(plan.removals()).isEmpty();
+    var payload = RowModelJson.JSON.readTree(plan.data());
+    assertThat(it.comune.trieste.ouf.semantic.domain.DiscoveryText.valid(payload)).isTrue();
+    assertThat(payload.findValuesAsText("iri")).contains(A+"Strumento",A+"focale");
+    for (var row : payload) {
+      if (row.path("iri").asText().equals(A+"Strumento")) {
+        assertThat(row.path("reason").asText()).isEqualTo("ONTOPIA_TERM_TEXT_INVALID");
+        assertThat(row.has("definition")).isFalse();
+      } else assertThat(row.has("definition")).isTrue();
+    }
+  }
+
   @Test void oneAmbiguousMirrorIdentityDoesNotStopTheRelease() throws Exception {
     var provider = RowModelMirror.load(temp.resolve("mixed"), TTL + """
         x:Ambigua a owl:Class, owl:DatatypeProperty ; rdfs:isDefinedBy x: .

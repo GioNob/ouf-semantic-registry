@@ -1239,15 +1239,16 @@ class ReviewBatchRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_sem.review_batch_item where review_batch_id=:id and live")
         .param("id",batch).query(Integer.class).single()).isZero();
   }
-  @Test void policyRevokedWhileWaitingForPublicationRollsBackTheWholeGroup() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void policyRevokedWhileWaitingForPublicationRollsBackTheWholeGroup(boolean expiry) throws Exception {
     var ctx=context();
     UUID batch=add(ctx,draft());
     add(ctx,draft());
     submit(ctx,batch);
     var approval=decision(batch,"APPROVED");
     var request=new org.springframework.mock.web.MockHttpServletRequest();
-    it.comune.trieste.ouf.authorization.TestAuthorization.bind(request,"reviewer","HUMAN",
-        Set.of("ouf.semantic.approve","ouf.semantic.publish"));
+    var expire=TrustedActorResolverTest.expiringPublish(request,"reviewer");
     var tx=new TransactionTemplate(transactions);
     try(var pool=Executors.newSingleThreadExecutor()) {
       var pending=tx.execute(status->{
@@ -1270,11 +1271,13 @@ class ReviewBatchRuntimeTest {
           if(System.nanoTime()>=deadline) fail("Missing publication lock wait");
           java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
         }
-        request.getServletContext().setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME,
+        if(expiry)expire.run();
+        else request.getServletContext().setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME,
             it.comune.trieste.ouf.authorization.TestAuthorization.runtime("reviewer","HUMAN",Set.of("ouf.semantic.review")));
         return worker;
       });
-      assertThat(pending.get(5,TimeUnit.SECONDS)).isEqualTo("SEM_AUTHORITY_CHANGED");
+      assertThat(pending.get(5,TimeUnit.SECONDS)).isEqualTo(expiry
+          ?"SEM_CAPABILITY_REQUIRED:ouf.semantic.publish":"SEM_AUTHORITY_CHANGED");
     }
     assertThat(read(batch)).containsEntry("state","UNDER_REVIEW").doesNotContainKey("publicationSetId");
     assertThat(db.sql("""

@@ -14,6 +14,10 @@ class StartupAvailabilityTest {
     var startup = new StartupAvailability(mock(ObjectProvider.class), mock(ObjectProvider.class), Clock.systemUTC());
     var gateway = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
     startup.gateway = mock(ObjectProvider.class);
+    startup.schedules = mock(ObjectProvider.class);
+    var schedule = mock(TlsProbeSchedule.class);
+    when(startup.schedules.getObject()).thenReturn(schedule);
+    when(schedule.reserve()).thenReturn(0L,15L,0L);
     when(startup.gateway.getObject()).thenReturn(gateway);
     var filter = startup.startupBarrier().getFilter();
     var request = new MockHttpServletRequest("GET", "/actuator/health/readiness");
@@ -55,22 +59,57 @@ class StartupAvailabilityTest {
     var restarted = new StartupAvailability(mock(ObjectProvider.class), mock(ObjectProvider.class), Clock.systemUTC());
     restarted.renewer = startup.renewer;
     restarted.gateway = startup.gateway;
+    restarted.schedules = startup.schedules;
     when(gateway.tlsProbe()).thenThrow(new IllegalStateException("sensitive"));
     var failed = new MockHttpServletResponse();
     restarted.startupBarrier().getFilter().doFilter(request, failed, new MockFilterChain());
     assertThat(failed.getStatus()).isEqualTo(503);
     assertThat(failed.getHeaderNames()).containsOnly("Cache-Control");
     assertThat(failed.getContentAsString()).isEmpty();
-    var delayed = new StartupAvailability(mock(ObjectProvider.class),mock(ObjectProvider.class),Clock.systemUTC());
-    delayed.renewer = startup.renewer;
-    delayed.gateway = startup.gateway;
-    doThrow(new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(Duration.ofHours(6)))
-        .when(gateway).tlsProbe();
-    for (int status : new int[]{503,429}) {
-      var held = new MockHttpServletResponse();
-      delayed.startupBarrier().getFilter().doFilter(request,held,new MockFilterChain());
-      assertThat(held.getStatus()).isEqualTo(status);
-      assertThat(held.getHeader("Retry-After")).isEqualTo("21600");
+    when(schedule.reserve()).thenThrow(new IllegalStateException("storage unavailable"));
+    var offline = new MockHttpServletResponse();
+    filter.doFilter(request,offline,new MockFilterChain());
+    assertThat(offline.getStatus()).isEqualTo(503);
+    verify(gateway,times(2)).tlsProbe();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"0,21600","4,15","4,1"})
+  void restartRespectsTheLongerOfReservationAndDelayFromResponse(long latency,long delay) throws Exception {
+    var gateway = mock(it.comune.trieste.ouf.semantic.ports.RowModelGateway.class);
+    var request = new MockHttpServletRequest("GET", "/actuator/health/readiness");
+    request.setSecure(true);
+    var cert = TlsIdentityTest.verified("primo");
+    request.setAttribute("jakarta.servlet.request.X509Certificate", new java.security.cert.X509Certificate[]{cert});
+    request.addHeader("OUF-TLS-Challenge","a".repeat(32));
+    var now = new java.util.concurrent.atomic.AtomicLong();
+    var next = new java.util.concurrent.atomic.AtomicLong();
+    var failure = new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(Duration.ofSeconds(delay),"HTTP_429","IAM");
+    when(gateway.tlsProbe()).thenAnswer(call -> {
+      now.addAndGet(latency);
+      throw failure;
+    });
+    long due = Math.max(15,latency+delay);
+    for (long second : new long[]{0,latency+1,due-1,due}) {
+      now.set(second);
+      var startup = new StartupAvailability(mock(ObjectProvider.class),mock(ObjectProvider.class),Clock.systemUTC());
+      startup.renewer = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(cert.getEncoded()));
+      startup.gateway = mock(ObjectProvider.class);
+      when(startup.gateway.getObject()).thenReturn(gateway);
+      startup.schedules = mock(ObjectProvider.class);
+      var schedule = mock(TlsProbeSchedule.class);
+      when(startup.schedules.getObject()).thenReturn(schedule);
+      when(schedule.reserve()).thenAnswer(call -> {
+        if (now.get()<next.get()) return next.get()-now.get();
+        next.set(now.get()+15);
+        return 0L;
+      });
+      when(schedule.defer(failure)).thenAnswer(call -> next.accumulateAndGet(now.get()+delay,Math::max)-now.get());
+      var response = new MockHttpServletResponse();
+      startup.startupBarrier().getFilter().doFilter(request,response,new MockFilterChain());
+      assertThat(response.getStatus()).isEqualTo(second==0 || second==due ? 503 : 429);
+      assertThat(response.getHeader("Retry-After")).isEqualTo(Long.toString(next.get()-now.get()));
+      verify(gateway,times(second==due?2:1)).tlsProbe();
     }
   }
 
