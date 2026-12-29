@@ -144,6 +144,9 @@ public final class RowModelGatewayClient implements RowModelGateway {
     } catch (InterruptedException stopped) {
       Thread.currentThread().interrupt();
       throw new Rejected();
+    } catch (Unavailable delayed) {
+      if (delayed.retryAfter.isZero()) throw new Rejected();
+      throw delayed;
     } catch (Exception unavailable) { throw new Rejected(); }
   }
 
@@ -153,10 +156,20 @@ public final class RowModelGatewayClient implements RowModelGateway {
     var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5))
         .header("Cache-Control", "no-cache").method("HEAD", HttpRequest.BodyPublishers.noBody());
     if (cause != null) request.header("OUF-Ready-Scope", scope).header("OUF-Ready-Cause", cause);
-    var iam = tokens.probePeer(System.nanoTime() + Duration.ofSeconds(5).toNanos());
-    var response = BoundedResponseBody.send(http, request.build(), 1024);
-    requireCertificate(response);
-    return new Probe(iam, response);
+    String route = cause == null ? "EVIDENCE" : cause;
+    try {
+      var iam = tokens.probePeer(System.nanoTime() + Duration.ofSeconds(5).toNanos());
+      var response = BoundedResponseBody.send(http, request.build(), 1024);
+      var decision = ProviderFailurePolicy.verification(response.statusCode(), response.headers());
+      if (!decision.retryAfter().isZero()) throw new Unavailable(decision.retryAfter(), decision.code(), route);
+      requireCertificate(response);
+      return new Probe(iam, response);
+    } catch (BoundedGatewayClient.ProviderFailure failure) {
+      var decision = failure.decision();
+      if (decision.kind() == ProviderFailurePolicy.Kind.TRANSIENT)
+        throw new Unavailable(decision.retryAfter(), decision.code(), route);
+      throw failure;
+    }
   }
 
   @Override public boolean readerProbe(String scope, String cause) {
@@ -170,8 +183,6 @@ public final class RowModelGatewayClient implements RowModelGateway {
     try {
       var response = readerProbe(route.uri(), route.tokens(), scope, cause).gateway();
       var headers = response.headers();
-      var decision = ProviderFailurePolicy.verification(response.statusCode(),headers);
-      if (!decision.retryAfter().isZero()) throw new Unavailable(decision.retryAfter(),decision.code(),cause);
       return response.statusCode() == 204
           && headers.allValues("OUF-Ready-Scope").equals(java.util.List.of(scope))
           && headers.allValues("OUF-Ready-Cause").equals(java.util.List.of(cause))

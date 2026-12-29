@@ -42,7 +42,11 @@ final class OntopiaSnapshot {
   @JsonIgnoreProperties("repository")
   record Manifest(int formatVersion, String commit, String date, String artifactSha256,
                   Map<String, String> files, Map<Kind, Integer> counts, Map<String, String> excludedFiles,
-                  boolean topConceptLinksPreserved, String closureSha256) {
+                  boolean topConceptLinksPreserved, String closureSha256, List<String> unclassifiedSubjects) {
+    Manifest(int version, String commit, String date, String artifact, Map<String,String> files,
+             Map<Kind,Integer> counts, Map<String,String> exclusions, boolean preserved, String closure) {
+      this(version, commit, date, artifact, files, counts, exclusions, preserved, closure, null);
+    }
     Manifest(int version, String commit, String date, String artifact, Map<String,String> files,
              Map<Kind,Integer> counts, Map<String,String> exclusions, boolean preserved) {
       this(version, commit, date, artifact, files, counts, exclusions, preserved, null);

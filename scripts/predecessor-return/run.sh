@@ -117,18 +117,27 @@ migrate() {
 history() {
   sql "select version || ':' || script || ':' || checksum || ':' || success from ouf_sem.flyway_schema_history where type='SQL' order by installed_rank"
 }
-exhausted_retry_after() {
-  # V28 stores the provider hold separately from the finite value read by old images.
-  sql "select i.incident_id,d.generation,r.budget_deadline
+waiting_retry_after() {
+  sql "select i.incident_id,d.generation,r.budget_deadline,r.next_attempt_at,d.retry_not_before
     from ouf_sem.discovery_request r
     join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id='first'
     join ouf_sem.discovery_incident i using (incident_id)
-    where r.request_id='$retry_after_request' and r.state in ('PENDING','FAILED')
-      and r.recovery_state='PAUSED_EXHAUSTED' and r.attempt_count=1 and r.lease_until is null
-      and isfinite(r.next_attempt_at) and r.next_attempt_at=r.budget_deadline
-      and d.state='PAUSED_EXHAUSTED' and d.attempts=1 and d.cumulative_attempts=1
-      and d.next_attempt_at is null and d.retry_not_before='infinity'::timestamptz
-      and i.state='OPEN' and i.code='PROVIDER_HTTP_429'"
+    where r.request_id='$retry_after_request' and r.state='PENDING'
+      and r.recovery_state='RETRY_WAIT' and r.attempt_count=1 and r.lease_until is null
+      and r.next_attempt_at>=d.retry_not_before and d.retry_not_before>clock_timestamp()
+      and d.state='RETRY_WAIT' and d.attempts=1 and d.cumulative_attempts=1
+      and d.next_attempt_at=r.next_attempt_at and i.state='OPEN' and i.code='PROVIDER_HTTP_429'"
+}
+resumed_retry_after() {
+  sql "select to_jsonb(d),to_jsonb(i),to_jsonb(a),to_jsonb(b)
+    from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+    join ouf_sem.discovery_incident i on i.incident_id=a.incident_id
+    join ouf_sem.discovery_dependency d on d.scope_subject=a.scope_subject and d.provider_id=a.provider_id
+    join ouf_sem.discovery_attempt b on b.request_id=r.request_id and b.generation=d.generation and b.provider_id=d.provider_id
+    where r.request_id='$retry_after_request' and r.state='SUCCEEDED' and r.attempt_count=2
+      and a.outcome='TRANSIENT' and a.code='PROVIDER_HTTP_429' and i.state='RESOLVED'
+      and b.outcome='SUCCESS' and b.started_at>='$retry_after_due'::timestamptz
+      and d.state='HEALTHY' and d.cumulative_attempts=2 and d.retry_not_before is null"
 }
 exercise() {
   local name="$1" id="$2" phase="$3"
@@ -209,10 +218,12 @@ proof_before="$(proof_state)"
 [[ -n "$proof_before" ]]
 catalog_before="$(catalog_state)"
 [[ -n "$catalog_before" ]]
+# Start the finite hold after the Java drivers, immediately before the interrupted restart.
+docker exec "$fixture" node /driver/scenario.mjs hold
 retry_after_request="$(docker exec "$fixture" node -p "require('/state/retry-after.json').requestId")"
 [[ "$retry_after_request" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]
-retry_after_checkpoint="$(exhausted_retry_after)"
-[[ -n "$retry_after_checkpoint" ]] || { echo "::error::V28 did not persist the exhausted Retry-After hold"; exit 1; }
+retry_after_checkpoint="$(waiting_retry_after)"
+[[ -n "$retry_after_checkpoint" ]] || { echo "::error::Missing Retry-After hold"; exit 1; }
 [[ "$(sql "select string_agg(state,',' order by state) from ouf_sem.review_batch")" == COLLECTING,DECIDED,UNDER_REVIEW ]]
 # Stop the poller while the candidate driver creates reproducible interruption points.
 docker stop "$candidate" >/dev/null
@@ -225,11 +236,14 @@ docker run --rm "${shared[@]}" -v "$candidate_classes:/migration:ro" "${test_db[
     and a.outcome is null and a.completed_at is null and r.provider_policy->>'frameGeneration'='0'")" \
   == ci-reserved:RESERVED:0,ci-resuming:RESUMING:1 ]]
 [[ "$(sql "select state from ouf_sem.discovery_request where request_id='$retry_after_request'")" == PENDING ]]
-note "D-141 candidate has RESERVED, RESUMING and PAUSED_EXHAUSTED work before drain."
+[[ "$(waiting_retry_after)" == "$retry_after_checkpoint" ]]
+retry_after_due="$(sql "select next_attempt_at from ouf_sem.discovery_request where request_id='$retry_after_request'")"
+note "D-141 candidate has RESERVED, RESUMING and RETRY_WAIT work before drain."
 # Allow two-minute execution leases to expire naturally. No SQL changes to clocks or tokens.
 [[ "$(sql "select ouf_sem.begin_discovery_drain(0,$drain_seconds,'ci-predecessor-return')")" == t ]]
 [[ "$(sql "select ouf_sem.activate_discovery_frame(0,'LEGACY','ci-premature')")" == f ]]
 exercise "$candidate" "$new_id" drain
+[[ "$(waiting_retry_after)" == "$retry_after_checkpoint" ]]
 for ((i=0; i<=drain_seconds; i++)); do
   state="$(sql 'select state from ouf_sem.discovery_drain_status where generation=0')"
   [[ "$state" == DRAINED ]] && break
@@ -238,13 +252,11 @@ for ((i=0; i<=drain_seconds; i++)); do
 done
 drained() { sql "select state='DRAINED' and ouf_sem.discovery_quiescent() from ouf_sem.discovery_drain_status where generation=0"; }
 [[ "$(drained)" == t ]]
-[[ "$(sql "select count(*) from ouf_sem.discovery_terminal_evidence e
-  join ouf_sem.discovery_request r using(request_id)
-  join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.incident_id=e.incident_id
-  where r.request_id='$retry_after_request' and e.frame_generation=0 and e.state='PENDING'
-    and e.recovery_state='PAUSED_EXHAUSTED' and r.state='FAILED' and r.recovery_state=e.recovery_state
-    and r.worker_generation=e.worker_generation+1 and r.attempt_count=e.attempt_count
-    and r.budget_deadline=e.budget_deadline and r.last_error_code=e.last_error_code")" == 1 ]]
+# D-141 cannot drain a pending job. Its second attempt must run naturally on the candidate.
+docker exec "$fixture" node /driver/scenario.mjs resumed
+retry_after_result="$(resumed_retry_after)"
+[[ -n "$retry_after_result" ]]
+provider_times="$(docker exec "$fixture" cat /state/provider-times.json)"
 [[ "$(sql "select string_agg(r.created_by_subject||':'||a.outcome,',' order by r.created_by_subject,a.generation)
   from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
   join ouf_sem.discovery_dependency d using(scope_subject,provider_id)
@@ -282,8 +294,8 @@ note "D-141 predecessor completed fresh v1 work without changing or claiming any
 [[ "$(proof_state)" == "$proof_before" ]]
 [[ "$(catalog_state)" == "$catalog_before" ]]
 [[ "$(history)" == "$new_history" && "$(db_identity)" == "$database" ]]
-[[ "$(exhausted_retry_after)" == "$retry_after_checkpoint" ]] || {
-  echo "::error::The exhausted Retry-After hold changed after predecessor return"
+[[ "$(resumed_retry_after)" == "$retry_after_result" && "$(docker exec "$fixture" cat /state/provider-times.json)" == "$provider_times" ]] || {
+  echo "::error::Retry-After evidence changed after predecessor return"
   exit 1
 }
 [[ "$(sql "select count(*) from ouf_sem.approval_challenge where created_by_subject='agent'")" == 10 ]]
@@ -296,4 +308,4 @@ note "D-141 predecessor completed fresh v1 work without changing or claiming any
   join ouf_sem.revision_batch_term t using (revision_id)
   where a.local_name='POIState' and r.lifecycle_status='UNDER_REVIEW'
     and t.kind='LOCAL' and t.term=convert_to('poistate','UTF8')")" == 1 ]]
-note "D-080 passed through $(tail -1 <<<"$new_history") with three adoptions, four native publications, ten review challenges including three batch rows, and the same exhausted Retry-After hold."
+note "D-080 passed through $(tail -1 <<<"$new_history") with three adoptions, four native publications, ten review challenges including three batch rows, and a single recovery respecting Retry-After."

@@ -123,6 +123,9 @@ public class ReviewBatchGovernance {
       if(actor.equals(batch.get("decided_by_subject")) && digest.equals(batch.get("decision_request_hash"))) return response(id);
       throw new ReviewBatchProblem("ALREADY_DECIDED",Map.of("reviewBatchId",id));
     }
+    if(Boolean.TRUE.equals(batch.get("require_complete")) &&
+        decision.items().stream().map(Choice::decision).distinct().limit(2).count()>1)
+      throw new ReviewBatchProblem("UNITARY_DECISION_REQUIRED",Map.of("reviewBatchId",id));
     locks.lockMembers(id);locks.lockChallenges(id);
     if(!"UNDER_REVIEW".equals(batch.get("state")) || locks.expire(id)) throw new GovernanceService.Conflict("APPROVAL_CHALLENGE_NOT_OPEN");
     if(!decision.expectedContentHash().equals(batch.get("content_hash"))) throw new ReviewBatchProblem("STALE_CARD",Map.of("reviewBatchId",id));

@@ -171,6 +171,22 @@ class RowModelCsvStoreRuntimeTest {
     }
   }
 
+  @Test void slowReaderHonoursIssuerHoldAcrossRestarts() {
+    var gateway = org.mockito.Mockito.mock(RowModelGateway.class);
+    org.mockito.Mockito.when(gateway.readerProbe(scope,"ATTEST"))
+        .thenThrow(new RowModelGateway.Unavailable(Duration.ofHours(6),"PROVIDER_HTTP_429","ATTEST"))
+        .thenReturn(true);
+    String intent = CsvReaderRecovery.PREFIX+"snapshot";
+    var store = restart(0);
+    store.readers.pause(store.open(scope,intent),"ATTEST",Duration.ofHours(25));
+    restart(90000).readers.poll(gateway,null);
+    for(long second : new long[]{90900,111599}) restart(second).readers.poll(gateway,null);
+    org.mockito.Mockito.verify(gateway).readerProbe(scope,"ATTEST");
+    restart(111600).readers.poll(gateway,null);
+    org.mockito.Mockito.verify(gateway,org.mockito.Mockito.times(2)).readerProbe(scope,"ATTEST");
+    assertThat(restart(111600).open(scope,intent).attempt()).isOne();
+  }
+
   @Test void typedWindowRequiresSameCauseAndKeepsTheEncryptedPrefix() {
     var gateway = org.mockito.Mockito.mock(RowModelGateway.class);
     String intent = CsvReaderRecovery.PREFIX+"snapshot";

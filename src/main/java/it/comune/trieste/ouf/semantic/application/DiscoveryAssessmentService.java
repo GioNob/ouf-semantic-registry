@@ -506,10 +506,14 @@ public class DiscoveryAssessmentService {
 
   private void checkLive(AuthorityGeneration expected, Supplier<AuthorityGeneration> active, Instant expiresAt) {
     if (!expiresAt.isAfter(now())) throw stale();
+    if (!currentAuthority(expected,active)) throw stale();
+  }
+
+  public static boolean currentAuthority(AuthorityGeneration expected, Supplier<AuthorityGeneration> active) {
     try {
-      if (!expected.equals(active.get())) throw stale();
+      return expected.equals(active.get());
     } catch (SecurityException unavailable) {
-      throw stale();
+      return false;
     }
   }
 

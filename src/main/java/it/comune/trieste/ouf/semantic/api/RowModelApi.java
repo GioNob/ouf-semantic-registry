@@ -389,6 +389,8 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   private static long seconds(java.time.Duration wait) {
     return wait.getNano() > 0 && wait.getSeconds() < Long.MAX_VALUE ? wait.getSeconds() + 1 : wait.getSeconds();
   }
+  @ExceptionHandler(RowModelCatalog.Updating.class)
+  ResponseEntity<java.util.Map<String,String>> updating() { return ProblemHandler.updating(); }
   @ExceptionHandler(RowModelCatalog.Unavailable.class)
   ResponseEntity<Void> unavailable(RowModelCatalog.Unavailable failure) {
     var response = ResponseEntity.status(503);

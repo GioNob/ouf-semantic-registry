@@ -61,6 +61,17 @@ class StartupAvailabilityTest {
     assertThat(failed.getStatus()).isEqualTo(503);
     assertThat(failed.getHeaderNames()).containsOnly("Cache-Control");
     assertThat(failed.getContentAsString()).isEmpty();
+    var delayed = new StartupAvailability(mock(ObjectProvider.class),mock(ObjectProvider.class),Clock.systemUTC());
+    delayed.renewer = startup.renewer;
+    delayed.gateway = startup.gateway;
+    doThrow(new it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable(Duration.ofHours(6)))
+        .when(gateway).tlsProbe();
+    for (int status : new int[]{503,429}) {
+      var held = new MockHttpServletResponse();
+      delayed.startupBarrier().getFilter().doFilter(request,held,new MockFilterChain());
+      assertThat(held.getStatus()).isEqualTo(status);
+      assertThat(held.getHeader("Retry-After")).isEqualTo("21600");
+    }
   }
 
   @Test void challengeRequiresAuthenticatedRenewer() throws Exception {

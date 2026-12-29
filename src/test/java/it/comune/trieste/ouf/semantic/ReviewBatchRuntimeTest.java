@@ -141,9 +141,16 @@ class ReviewBatchRuntimeTest {
   }
 
   @Test void completeSubmissionChecksLockedMembersAndReplaysWithoutSubmittingTwice() throws Exception {
+    var ns="https://example.org/"+key()+"/";
+    var setup=context();
+    var domain=add(setup,typed("CLASS",ns,"Object","1.0.0",Map.of()));
+    submit(setup,domain);
+    decide(domain,decision(domain,"APPROVED"));
+    var number=Map.<String,Object>of("domainRefs",List.of(ns+"Object"),"datatype","http://www.w3.org/2001/XMLSchema#integer",
+        "unit",Map.of("label","pezzi"),"description",Map.of("it","Numero di elementi"));
     var ctx=context();
-    var first=draft();
-    var second=draft();
+    var first=typed("PROPERTY",ns,"CountA","1.0.0",number);
+    var second=typed("PROPERTY",ns,"CountB","1.0.0",number);
     var batch=add(ctx,first);
     var before=read(batch).get("version");
     add(ctx,second);
@@ -170,7 +177,20 @@ class ReviewBatchRuntimeTest {
     root.set("expectedItems",json.valueToTree(List.of(second,wrong)));
     assertThatThrownBy(()->commands.reviewBatch(tenant,actor,"HUMAN",k,json.treeToValue(root,Review.class),"test"))
         .hasMessage("IDEMPOTENCY_KEY_REUSE");
-    assertThat(read(batch)).containsEntry("state","UNDER_REVIEW").containsEntry("itemCount",2);
+    var mixed=decision(batch,"APPROVED","REJECTED");
+    var pathDecision="/api/trusted-human/v1/semantic-approval-challenges/"+batch+"/decision";
+    var choices=json.valueToTree(mixed);
+    choices.path("items").forEach(row->((ObjectNode)row).remove("comment"));
+    var refused=post(pathDecision,choices,Set.of("ouf.semantic.approve","ouf.semantic.publish","ouf.semantic.reject"),409);
+    assertThat(refused.path("code").asText()).isEqualTo("SEM_REVIEW_BATCH_UNITARY_DECISION_REQUIRED");
+    assertThat(refused.path("detail").asText()).contains("stesso esito","invia");
+    assertThat(read(batch)).containsEntry("state","UNDER_REVIEW").containsEntry("itemCount",2)
+        .doesNotContainKey("publicationSetId");
+    assertThat(db.sql("""
+        select count(*) from ouf_sem.review_batch_item i join ouf_sem.artifact_active_revision a using(revision_id)
+        where i.review_batch_id=:batch
+        """).param("batch",batch).query(Integer.class).single()).isZero();
+    assertThat(decide(batch,decision(batch,"APPROVED"))).containsKey("publicationSetId");
   }
 
   @Test void sixTermsOneDecisionAndPublishedDetails() throws Exception {
@@ -1219,6 +1239,52 @@ class ReviewBatchRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_sem.review_batch_item where review_batch_id=:id and live")
         .param("id",batch).query(Integer.class).single()).isZero();
   }
+  @Test void policyRevokedWhileWaitingForPublicationRollsBackTheWholeGroup() throws Exception {
+    var ctx=context();
+    UUID batch=add(ctx,draft());
+    add(ctx,draft());
+    submit(ctx,batch);
+    var approval=decision(batch,"APPROVED");
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    it.comune.trieste.ouf.authorization.TestAuthorization.bind(request,"reviewer","HUMAN",
+        Set.of("ouf.semantic.approve","ouf.semantic.publish"));
+    var tx=new TransactionTemplate(transactions);
+    try(var pool=Executors.newSingleThreadExecutor()) {
+      var pending=tx.execute(status->{
+        db.sql("select ouf_sem.lock_publication()").query().singleRow();
+        int blocker=db.sql("select pg_backend_pid()").query(Integer.class).single();
+        var worker=pool.submit(()->{
+          org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+              new org.springframework.web.context.request.ServletRequestAttributes(request));
+          try {
+            var resolver=new it.comune.trieste.ouf.semantic.api.TrustedActorResolver();
+            resolver.require(resolver.human(request),"ouf.semantic.publish");
+            decide(batch,approval);
+            return "DECIDED";
+          } catch(GovernanceService.Forbidden denied) {return denied.getMessage();}
+          finally {org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();}
+        });
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+        while(!db.sql("select exists(select from pg_locks l where not l.granted and :pid=any(pg_blocking_pids(l.pid)))")
+            .param("pid",blocker).query(Boolean.class).single()) {
+          if(System.nanoTime()>=deadline) fail("Missing publication lock wait");
+          java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+        }
+        request.getServletContext().setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME,
+            it.comune.trieste.ouf.authorization.TestAuthorization.runtime("reviewer","HUMAN",Set.of("ouf.semantic.review")));
+        return worker;
+      });
+      assertThat(pending.get(5,TimeUnit.SECONDS)).isEqualTo("SEM_AUTHORITY_CHANGED");
+    }
+    assertThat(read(batch)).containsEntry("state","UNDER_REVIEW").doesNotContainKey("publicationSetId");
+    assertThat(db.sql("""
+        select count(*) from ouf_sem.review_batch_item i join ouf_sem.approval_challenge c using(challenge_id)
+        where i.review_batch_id=:id and c.status='OPEN' and i.outcome is null and i.publication_set_id is null
+          and not exists(select from ouf_sem.artifact_active_revision ar where ar.revision_id=i.revision_id)
+          and not exists(select from ouf_sem.approval_decision d where d.challenge_id=c.challenge_id)
+        """).param("id",batch).query(Integer.class).single()).isEqualTo(2);
+  }
+
   @Test void authorityExpiresWhileDecisionWaitsForPublicationLock() throws Exception {
     var ctx=context();UUID batch=add(ctx,draft());
     shortSubmit(batch,"5 seconds");

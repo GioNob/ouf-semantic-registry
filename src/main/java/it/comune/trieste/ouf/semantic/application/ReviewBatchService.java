@@ -213,7 +213,7 @@ public class ReviewBatchService {
       locked=locks.lockResubmission(id,tenant,actor);
     }
     var parent=db.sql("""
-        select state,context_ref from ouf_sem.review_batch where review_batch_id=:id and tenant_id=:t and principal_id=:a for update
+        select state,context_ref,require_complete from ouf_sem.review_batch where review_batch_id=:id and tenant_id=:t and principal_id=:a for update
         """).param("id",id).param("t",tenant).param("a",actor).query().listOfRows().stream().findFirst()
         .orElseThrow(()->new ReviewBatchProblem("NOT_FOUND",Map.of("reviewBatchId",cmd.reviewBatchId())));
     var state=(String)parent.get("state");
@@ -221,6 +221,8 @@ public class ReviewBatchService {
     if((!resubmit || locked.expiryDue()) && locks.expire(id)) state="EXPIRED";
     if(!cmd.reviewContextRef().equals(parent.get("context_ref")) || !(resubmit?"EXPIRED":"COLLECTING").equals(state))
       throw new ReviewBatchProblem("NOT_COLLECTING",Map.of("reviewBatchId",id,"state",state));
+    boolean complete=Boolean.TRUE.equals(parent.get("require_complete")) ||
+        cmd.requireComplete()!=null && cmd.requireComplete().booleanValue();
     checkCollection(tenant,actor,cmd,id);
     if(!resubmit && memberCount==0) throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
     if(resubmit) {
@@ -247,13 +249,16 @@ public class ReviewBatchService {
           .param("id",next).query(UUID.class).set();
       if(cmd.expectedItems()!=null && n!=cmd.expectedItems().size())
         checkManifest(cmd,cmd.expectedItems().stream().filter(i->ready.contains(i.revisionId())).toList(),false);
+      if(complete && n!=db.sql("select count(*) from ouf_sem.review_batch_item where review_batch_id=:id")
+          .param("id",id).query(Integer.class).single())
+        throw new ReviewBatchProblem("ITEMS_NOT_READY",Map.of("reviewBatchId",id));
       if(n==0) throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
       requireWholeEnums(db,id,(i,revision)->ready.contains(revision));
       memberCount=n;
       id=next;
     }
     var prepared=cards.prepare(id,resubmit?100:config.maxItems());
-    if(cmd.expectedItems()!=null && prepared.size()!=memberCount)
+    if((complete || cmd.expectedItems()!=null) && prepared.size()!=memberCount)
       throw new ReviewBatchProblem("TOO_LARGE",Map.of("reviewBatchId",cmd.reviewBatchId(),
           "itemCount",memberCount,"fittingItemCount",prepared.size()));
     if(prepared.size()<memberCount) requireWholeEnums(db,id,(i,revision)->i<prepared.size());
@@ -264,7 +269,8 @@ public class ReviewBatchService {
         """).param("id",id).param("cap",prepared.size()).query().listOfRows();
     if(!failures.isEmpty()) throw new ReviewBatchProblem("ITEMS_NOT_READY",Map.of("reviewBatchId",id,
         "reviewContextRef",cmd.reviewContextRef(),"items",failures));
-    db.sql("select ouf_sem.submit_review_batch(:id,cast(:rows as jsonb),cast(:ttl as interval),:a,:cor)")
+    db.sql("select ouf_sem.submit_review_batch(:id,cast(:rows as jsonb),cast(:ttl as interval),:a,:cor,:complete)")
+        .param("complete",complete)
         .param("id",id).param("rows",prepared.rows()).param("ttl",config.challengeTtl().toMillis()+" milliseconds")
         .param("a",actor).param("cor",correlation).query().singleRow();
     return id;

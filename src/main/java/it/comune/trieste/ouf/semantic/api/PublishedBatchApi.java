@@ -116,6 +116,8 @@ public class PublishedBatchApi {
           byte[] bytes = json.writeValueAsBytes(columnSearch.search(query,visible));
           if (bytes.length > resultBytes) return error(422,"SEM_BATCH_RESULT_TOO_LARGE");
           return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(bytes);
+        } catch (RowModelCatalog.Updating updating) {
+          return ProblemHandler.updating();
         } catch (RowModelCatalog.Temporary wait) {
           return ResponseEntity.status(503).header("Retry-After",Long.toString(wait.retrySeconds()))
               .body(Map.of("code","SEM_BATCH_UNAVAILABLE"));

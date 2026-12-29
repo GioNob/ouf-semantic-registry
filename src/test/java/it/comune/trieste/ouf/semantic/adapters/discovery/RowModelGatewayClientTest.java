@@ -169,7 +169,11 @@ public class RowModelGatewayClientTest {
             assertThat(failure.route).isEqualTo("ATTEST");
             assertThat(failure.retryAfter).isEqualTo(java.time.Duration.ofSeconds(120));
           });
-      assertThat(gateway.readerProbe("scope", "ATTEST")).isFalse();
+      assertThatThrownBy(() -> gateway.readerProbe("scope", "ATTEST"))
+          .isInstanceOfSatisfying(RowModelGateway.Unavailable.class, failure -> {
+            assertThat(failure.route).isEqualTo("ATTEST");
+            assertThat(failure.retryAfter).isEqualTo(java.time.Duration.ofSeconds(120));
+          });
       http.verify(() -> BoundedResponseBody.send(any(), any(), eq(32768)), times(2));
       http.verifyNoMoreInteractions();
       when(down.headers()).thenReturn(java.net.http.HttpHeaders.of(
@@ -445,6 +449,27 @@ public class RowModelGatewayClientTest {
       new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true).catalogChanged(body);
       assertThat(called).containsExactly("token", "catalog-changed");
       assertThat(script).isEmpty();
+    }
+  }
+
+  @Test void issuerHoldSurvivesEveryProbe() {
+    var base=java.net.URI.create("https://gateway.invalid/row-model/");
+    var unused=java.nio.file.Path.of("unused").toAbsolutePath();
+    var settings=new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant","owner",unused,unused,base.resolve("attest"),base.resolve("catalog-changed"),
+        base.resolve("token"),"fixture",unused);
+    var hold=ProviderFailurePolicy.http(429,"21600",java.time.Clock.systemUTC());
+    try(var tokens=mockConstruction(ClientCredentialsTokenSource.class,(source,context)->
+        when(source.probePeer(anyLong())).thenThrow(new BoundedGatewayClient.ProviderFailure(hold)))){
+      var gateway=new RowModelGatewayClient(settings,new com.fasterxml.jackson.databind.ObjectMapper(),true);
+      for(String route:java.util.List.of("EVIDENCE","ATTEST","PIN","TLS"))
+        assertThatThrownBy(()->{
+          if(route.equals("TLS")) gateway.tlsProbe();
+          else gateway.readerProbe("scope",route);
+        }).isInstanceOfSatisfying(RowModelGateway.Unavailable.class, failure -> {
+          assertThat(failure.retryAfter).isEqualTo(java.time.Duration.ofHours(6));
+          if(!route.equals("TLS")) assertThat(failure.route).isEqualTo(route);
+        });
     }
   }
 

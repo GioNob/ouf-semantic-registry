@@ -10,7 +10,7 @@ import org.apache.jena.vocabulary.*;
 public final class OntopiaRelease {
   private OntopiaRelease() {}
 
-  public record Item(Candidate candidate, String fileHash, String namespace, String name,
+  public record Item(Candidate candidate, String sourceFile, String fileHash, String namespace, String name,
                      long statements, ClassExpressions domain, ClassExpressions range,
                      Map<String,List<String>> derivation, String reason, String copiedLabel) {}
   private record Edge(String target, boolean inverse, String assertion) {}
@@ -38,6 +38,27 @@ public final class OntopiaRelease {
     if (mirror == null || !mirror.enabled() || mirror.tableIndex() == null || mirror.checkpointIdentity() == null)
       throw new IllegalStateException("ONTOPIA_NOT_VERIFIED");
     return mirror.tableRelease();
+  }
+
+  // The builder aborts on parse failure and explicitly lists skipped files. A missing
+  // index row is insufficient evidence: consult the verified pre-projection definitions.
+  public static Set<String> defined(OntopiaMirrorProvider mirror) {
+    var iris = new HashSet<String>();
+    for (var definition : mirror.snapshot().definitions())
+      if (definition.uri().startsWith(OntopiaSnapshot.ONTO)) iris.add(definition.uri());
+    var unclassified = mirror.snapshot().manifest().unclassifiedSubjects();
+    if (unclassified != null) iris.addAll(unclassified);
+    return iris;
+  }
+
+  public static boolean removalProven(OntopiaMirrorProvider mirror, String file, String oldHash,
+      String iri, Item replacement, Set<String> defined) {
+    if (file == null || oldHash == null || mirror.tableIndex().incomplete(file)) return false;
+    var manifest = mirror.snapshot().manifest();
+    var hash = manifest.files().get(file);
+    if (hash == null || hash.equals(oldHash) || manifest.excludedFiles().containsKey(file)) return false;
+    return replacement == null ? manifest.unclassifiedSubjects() != null && !defined.contains(iri)
+        : file.equals(replacement.sourceFile()) && "DEPRECATED".equals(replacement.reason());
   }
 
   public static Map<String,Item> prepare(OntopiaMirrorProvider mirror) {
@@ -69,10 +90,16 @@ public final class OntopiaRelease {
           var subject = model.getResource(iri);
           if (subject.hasProperty(RDF.type, SKOS.Concept) || subject.hasProperty(RDF.type, SKOS.ConceptScheme))
             continue;
-          boolean deprecated = subject.hasProperty(RDF.type, OWL.DeprecatedClass)
-              || subject.hasProperty(RDF.type, OWL.DeprecatedProperty)
-              || subject.listProperties(OWL2.deprecated).toList().stream().anyMatch(s ->
-                  !s.getObject().isLiteral() || !Set.of("false","0").contains(s.getLiteral().getLexicalForm()));
+          boolean typed = subject.hasProperty(RDF.type, OWL.DeprecatedClass)
+              || subject.hasProperty(RDF.type, OWL.DeprecatedProperty);
+          var flags = subject.listProperties(OWL2.deprecated).toList();
+          boolean positive = flags.stream().allMatch(s -> s.getObject().isLiteral()
+              && Boolean.TRUE.equals(s.getLiteral().getValue()));
+          boolean negative = flags.stream().allMatch(s -> s.getObject().isLiteral()
+              && Boolean.FALSE.equals(s.getLiteral().getValue()));
+          boolean ambiguous = !positive && (typed || !negative)
+              || subject.hasProperty(RDF.type, OWL.ObjectProperty) && subject.hasProperty(RDF.type, OWL.DatatypeProperty);
+          boolean deprecated = typed || !flags.isEmpty() && positive;
           boolean incomplete = false;
           if (!deprecated && !kind.equals("CLASS")) {
             for (var predicate : List.of(OWL.inverseOf, RDFS.subPropertyOf)) {
@@ -87,7 +114,7 @@ public final class OntopiaRelease {
             }
           }
           sources.put(iri, new Source(entry, subject.getNameSpace(), subject.getLocalName(), model.size(),
-              deprecated ? "DEPRECATED" : null,
+              ambiguous ? "ONTOPIA_AMBIGUOUS_IDENTITY" : deprecated ? "DEPRECATED" : null,
               columns ? ClassExpressions.read(subject, RDFS.domain, true) : entry.domain(),
               columns ? ClassExpressions.read(subject, RDFS.range, true) : entry.range(), incomplete));
         } finally { model.close(); }
@@ -120,7 +147,7 @@ public final class OntopiaRelease {
         else if (range.problem() != null) reason = "RANGE_EXPRESSION_UNRESOLVED";
         else if (range.declarations().isEmpty()) reason = "RANGE_MISSING";
       }
-      plan.put(iri, new Item(mirror.exact(entry), entry.definition().fileSha256(), source.namespace,
+      plan.put(iri, new Item(mirror.exact(entry), entry.definition().sourceFile(), entry.definition().fileSha256(), source.namespace,
           source.name, source.count, domain, range, Collections.unmodifiableMap(proof), reason,
           OntopiaMirrorProvider.copiedLabel(entry)));
     });

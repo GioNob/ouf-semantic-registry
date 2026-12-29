@@ -113,7 +113,19 @@ final class CodelistRetention {
     for (int i = 0; i < BATCH && silent < SILENT; i++) {
       var lease = lease(kind, idle);
       if (lease == null) break;
-      var answer = kind == Kind.PAGES ? pages(lease.id()) : proof(lease.id());
+      RowModelPins.Citation answer;
+      try {
+        answer = kind == Kind.PAGES ? pages(lease.id()) : proof(lease.id());
+      } catch (RowModelGateway.Unavailable hold) {
+        db.update("""
+            update ouf_sem.%s set denied_at=null,
+              ask_not_before=greatest(ask_not_before,ouf_sem.discovery_retry_at(clock_timestamp(),?))
+            where tenant_id=? and %s=? and used_at=? and asked_at=? and %s
+            """.formatted(kind.table,kind.id,kind.current),
+            it.comune.trieste.ouf.semantic.adapters.discovery.ProviderFailurePolicy.retrySeconds(hold.retryAfter),
+            tenant,lease.id(),lease.used(),lease.asked());
+        break;
+      }
       silent = answer == RowModelPins.Citation.UNREACHABLE ? silent + 1 : 0;
       if (apply(lease, answer)) released++;
     }
@@ -124,6 +136,7 @@ final class CodelistRetention {
     var rows = db.query("""
         with due as materialized (
           select x.%2$s due_id from ouf_sem.%1$s x where x.tenant_id=? and x.used_at<now()-make_interval(secs => ?)
+            and (x.ask_not_before is null or x.ask_not_before<=now())
             and (x.asked_at is null or x.asked_at<now()-make_interval(secs => ?)) and %4$s
           order by x.asked_at nulls first,x.used_at limit 1 for update of x skip locked)
         update ouf_sem.%1$s set asked_at=clock_timestamp() from due

@@ -196,6 +196,21 @@ class CodelistRetentionRuntimeTest {
     assertEquals(0,count("receipt"));
   }
 
+  @Test void retryAfterOutlivesTheRetentionLease() throws Exception {
+    send(f.request);
+    age("8 days");
+    clearInvocations(f.gateway);
+    doThrow(new RowModelGateway.Unavailable(Duration.ofHours(6),"PROVIDER_HTTP_429","PIN"))
+        .when(f.gateway).verificationPinV2(any(),anyInt(),any(),isNull());
+    assertEquals(0,retention().run().released());
+    age("11 minutes");
+    assertEquals(0,retention().run().released());
+    verify(f.gateway,times(1)).verificationPinV2(any(),anyInt(),any(),isNull());
+    assertTrue(db.queryForObject("select ask_not_before>now()+interval '5 hours' from ouf_sem.codelist_session "
+        + "where tenant_id=? and ask_not_before is not null",Boolean.class,f.tenant));
+    assertEquals(1,count("receipt"));
+  }
+
   @Test void twoProcessesReleaseOnceAndAskOnce() throws Exception {
     send(f.request);
     practiceMovesOn();

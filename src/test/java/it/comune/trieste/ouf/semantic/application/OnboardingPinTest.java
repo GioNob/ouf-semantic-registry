@@ -47,6 +47,12 @@ class OnboardingPinTest {
     return pins.cites(profile,1,CodelistV2Contract.THIRD,group,head.path("practiceRef").asText(),ATTESTATION);
   }
 
+  @Test void citationChecksPropagateAnExplicitHoldToTheRetentionWorker() {
+    var hold=new RowModelGateway.Unavailable(Duration.ofHours(6),"PROVIDER_HTTP_429","PIN");
+    doThrow(hold).when(gateway).verificationPinV2(eq(profile),eq(1),any(),any());
+    assertSame(hold,assertThrows(RowModelGateway.Unavailable.class,()->cites(null)));
+  }
+
   @Test void mixedProjectionKeepsTheTechnicalDigestAndSelectorFence() {
     var reduced=CsvDiscoveryProfile.read((ObjectNode)envelope.get("csvPin"),envelope.get("csvSource"),head,RowModelLimits.CONTRACT);
     var found=pins.discovery("tenant-test",reduced.profile(),release.view().catalog().hash().substring(7));

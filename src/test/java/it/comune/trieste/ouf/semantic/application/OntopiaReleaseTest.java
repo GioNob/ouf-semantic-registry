@@ -44,7 +44,7 @@ class OntopiaReleaseTest {
     var pins = new RowModelCatalog.Pins(100,"a".repeat(64),config.manifestSha256());
     var head = new LiveCatalog.Head(UUID.randomUUID(),42,null);
     var scope = RowModelJson.JSON.valueToTree(OntopiaRelease.namespaces(config)).toString();
-    when(db.queryForList(contains("ouf_sem.ontopia_release"))).thenReturn(List.of(Map.of(
+    when(db.queryForList(contains("select manifest_sha256, admission_rules"))).thenReturn(List.of(Map.of(
         "manifest_sha256","b".repeat(64),"admission_rules",OntopiaPublication.ORIGINAL,
         "namespaces",scope,"frame_generation",7L)));
     when(db.queryForObject(contains("exists"),eq(Boolean.class),eq(config.manifestSha256()))).thenReturn(true);
@@ -119,6 +119,85 @@ class OntopiaReleaseTest {
     assertThat(plan.get(A+"Ambigua").reason()).isEqualTo("ONTOPIA_AMBIGUOUS_IDENTITY");
     assertThat(plan.get(A+"focale").reason()).isNull();
     assertThat(plan.get(B+"strumento").reason()).isNull();
+  }
+
+  @Test void activeAmbiguousTermCannotBeRetiredByTheNextCopy() throws Exception {
+    var dir=temp.resolve("ambiguous");
+    RowModelMirror.load(dir,TTL+"x:Strumento a owl:DatatypeProperty .");
+    var config=RowModelMirror.settings(dir);
+    var mirror=new OntopiaMirrorProvider(config,true);
+    var db=mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    when(db.queryForList(contains("artifact_active_revision"))).thenReturn(List.of(Map.of(
+        "semantic_id",A+"Strumento","revision_id",UUID.randomUUID(),"artifact_type","CLASS","used",true)));
+    var publisher=new OntopiaPublication(db,mock(DiscoveryService.class),config,"D-180");
+    var pins=new RowModelCatalog.Pins(2,"a".repeat(64),config.manifestSha256());
+    assertThatThrownBy(()->publisher.prepare(pins,new LiveCatalog.Head(UUID.randomUUID(),1,null),mirror))
+        .hasMessage("ONTOPIA_AMBIGUOUS_IDENTITY");
+  }
+
+  @Test void noRetirementOnLostTypeOrUncertainDeprecation() throws Exception {
+    String file="Ontologie/Fixture/v1.0/model.ttl", iri=A+"Strumento";
+    var a=RowModelMirror.load(temp.resolve("active"),TTL);
+    var old=OntopiaRelease.prepare(a).get(iri);
+    for (String change : List.of("rdfs:label \"senza tipo\"","a owl:Class ; owl:deprecated \"maybe\"",
+        "a owl:Class ; owl:deprecated \"true\"@en","a owl:Class ; owl:deprecated true, false","a owl:Class ; owl:deprecated true","")) {
+      var text=change.isEmpty() ? TTL.replace("Strumento","Nuovo") : TTL.replace("x:Strumento a owl:Class","x:Strumento "+change);
+      var b=RowModelMirror.load(temp.resolve(UUID.randomUUID().toString()),text);
+      var current=OntopiaRelease.prepare(b).get(iri);
+      var defined=OntopiaRelease.defined(b);
+      assertThat(OntopiaRelease.removalProven(b,file,old.fileHash(),iri,current,defined))
+          .as(change).isEqualTo(change.isEmpty() || change.endsWith(" true"));
+      assertThat(OntopiaRelease.removalProven(b,"missing.ttl",old.fileHash(),iri,current,defined)).isFalse();
+    }
+  }
+
+  @Test void newMountIsNeverAdmittedBeforePublication() throws Exception {
+    var dir = temp.resolve("mirror");
+    RowModelMirror.load(dir, TTL);
+    var config = RowModelMirror.settings(dir);
+    var provider = new OntopiaMirrorProvider(config,true);
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var discovery = mock(DiscoveryService.class);
+    var publisher = spy(new OntopiaPublication(db, discovery, config, "D-180"));
+    var live = spy(new LiveCatalog(db,"tenant",publisher));
+    var head = new LiveCatalog.Head(UUID.randomUUID(),1,new LiveCatalog.Previous(1,1,"prior","b".repeat(64),UUID.randomUUID(),1));
+    doReturn(head).when(live).latest();
+    doReturn(List.of()).when(live).published(any());
+    doNothing().when(live).recordRelease(any());
+    var attempts = mock(RowModelCatalogAttempts.class);
+    var loads = mock(RowModelCatalogAttempts.class);
+    when(loads.now()).thenReturn(Instant.EPOCH);
+    when(loads.publication(anyString(),eq(1L))).thenReturn(attempts);
+    doAnswer(call -> { call.getArgument(1,Runnable.class).run(); return null; })
+        .when(loads).publish(any(),any());
+    var attempt = new RowModelCatalogAttempts.Attempt(UUID.randomUUID(),1,java.time.Instant.MAX,
+        java.time.Instant.MAX,"BUILDING",null);
+    when(attempts.begin(any())).thenReturn(attempt);
+    doAnswer(call -> { call.getArgument(1,Runnable.class).run(); return null; })
+        .when(attempts).publish(eq(attempt),any());
+    when(attempts.failed(attempt,null)).thenReturn(java.time.Instant.EPOCH);
+    var outbox = mock(RowModelOutbox.class);
+    var data = RowModelJson.JSON.createObjectNode().put("version","v1").put("publicationSetId",UUID.randomUUID().toString());
+    data.put("turtle","").putArray("valueMaps");
+    var catalog = Files.writeString(temp.resolve("catalog"),RowModelJson.canonical(data));
+    var pins = Files.writeString(temp.resolve("pins"),RowModelJson.JSON.createObjectNode().put("epoch",2)
+        .put("catalogHash",RowModelJson.hash(data)).put("mirrorManifestSha256",config.manifestSha256()).toString());
+    var worker = new RowModelCatalog(pins,catalog,config,outbox,provider,loads,live);
+    assertThatThrownBy(worker::snapshot).isInstanceOf(RowModelCatalog.Updating.class);
+    when(discovery.requireActiveFrame()).thenReturn(1L);
+    doThrow(new org.springframework.dao.QueryTimeoutException("fixture")).when(publisher).prepare(any(),any(),any());
+    assertThatThrownBy(worker::poll).isInstanceOf(RowModelCatalog.Temporary.class);
+    assertThatThrownBy(worker::snapshot).isInstanceOf(RowModelCatalog.Temporary.class);
+    assertThat(worker.admittedForIndex()).isNull();
+    verify(outbox,never()).observe(any());
+    verify(live,never()).recordRelease(any());
+    verify(attempts).failed(attempt,null);
+  }
+
+  @Test void abnormalLossOpensThePublicationIncidentImmediately() {
+    var now=Instant.now();
+    assertThat(OntopiaPublicationStatus.reservation("BLOCKED",now.plusSeconds(900),
+        "ONTOPIA_ABNORMAL_LOSS",now,now)).containsEntry("incidentOpen",true);
   }
 
   @Test void originalAndProvenDomainsOnly() throws Exception {

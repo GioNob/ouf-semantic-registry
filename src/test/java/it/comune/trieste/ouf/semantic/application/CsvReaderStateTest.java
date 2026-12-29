@@ -84,6 +84,20 @@ class CsvReaderStateTest {
     assertThat(store.open("other",CsvReaderRecovery.PREFIX+"other").attempt()).isOne();
   }
 
+  @Test void issuerHoldStartsAtTheResponseEvenIfItMatchesTheProbeLease() throws Exception {
+    var gateway = mock(RowModelGateway.class);
+    when(gateway.readerProbe("scope","ATTEST"))
+        .thenThrow(new RowModelGateway.Unavailable(Duration.ofMinutes(15),"PROVIDER_HTTP_429","ATTEST"));
+    var row = mock(java.sql.ResultSet.class);
+    when(row.getString(1)).thenReturn("scope");
+    when(row.getString(2)).thenReturn("ATTEST");
+    when(db.query(contains("skip locked"),any(RowMapper.class),any(Object[].class)))
+        .thenAnswer(call -> List.of(call.<RowMapper<?>>getArgument(1).mapRow(row,0)));
+    restart(Instant.EPOCH).readers.poll(gateway,null);
+    verify(db).update(contains("next_at=greatest"), any(Object[].class));
+    verify(db, never()).update(contains("recovered_at"), any(Object[].class));
+  }
+
   private RowModelCsvStore restart(Instant time) {
     return new RowModelCsvStore(db, new TransactionTemplate(mock(PlatformTransactionManager.class)),
         new SecretKeySpec(new byte[32], "AES"), Clock.fixed(time, ZoneOffset.UTC));

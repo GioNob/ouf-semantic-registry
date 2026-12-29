@@ -14,6 +14,21 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 class ReviewBatchAdmissionTest {
+  @Test void completeGroupRejectsDifferentChoicesBeforeTouchingMembers() {
+    var id=UUID.randomUUID();
+    var db=mock(JdbcClient.class,RETURNS_DEEP_STUBS);
+    when(db.sql(contains("review_batch where")).param("id",id).query().singleRow())
+        .thenReturn(java.util.Map.of("state","UNDER_REVIEW","require_complete",true,"content_hash","a".repeat(64)));
+    var locks=mock(ReviewBatchLocks.class);
+    var service=new ReviewBatchGovernance(db,new ObjectMapper(),locks,null,null);
+    var decision=new ReviewBatchGovernance.Decision("a".repeat(64),java.util.List.of(
+        new ReviewBatchGovernance.Choice(1,UUID.randomUUID(),"APPROVED",null),
+        new ReviewBatchGovernance.Choice(2,UUID.randomUUID(),"REJECTED",null)));
+    assertThatThrownBy(()->service.decide(id,decision,"reviewer","HUMAN","fixture","test"))
+        .hasMessage("SEM_REVIEW_BATCH_UNITARY_DECISION_REQUIRED");
+    verifyNoInteractions(locks);
+  }
+
   @Test void completeSubmissionAcceptsExactAddMembersAndBindsTheObservedDigest() throws Exception {
     var mapper=new ObjectMapper();
     var member=new Item(UUID.randomUUID(),0L,UUID.randomUUID());

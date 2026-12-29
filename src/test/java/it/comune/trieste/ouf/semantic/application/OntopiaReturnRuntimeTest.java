@@ -16,18 +16,18 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
-class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
+abstract class OntopiaSwitchFixture extends OntopiaRuntimeFixture {
   @Autowired SemanticReadService reads;
   @Autowired ReferenceBatchService batches;
   @Autowired ProposalCommandService commands;
   @Autowired GovernanceService governance;
-  private static final String LOCAL = A+"Locale", NEW = A+"nuova";
-  private final RowModelGateway gateway = mock(RowModelGateway.class);
+  static final String LOCAL = A+"Locale", NEW = A+"nuova";
+  final RowModelGateway gateway = mock(RowModelGateway.class);
 
-  private static String key() { return UUID.randomUUID().toString(); }
-  private static UUID id(Object value) { return UUID.fromString(value.toString()); }
+  static String key() { return UUID.randomUUID().toString(); }
+  static UUID id(Object value) { return UUID.fromString(value.toString()); }
 
-  private UUID approvedClass() {
+  UUID approvedClass() {
     var revision = id(commands.create(TENANT,"author","HUMAN",key(),
         new CreateArtifact(LOCAL,"CLASS",A,"Locale","owner","authority","1.0.0",
             Map.of("it","Definizione locale"),Map.of()),"fixture").get("revisionId"));
@@ -40,7 +40,7 @@ class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
     return revision;
   }
 
-  private void activate(Path dir, long prior) throws Exception {
+  void activate(Path dir, long prior) throws Exception {
     assertThat(db.queryForObject("select ouf_sem.begin_discovery_drain(?,60,'fixture')",Boolean.class,prior)).isTrue();
     assertThat(discovery.executeOne()).isZero();
     var successor = new DiscoveryService(JdbcClient.create(db),
@@ -55,7 +55,7 @@ class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
     assertThat(discovery.requireActiveFrame()).isEqualTo(prior+1);
   }
 
-  private UUID published(RowModelCatalog worker) {
+  UUID published(RowModelCatalog worker) {
     var release = worker.poll();
     assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PUBLISHED);
     assertThat(queue().pending()).isOne();
@@ -64,6 +64,47 @@ class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
     return release.view().catalog().publicationSetId();
   }
 
+}
+
+class OntopiaLossRuntimeTest extends OntopiaSwitchFixture {
+  @Test void brokenCopiesKeepThePublishedSetAndItsCsvReferences() throws Exception {
+    var first=temp.resolve("active");
+    RowModelMirror.load(first,LiveCatalogTest.TURTLE);
+    activate(first,0);
+    var original=published(worker(first,1,queue()));
+    for (String iri : List.of(A+"Strumento",A+"focale")) {
+      db.update("""
+          insert into ouf_sem.semantic_consumer_reference(consumer_type,consumer_id,semantic_id,revision_id,publication_set_id)
+          values ('PRACTICE',?,?,?,?)
+          """,iri,iri,member(original,iri),original);
+    }
+    int epoch=1;
+    for (var reason : List.of("ONTOPIA_AMBIGUOUS_IDENTITY","ONTOPIA_REMOVAL_UNPROVEN","ONTOPIA_ABNORMAL_LOSS")) {
+      var dir=temp.resolve(reason);
+      var ttl=LiveCatalogTest.TURTLE;
+      switch (reason) {
+        case "ONTOPIA_AMBIGUOUS_IDENTITY" -> RowModelMirror.load(dir,ttl+"x:Strumento a owl:DatatypeProperty .");
+        case "ONTOPIA_REMOVAL_UNPROVEN" -> RowModelMirror.load(dir,Map.of(
+            "Ontologie/Fixture/v1.0/other.ttl",ttl.replace("Strumento","Nuovo")));
+        default -> RowModelMirror.load(dir,ttl.replace("Strumento","Nuovo").replace("focale","altra"));
+      }
+      activate(dir,epoch++);
+      var replacement=worker(dir,epoch,queue());
+      assertThatThrownBy(replacement::poll).isInstanceOf(RowModelCatalog.Updating.class);
+      assertThatThrownBy(replacement::snapshot).isInstanceOf(RowModelCatalog.Updating.class);
+      assertThat(publication(dir)).containsEntry("status","REJECTED").containsEntry("reason",reason);
+      if (reason.equals("ONTOPIA_ABNORMAL_LOSS")) assertThat(publication(dir)).containsEntry("incidentOpen",true);
+      assertThat(queue().pending()).isZero();
+      assertThat(db.queryForObject("select publication_set_id from ouf_sem.row_model_live_catalog",UUID.class))
+          .isEqualTo(original);
+      for(String iri : List.of(A+"Strumento",A+"focale"))
+        assertThat(reads.exact(iri,member(original,iri),original).status()).isEqualTo("ACTIVE");
+    }
+  }
+
+}
+
+class OntopiaReturnRuntimeTest extends OntopiaSwitchFixture {
   private UUID resumeOnce(Path first) throws Exception {
     var broken = spy(queue());
     doAnswer(call -> {
@@ -71,7 +112,7 @@ class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
       throw new RowModelCatalog.Temporary();
     }).when(broken).observePublication(any());
     var interrupted = worker(first,3,broken);
-    var base = interrupted.poll();
+    assertThatThrownBy(interrupted::poll).isInstanceOf(RowModelCatalog.Updating.class);
     assertThat(interrupted.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.PAUSED);
     assertThat(publication(first)).containsEntry("status","WAITING");
     assertThat(queue().pending()).isZero();
@@ -91,7 +132,7 @@ class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
       var pending = pool.submit(primary::poll);
       try {
         assertThat(preparing.await(10,TimeUnit.SECONDS)).isTrue();
-        assertThat(follower.poll().revision()).isEqualTo(base.revision());
+        assertThatThrownBy(follower::poll).isInstanceOf(RowModelCatalog.Updating.class);
         assertThat(follower.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.FOLLOWING);
       } finally { resume.countDown(); }
       var release = pending.get(30,TimeUnit.SECONDS);
@@ -121,7 +162,7 @@ class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
     var original = published(worker(first,1,queue()));
     activate(second,1);
     var change = worker(second,2,queue());
-    acknowledgeBase(change,gateway);
+
     var updated = published(change);
     assertThat(change.snapshot().evaluator().second().revision(LOCAL)).isEqualTo(local);
     assertThat(publication(second)).containsEntry("excluded",List.of(Map.of("iri",LOCAL,
@@ -136,8 +177,7 @@ class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
 
     // Higher installed epoch, still the outgoing frame. Its rejection must survive but not poison generation 3.
     var early = worker(first,3,queue());
-    acknowledgeBase(early,gateway);
-    early.poll();
+    assertThatThrownBy(early::poll).isInstanceOf(RowModelCatalog.Updating.class);
     assertThat(publication(first)).containsEntry("reason","ONTOPIA_SUPERSEDED");
     var retired = new RowModelCatalogAttempts(db,tx,TENANT,clock).publication(publisher(first).identity(),2);
     db.update("update ouf_sem.ontopia_publication_attempt set failing_since=now()-interval '24 hours'");
@@ -168,7 +208,7 @@ class OntopiaReturnRuntimeTest extends OntopiaRuntimeFixture {
 
     activate(second,3);
     var forward = worker(second,4,queue());
-    acknowledgeBase(forward,gateway);
+
     var again = published(forward);
     var fresh = member(again,NEW);
     assertThat(fresh).isNotEqualTo(pin);

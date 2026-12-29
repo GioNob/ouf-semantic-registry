@@ -49,6 +49,8 @@ final class CsvReaderReadinessApi {
           .header("OUF-Ready-Scope",scopes.getFirst()).header("OUF-Ready-Cause",causes.getFirst()).build();
     } catch (SecurityException denied) {
       return ResponseEntity.status(403).build();
+    } catch (it.comune.trieste.ouf.semantic.application.RowModelCatalog.Temporary delayed) {
+      return ResponseEntity.status(503).header("Retry-After",Long.toString(delayed.retrySeconds())).build();
     } catch (RuntimeException unavailable) {
       return ResponseEntity.status(503).build();
     }

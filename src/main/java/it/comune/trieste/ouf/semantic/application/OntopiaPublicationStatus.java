@@ -62,7 +62,7 @@ public class OntopiaPublicationStatus {
         join ouf_sem.semantic_artifact a using(artifact_id)
         where r.publication_set_id=? and r.outcome in ('ADDED','CHANGED','UNCHANGED')
         """, release.set());
-    // A term still present but no longer admissible is retired with its exclusion reason.
+    // A confirmed deprecation retains its reason in the history.
     var excluded = db.query("""
         select semantic_id,reason from ouf_sem.ontopia_result
         where publication_set_id=? and (outcome in ('EXCLUDED','CONFLICT')
@@ -115,6 +115,9 @@ public class OntopiaPublicationStatus {
   // One V46 row per operation and generation, also during a retry. Admission
   // removes it atomically, so no poll, replica or restart can duplicate the incident.
   static Map<String,Object> reservation(String state, Instant next, String reason, Instant since, Instant now) {
+    if ("ONTOPIA_ABNORMAL_LOSS".equals(reason) || "ONTOPIA_REMOVAL_UNPROVEN".equals(reason)
+        || "ONTOPIA_AMBIGUOUS_IDENTITY".equals(reason))
+      return Map.of("status","REJECTED","reason",reason,"incidentOpen",true);
     boolean open = !now.isBefore(since.plus(Duration.ofHours(24)));
     if ("BUILDING".equals(state)) {
       if (reason == null) return Map.of("status","PENDING","incidentOpen",open);

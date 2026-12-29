@@ -68,15 +68,6 @@ abstract class OntopiaRuntimeFixture extends IsolatedDiscoveryContext {
     assertThat(catalog.snapshot().revision()).isEqualTo(release.revision());
   }
 
-  RowModelCatalog.Release acknowledgeBase(RowModelCatalog worker, RowModelGateway gateway) {
-    var base = worker.poll();
-    assertThat(worker.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.WAITING_FOR_ACK);
-    assertThat(worker.poll()).isSameAs(base);
-    serving(worker, base);
-    queue().deliver(gateway, base.revision());
-    assertThat(queue().pending()).isZero();
-    return base;
-  }
 
 }
 
@@ -116,7 +107,7 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
         """);
     assertThat(publication(dir)).isEqualTo(Map.of("status","PENDING"));
     var corrected = worker(dir,4,queue());
-    acknowledgeBase(corrected, gateway);
+
     var published = corrected.poll();
     serving(corrected, published);
     assertThat(db.queryForObject("""
@@ -244,7 +235,7 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
         """,B+"locale", B);
     assertThat(publication(second)).isEqualTo(Map.of("status","PENDING"));
     var change = worker(second,2,queue());
-    acknowledgeBase(change,gateway);
+
     var next = change.poll();
     assertThat(publication(second)).isEqualTo(Map.of("status","PUBLISHED","incidentOpen",false,"commit","a".repeat(40),
         "manifestSha256",RowModelMirror.settings(second).manifestSha256(),
@@ -267,19 +258,19 @@ class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
         String.class,updated,B+"locale")).isEqualTo("CONFLICT");
     assertThat(db.queryForObject("select count(*) from ouf_sem.approval_decision",Integer.class)).isZero();
     assertThat(db.queryForObject("select count(*) from ouf_sem.semantic_publication_set",Integer.class)).isEqualTo(2);
-    assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_live_catalog",Integer.class)).isEqualTo(3);
+    assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_live_catalog",Integer.class)).isEqualTo(2);
     assertThat(queue().pending()).isOne();
     queue().deliver(gateway, next.revision());
     assertThat(queue().pending()).isZero();
     var rollback = worker(first,3,queue());
-    var previous = acknowledgeBase(rollback,gateway);
-    assertThat(rollback.poll()).isSameAs(previous);
+    assertThatThrownBy(rollback::poll).isInstanceOf(RowModelCatalog.Updating.class);
+    assertThat(queue().pending()).isZero();
     assertThat(publication(first)).containsEntry("status","REJECTED").containsEntry("reason","ONTOPIA_SUPERSEDED")
         .containsEntry("incidentOpen",false).containsKey("retryAt");
-    serving(rollback,previous);
+    assertThatThrownBy(rollback::snapshot).isInstanceOf(RowModelCatalog.Updating.class);
     db.update("update ouf_sem.ontopia_publication_attempt set next_at=now()");
     var restarted = worker(first,3,queue());
-    serving(restarted,restarted.poll());
+    assertThatThrownBy(restarted::poll).isInstanceOf(RowModelCatalog.Updating.class);
     assertThat(restarted.publicationPhase()).isEqualTo(OntopiaPublicationWorker.Phase.REJECTED);
     assertThat(db.queryForObject("select attempts from ouf_sem.ontopia_publication_attempt",Integer.class)).isEqualTo(2);
     assertThat(db.queryForObject("select count(*) from ouf_sem.ontopia_release",Integer.class)).isEqualTo(2);

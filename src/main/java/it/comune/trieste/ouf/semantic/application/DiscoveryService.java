@@ -37,6 +37,14 @@ public class DiscoveryService {
   private final String v32ProviderId;
   private final boolean mirrorRejected;
   private final boolean ontopiaPublication;
+  @org.springframework.beans.factory.annotation.Autowired
+  private org.springframework.beans.factory.ObjectProvider<RowModelCatalog> catalogs;
+
+  private boolean catalogUpdating() {
+    if (!ontopiaPublication || catalogs == null) return false;
+    var catalog = catalogs.getIfAvailable();
+    return catalog != null && catalog.admittedForIndex() == null;
+  }
   private final ProviderCapacityProfile capacity;
   private final TransactionTemplate transactions;
   private final DiscoverySourcePolicy sourcePolicy;
@@ -188,6 +196,7 @@ public class DiscoveryService {
   }
 
   Map<String,Object> requestPolicy(SemanticDiscoveryProvider.Context context,List<DiscoveryLocalCatalog.Hit> hits){
+    if (catalogUpdating()) throw new RowModelCatalog.Updating();
     var enabled=hits.isEmpty()?enabledProviders(providers).stream().filter(p->p.eligible(context)).toList()
         :List.<SemanticDiscoveryProvider>of();
 
@@ -677,6 +686,11 @@ public class DiscoveryService {
       }
       transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.retireOne();});
       transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.expireOne();});
+      if (catalogUpdating()) {
+        if (initial.state()==DiscoveryFrame.State.DRAINING)
+          transactions.executeWithoutResult(tx->frame.progress(machine,initial.generation()));
+        return 0;
+      }
       // Suspended catalogs need a health check even with a non-empty queue.
       if(initial.state()==DiscoveryFrame.State.ACTIVE)probeDue(initial.generation(),true);
       if(Thread.currentThread().isInterrupted())return 0;

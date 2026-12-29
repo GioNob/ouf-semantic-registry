@@ -89,6 +89,9 @@ final class RowModelCatalogAttempts {
         throw new RowModelCatalog.Temporary();
       }
       now = clock.instant();
+      if (generation != null && ("ONTOPIA_ABNORMAL_LOSS".equals(prior.rejected)
+          || "ONTOPIA_REMOVAL_UNPROVEN".equals(prior.rejected) || "ONTOPIA_AMBIGUOUS_IDENTITY".equals(prior.rejected)))
+        throw new RowModelCatalog.Rejected(Instant.MAX);
       if (now.isBefore(prior.next)) {
         switch (prior.state) {
           case "BUILDING" -> throw new RowModelCatalog.Temporary();

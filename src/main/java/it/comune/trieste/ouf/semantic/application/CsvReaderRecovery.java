@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.application;
 
+import it.comune.trieste.ouf.semantic.adapters.discovery.ProviderFailurePolicy;
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.sql.Timestamp;
 import java.time.*;
@@ -88,6 +89,16 @@ final class CsvReaderRecovery {
 
   private record Probe(String scope, String cause, UUID token) {}
 
+  private void defer(Probe probe, Duration delay) {
+    // The lease started before the request. Count the issuer's full interval from its response.
+    if (delay.isZero() || delay.isNegative()) return;
+    var now = Timestamp.from(clock.instant());
+    db.update("""
+        update ouf_sem.row_model_csv_checkpoint set next_at=greatest(next_at,ouf_sem.discovery_retry_at(?,?))
+        where scope_hash=? and reader_probe=? and reader_state='EXHAUSTED' and next_at>?
+        """, now, ProviderFailurePolicy.retrySeconds(delay), probe.scope, probe.token, now);
+  }
+
   void poll(RowModelGateway gateway, RowModelCatalog catalog) {
     var probe = tx.execute(status -> {
       var now = clock.instant();
@@ -128,12 +139,10 @@ final class CsvReaderRecovery {
         default -> gateway.readerProbe(probe.scope, probe.cause);
       };
     } catch (RowModelGateway.Unavailable delayed) {
-      var now = clock.instant();
-      if (delayed.retryAfter.compareTo(RowModelFailure.SLOW) > 0)
-        db.update("""
-            update ouf_sem.row_model_csv_checkpoint set next_at=greatest(next_at,?)
-            where scope_hash=? and reader_probe=? and reader_state='EXHAUSTED' and next_at>?
-            """, Timestamp.from(now.plus(delayed.retryAfter)), probe.scope, probe.token, Timestamp.from(now));
+      defer(probe,delayed.retryAfter);
+      return;
+    } catch (RowModelCatalog.Temporary delayed) {
+      defer(probe,Duration.between(clock.instant(), delayed.next));
       return;
     }
     if (!ready) return;

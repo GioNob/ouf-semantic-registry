@@ -83,6 +83,15 @@ public final class RowModelCatalog {
     Rejected(Instant next) { this.next = next; }
   }
   private static final class Advancing extends Temporary {}
+  public static final class Updating extends Temporary {
+    public static final String MESSAGE = "Aggiornamento del catalogo in corso, riprende da solo.";
+  }
+
+  // Private to the loader. No state, index or outbox reader can observe this candidate.
+  private record Stage(LiveCatalog.Head head, Release release) {}
+  private volatile Stage staged;
+  boolean staging(Release candidate) { var stage = staged; return stage != null && stage.release == candidate; }
+  boolean matchesStage(LiveCatalog.Head head) { var stage = staged; return stage != null && stage.head.equals(head); }
 
   /**
    * BUILDING -> READY, else PAUSED until next. BLOCKED means that the installed files were refused, and every
@@ -201,6 +210,7 @@ public final class RowModelCatalog {
   Release snapshot() {
     var seen = state.get();
     if (attempts != null && seen.phase != Phase.READY && seen.release == null) {
+      if (staged != null || publication != null && seen.phase == Phase.BUILDING) throw new Updating();
       if (seen.phase == Phase.BLOCKED) throw new Unavailable();
       throw new Temporary(seen.next);
     }
@@ -284,7 +294,10 @@ public final class RowModelCatalog {
 
   Release poll() {
     var ready = loadCatalog();
-    return publication == null ? ready : publication.advance(this, ready);
+    if (publication == null) return ready;
+    var result = publication.advance(this, ready);
+    if (staging(result)) throw new Updating();
+    return result;
   }
 
   OntopiaPublicationWorker.Phase publicationPhase() { return publication == null ? null : publication.phase(); }
@@ -358,6 +371,10 @@ public final class RowModelCatalog {
     catch (IOException | RuntimeException failure) { missing = failure; }
     // A newer release is already admitted. This replica waits alone for a new installation.
     if (pins != null && superseded(pins, head)) throw new Unavailable();
+    if (staged != null) {
+      if (staged.head.equals(head) && staged.release.installed().equals(pins)) return staged.release;
+      staged = null;
+    }
     String key = stamp(releaseFile) + "/" + stamp(catalogFile) + "/" + (pins == null ? "invalid" : pins);
     var attempt = attempts.begin(key);
     storageFailures = 0;
@@ -378,6 +395,12 @@ public final class RowModelCatalog {
           : load(derived.pins(), derived.bytes(), installed, live == null ? null : reuse);
       if (Thread.currentThread().isInterrupted() || !pins.equals(readPins())) throw new Temporary();
       manifest(pins);
+      if (publication != null && head.set() != null && (head.previous() == null
+          || !installed.mirrorManifestSha256().equals(head.previous().mirror()))) {
+        attempts.publish(attempt, () -> {});
+        staged = new Stage(head, prepared);
+        return prepared;
+      }
       return admit(attempts, attempt, prepared, head, null, rows);
     } catch (IOException | RuntimeException error) {
       var failure = classify(error);
@@ -395,6 +418,11 @@ public final class RowModelCatalog {
       if (failure instanceof Temporary) throw new Temporary(retry);
       throw failure;
     }
+  }
+
+  Release admitStage(RowModelCatalogAttempts budget, RowModelCatalogAttempts.Attempt attempt, Release prepared,
+      LiveCatalog.Head head) {
+    return admit(budget, attempt, prepared, head, null, live.published(head.target()));
   }
 
   Release publish(RowModelCatalogAttempts budget, RowModelCatalogAttempts.Attempt attempt, Release ready,
@@ -459,6 +487,7 @@ public final class RowModelCatalog {
     });
     var next = result.get();
     current = next;
+    staged = null;
     var active = state.updateAndGet(s -> {
       // A request may already have followed this commit (or a newer one) on this replica.
       var admitted = live != null && s.release != null && s.release.pins().epoch() >= next.pins().epoch()

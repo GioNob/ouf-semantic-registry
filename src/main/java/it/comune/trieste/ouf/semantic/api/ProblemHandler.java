@@ -22,6 +22,12 @@ public class ProblemHandler {
     return problem(HttpStatus.SERVICE_UNAVAILABLE, failure.getMessage(), request);
   }
 
+  @ExceptionHandler(it.comune.trieste.ouf.semantic.application.RowModelCatalog.Updating.class)
+  static ResponseEntity<java.util.Map<String,String>> updating() {
+    return ResponseEntity.status(503).header("Retry-After","5").body(java.util.Map.of(
+        "code","SEM_CATALOG_UPDATING","detail",it.comune.trieste.ouf.semantic.application.RowModelCatalog.Updating.MESSAGE));
+  }
+
   @ExceptionHandler({it.comune.trieste.ouf.semantic.application.RowModelCatalog.Unavailable.class,
       it.comune.trieste.ouf.semantic.ports.RowModelGateway.Unavailable.class})
   ResponseEntity<Void> rowUnavailable(RuntimeException failure) {
@@ -65,6 +71,8 @@ public class ProblemHandler {
       case "SEM_REVIEW_BATCH_TOO_LARGE" -> response.getBody().setDetail(
           "Le %s voci non entrano in una sola scheda. Con queste definizioni ne entrano %s."
               .formatted(e.fields().get("itemCount"),e.fields().get("fittingItemCount")));
+      case "SEM_REVIEW_BATCH_UNITARY_DECISION_REQUIRED" -> response.getBody().setDetail(
+          "Scegli lo stesso esito per tutte le voci del gruppo e invia di nuovo la decisione.");
       case "SEM_REVIEW_BATCH_ENUM_INCOMPLETE" -> { }
       default -> response.getBody().setDetail("The requested review batch operation could not be completed.");
     }
@@ -73,7 +81,12 @@ public class ProblemHandler {
   }
   @ExceptionHandler(Forbidden.class) ResponseEntity<ProblemDetail> forbidden(Forbidden e,HttpServletRequest r){return problem(HttpStatus.FORBIDDEN,e.getMessage(),r);}
   @ExceptionHandler(UnsafeRdf.class) ResponseEntity<ProblemDetail> unsafeRdf(UnsafeRdf e,HttpServletRequest r){return problem(HttpStatus.UNPROCESSABLE_ENTITY,e.getMessage(),r);}
-  @ExceptionHandler(ProviderFailure.class) ResponseEntity<ProblemDetail> provider(ProviderFailure e,HttpServletRequest r){return problem(HttpStatus.BAD_GATEWAY,e.getMessage(),r);}
+  @ExceptionHandler(ProviderFailure.class) ResponseEntity<ProblemDetail> provider(ProviderFailure e,HttpServletRequest r) {
+    var response=problem(HttpStatus.BAD_GATEWAY,e.getMessage(),r);
+    if(e.decision().retryAfter().isZero()) return response;
+    return ResponseEntity.status(response.getStatusCode()).header("Retry-After",Long.toString(e.decision().retrySeconds()))
+        .body(response.getBody());
+  }
   @ExceptionHandler(IllegalArgumentException.class) ResponseEntity<ProblemDetail> bad(IllegalArgumentException e,HttpServletRequest r){return problem(HttpStatus.BAD_REQUEST,e.getMessage(),r);}
   @ExceptionHandler(NoSuchElementException.class) ResponseEntity<ProblemDetail> missing(NoSuchElementException e,HttpServletRequest r){return problem(HttpStatus.NOT_FOUND,e.getMessage(),r);}
   @ExceptionHandler(BindException.class) ResponseEntity<ProblemDetail> invalid(BindException e,HttpServletRequest r){var response=problem(HttpStatus.BAD_REQUEST,"SEM_REQUEST_INVALID",r);response.getBody().setProperty("violations",e.getBindingResult().getFieldErrors().stream().map(x->java.util.Map.of("field",x.getField(),"message",String.valueOf(x.getDefaultMessage()))).toList());return response;}

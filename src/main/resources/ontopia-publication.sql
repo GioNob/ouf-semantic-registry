@@ -26,7 +26,8 @@ with latest as (
          p.old_id, coalesce(p.revision_no,0)+1 as next_no,
          case
            when p.artifact_id is not null and (p.owned is not true or p.artifact_type<>i.kind) then 'CONFLICT'
-           when i.reason is not null or i.iri is null then
+           when i.reason is not null and i.reason<>'DEPRECATED' then 'EXCLUDED'
+           when i.reason='DEPRECATED' or i.iri is null then
              case when p.active_id is not null then 'RETIRED' else 'EXCLUDED' end
            when p.active_id is null then 'ADDED'
            when p.content_hash=i.definition #>> '{adoptionProvenance,rdfSha256}' and p.proof=i.proof then 'UNCHANGED'
@@ -117,7 +118,8 @@ from d180_delta d where d.outcome='RETIRED' and r.revision_id=d.old_id;
 insert into ouf_sem.ontopia_result
 select c.publication_set_id,d.semantic_id,d.outcome,
        case when d.outcome='CONFLICT' then coalesce(d.conflict_reason,'EXISTING_IDENTITY') else d.reason end,
-       d.old_id,d.new_id,d.consumer_count from d180_delta d cross join d180_context c;
+       d.old_id,d.new_id,d.consumer_count,i.source_path,i.source_hash
+from d180_delta d left join d180_input i on i.iri=d.semantic_id cross join d180_context c;
 
 insert into ouf_sem.audit_event
 select gen_random_uuid(),case when d.outcome='RETIRED' then 'SEMANTIC_RETIRED' else 'SEMANTIC_PUBLISHED' end,

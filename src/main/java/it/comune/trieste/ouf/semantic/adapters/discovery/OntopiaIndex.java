@@ -59,6 +59,8 @@ final class OntopiaIndex {
   private final Map<String, Entry> classes;
   private final Map<String, Set<String>> valuesByRange;
   private final Set<String> iris;
+  private final Set<String> unreadable = new HashSet<>();
+  boolean incomplete(String file) { return unreadable.contains(file); }
   final String sha256;
 
   OntopiaIndex(OntopiaSnapshot.Verified snapshot) { this(snapshot, Map.of()); }
@@ -79,6 +81,7 @@ final class OntopiaIndex {
       Entry entry;
       try { entry = project(definition, historical.get(key), metadata, next); }
       catch (org.apache.jena.riot.RiotException malformed) {
+        unreadable.add(definition.sourceFile());
         org.slf4j.LoggerFactory.getLogger(OntopiaIndex.class).warn(
             "mirror term excluded position={} cause=ONTOPIA_TERM_RDF_INVALID",i);
         continue;

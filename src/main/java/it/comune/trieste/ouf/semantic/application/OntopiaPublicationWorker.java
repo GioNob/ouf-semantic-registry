@@ -80,13 +80,19 @@ final class OntopiaPublicationWorker {
                       RowModelCatalogAttempts.Attempt ticket, long generation) {
     try {
       var head = live.latest();
-      if (head.pending()) return waitFor(budget, ticket, ready, Phase.WAITING_FOR_ACK);
-      if (head.previous() == null || head.previous().epoch() != ready.pins().epoch()
+      boolean staged = catalog.staging(ready);
+      if (head.pending() && !staged) return waitFor(budget, ticket, ready, Phase.WAITING_FOR_ACK);
+      if (staged ? !catalog.matchesStage(head) : head.previous() == null || head.previous().epoch() != ready.pins().epoch()
           || head.set() != null && !head.set().equals(ready.view().catalog().publicationSetId()))
         return waitFor(budget, ticket, ready, Phase.FOLLOWING);
       phase = Phase.PREPARING;
       var plan = publisher.prepare(ready.installed(), head, discovery);
       if (plan == null) {
+        if (staged) {
+          var result = catalog.admitStage(budget, ticket, ready, head);
+          phase = Phase.PUBLISHED;
+          return result;
+        }
         budget.publish(ticket, () -> {
           live.fence(head);
           if (publisher.checkFrame() != generation) throw new ArtifactService.Conflict(DiscoveryFrame.DENIED);
@@ -124,7 +130,7 @@ final class OntopiaPublicationWorker {
   private static String rejection(Exception failure) {
     return switch (failure.getMessage()) {
       case "ONTOPIA_SCOPE_CHANGED", "ONTOPIA_SUPERSEDED", "ONTOPIA_EMPTY_SCOPE",
-           "ONTOPIA_NOT_VERIFIED", "ONTOPIA_PIN_CHANGED", "ONTOPIA_AMBIGUOUS_IDENTITY" -> failure.getMessage();
+           "ONTOPIA_NOT_VERIFIED", "ONTOPIA_PIN_CHANGED", "ONTOPIA_REMOVAL_UNPROVEN", "ONTOPIA_ABNORMAL_LOSS", "ONTOPIA_AMBIGUOUS_IDENTITY" -> failure.getMessage();
       case null, default -> "ONTOPIA_REJECTED";
     };
   }

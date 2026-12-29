@@ -25,6 +25,17 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
   ObjectProvider<RowModelGateway> gateway;
   private long nextProbe = System.nanoTime();
 
+  private synchronized long remaining() {
+    return Math.max(0, (nextProbe - System.nanoTime() + 999_999_999L) / 1_000_000_000L);
+  }
+
+  private synchronized void defer(java.time.Duration delay) {
+    if (delay.compareTo(java.time.Duration.ofSeconds(15)) > 0) {
+      long nanos = delay.getSeconds() >= Long.MAX_VALUE / 1_000_000_000L ? Long.MAX_VALUE - 1_000_000_000L : delay.toNanos();
+      nextProbe = System.nanoTime() + nanos;
+    }
+  }
+
   private synchronized boolean admit() {
     long now = System.nanoTime();
     if (now - nextProbe < 0) return false;
@@ -57,7 +68,7 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
       return false;
     }
     if (!admit()) {
-      response.setHeader("Retry-After", "15");
+      response.setHeader("Retry-After", Long.toString(remaining()));
       response.setStatus(429);
       return false;
     }
@@ -68,6 +79,11 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
       response.setHeader("OUF-TLS-ca", proof.authority());
       response.setHeader(CHALLENGE, nonce);
       return true;
+    } catch (RowModelGateway.Unavailable delayed) {
+      defer(delayed.retryAfter);
+      response.setHeader("Retry-After", Long.toString(remaining()));
+      response.setStatus(503);
+      return false;
     } catch (RuntimeException unavailable) {
       response.setStatus(503);
       return false;

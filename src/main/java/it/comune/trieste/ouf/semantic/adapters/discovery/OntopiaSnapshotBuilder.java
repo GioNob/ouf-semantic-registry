@@ -89,7 +89,8 @@ public final class OntopiaSnapshotBuilder {
   }
 
   record Build(String commit, String date, Map<String, String> files, Map<String, String> exclusions,
-               List<Definition> definitions, Map<String, byte[]> labelSources, OntopiaClosure closure) {}
+               List<Definition> definitions, Map<String, byte[]> labelSources, OntopiaClosure closure,
+               List<String> unclassifiedSubjects) {}
   private record Sourced(Definition definition, boolean declaresOwner) {}
   record OwnedTerm(Key key, String ontology) {}
   private record VersionedConcept(String uri, String version) {}
@@ -98,6 +99,7 @@ public final class OntopiaSnapshotBuilder {
 
   static Build build(Map<String, String> blobs, ReadSource source, String commit, String date) throws IOException {
     var closure = new OntopiaClosure.Extractor();
+    var unclassified = new TreeSet<String>();
     var files = new TreeMap<String, String>();
     var exclusions = new TreeMap<String, String>();
     var definitions = new HashMap<Key, Sourced>();
@@ -119,7 +121,7 @@ public final class OntopiaSnapshotBuilder {
         exclusions.put(path, POI_EXCLUSION);
         continue;
       }
-      extract(definitions, italian, missing, topConceptOf, commit, path, digest, bytes, closure);
+      extract(definitions, italian, missing, topConceptOf, commit, path, digest, bytes, closure, unclassified);
     }
     if (files.isEmpty() || definitions.isEmpty()) throw new IOException("Checkout has no OntoPiA definitions");
     // Materialize links from the selected definition's version, including links in separate files.
@@ -143,7 +145,9 @@ public final class OntopiaSnapshotBuilder {
       remaining -= bytes.length;
       labelSources.put(path, bytes);
     }
-    return new Build(commit, OffsetDateTime.parse(date).toString(), files, exclusions, sorted, labelSources, closure.finish(sorted));
+    sorted.forEach(term -> unclassified.remove(term.uri()));
+    return new Build(commit, OffsetDateTime.parse(date).toString(), files, exclusions, sorted, labelSources,
+        closure.finish(sorted), List.copyOf(unclassified));
   }
 
   private static boolean isOutOfScopeLegacyAlignment(String path, String digest) {
@@ -212,7 +216,8 @@ public final class OntopiaSnapshotBuilder {
         generator.writeRaw('\n');
       }
       var manifest = new Manifest(2, build.commit(), build.date(), HexFormat.of().formatHex(digest.digest()),
-          build.files(), counts(build.definitions()), build.exclusions(), true, build.closure().write(staging));
+          build.files(), counts(build.definitions()), build.exclusions(), true, build.closure().write(staging),
+          build.unclassifiedSubjects());
       byte[] manifestBytes = jsonBytes(manifest);
       Files.write(staging.resolve(MANIFEST), manifestBytes);
       for (var source : build.labelSources().entrySet()) {
@@ -237,7 +242,8 @@ public final class OntopiaSnapshotBuilder {
 
   private static void extract(Map<Key, Sourced> definitions, Map<OwnedTerm, String> italian, Set<Key> missing,
                               Map<VersionedConcept, Set<String>> topConceptOf,
-                              String commit, String path, String digest, byte[] bytes, OntopiaClosure.Extractor closure) throws IOException {
+                              String commit, String path, String digest, byte[] bytes,
+                              OntopiaClosure.Extractor closure, Set<String> unclassified) throws IOException {
     var model = ModelFactory.createDefaultModel();
     try {
       RDFParser.create().source(new ByteArrayInputStream(bytes)).lang(Lang.TURTLE)
@@ -258,10 +264,14 @@ public final class OntopiaSnapshotBuilder {
       var schemes = model.listSubjectsWithProperty(RDF.type, SKOS.ConceptScheme).toList().stream()
           .filter(Resource::isURIResource).map(Resource::getURI).sorted().toList();
       var ownerMetadata = new HashMap<String, List<String>>();
-      for (var subject : model.listSubjectsWithProperty(RDF.type).toList()) {
+      for (var subject : model.listSubjects().toList()) {
         if (!subject.isURIResource() || !admits(subject.getURI())) continue;
         var kinds = kinds(subject);
-        if (kinds.isEmpty()) continue;
+        if (kinds.isEmpty()) {
+          // A subject losing its recognized RDF type has not disappeared from the source.
+          if (subject.getURI().startsWith(ONTO)) unclassified.add(subject.getURI());
+          continue;
+        }
         String uri = subject.getURI();
         String ontology = ontology(subject, ontologies, schemes);
         boolean declaresOwner = ontology != null && (ontologies.contains(ontology) || schemes.contains(ontology));

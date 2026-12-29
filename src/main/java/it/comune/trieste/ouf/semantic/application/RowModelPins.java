@@ -171,6 +171,7 @@ public final class RowModelPins {
     } catch (RowModelGateway.Rejected refused) {
       return Citation.DENIED;
     } catch (RowModelGateway.Unavailable waiting) {
+      if (!waiting.retryAfter.isZero()) throw waiting;
       return List.of("HTTP_403","HTTP_404").contains(Objects.toString(waiting.getMessage(), ""))
           ? Citation.DENIED : Citation.UNREACHABLE;
     } catch (RuntimeException unknown) { return Citation.UNREACHABLE; }

@@ -29,12 +29,12 @@ final class OntopiaPublication {
     this.scope = JSON.valueToTree(OntopiaRelease.namespaces(config)).toString();
   }
 
-  record Plan(UUID set, String manifest, String commit, String data, long generation, String conflicts) {
+  record Plan(UUID set, String manifest, String commit, String data, long generation, String conflicts, Set<UUID> removals) {
     Plan(UUID set, String manifest, String commit, String data, long generation) {
-      this(set,manifest,commit,data,generation,"{}");
+      this(set,manifest,commit,data,generation,"{}",Set.of());
     }
     Plan withConflicts(Map<String,String> reasons) {
-      return reasons.isEmpty() ? this : new Plan(set,manifest,commit,data,generation,JSON.valueToTree(reasons).toString());
+      return reasons.isEmpty() ? this : new Plan(set,manifest,commit,data,generation,JSON.valueToTree(reasons).toString(),removals);
     }
   }
 
@@ -77,12 +77,42 @@ final class OntopiaPublication {
           Boolean.class, hash) && (generation == previous || !discovery.namesPublicationMirror(mirror)))
         throw new IllegalStateException("ONTOPIA_SUPERSEDED");
     }
-    if (head.pending()) throw new RowModelCatalog.Temporary();
+    // A replacement mount cannot serve the outgoing event for ACK. The new
+    // complete publication supersedes that notice inside the outbox transaction.
+    if (head.pending() && head.previous() != null && hash.equals(head.previous().mirror()))
+      throw new RowModelCatalog.Temporary();
     var verified = OntopiaMirrorProvider.forCatalog(config, mirror);
     if (verified != mirror) throw new IllegalStateException("ONTOPIA_NOT_VERIFIED");
     var items = OntopiaRelease.prepare(mirror, columns);
     if (items.isEmpty() && prior.isEmpty()) throw new IllegalStateException("ONTOPIA_EMPTY_SCOPE");
-    return new Plan(UUID.randomUUID(), hash, OntopiaRelease.commit(config, hash), payload(items), generation);
+    var removals = new HashSet<UUID>();
+    var defined = OntopiaRelease.defined(mirror);
+    var active = db.queryForList("""
+        with last_release as (
+          select publication_set_id from ouf_sem.ontopia_release join ouf_sem.semantic_publication_set using(publication_set_id)
+          where status='PUBLISHED' order by publication_no desc limit 1
+        )
+        select a.semantic_id,a.artifact_type,ar.revision_id,h.source_path,h.source_hash
+        from ouf_sem.artifact_active_revision ar join ouf_sem.semantic_artifact a using(artifact_id)
+        join ouf_sem.ontopia_revision o using(revision_id)
+        left join ouf_sem.ontopia_result h on h.revision_id=ar.revision_id
+          and h.publication_set_id=(select publication_set_id from last_release)
+        """);
+    for (var row : active) {
+      String iri = (String)row.get("semantic_id");
+      var item = items.get(iri);
+      if (item != null) {
+        if (!item.candidate().artifactType().equals(row.get("artifact_type"))
+            || "ONTOPIA_AMBIGUOUS_IDENTITY".equals(item.reason()))
+          throw new IllegalStateException("ONTOPIA_AMBIGUOUS_IDENTITY");
+        if (item.reason() == null) continue;
+      }
+      if (!OntopiaRelease.removalProven(mirror, (String)row.get("source_path"), (String)row.get("source_hash"),
+          iri, item, defined)) throw new IllegalStateException("ONTOPIA_REMOVAL_UNPROVEN");
+      removals.add((UUID)row.get("revision_id"));
+    }
+    return new Plan(UUID.randomUUID(), hash, OntopiaRelease.commit(config, hash), payload(items), generation,
+        "{}",Set.copyOf(removals));
   }
 
   static String payload(Map<String,OntopiaRelease.Item> items) {
@@ -90,6 +120,7 @@ final class OntopiaPublication {
     items.forEach((iri, item) -> {
       var candidate = item.candidate();
       var row = rows.addObject().put("iri", iri).put("kind", candidate.artifactType()).put("reason", item.reason());
+      row.put("source_path",item.sourceFile()).put("source_hash",item.fileHash());
       if (item.reason() != null) return;
       var model = new PublishedRdfSnapshot().verifiedModel(candidate.content(), candidate.mediaType(),
           digest(candidate.content()));
@@ -185,14 +216,24 @@ final class OntopiaPublication {
         """, plan.set);
     db.update("""
         create temporary table d180_input on commit drop as
-        select iri,kind,reason,?::jsonb ->> iri as conflict_reason,ns,localname,statements,definition,proof,labels,descriptions,
+        select iri,kind,reason,source_path,source_hash,?::jsonb ->> iri as conflict_reason,ns,localname,statements,definition,proof,labels,descriptions,
                decode(rdf,'base64') rdf,decode(companion,'base64') companion
-        from jsonb_to_recordset(?::jsonb) i(iri text,kind text,reason text,ns text,localname text,
+        from jsonb_to_recordset(?::jsonb) i(iri text,kind text,reason text,source_path text,source_hash text,ns text,localname text,
              statements bigint,definition jsonb,proof jsonb,labels jsonb,descriptions jsonb,rdf text,companion text)
         """, plan.conflicts, plan.data);
+    if (plan.removals.size() >= 2)
+      db.execute("lock table ouf_sem.semantic_consumer_reference in share mode nowait");
     try {
       db.execute(new org.springframework.core.io.ClassPathResource("ontopia-publication.sql")
           .getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
+      // Validate the actual locked delta before committing any effects, including the outbox.
+      var retired = db.queryForList("select old_id from d180_delta where outcome='RETIRED'", UUID.class);
+      if (!plan.removals.containsAll(retired)) throw new IllegalStateException("ONTOPIA_REMOVAL_UNPROVEN");
+      if (retired.size() >= 2 && Boolean.TRUE.equals(db.queryForObject("""
+          select count(*) filter(where outcome='RETIRED') >= 2
+             and 4 * count(*) filter(where outcome='RETIRED') > count(*)
+          from d180_delta where consumer_count>0 and outcome in ('RETIRED','UNCHANGED','CHANGED')
+          """, Boolean.class))) throw new IllegalStateException("ONTOPIA_ABNORMAL_LOSS");
     } catch (java.io.IOException missing) {
       throw new IllegalStateException("ONTOPIA_SQL_MISSING", missing);
     }
