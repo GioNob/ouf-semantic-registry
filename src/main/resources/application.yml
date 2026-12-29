@@ -129,6 +129,7 @@ ouf:
         tenant: ${OUF_SEM_DISCOVERY_SELFCHECK_TENANT:}
     discovery-worker:
       frame-id: ${OUF_DISCOVERY_WORKER_FRAME_ID:}
+      v32-provider-id: ${OUF_DISCOVERY_V32_PROVIDER_ID:}
       enabled: ${OUF_DISCOVERY_WORKER_ENABLED:true}
       fixed-delay: ${OUF_DISCOVERY_WORKER_DELAY:2s}
 

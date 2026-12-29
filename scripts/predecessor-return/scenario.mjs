@@ -7,6 +7,9 @@ import { classes, encoded, issuer, key, ontology, resources, retryAfterIntent, r
 const base = 'http://127.0.0.1:8080';
 const phase = process.argv[2];
 const predecessorSchema = Number(process.argv[3]);
+const legacy = phase === 'baseline' || phase === 'return';
+const provider = legacy ? process.env.PREDECESSOR_PROVIDER_ID : 'first';
+assert.ok(provider, 'Expected a configured discovery provider');
 const rdf = resources('/ontopia');
 const cap = name => 'ouf.semantic.' + name;
 
@@ -32,6 +35,7 @@ function delegated(domain, route, capability, scope, args, {actor = 'HUMAN', com
   const receipt = {v: 1, purpose, method: 'POST', path, capability: cap(capability), iat: now, exp: now + 30,
     issuer, audience: 'gateway', workload: 'workload', subject, tenant: 'tenant-a', acr: '1', roles: '', scope};
   const headers = {};
+  if (route === 'discovery/request' && !legacy) receipt.termsOrigin = 'MCP_ONBOARDING_METADATA_V1';
   if (proposal) {
     Object.assign(envelope, {Identity: {PrincipalID: 'agent', TenantID: 'tenant-a', ActorType: actor}, IdempotencyKey: commandKey});
     Object.assign(receipt, {actor, idempotencyKey: commandKey});
@@ -52,8 +56,10 @@ function proposal(route, args, commandKey = randomUUID()) {
     {actor: adoption ? 'HUMAN' : 'AI_AGENT', commandKey, operation: 'COMMAND'});
 }
 
-function requestDiscovery(args) {
-  return delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), args, {operation: 'COMMAND'});
+function requestDiscovery({meaningTerms, ...args}, subject) {
+  // V32 has no terms field. Preserve the original intent, key and subject on both replays.
+  if (!legacy) args.meaningTerms = meaningTerms;
+  return delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), args, {operation: 'COMMAND', subject});
 }
 
 async function discover(uri) {
@@ -63,7 +69,7 @@ async function discover(uri) {
     const status = await delegated('discovery', 'discovery/status', 'discovery.status', cap('discovery'), {requestId});
     if (status.state === 'SUCCEEDED') {
       const rows = await delegated('discovery', 'discovery/candidates', 'discovery.candidates', cap('discovery'), {requestId});
-      const match = rows.find(row => row.canonical_uri === uri && row.provider_id === 'first');
+      const match = rows.find(row => row.canonical_uri === uri && row.provider_id === provider);
       assert.ok(match, 'Expected discovered class ' + uri);
       if (phase === 'candidate') writeFileSync('/state/discovery.json', JSON.stringify({args, requestId}));
       return {requestId, candidateId: match.candidate_id};
@@ -75,14 +81,14 @@ async function discover(uri) {
   throw new Error('Discovery deadline');
 }
 
-function retryAfterDiscovery(route, capability, args, operation = 'READ') {
+function retryAfterDiscovery(route, capability, args) {
   return delegated('discovery', 'discovery/' + route, capability, cap('discovery'), args,
-    {subject: retryAfterSubject, operation});
+    {subject: retryAfterSubject});
 }
 
 async function seedRetryAfter() {
   const args = {requestedArtifactType: 'CLASS', intent: retryAfterIntent, meaningTerms: [retryAfterIntent], preferredLanguages: ['it'], idempotencyKey: randomUUID()};
-  const {requestId} = await retryAfterDiscovery('request', 'discovery', args, 'COMMAND');
+  const {requestId} = await requestDiscovery(args, retryAfterSubject);
   for (let i = 0; i < 60; i++) {
     const status = await retryAfterDiscovery('status', 'discovery.status', {requestId});
     if (status.recoveryState === 'PAUSED_EXHAUSTED') {
@@ -115,7 +121,7 @@ async function checkRetryAfter(args, status, schema, expectedState) {
     // V28 keeps a finite compatibility value for the predecessor's status SQL.
     assert.equal(millis(nextAttemptAt), millis(budgetDeadline));
   }
-  assert.deepEqual(await retryAfterDiscovery('request', 'discovery', args, 'COMMAND'), status);
+  assert.deepEqual(await requestDiscovery(args, retryAfterSubject), status);
   const page = await retryAfterDiscovery('candidates', 'discovery.candidates',
     {requestId, ...(schema >= 24 ? {includeState: true} : {}), ...(schema >= 25 ? {limit: 1} : {})});
   if (schema >= 24) {

@@ -68,6 +68,12 @@ public class DiscoveryJobService {
     if(selfcheck!=null)policy.put("selfcheck",selfcheck);
     var fingerprint=fingerprintV2(request);
     policy.put("requestFingerprint",fingerprint);
+    String column=(String)fingerprint.get("sha256");
+    String previousId=discovery.v32ProviderId();
+    if(previousId!=null && request.representableInV32(previousId,json.valueToTree(policy.get("admittedProviderIds")))){
+      policy.put("v32ProviderId",previousId);
+      column=v32Fingerprint(request,previousId);
+    }
     UUID id=UUID.randomUUID();
     var inserted=db.sql("""
         insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,preferred_languages,state,
@@ -78,7 +84,7 @@ public class DiscoveryJobService {
         """)
       .param("id",id).param("type",type).param("intent",intent).param("languages",languages.toArray(String[]::new))
       .param("policy",write(policy))
-      .param("actor",actor).param("key",keyHash).param("fingerprint",fingerprint.get("sha256"))
+      .param("actor",actor).param("key",keyHash).param("fingerprint",column)
       .query(UUID.class).list();
     if(!inserted.isEmpty())discovery.completeLocalOnly(id,actor,policy);
     return inserted.isEmpty()?replay(existing(actor,keyHash).getFirst(),request,actor):status(id,actor);
@@ -98,6 +104,15 @@ public class DiscoveryJobService {
   }
 
   private record RequestIdentity(String type,String intent,List<String> languages,SemanticDiscoveryProvider.Context context){
+    // The verified terms must be recoverable word for word from the legacy intent.
+    // No local hit, additional context or multi-source search can use this projection.
+    boolean representableInV32(String provider,JsonNode admitted){
+      return provider!=null && provider.matches("[A-Za-z0-9._-]{1,64}") && !DiscoverySourcePolicy.mirrorId(provider)
+          && admitted.isArray() && admitted.size()==1 && admitted.get(0).isTextual() && !admitted.get(0).asText().isBlank()
+          && context.verifiedTerms() && intent.equals(String.join(" ",context.meaningTerms()))
+          && context.classTerms().isEmpty() && context.rowClass()==null
+          && context.sampleValues().isEmpty() && context.description()==null;
+    }
     List<Object> arguments(){
       var args=new ArrayList<Object>(List.of(type,intent,languages));
       if(context.present())args.add(context);
@@ -106,6 +121,9 @@ public class DiscoveryJobService {
   }
   private Map<String,Object> fingerprintV2(RequestIdentity request){
     return Map.of("version",2,"sha256",hash(write(request.arguments())));
+  }
+  private String v32Fingerprint(RequestIdentity request,String provider){
+    return hash(write(List.of(request.type(),request.intent(),request.languages(),List.of(provider))));
   }
   private List<Map<String,Object>> existing(String actor,String key){
     return db.sql("""
@@ -128,6 +146,11 @@ public class DiscoveryJobService {
       var fingerprint=fingerprintV2(request);
       if(!json.valueToTree(fingerprint).equals(policy.get("requestFingerprint")))return false;
       var column=row.get("request_fingerprint");
+      if(policy.has("v32ProviderId")){
+        String provider=policy.get("v32ProviderId").textValue();
+        return !policy.has("legacyProviderIds") && request.representableInV32(provider,policy.path("admittedProviderIds"))
+            && v32Fingerprint(request,provider).equals(column);
+      }
       if(!policy.has("legacyProviderIds"))return fingerprint.get("sha256").equals(column);
       // V55 wrote a second digest including its sorted inventory. Verify both
       // from the original evidence, independently of today's configured sources.

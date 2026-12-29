@@ -33,6 +33,7 @@ public class DiscoveryService {
   private static final String NO_CANDIDATE="NO_CREDIBLE_CANDIDATE";
   private final DiscoveryRecovery machine;
   private final DiscoveryFrame frame;
+  private final String v32ProviderId;
   private final boolean mirrorRejected;
   private final ProviderCapacityProfile capacity;
   private final TransactionTemplate transactions;
@@ -74,16 +75,24 @@ public class DiscoveryService {
       @Value("${ouf.semantic.providers.source-policy:MIRROR_THEN_LIVE}") DiscoverySourcePolicy sourcePolicy,
       DiscoveryRecoveryPolicy recovery,
       @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId,
+      @Value("${ouf.semantic.discovery-worker.v32-provider-id:}") String v32ProviderId,
       @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean publish,
       @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publicationPolicy){
     this(db,java.util.stream.Stream.concat(providers.stream(),inventory.entries().stream()).toList(),
-        parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,publish,publicationPolicy);
+        parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,publish,publicationPolicy,v32ProviderId);
   }
   public List<SemanticDiscoveryProvider> providers(){return sourcePolicy.select(providers);}
 
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
       DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery,String frameId,boolean publish,String publicationPolicy){
+    this(db,providers,parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,publish,publicationPolicy,"");
+  }
+  DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
+      TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
+      DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery,String frameId,boolean publish,String publicationPolicy,
+      String v32ProviderId){
+    this.v32ProviderId=v32ProviderId;
     this.capacity=capacity;
     this.recovery=recovery;
     String workerVersion=build==null?null:build.getVersion();
@@ -99,6 +108,7 @@ public class DiscoveryService {
         .map(p->List.of(p.providerId(),p.enabled(),p.configurationIdentity())).toList();
     // Preserve the historical digest when off. Changing D-180 authority requires a D-141 frame transition.
     Object authority=publish ? List.of(frameId,"ontopia-publication",publicationPolicy) : frameId;
+    if(!v32ProviderId.isEmpty())authority=List.of(authority,"v32-provider",v32ProviderId);
     frame=new DiscoveryFrame(db,DiscoveryJobService.hash(write(List.of("discovery-frame-v1",
         authority,Objects.toString(workerVersion,""),sourcePolicy.name(),capacity.toString(),recovery.toString(),inventory))));
   }
@@ -120,6 +130,13 @@ public class DiscoveryService {
   DiscoveryRecoveryPolicy recoveryPolicy(){return recovery;}
 
   public String configurationDigest(){return frame.digest();}
+  // Only an explicitly mapped, single live source can represent the V32 selection.
+  String v32ProviderId(){
+    if(v32ProviderId.isEmpty())return null;
+    var sources=enabledProviders(providers);
+    return sources.size()==1 && sources.getFirst() instanceof SemanticDiscoveryProvider.GatewayCatalog
+        ?v32ProviderId:null;
+  }
   private List<SemanticDiscoveryProvider> enabledProviders(List<SemanticDiscoveryProvider> configured){
     return sourcePolicy.select(configured)
         .stream().filter(SemanticDiscoveryProvider::enabled).toList();

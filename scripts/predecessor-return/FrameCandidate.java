@@ -54,11 +54,13 @@ public class FrameCandidate {
           'PENDING',?,idempotency_key_hash,request_fingerprint,jsonb_build_object(
             'frameGeneration',provider_policy->'frameGeneration','frameDigest',provider_policy->'frameDigest',
             'admittedProviderIds',provider_policy->'admittedProviderIds',
-            'legacyProviderIds',provider_policy->'legacyProviderIds',
+            'discoveryContext',provider_policy->'discoveryContext',
+            'v32ProviderId',provider_policy->'v32ProviderId',
             'requestFingerprint',provider_policy->'requestFingerprint')
         from ouf_sem.discovery_request where state='SUCCEEDED'
           and provider_policy->'requestFingerprint'->>'version'='2'
           and provider_policy->'admittedProviderIds'='["first"]'::jsonb
+          and provider_policy->'discoveryContext'->>'verifiedTerms'='true'
         """).param(actor).update();
     if (rows != 1) throw new AssertionError("Expected one successful candidate discovery");
   }

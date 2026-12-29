@@ -10,6 +10,9 @@ fi
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(git rev-parse --show-toplevel)"
+previous_env="$root/src/test/resources/discovery/predecessor-v32.env"
+previous_provider="$(sed -n 's/^OUF_DISCOVERY_LOGICAL_PROVIDER_ID=//p' "$previous_env")"
+[[ "$previous_provider" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
 tmp="$(mktemp -d)"
 db="semantic-return-db-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 fixture="$db-fixture"
@@ -79,21 +82,30 @@ test_db=(-e OUF_SEM_DB_URL=jdbc:postgresql://127.0.0.1:5432/semantic -e OUF_SEM_
 create_app() {
   local name="$1" image="$2"
   shift 2
+  local -a provider
+  if [[ "$name" == "$previous" ]]; then
+    provider=(--env-file "$previous_env")
+  else
+    provider=(
+      -e OUF_DISCOVERY_V32_PROVIDER_ID="$previous_provider"
+      -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_ID=first -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_NAME=Fixture
+      -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_AUTHORITY=HIGH -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_ORDER=1
+      -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_PROFILE=sparql-v1 -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_GATEWAYBASEURL=https://127.0.0.1:9443
+      -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_SEARCHPATH=/search -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_FETCHPATH=/fetch
+      -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_HLAZY_GRAPH=https://catalog.example/graph
+      -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_NAMESPACEPREFIXES=https://w3id.org/italia/onto/
+      -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_PROBETERM=latitudine -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_PROBERESOURCE=https://w3id.org/italia/onto/CLV/lat
+      -e OUF_LIVE_CATALOG_GATEWAY_AUTH_ENABLED=true -e OUF_LIVE_CATALOG_TOKEN_ENDPOINT=https://127.0.0.1:9443/token
+      -e OUF_LIVE_CATALOG_CLIENT_ID=semantic-ci -e OUF_LIVE_CATALOG_CLIENT_SECRET_FILE=/fixture/provider
+      -e OUF_LIVE_CATALOG_WORKLOAD_SCOPE=fixture.invoke
+    )
+  fi
   docker create "${shared[@]}" --name "$name" -v "$tmp/fixture:/fixture:ro" \
     -e SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/application.properties \
     -e SPRING_FLYWAY_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_GROUP_CUTOVER_INCLUDE=livenessState,readinessState,db \
     "${test_db[@]}" \
     -e OUF_DISCOVERY_WORKER_ENABLED=true -e OUF_DISCOVERY_WORKER_DELAY=500ms \
-    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_ID=first -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_NAME=Fixture \
-    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_AUTHORITY=HIGH -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_ORDER=1 \
-    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_PROFILE=sparql-v1 -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_GATEWAYBASEURL=https://127.0.0.1:9443 \
-    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_SEARCHPATH=/search -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_FETCHPATH=/fetch \
-    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_HLAZY_GRAPH=https://catalog.example/graph \
-    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_NAMESPACEPREFIXES=https://w3id.org/italia/onto/ \
-    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_PROBETERM=latitudine -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_PROBERESOURCE=https://w3id.org/italia/onto/CLV/lat \
-    -e OUF_LIVE_CATALOG_GATEWAY_AUTH_ENABLED=true -e OUF_LIVE_CATALOG_TOKEN_ENDPOINT=https://127.0.0.1:9443/token \
-    -e OUF_LIVE_CATALOG_CLIENT_ID=semantic-ci -e OUF_LIVE_CATALOG_CLIENT_SECRET_FILE=/fixture/provider \
-    -e OUF_LIVE_CATALOG_WORKLOAD_SCOPE=fixture.invoke \
+    "${provider[@]}" \
     -e JAVA_TOOL_OPTIONS='-Djavax.net.ssl.trustStore=/fixture/trust.p12 -Djavax.net.ssl.trustStorePassword=fixture-only' \
     "$@" "$image" >/dev/null
 }
@@ -124,7 +136,7 @@ exercise() {
   [[ "$(docker inspect --format '{{.Image}}' "$name")" == "$id" && "$(db_identity)" == "$database" ]]
   docker start "$name" >/dev/null
   note "$phase started on image $id"
-  docker exec "$fixture" node /driver/scenario.mjs "$phase" "$@"
+  docker exec -e PREDECESSOR_PROVIDER_ID="$previous_provider" "$fixture" node /driver/scenario.mjs "$phase" "$@"
   note "$phase passed readiness and HTTP scenario"
 }
 
@@ -248,8 +260,9 @@ no_legacy_claims() {
   [[ "$(sql "select ouf_sem.discovery_quiescent() from ouf_sem.discovery_frame
     where generation=1 and state='ACTIVE' and configuration_digest='LEGACY'")" == t ]]
   # Probe both historical ABIs without committing a claim even on regression.
-  [[ "$(sql "begin; select count(*) from ouf_sem.claim_discovery_owner_job(array['first']::text[]);
-    select count(*) from ouf_sem.claim_discovery_job('ci-predecessor',120); rollback")" == $'0\n0' ]]
+  [[ "$(sql "begin; select count(*) from ouf_sem.claim_discovery_owner_job(array['$previous_provider']::text[]);
+    select count(*) from ouf_sem.claim_discovery_owner_job(array['first']::text[]);
+    select count(*) from ouf_sem.claim_discovery_job('ci-predecessor',120); rollback")" == $'0\n0\n0' ]]
 }
 frame_jobs() {
   sql "select to_jsonb(r) from ouf_sem.discovery_request r
