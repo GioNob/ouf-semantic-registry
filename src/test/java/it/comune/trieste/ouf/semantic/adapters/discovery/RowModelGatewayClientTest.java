@@ -12,6 +12,71 @@ import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.Test;
 
 public class RowModelGatewayClientTest {
+  @Test void freshIssuerAndGatewayEvidenceMustShareOneVerifiedSigner(
+      @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
+    var file = java.nio.file.Files.writeString(temp.resolve("fixture"), "synthetic");
+    if (java.nio.file.Files.getFileStore(file).supportsFileAttributeView("posix"))
+      java.nio.file.Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    var origin = java.net.URI.create("https://gateway.invalid/row-model/");
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant", "owner", temp.resolve("release"), temp.resolve("catalog"), origin.resolve("attest"),
+        origin.resolve("catalog-changed"), java.net.URI.create("https://iam.invalid/token"), "fixture", file);
+    var iam = it.comune.trieste.ouf.semantic.application.TlsIdentityTest.verified("primo");
+    var peer = it.comune.trieste.ouf.semantic.application.TlsIdentityTest.verified("rinnovato");
+    X509Certificate ca;
+    try (var in = getClass().getResourceAsStream("/vettori/ca.pem")) {
+      ca = (X509Certificate) java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(in);
+    }
+    assertThatThrownBy(() -> TlsPeers.proof(iam,peer,new X509Certificate[0]))
+        .isInstanceOf(java.security.GeneralSecurityException.class);
+    var issuer = mock(SSLSession.class);
+    var gateway = mock(SSLSession.class);
+    when(issuer.getPeerCertificates()).thenReturn(new X509Certificate[]{iam});
+    when(gateway.getPeerCertificates()).thenReturn(new X509Certificate[]{peer});
+    when(gateway.getLocalCertificates()).thenReturn(new X509Certificate[]{iam});
+    HttpResponse<byte[]> token = mock(HttpResponse.class), head = mock(HttpResponse.class);
+    when(token.sslSession()).thenReturn(Optional.of(issuer));
+    when(head.sslSession()).thenReturn(Optional.of(gateway));
+    when(head.statusCode()).thenReturn(204);
+    when(token.statusCode()).thenReturn(200);
+    when(token.headers()).thenReturn(java.net.http.HttpHeaders.of(
+        java.util.Map.of("Content-Type",java.util.List.of("application/json")), (k,v) -> true));
+    when(token.body()).thenReturn("""
+        {"access_token":"synthetic","token_type":"Bearer","expires_in":300,"scope":"ouf.onboarding.row-model.evidence.read"}
+        """.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    var calls = new java.util.ArrayList<String>();
+    var clients = new java.util.HashMap<String,java.net.http.HttpClient>();
+    try (var tls = mockStatic(TlsPeers.class, CALLS_REAL_METHODS);
+         var http = mockStatic(BoundedResponseBody.class)) {
+      tls.when(TlsPeers::anchors).thenReturn(new X509Certificate[]{ca});
+      http.when(() -> BoundedResponseBody.send(any(),any(),anyInt())).thenAnswer(call -> {
+        var request = call.getArgument(1, java.net.http.HttpRequest.class);
+        calls.add(request.method());
+        var client = call.getArgument(0, java.net.http.HttpClient.class);
+        assertThat(clients.computeIfAbsent(request.method(), k -> client)).isSameAs(client);
+        if (request.method().equals("POST")) {
+          assertThat(request.uri()).isEqualTo(settings.tokenEndpoint());
+          return token;
+        }
+        assertThat(request.uri()).isEqualTo(origin.resolve("/"));
+        assertThat(request.headers().map().keySet()).containsOnly("Cache-Control");
+        return head;
+      });
+      var client = new RowModelGatewayClient(settings,new com.fasterxml.jackson.databind.ObjectMapper(),true);
+      var expected = new RowModelGateway.TlsProof(TlsPeers.fingerprint(iam),TlsPeers.fingerprint(peer),TlsPeers.fingerprint(ca));
+      assertThat(client.tlsProbe()).isEqualTo(expected);
+      assertThat(client.tlsProbe()).isEqualTo(expected);
+      when(head.statusCode()).thenReturn(503);
+      assertThatThrownBy(client::tlsProbe).isInstanceOf(RowModelGateway.Rejected.class);
+      when(head.statusCode()).thenReturn(204);
+      when(head.sslSession()).thenReturn(Optional.empty());
+      assertThatThrownBy(client::tlsProbe).isInstanceOf(RowModelGateway.Rejected.class);
+      when(token.sslSession()).thenReturn(Optional.empty());
+      assertThatThrownBy(client::tlsProbe).isInstanceOf(RowModelGateway.Rejected.class);
+      assertThat(calls).containsExactly("POST","HEAD","POST","HEAD","POST","HEAD","POST","HEAD","POST");
+    }
+  }
+
   @Test void componentScanStartsWithRemoteModuleOff() {
     try (var context = new org.springframework.context.annotation.AnnotationConfigApplicationContext()) {
       context.register(it.comune.trieste.ouf.semantic.application.RowModelRemoteConfiguration.class);

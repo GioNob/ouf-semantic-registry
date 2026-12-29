@@ -136,6 +136,30 @@ public class ReviewBatchService {
         and not exists(select from ouf_sem.review_batch_item i where i.review_batch_id=b.review_batch_id)
         """).param("ids",locked.collections()).update();
   }
+  // Members are locked. Use the same order as the card and submit_review_batch, including ties.
+  // For a resubmission the original card, not a subsequently edited draft, defines the group.
+  static void requireWholeEnums(JdbcClient db, UUID batch, java.util.function.BiPredicate<Integer,UUID> selected) {
+    var members=db.sql("""
+        select i.revision_id,case when a.origin_kind='OUF' then
+          case when a.artifact_type='VOCABULARY' then a.semantic_id
+               when a.artifact_type in ('PROPERTY','CONCEPT') then
+                 coalesce(i.submitted_content->'definition_json',r.definition_json)->>'vocabularyRef'
+          end end scheme
+        from ouf_sem.review_batch_item i join ouf_sem.artifact_revision r using(revision_id)
+        join ouf_sem.semantic_artifact a on a.artifact_id=i.artifact_id
+        where i.review_batch_id=:id order by i.added_at,i.revision_id
+        """).param("id",batch).query().listOfRows();
+    var groups=new HashMap<String,Boolean>();
+    for(int i=0;i<members.size();i++) {
+      var member=members.get(i);
+      if(!(member.get("scheme") instanceof String scheme)) continue;
+      boolean included=selected.test(i,(UUID)member.get("revision_id"));
+      var prior=groups.putIfAbsent(scheme,included);
+      if(prior!=null && prior!=included)
+        throw new ReviewBatchProblem("ENUM_INCOMPLETE",Map.of("reviewBatchId",batch));
+    }
+  }
+
   private UUID submit(String tenant,String actor,Review cmd,String correlation) {
     UUID id=cmd.reviewBatchId();
     boolean resubmit="RESUBMIT".equals(cmd.batchAction());
@@ -174,9 +198,14 @@ public class ReviewBatchService {
           from ouf_sem.review_batch_readiness where review_batch_id=:id and revision_id in (:revisions) and reason is null
           """).param("id",id).param("next",next).param("revisions",locked.revisions()).update();
       if(n==0) throw new ReviewBatchProblem("EMPTY",Map.of("reviewBatchId",id));
+      var ready=db.sql("select revision_id from ouf_sem.review_batch_item where review_batch_id=:id")
+          .param("id",next).query(UUID.class).set();
+      requireWholeEnums(db,id,(i,revision)->ready.contains(revision));
+      memberCount=n;
       id=next;
     }
     var prepared=cards.prepare(id,resubmit?100:config.maxItems());
+    if(prepared.size()<memberCount) requireWholeEnums(db,id,(i,revision)->i<prepared.size());
     var failures=db.sql("""
         select revision_id as "revisionId",reason,row_version as "rowVersion" from
         (select * from ouf_sem.review_batch_readiness where review_batch_id=:id order by added_at,revision_id limit :cap) selected

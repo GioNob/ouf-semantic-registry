@@ -104,6 +104,35 @@ public final class OntopiaValuesV2 {
     if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
     var entry = values.entry(member.iri());
     String version = OntopiaSnapshotBuilder.sourceVersion(entry.definition().sourceFile());
+    var item = description(direct,member,entry,level);
+    var ids = new LinkedHashSet<ObjectNode>();
+    var refs = new LinkedHashSet<ObjectNode>();
+    var periods = item.putArray("intervals");
+    var root = rows.get(new Id(version,member.iri()));
+    try {
+      if (root!=null) projectLinks(version,root,refs,ids,periods);
+    } catch (InvalidLink defect) {
+      ids.clear();
+      refs.clear();
+      periods.removeAll().addObject().put("from","INVALID").putNull("until");
+    }
+    ids.forEach(item.putArray("identifiers")::add);
+    refs.forEach(item.putArray("identities")::add);
+    return item;
+  }
+
+  public static Iterable<JsonNode> published(Direct direct, boolean third) {
+    return () -> direct.members().stream().<JsonNode>map(member -> {
+      var item = description(direct,member,null,null);
+      item.putArray("identifiers");
+      item.putArray("identities");
+      item.putArray("intervals");
+      if (third) member.broader().forEach(item.putArray("parents")::add);
+      return item;
+    }).iterator();
+  }
+
+  private static ObjectNode description(Direct direct, CodelistValues.Member member, OntopiaIndex.Entry entry, String level) {
     var item = JSON.createObjectNode().put("iri",member.iri());
     member.types().forEach(item.putArray("types")::add);
     member.notations().forEach(item.putArray("notations")::add);
@@ -119,21 +148,7 @@ public final class OntopiaValuesV2 {
     var labels = item.putArray("labels");
     for (var label : member.labels()) if (!label.kind().equals("RDFS"))
       labels.addObject().put("kind",label.kind()).put("language",label.language()).put("value",label.text());
-    var ids = new LinkedHashSet<ObjectNode>();
-    var refs = new LinkedHashSet<ObjectNode>();
-    var periods = item.putArray("intervals");
-    var root = rows.get(new Id(version,member.iri()));
-    try {
-      if (root!=null) projectLinks(version,root,refs,ids,periods);
-    } catch (InvalidLink defect) {
-      // The closed format counts invalid intervals. A non-date makes the entry
-      // unusable even for rules where a missing interval would be admissible.
-      ids.clear();
-      refs.clear();
-      periods.removeAll().addObject().put("from","INVALID").putNull("until");
-    }
-    ids.forEach(item.putArray("identifiers")::add);
-    refs.forEach(item.putArray("identities")::add);
+
     return item;
   }
 

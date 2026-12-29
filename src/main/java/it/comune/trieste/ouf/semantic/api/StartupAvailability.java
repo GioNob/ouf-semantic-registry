@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.semantic.api;
 
 import it.comune.trieste.ouf.semantic.application.StartupDatabase;
+import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import jakarta.servlet.Filter;
 import jakarta.servlet.http.*;
 import java.sql.SQLException;
@@ -17,6 +18,62 @@ import org.springframework.scheduling.annotation.Scheduled;
 // The usual name: health groups chosen by an installation refer to "db".
 @Configuration(value="dbHealthIndicator", proxyBeanMethods=false)
 class StartupAvailability implements HealthIndicator, ApplicationRunner {
+  private static final String CHALLENGE = "OUF-TLS-Challenge";
+  @org.springframework.beans.factory.annotation.Value("${ouf.semantic.tls.renewer-sha256:}")
+  String renewer;
+  @org.springframework.beans.factory.annotation.Autowired
+  ObjectProvider<RowModelGateway> gateway;
+  private long nextProbe = System.nanoTime();
+
+  private synchronized boolean admit() {
+    long now = System.nanoTime();
+    if (now - nextProbe < 0) return false;
+    nextProbe = now + java.time.Duration.ofSeconds(15).toNanos();
+    return true;
+  }
+
+  private boolean authorized(HttpServletRequest request) {
+    if (!request.isSecure() || renewer == null || !renewer.matches("[a-f0-9]{64}")
+        || !(request.getAttribute("jakarta.servlet.request.X509Certificate")
+            instanceof java.security.cert.X509Certificate[] chain) || chain.length == 0) return false;
+    try {
+      chain[0].checkValidity();
+      return renewer.equals(java.util.HexFormat.of().formatHex(
+          java.security.MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded())));
+    } catch (java.security.GeneralSecurityException invalid) { return false; }
+  }
+
+  private boolean challenge(HttpServletRequest request, HttpServletResponse response) {
+    response.setHeader("Cache-Control", "no-store");
+    if (!authorized(request)) {
+      response.setStatus(403);
+      return false;
+    }
+    String nonce = request.getHeader(CHALLENGE);
+    if (!"GET".equals(request.getMethod()) || request.getQueryString() != null
+        || request.getContentLengthLong() > 0 || request.getHeader("Transfer-Encoding") != null
+        || !nonce.matches("[0-9a-f]{32}") || !java.util.Collections.list(request.getHeaders(CHALLENGE)).equals(java.util.List.of(nonce))) {
+      response.setStatus(400);
+      return false;
+    }
+    if (!admit()) {
+      response.setHeader("Retry-After", "15");
+      response.setStatus(429);
+      return false;
+    }
+    try {
+      var proof = gateway.getObject().tlsProbe();
+      response.setHeader("OUF-TLS-iam", proof.iam());
+      response.setHeader("OUF-TLS-gateway", proof.gateway());
+      response.setHeader("OUF-TLS-ca", proof.authority());
+      response.setHeader(CHALLENGE, nonce);
+      return true;
+    } catch (RuntimeException unavailable) {
+      response.setStatus(503);
+      return false;
+    }
+  }
+
   final StartupCheck database;
   private final IamKeys iam;
   private volatile boolean observing;
@@ -67,6 +124,8 @@ class StartupAvailability implements HealthIndicator, ApplicationRunner {
     Filter filter = (request, response, chain) -> {
       var r = (HttpServletRequest) request;
       var path = r.getRequestURI().substring(r.getContextPath().length());
+      if (path.equals("/actuator/health/readiness") && r.getHeader(CHALLENGE) != null
+          && !challenge(r, (HttpServletResponse) response)) return;
       if (path.equals("/actuator/health") || path.startsWith("/actuator/health/")
           || database.result().started() && iamReady()) {
         chain.doFilter(request, response);

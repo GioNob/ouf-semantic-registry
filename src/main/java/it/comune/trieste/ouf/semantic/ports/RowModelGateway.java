@@ -22,6 +22,14 @@ public interface RowModelGateway {
   }
 
   default boolean readerProbe(String scope, String cause) { return false; }
+
+  record TlsProof(String iam, String gateway, String authority) {
+    public TlsProof {
+      for (String pin : java.util.List.of(iam, gateway, authority))
+        if (!pin.matches("[0-9a-f]{64}")) throw new IllegalArgumentException();
+    }
+  }
+  default TlsProof tlsProbe() { throw new UnsupportedOperationException(); }
   byte[] csvEvidence(byte[] body);
   byte[] attest(byte[] body);
   void catalogChanged(byte[] body);

@@ -21,25 +21,28 @@ import org.springframework.stereotype.Service;
 @Service
 @ConditionalOnProperty(name="ouf.semantic.column-meaning-enabled",havingValue="true")
 public class ColumnSearch implements AutoCloseable {
-  private static final String ACTIVE = """
+  static final String ACTIVE = """
       from ouf_sem.semantic_publication_member m
       join ouf_sem.semantic_publication_set s using(publication_set_id)
       join ouf_sem.artifact_revision r using(revision_id)
       join ouf_sem.artifact_active_revision ar using(artifact_id,revision_id)
       join ouf_sem.semantic_artifact a on a.artifact_id=r.artifact_id and a.semantic_id=m.semantic_id
       """;
-  private static final String FILTER = """
+  static final String FILTER = """
       where m.publication_set_id=? and s.status='PUBLISHED' and a.retired_at is null
-        and r.lifecycle_status='ACTIVE' and a.artifact_type in ('CLASS','PROPERTY')
+        and r.lifecycle_status='ACTIVE'
       """;
+  private static final String COLUMNS = FILTER + " and a.artifact_type in ('CLASS','PROPERTY')";
   private static final String SOURCES = """
       select a.semantic_id,a.artifact_type,r.revision_id,r.semantic_version,r.label_json,
              r.definition_json,rdf.content_bytes,rdf.media_type,rdf.content_hash,
              case when o.proof<>'{}'::jsonb then o.proof || jsonb_build_object('revision',r.revision_id) end proof
       """ + ACTIVE + PublishedReferences.JOIN + """
       left join ouf_sem.ontopia_revision o on o.revision_id=r.revision_id
-      """ + FILTER;
-  record Key(UUID set, String generation, Map<String,UUID> revisions) {}
+      """ + COLUMNS;
+  record Key(UUID set, String generation, Map<String,UUID> revisions, int publishedCount) {
+    Key(UUID set, String generation, Map<String,UUID> revisions) { this(set,generation,revisions,0); }
+  }
   /** Queued or building until ready. A failure of any kind only pauses it until next. */
   private static final class Job {
     volatile ColumnIndex ready;
@@ -78,11 +81,13 @@ public class ColumnSearch implements AutoCloseable {
 
   Key key(UUID set, Predicate<UUID> visible) {
     var authorized = new HashMap<String,UUID>();
-    db.query("select a.artifact_id,a.semantic_id,r.revision_id " + ACTIVE + FILTER,(RowCallbackHandler) row -> {
+    db.query("select a.artifact_id,a.semantic_id,r.revision_id " + ACTIVE + COLUMNS,(RowCallbackHandler) row -> {
       if (visible.test(row.getObject(1,UUID.class)))
         authorized.put(row.getString(2),row.getObject(3,UUID.class));
     },set);
-    return new Key(set,catalog.snapshot().view().generation(),Map.copyOf(authorized));
+    var release = catalog.snapshot();
+    return new Key(set,release.view().generation(),Map.copyOf(authorized),
+        release.evaluator()==null ? 0 : release.evaluator().second().publishedCount());
   }
 
   public ColumnMeaning.Response search(ColumnMeaning.Request request, Predicate<UUID> visible) {

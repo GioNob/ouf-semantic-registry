@@ -58,7 +58,7 @@ class LiveCatalogTest {
     RowModelMirror.load(dir, turtle);
     config = RowModelMirror.settings(dir);
     var data = JSON.createObjectNode().put("version", "v4").put("publicationSetId", first.toString());
-    data.put("turtle", "").putArray("valueMaps").add("map");
+    data.put("turtle", "").putArray("valueMaps");
     Files.writeString(catalog, canonical(data));
     Files.writeString(pins, JSON.createObjectNode().put("epoch", epoch).put("catalogHash", hash(data))
         .put("mirrorManifestSha256", config.manifestSha256()).toString());
@@ -86,6 +86,65 @@ class LiveCatalogTest {
     var worker = new RowModelCatalog(pins, catalog, config, outbox, null, attempts, source);
     assertThatThrownBy(worker::poll).isExactlyInstanceOf(Unavailable.class);
     verify(outbox, never()).observe(any());
+  }
+
+  @Test void publishedMapIsPinnedInTheAdmittedManifest() {
+    var revision = UUID.randomUUID();
+    var definition = JSON.createObjectNode().put("targetVocabulary","urn:ouf:palette@"+first);
+    definition.putArray("entries").addObject().put("code","A").put("concept","urn:ouf:amber");
+    var row = new RowModelIndex.Published("urn:ouf:codes","VALUE_MAP",revision,"1.0.0",canonical(definition));
+    when(source.published(first)).thenReturn(List.of(row));
+    var worker = new RowModelCatalog(pins,catalog,config,outbox,null,attempts,source);
+    var release = worker.poll();
+    var manifest = read(release.manifest());
+    var expected = JSON.createObjectNode().put("valueMapRef","urn:ouf:codes@"+first)
+        .put("revisionId",revision.toString()).put("targetVocabulary",definition.get("targetVocabulary").asText())
+        .put("definitionSha256",SemanticReadService.definitionSha256(canonical(definition)));
+    expected.set("definition",definition);
+    assertThat(manifest.path("valueMaps")).anyMatch(expected::equals);
+    assertThat(hash(manifest)).isEqualTo(release.pins().catalogHash());
+    var base = release.installed();
+    when(source.latest()).thenReturn(new LiveCatalog.Head(first,1,new LiveCatalog.Previous(
+        release.pins().epoch(),base.epoch(),base.catalogHash(),base.mirrorManifestSha256(),first,1,release.pins().catalogHash())));
+    when(source.withdrawn(first,1)).thenReturn(true);
+    when(source.published(first)).thenReturn(List.of());
+    assertThatThrownBy(worker::snapshot).isInstanceOf(Temporary.class);
+    var withdrawn = worker.poll();
+    assertThat(read(withdrawn.manifest()).path("valueMaps")).isEmpty();
+    assertThat(withdrawn.pins().epoch()).isEqualTo(release.pins().epoch()+1);
+    assertThat(worker.snapshot()).isSameAs(withdrawn);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false,true})
+  void nativePropertyFollowsPublicationAndWithdrawal(boolean sameSet) {
+    var worker = new RowModelCatalog(pins,catalog,config,outbox,null,attempts,source);
+    var initial = worker.poll();
+    String iri = "urn:ouf:distance";
+    var revision = UUID.randomUUID();
+    var owner = new RowModelIndex.Subject(NS+"Strumento",false);
+    var rdf = """
+        <urn:ouf:distance> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#DatatypeProperty> .
+        <urn:ouf:distance> <http://www.w3.org/2000/01/rdf-schema#domain> <https://w3id.org/italia/onto/Orbite/Strumento> .
+        <urn:ouf:distance> <http://www.w3.org/2000/01/rdf-schema#range> <http://www.w3.org/2001/XMLSchema#integer> .
+        """;
+    when(source.published(second)).thenReturn(List.of(new RowModelIndex.Published(iri,"PROPERTY",revision,"1.0.0",rdf)));
+    when(source.latest()).thenReturn(new LiveCatalog.Head(second,2,new LiveCatalog.Previous(4,4,
+        initial.pins().catalogHash(),config.manifestSha256(),first,1)));
+    var updated = worker.poll();
+    assertThat(updated.evaluator().second().revision(iri)).isEqualTo(revision);
+    assertThat(updated.evaluator().second().literal(iri,owner,false)).containsExactly(CsvReaderProofs.XSD+"integer");
+    assertThat(initial.evaluator().second().revision(iri)).isNull();
+    if (sameSet) {
+      when(source.withdrawn(second,1)).thenReturn(true);
+      when(source.published(second)).thenReturn(List.of());
+      assertThatThrownBy(worker::snapshot).isInstanceOf(Temporary.class);
+    } else when(source.latest()).thenReturn(new LiveCatalog.Head(UUID.randomUUID(),3,new LiveCatalog.Previous(5,4,
+        initial.pins().catalogHash(),config.manifestSha256(),second,2)));
+    var retired = worker.poll();
+    assertThatThrownBy(() -> retired.evaluator().second().literal(iri,owner,false))
+        .isInstanceOfSatisfying(RowModelIndex.Violation.class,e -> assertThat(e.code).isEqualTo("PROPERTY_UNRESOLVED"));
+    assertThat(updated.evaluator().second().revision(iri)).isEqualTo(revision);
   }
 
   @Test void onlyPublicationChangesWhileServingOldPinAndReusingBothIndexes() throws Exception {

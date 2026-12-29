@@ -59,7 +59,8 @@ public final class RowModelCatalog {
       if (!configured.isEmpty()) return configured;
       String catalog = view.catalog().hash();
       var key = JSON.createArrayNode().add(scheme).add(catalog).add(view.generation());
-      UUID revision = UUID.nameUUIDFromBytes(canonical(key).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      UUID revision = evaluator.second().enumeration(property) ? evaluator.second().revision(scheme) : null;
+      if (revision == null) revision = UUID.nameUUIDFromBytes(canonical(key).getBytes(java.nio.charset.StandardCharsets.UTF_8));
       try {
         String edition = evaluator.second().edition(property, range, scheme, revision.toString());
         return List.of(new RowModelNegotiation.Vocabulary(catalog, view.generation(), property, range,
@@ -217,7 +218,11 @@ public final class RowModelCatalog {
         throw new Temporary();
       }
       var bytes = manifest(pins);
-      if (live != null) return follow(seen, pins);
+      if (live != null) {
+        var release = follow(seen, pins);
+        requireActive(release);
+        return release;
+      }
       if (cached == null || !pins.equals(cached.pins())) return legacyRefresh(pins, bytes);
       outbox.requireCurrent(cached);
       if (attempts != null && state.get() != seen) throw new Temporary();
@@ -228,6 +233,11 @@ public final class RowModelCatalog {
       if (attempts != null) state.compareAndSet(seen, new State(Phase.BUILDING, null, Instant.EPOCH));
       throw failure;
     }
+  }
+
+  private void requireActive(Release release) {
+    int count = release.evaluator().second().publishedCount();
+    if (count > 0 && live.withdrawn(release.view().catalog().publicationSetId(),count)) throw new Temporary();
   }
 
   // A lagging replica can serve an already admitted manifest with the same verified installation.
@@ -253,8 +263,10 @@ public final class RowModelCatalog {
         revision = head;
         continue;
       }
+      var rows = live.published(catalog.publicationSetId());
+      if (!data.path("valueMaps").equals(LiveCatalog.maps(catalog.publicationSetId(),rows))) throw new Temporary();
       var next = withProofs(new Release(new Pins(revision.epoch(), catalog.hash(), base.mirrorManifestSha256()),
-          revision.view(), bytes, cached.evaluator().rebind(catalog.hash()), base, live));
+          revision.view(), bytes, cached.evaluator().rebind(catalog.hash()), base, live),rows);
       if (state.compareAndSet(seen, new State(Phase.READY, next, Instant.EPOCH))) return next;
       var actual = state.get();
       if (actual.phase == Phase.READY && actual.release.revision().equals(revision)) return actual.release;
@@ -304,8 +316,8 @@ public final class RowModelCatalog {
         // revision instead of racing another catalog build for that same commit.
         if (publication != null && head.previous() != null && head.previous().epoch() > ready.pins().epoch())
           return snapshot();
-        if (head == null || head.target() == null || head.target().equals(ready.view().catalog().publicationSetId()))
-          return ready;
+        if (head == null || head.target() == null) return ready;
+        if (head.target().equals(ready.view().catalog().publicationSetId())) return ready;
       }
       return build(head);
     } catch (Exhausted spent) {
@@ -371,14 +383,15 @@ public final class RowModelCatalog {
         throw new Unavailable();
       var bytes = manifest(pins);
       var installed = pins;
-      var derived = head == null ? new LiveCatalog.Manifest(pins, bytes) : LiveCatalog.derive(pins, bytes, head);
+      var rows = head == null || head.target() == null ? List.<RowModelIndex.Published>of() : live.published(head.target());
+      var derived = head == null ? new LiveCatalog.Manifest(pins, bytes) : LiveCatalog.derive(pins, bytes, head, rows);
       var reuse = serving ? prior.release : current;
       // forCatalog rechecks both files before the admission transaction, even on a warm switch.
       var prepared = live == null && reuse != null && reuse.pins().equals(derived.pins()) ? reuse
           : load(derived.pins(), derived.bytes(), installed, live == null ? null : reuse);
       if (Thread.currentThread().isInterrupted() || !pins.equals(readPins())) throw new Temporary();
       manifest(pins);
-      return admit(attempts, attempt, prepared, head, null);
+      return admit(attempts, attempt, prepared, head, null, rows);
     } catch (IOException | RuntimeException error) {
       var failure = classify(error);
       if (!(failure instanceof Temporary) && pins != null && superseded(pins, live == null ? null : live.latest())) {
@@ -404,24 +417,32 @@ public final class RowModelCatalog {
       LiveCatalog.Head head, OntopiaPublication.Plan plan) throws IOException {
     var installed = ready.installed();
     var target = new LiveCatalog.Head(plan.set(), Math.incrementExact(head.number()), head.previous());
-    var derived = LiveCatalog.derive(installed, manifest(installed), target);
+    var rows = head.set() == null ? List.<RowModelIndex.Published>of() : live.published(head.set());
+    var derived = LiveCatalog.derive(installed, manifest(installed), target, rows);
     var prepared = load(derived.pins(), derived.bytes(), installed, ready);
     if (Thread.currentThread().isInterrupted() || !installed.equals(readPins())) throw new Temporary();
     manifest(installed);
-    return admit(budget, attempt, prepared, head, plan);
+    return admit(budget, attempt, prepared, head, plan, rows);
   }
 
-  private Release withProofs(Release next) {
-    if (publication == null) return next;
-    var proofs = live.publisher.proofs(next.view().catalog().publicationSetId());
+  private Release withProofs(Release next, List<RowModelIndex.Published> rows) {
+    var set = next.view().catalog().publicationSetId();
+    if (publication == null && rows.isEmpty() && next.evaluator().second().publishedCount()==0) return next;
+    var proofs = publication == null ? null : live.publisher.proofs(set);
     return new Release(next.pins(), next.view(), next.manifest(),
-        new RowModelAssessmentService(next.evaluator(), proofs), next.installed(), next.live());
+        new RowModelAssessmentService(next.evaluator(), proofs, rows), next.installed(), next.live());
   }
 
   private Release admit(RowModelCatalogAttempts budget, RowModelCatalogAttempts.Attempt attempt, Release prepared,
-      LiveCatalog.Head head, OntopiaPublication.Plan plan) {
+      LiveCatalog.Head head, OntopiaPublication.Plan plan, List<RowModelIndex.Published> rows) {
     var installed = prepared.installed();
+    // D-180 carries the independent local members forward. Parse them before taking the publication lock.
     var result = new AtomicReference<>(prepared);
+    if (live != null && plan == null && head.target() != null) result.set(withProofs(prepared,rows));
+    if (plan != null && head.set() != null) {
+      var evaluator = new RowModelAssessmentService(prepared.evaluator(),null,rows);
+      result.set(new Release(prepared.pins(),prepared.view(),prepared.manifest(),evaluator,installed,live));
+    }
     budget.publish(attempt, () -> {
       if (live != null) {
         if (plan != null) live.publisher.boundTransaction();
@@ -440,7 +461,11 @@ public final class RowModelCatalog {
       boolean registered = live != null && (plan != null || head.target() != null);
       if (registered) live.recordRelease(prepared);
       outbox.requireCurrent(prepared);
-      if (registered) result.set(withProofs(prepared));
+      if (registered) requireActive(result.get());
+      if (plan != null) {
+        var evaluator = new RowModelAssessmentService(result.get().evaluator(),live.publisher.proofs(plan.set()));
+        result.set(new Release(prepared.pins(),prepared.view(),prepared.manifest(),evaluator,installed,live));
+      }
       try {
         if (!installed.equals(readPins())) throw new Temporary();
       } catch (IOException changed) {

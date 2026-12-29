@@ -54,7 +54,10 @@ final class ColumnRanking {
   private int evaluations;
   private boolean truncated;
 
-  private ColumnRanking(ColumnIndex index, Node root, Intent intent) {
+  private final boolean includeTermDetails;
+
+  private ColumnRanking(ColumnIndex index, Node root, Intent intent, boolean includeTermDetails) {
+    this.includeTermDetails = includeTermDetails;
     this.index = index;
     this.root = root;
     this.intent = intent;
@@ -69,7 +72,7 @@ final class ColumnRanking {
   static Response search(ColumnIndex index, Request request, int maxPaths) {
     Node root = index.nodes.get(Set.of(request.rowClassRef()));
     if (root == null) throw invalid();
-    var rankings = request.intents().stream().map(i -> new ColumnRanking(index,root,i)).toList();
+    var rankings = request.intents().stream().map(i -> new ColumnRanking(index,root,i,request.includeTermDetails())).toList();
     var paths = new ArrayList<Path>();
     var possible = new IdentityHashMap<Node,List<Edge>>();
     paths.add(new Path(root,List.of(),0,Set.of(),false));
@@ -155,7 +158,7 @@ final class ColumnRanking {
 
   private static Hit scored(Hit hit, int score) {
     return new Hit(hit.semanticId(),hit.semanticVersion(),hit.revisionId(),hit.path(),hit.label(),score,
-        hit.reasons(),hit.reader());
+        hit.reasons(),hit.reader(),hit.unit(),hit.vocabularyRef());
   }
 
   private static DataType expected(String range) {
@@ -424,7 +427,8 @@ final class ColumnRanking {
     String label = String.join(" → ",steps.stream().map(t -> t.label(intent.languages())).toList())
         .replaceAll("[\\p{Cc}\\s]+"," ").strip();
     return new Hit(p.iri(),p.version(),p.revision(),steps.stream().map(Term::iri).toList(),clip(label,90),
-        (int)Math.round(score*10000),List.copyOf(reasons),reader);
+        (int)Math.round(score*10000),List.copyOf(reasons),reader,
+        includeTermDetails ? p.meaning().unit() : null,includeTermDetails ? p.meaning().vocabularyRef() : null);
   }
 
   private static String clip(String text, int size) {
@@ -439,7 +443,7 @@ final class ColumnRanking {
       String difference = clip(difference(hit,others),44);
       return new Hit(hit.semanticId(),hit.semanticVersion(),hit.revisionId(),hit.path(),
           clip(hit.label(),87-difference.codePointCount(0,difference.length()))+" ("+difference+")",
-          hit.score(),hit.reasons(),hit.reader());
+          hit.score(),hit.reasons(),hit.reader(),hit.unit(),hit.vocabularyRef());
     }
 
     private String difference(Hit hit, List<Hit> others) {

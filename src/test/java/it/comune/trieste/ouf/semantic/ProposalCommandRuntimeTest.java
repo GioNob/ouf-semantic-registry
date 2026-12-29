@@ -80,6 +80,35 @@ class ProposalCommandRuntimeTest {
     assertThat(governance.publish(revision,(UUID)decision.get("decisionId"),key(),expected,"human","HUMAN","test"))
         .containsEntry("status","PUBLISHED");
   }
+  @Test void duplicateHintsAreScopedAndReplayable() {
+    var domain=command();
+    commands.create("tenant-a","agent","AI_AGENT",key(),domain,"test");
+    java.util.function.Function<String,CreateArtifact> property=unit -> {
+      var c=command();
+      return new CreateArtifact(c.semanticId(),"PROPERTY",c.namespace(),c.localName(),c.ownerRef(),c.authorityRef(),
+          c.semanticVersion(),Map.of("it",c.localName()),Map.of("domainRefs",List.of(domain.semanticId()),
+          "description",Map.of("it","Massa misurata"),"unit",Map.of("label",unit),
+          "datatype","http://www.w3.org/2001/XMLSchema#decimal"));
+    };
+    var first=commands.create("tenant-a","agent","AI_AGENT",key(),property.apply("kg"),"test");
+    var other=commands.create("tenant-a","agent","AI_AGENT",key(),property.apply("g"),"test");
+    assertThat(other.get("possibleDuplicates")).isEqualTo(List.of());
+    var original=property.apply("kg");
+    var definition=new java.util.HashMap<String,Object>(original.definition());
+    definition.put("description",Map.of("it","\tMassa  misurata\n"));
+    var draft=new CreateArtifact(original.semanticId(),"PROPERTY",original.namespace(),original.localName(),
+        original.ownerRef(),original.authorityRef(),original.semanticVersion(),original.labels(),definition);
+    var k=key();
+    var next=commands.create("tenant-a","agent","AI_AGENT",k,draft,"test");
+    assertThat(next).containsEntry("status","DRAFT").containsEntry("possibleDuplicates",List.of(
+        Map.of("semanticId",first.get("semanticId"),"revisionId",first.get("revisionId"),"status","DRAFT")));
+    assertThat(commands.create("tenant-a","agent","AI_AGENT",k,draft,"test")).isEqualTo(next);
+    var pending=commands.create("tenant-a","other","AI_AGENT",key(),property.apply("kg"),"test");
+    assertThat(pending).containsEntry("possibleDuplicates",List.of(Map.of("status","PENDING"),Map.of("status","PENDING")));
+    assertThat(commands.create("tenant-b","agent","AI_AGENT",key(),property.apply("kg"),"test"))
+        .containsEntry("possibleDuplicates",List.of());
+  }
+
   @Test void duplicateCreateWithChangedIntentConflicts() {
     String k=key();var c=command();commands.create("tenant-a","agent","AI_AGENT",k,c,"test");
     assertThatThrownBy(()->commands.create("tenant-a","agent","AI_AGENT",k,command(),"test")).hasMessage("IDEMPOTENCY_KEY_REUSE");

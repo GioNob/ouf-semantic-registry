@@ -245,6 +245,12 @@ final class OntopiaIndex {
     }
   }
 
+  static Entry published(String iri, String kind, String rdf) {
+    var definition = new OntopiaSnapshot.Definition(iri, OntopiaSnapshot.Kind.valueOf(kind), Map.of(), Map.of(),
+        null, null, null, rdf, null);
+    return project(definition, null, new Metadata(), null);
+  }
+
   private static Entry project(OntopiaSnapshot.Definition definition, OntopiaHistoricalLabels.Assertion historical,
       Metadata metadata, String next) {
     var model = ModelFactory.createDefaultModel();

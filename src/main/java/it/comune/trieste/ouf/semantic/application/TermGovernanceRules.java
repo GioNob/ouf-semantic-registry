@@ -3,6 +3,9 @@ package it.comune.trieste.ouf.semantic.application;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
 import it.comune.trieste.ouf.semantic.domain.ItalianTermLabel;
+import com.fasterxml.jackson.databind.JsonNode;
+import it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec;
+import org.apache.jena.vocabulary.RDF;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -15,6 +18,9 @@ class TermGovernanceRules {
   static final String WITHDRAWN_NAMESPACE = "urn:ouf:withdrawn:";
 
   enum Issue {
+    VOCABULARY("SEMANTIC_VOCABULARY_INVALID", "definition.vocabularyRef",
+        "Il vocabolario e le sue voci devono essere pubblicati o approvati insieme.", null),
+    UNIT("SEMANTIC_UNIT_INVALID", "definition.unit", "Unità di misura non valida per la proprietà.", null),
     MIRROR_IRI("SEMANTIC_MIRROR_ADOPTION_REQUIRED", "semanticId",
         "IRI presente in OntoPiA. Usare semantic.discovery.adopt.", "semantic.discovery.adopt"),
     ITALIAN_LABEL("SEMANTIC_ITALIAN_LABEL_REQUIRED", "label.it", "Etichetta italiana obbligatoria", null),
@@ -49,6 +55,51 @@ class TermGovernanceRules {
       throw new PreWriteRejection(Issue.MIRROR_IRI);
   }
 
+  static void checkDefinition(String kind, JsonNode definition) {
+    if (definition.has("unit")) {
+      var unit = definition.get("unit");
+      String datatype = definition.path("datatype").asText();
+      if (!"PROPERTY".equals(kind) || !unit.isObject() || unit.size()!=(unit.has("iri") ? 2 : 1)
+          || !PublishedBatchSearch.boundedText(unit.path("label").textValue(),128) || unit.path("label").asText().isBlank()
+          || unit.has("iri") && !ColumnMeaning.iri(unit.path("iri").textValue())
+          || !java.util.Set.of(CsvReaderProofs.XSD+"integer", CsvReaderProofs.XSD+"int",
+              CsvReaderProofs.XSD+"decimal").contains(datatype))
+        throw new IllegalArgumentException(Issue.UNIT.code);
+    }
+    if ("PROPERTY".equals(kind) && definition.has("vocabularyRef")
+        && (definition.has("datatype") || !definition.path("rangeRefs").isEmpty()
+            || !ColumnMeaning.iri(definition.path("vocabularyRef").textValue())))
+      throw new IllegalArgumentException(Issue.VOCABULARY.code);
+    if ("CONCEPT".equals(kind) && definition.has("notation")
+        && (!PublishedBatchSearch.boundedText(definition.path("notation").textValue(),256) || definition.path("notation").asText().isBlank()))
+      throw new IllegalArgumentException(Issue.VOCABULARY.code);
+  }
+
+  // A class or a name alone is not evidence that an IRI denotes a unit.
+  static String unitIri(JdbcClient db, JsonNode unit) {
+    String iri = unit.path("iri").textValue();
+    var candidates = db.sql("""
+        select a.semantic_id,rdf.content_bytes,rdf.media_type,rdf.content_hash
+        """ + SemanticReadService.SEARCH_JOINS + PublishedReferences.JOIN + """
+        where r.lifecycle_status='ACTIVE' and rdf.revision_id is not null and
+        """ + SemanticReadService.CURRENT_PUBLISHED + """
+          and (a.semantic_id=:iri or (cast(:iri as text) is null
+            and lower(btrim(r.label_json->>'it'))=lower(btrim(:label))))
+        order by a.semantic_id
+        """).param("iri",iri).param("label",unit.path("label").textValue())
+        .query((rs,i) -> {
+          var model = new PublishedRdfSnapshot().verifiedModel(rs.getBytes(2),rs.getString(3),rs.getString(4));
+          try {
+            var id = rs.getString(1);
+            return model.contains(model.getResource(id), RDF.type, model.getResource(RdfInterchangeCodec.MU+"MeasurementUnit"))
+                ? id : "";
+          } finally { model.close(); }
+        }).list().stream().filter(id -> !id.isEmpty()).toList();
+    if (candidates.isEmpty() && iri==null) return null;
+    if (candidates.size()!=1) throw new IllegalArgumentException(Issue.UNIT.code);
+    return candidates.getFirst();
+  }
+
   Issue validate(UUID revision) {
     return check(List.of(revision), false);
   }
@@ -57,6 +108,9 @@ class TermGovernanceRules {
     if (revisions.isEmpty()) return null;
     var targets = db.sql("""
         select a.semantic_id,a.artifact_type,a.origin_kind,a.namespace,a.retired_at,r.label_json::text labels,
+          case when a.origin_kind='OUF' and (jsonb_exists(r.definition_json,'unit')
+              or jsonb_exists(r.definition_json,'vocabularyRef') or jsonb_exists(r.definition_json,'notation'))
+            then r.definition_json::text end native_definition,
           o.provider_id,s.content_hash,s.content_bytes,s.media_type,s.ontology_sha256,
           coalesce(s.adoption_source->>'sourceLocation',o.source_url) source_url,
           (select e.detail_json->>'value' from ouf_sem.audit_event e
@@ -76,8 +130,34 @@ class TermGovernanceRules {
     for (var target : targets) {
       var issue = check(target);
       if (issue != null) return issue;
+      if (target.get("native_definition") instanceof String raw) {
+        try {
+          var definition = json.readTree(raw);
+          String kind = (String)target.get("artifact_type");
+          checkDefinition(kind,definition);
+          if (definition.has("unit") && definition.get("unit").has("iri")) unitIri(db,definition.get("unit"));
+          if (publishing && "PROPERTY".equals(kind) && definition.has("vocabularyRef")
+              && !available(definition.get("vocabularyRef").asText(),revisions)) return Issue.VOCABULARY;
+        } catch (IllegalArgumentException invalid) {
+          return Issue.UNIT.code.equals(invalid.getMessage()) ? Issue.UNIT : Issue.VOCABULARY;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+          throw new IllegalStateException("SEMANTIC_DEFINITION_INVALID",malformed);
+        }
+      }
     }
     return null;
+  }
+
+  private boolean available(String scheme, List<UUID> approved) {
+    return db.sql("""
+        select count(*) filter(where a.artifact_type='VOCABULARY')=1
+           and count(*) filter(where a.artifact_type='CONCEPT')>0
+        """ + SemanticReadService.SEARCH_JOINS + """
+        where a.retired_at is null and ((a.semantic_id=:scheme and a.artifact_type='VOCABULARY')
+           or (a.artifact_type='CONCEPT' and r.definition_json->>'vocabularyRef'=:scheme))
+          and (r.revision_id in (:approved) or (r.lifecycle_status='ACTIVE' and
+        """ + SemanticReadService.CURRENT_PUBLISHED + "))")
+        .param("approved",approved).param("scheme",scheme).query(Boolean.class).single();
   }
 
   private Issue check(Map<String,Object> row) {

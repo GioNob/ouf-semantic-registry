@@ -26,11 +26,25 @@ public class ArtifactService {
     this.db=db;this.json=json;this.reads=reads;this.batchLocks=batchLocks;this.mirror=mirror;
   }
   private String j(Object o){try{return json.writeValueAsString(o==null?Map.of():o);}catch(JsonProcessingException e){throw new IllegalArgumentException(e);}}
+  private Map<String,Object> checked(String kind,Map<String,Object> definition) {
+    if (definition==null || Collections.disjoint(definition.keySet(),Set.of("unit","vocabularyRef","notation"))) return definition;
+    var node = json.<com.fasterxml.jackson.databind.JsonNode>valueToTree(definition);
+    TermGovernanceRules.checkDefinition(kind,node);
+    if (!node.has("unit")) return definition;
+    var unit = node.get("unit");
+    String iri = TermGovernanceRules.unitIri(db,unit);
+    if (iri==null) return definition;
+    var result = new LinkedHashMap<>(definition);
+    result.put("unit",Map.of("label",unit.get("label").asText(),"iri",iri));
+    return result;
+  }
+
   @Transactional(noRollbackFor = TermGovernanceRules.PreWriteRejection.class)
   public Map<String,Object> create(CreateArtifact c,String actor,String actorType,String correlation){
     TermGovernanceRules.requireUnreserved(mirror,c.semanticId());
     UUID a=UUID.randomUUID(),r=UUID.randomUUID();
     boolean valueMap="VALUE_MAP".equals(c.artifactType());
+    var definition=checked(c.artifactType(),c.definition());
     try {
       int revisionNo=1;
       if (valueMap || "DATATYPE".equals(c.artifactType())) {
@@ -64,7 +78,7 @@ public class ArtifactService {
       db.sql("insert into ouf_sem.artifact_revision(revision_id,artifact_id,revision_no,lifecycle_status,semantic_version,label_json,definition_json,created_by_subject) values(:r,:a,:no,'DRAFT',:v,cast(:l as jsonb),cast(:d as jsonb),:x)")
         .param("no",revisionNo)
         .param("r",r).param("a",a).param("v",c.semanticVersion()).param("l",j(c.labels()))
-        .param("d",valueMap?valueMapJson(c.definition()):j(c.definition())).param("x",actor).update();
+        .param("d",valueMap?valueMapJson(c.definition()):j(definition)).param("x",actor).update();
       audit(revisionNo==1?"SEMANTIC_ARTIFACT_CREATED":"SEMANTIC_REVISION_CREATED",actor,actorType,"ARTIFACT",a.toString(),correlation,Map.of("revisionId",r,"semanticId",c.semanticId()));
     } catch(DuplicateKeyException e){throw new Conflict("SEMANTIC_ID_CONFLICT");}
     catch(DataAccessException e){throw valueMap?valueMapError(e):e;}
@@ -78,10 +92,12 @@ public class ArtifactService {
     final long expected;
     try{expected=Long.parseLong(etag.replace("\"",""));}
     catch(RuntimeException e){throw new IllegalArgumentException("ETAG_INVALID",e);}
-    boolean valueMap=db.sql("""
-        select exists(select from ouf_sem.artifact_revision r join ouf_sem.semantic_artifact a using (artifact_id)
-          where r.revision_id=:id and a.artifact_type='VALUE_MAP')
-        """).param("id",id).query(Boolean.class).single();
+    String kind=db.sql("""
+        select a.artifact_type from ouf_sem.artifact_revision r join ouf_sem.semantic_artifact a using (artifact_id)
+          where r.revision_id=:id
+        """).param("id",id).query(String.class).optional().orElse("");
+    boolean valueMap="VALUE_MAP".equals(kind);
+    var definition=checked(kind,p.definition());
     try{
       if(p.semanticVersion()!=null){
         if(!p.semanticVersion().matches("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\\+[A-Za-z0-9.-]+)?"))throw new IllegalArgumentException("SEMANTIC_VERSION_INVALID");
@@ -91,7 +107,7 @@ public class ArtifactService {
       }
       Long v=db.sql("select ouf_sem.edit_draft(:id,:v,cast(:l as jsonb),cast(:d as jsonb))")
           .param("id",id).param("v",expected).param("l",valueMap&&p.labels()==null?null:j(p.labels()))
-          .param("d",valueMap?(p.definition()==null?null:valueMapJson(p.definition())):j(p.definition())).query(Long.class).single();
+          .param("d",valueMap?(p.definition()==null?null:valueMapJson(p.definition())):j(definition)).query(Long.class).single();
       audit("SEMANTIC_DRAFT_EDITED",actor,actorType,"REVISION",id.toString(),correlation,Map.of("rowVersion",v));return Map.of("revisionId",id,"etag","\""+v+"\"");
     }catch(DataAccessException e){
       if(e.getMessage()!=null&&e.getMessage().contains("VERSION_CONFLICT"))throw new Conflict("VERSION_CONFLICT");

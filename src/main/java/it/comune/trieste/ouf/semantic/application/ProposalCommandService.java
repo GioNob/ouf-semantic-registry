@@ -195,7 +195,9 @@ public class ProposalCommandService {
     Object payload=sourceColumn==null?command:Map.of("artifact",command,"sourceColumn",sourceColumn);
     try {
       return execute(tenant,principal,key,"CREATE",payload,()->{
-        var result=artifacts.create(command,principal,type,correlation);
+        var result=new LinkedHashMap<>(artifacts.create(command,principal,type,correlation));
+        if ("PROPERTY".equals(command.artifactType()))
+          result.put("possibleDuplicates",possibleDuplicates(tenant,principal,(UUID)result.get("revisionId")));
         if(sourceColumn!=null) db.sql("""
             insert into ouf_sem.value_map_proposal_source(revision_id,field_name,source_id) values(:r,:f,:s)
             """).param("r",result.get("revisionId")).param("f",sourceColumn.fieldName())
@@ -206,6 +208,56 @@ public class ProposalCommandService {
       throw valueMap?ArtifactService.valueMapError(error):error;
     }
   }
+  // Compare the stored definition (including an automatically resolved unit). Never expose another
+  // principal's draft identifiers. The receipt freezes these suggestions across command replays.
+  private List<Map<String,Object>> possibleDuplicates(String tenant,String principal,UUID revision) {
+    return db.sql("""
+        with proposed as (
+          select definition_json d, label_json->>'it' label from ouf_sem.artifact_revision where revision_id=:id
+        )
+        select a.semantic_id,r.revision_id,r.lifecycle_status,r.created_by_subject,
+               q.d->>'datatype' datatype,q.d->>'vocabularyRef' scheme,
+               rdf.content_bytes,rdf.media_type,rdf.content_hash
+        """ + SemanticReadService.SEARCH_JOINS + PublishedReferences.JOIN + """
+        cross join proposed q
+        where a.artifact_type='PROPERTY' and a.retired_at is null and r.revision_id<>:id
+          and (r.lifecycle_status='ACTIVE' and ar.revision_id=r.revision_id and p.publication_set_id is not null
+            or r.lifecycle_status in ('DRAFT','UNDER_REVIEW') and exists(select from ouf_sem.proposal_command_receipt c
+                where c.tenant_id=:tenant and c.principal_id=r.created_by_subject and c.operation='CREATE'
+                  and c.result_json->>'revisionId'=r.revision_id::text))
+          and jsonb_typeof(q.d->'domainRefs')='array'
+          and (r.definition_json->'domainRefs') @> (q.d->'domainRefs')
+          and (q.d->'domainRefs') @> (r.definition_json->'domainRefs')
+          and (rdf.revision_id is not null or (q.d->>'datatype')=(r.definition_json->>'datatype')
+               or (q.d->>'vocabularyRef')=(r.definition_json->>'vocabularyRef'))
+          and coalesce(q.d#>>'{unit,iri}',lower(btrim(q.d#>>'{unit,label}'))) is not distinct from
+              coalesce(r.definition_json#>>'{unit,iri}',lower(btrim(r.definition_json#>>'{unit,label}')))
+          and lower(btrim(regexp_replace(coalesce(q.d#>>'{description,it}',nullif(q.d->>'description',''),q.label),'[[:space:]]+',' ','g'))) =
+              lower(btrim(regexp_replace(coalesce(r.definition_json#>>'{description,it}',nullif(r.definition_json->>'description',''),
+                nullif(r.description_json->>'it',''),r.label_json->>'it'),'[[:space:]]+',' ','g')))
+        order by (r.lifecycle_status='ACTIVE') desc, a.semantic_id,r.revision_id
+        """).param("id",revision).param("tenant",tenant).query(rs -> {
+          var matches = new ArrayList<Map<String,Object>>();
+          while (matches.size()<20 && rs.next()) {
+            String iri=rs.getString("semantic_id"), status=rs.getString("lifecycle_status");
+            if (rs.getString("content_hash")!=null) {
+              var model=new PublishedRdfSnapshot().verifiedModel(rs.getBytes("content_bytes"),
+                  rs.getString("media_type"),rs.getString("content_hash"));
+              try {
+                var term=it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.assertedTerm(
+                    model,iri,"PROPERTY",null);
+                if (term.objectProperty() ? rs.getString("scheme")==null || !term.vocabularies().schemes().contains(rs.getString("scheme"))
+                    : rs.getString("datatype")==null || !term.ranges().equals(Set.of(rs.getString("datatype")))) continue;
+              } finally { model.close(); }
+            }
+            if (!"ACTIVE".equals(status) && !principal.equals(rs.getString("created_by_subject")))
+              matches.add(Map.of("status","PENDING"));
+            else matches.add(Map.of("semanticId",iri,"revisionId",rs.getObject("revision_id"),"status",status));
+          }
+          return matches;
+        });
+  }
+
   @Transactional(timeout=10) public Map<String,Object> validate(String tenant,String principal,String key,
       UUID revision,long expectedVersion) {
     return execute(tenant,principal,key,"VALIDATE",Map.of("revisionId",revision,"expectedRowVersion",expectedVersion),()->{

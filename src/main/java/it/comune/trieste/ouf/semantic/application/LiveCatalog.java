@@ -5,6 +5,10 @@ import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology.Vocabularies;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
+import it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec;
+import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 
@@ -21,6 +25,36 @@ final class LiveCatalog {
     this.publisher = publisher;
     this.db = db;
     this.tenant = tenant;
+  }
+
+  private static final String PUBLISHED = ColumnSearch.ACTIVE + PublishedReferences.JOIN + ColumnSearch.FILTER + """
+          and ((a.origin_kind='OUF' and a.artifact_type in ('CLASS','PROPERTY') and rdf.revision_id is null)
+               or a.artifact_type in ('VOCABULARY','CONCEPT','VALUE_MAP'))
+        """;
+
+  // Within an immutable set an active revision can only leave. V8 does not create another set.
+  boolean withdrawn(UUID set, int count) {
+    return db.queryForObject("select count(*)"+PUBLISHED,Long.class,set) < count;
+  }
+
+  List<RowModelIndex.Published> published(UUID set) {
+    var codec = new RdfInterchangeCodec(new SafeRdfParser());
+    return db.query("""
+        select a.semantic_id,a.artifact_type,r.revision_id,r.semantic_version,r.label_json,r.definition_json,
+               rdf.content_bytes,rdf.media_type,rdf.content_hash
+        """ + PUBLISHED, (row,i) -> {
+          String iri = row.getString(1), kind = row.getString(2);
+          if ("VALUE_MAP".equals(kind))
+            return new RowModelIndex.Published(iri,kind,row.getObject(3,UUID.class),row.getString(4),
+                canonical(read(row.getBytes(6))));
+          var model = row.getString(9)==null
+              ? codec.nativeView(iri,kind,read(row.getBytes(5)),null,read(row.getBytes(6)))
+              : new PublishedRdfSnapshot().verifiedModel(row.getBytes(7),row.getString(8),row.getString(9));
+          try {
+            return new RowModelIndex.Published(iri,kind,row.getObject(3,UUID.class),row.getString(4),
+                new String(codec.serialize(model,"application/n-triples"),UTF_8));
+          } finally { model.close(); }
+        }, set);
   }
 
   // The live manifest pins the set, while the immutable revision owns the RDF.
@@ -40,7 +74,11 @@ final class LiveCatalog {
         }, set, property);
   }
 
-  record Previous(long epoch, long baseEpoch, String baseHash, String mirror, UUID set, long number) {}
+  record Previous(long epoch, long baseEpoch, String baseHash, String mirror, UUID set, long number, String hash) {
+    Previous(long epoch, long baseEpoch, String baseHash, String mirror, UUID set, long number) {
+      this(epoch,baseEpoch,baseHash,mirror,set,number,null);
+    }
+  }
   record Head(UUID set, long number, Previous previous, boolean pending) {
     Head(UUID set, long number, Previous previous) { this(set, number, previous, false); }
 
@@ -58,7 +96,7 @@ final class LiveCatalog {
                coalesce(l.base_hash,o.catalog_hash),l.mirror_hash,
                l.publication_set_id,prior.publication_no,o.state in ('READY','CLAIMED') and o.attempts<?
                  and o.created_at>now()-interval '30 minutes',o.state,
-               exists(select from ouf_sem.row_model_live_catalog history where history.tenant_id=o.tenant_id)
+               exists(select from ouf_sem.row_model_live_catalog history where history.tenant_id=o.tenant_id),o.catalog_hash
         from (values (1)) anchor
         left join (select publication_set_id,publication_no from ouf_sem.semantic_publication_set
               where status='PUBLISHED' order by publication_no desc limit 1) p on true
@@ -75,11 +113,28 @@ final class LiveCatalog {
           }
           return new Head(rs.getObject(1, UUID.class), rs.getLong(2), rs.getObject(3) == null ? null :
               new Previous(rs.getLong(3), rs.getLong(4), rs.getString(5), rs.getString(6),
-                  rs.getObject(7, UUID.class), rs.getLong(8)), rs.getBoolean(9));
+                  rs.getObject(7, UUID.class), rs.getLong(8),rs.getString(12)), rs.getBoolean(9));
         }, RowModelFailure.DELAYS.length, tenant);
   }
 
+  static com.fasterxml.jackson.databind.node.ArrayNode maps(UUID set, List<RowModelIndex.Published> rows) {
+    var maps = JSON.createArrayNode();
+    rows.stream().filter(row -> "VALUE_MAP".equals(row.kind()))
+        .sorted(java.util.Comparator.comparing(RowModelIndex.Published::iri)).forEach(row -> {
+          var definition = read(row.content().getBytes(UTF_8));
+          maps.addObject().put("valueMapRef",row.iri()+"@"+set).put("revisionId",row.revision().toString())
+              .put("targetVocabulary",definition.required("targetVocabulary").asText())
+              .put("definitionSha256",SemanticReadService.definitionSha256(row.content()))
+              .set("definition",definition);
+        });
+    return maps;
+  }
+
   static Manifest derive(Pins installed, byte[] bytes, Head head) {
+    return derive(installed,bytes,head,List.of());
+  }
+
+  static Manifest derive(Pins installed, byte[] bytes, Head head, List<RowModelIndex.Published> rows) {
     var prior = head.previous();
     long epoch = installed.epoch();
     if (prior != null) {
@@ -99,9 +154,15 @@ final class LiveCatalog {
     var original = data.path("publicationSetId").asText();
     if (!UUID.fromString(original).toString().equals(original)) throw new Unavailable();
     data.put("publicationSetId", head.target().toString());
+    if (!data.path("valueMaps").isArray()) throw new Unavailable();
+    data.set("valueMaps",maps(head.target(),rows));
     var manifest = canonical(data).getBytes(UTF_8);
     if (manifest.length > RowModelRemote.LIMIT) throw new Unavailable();
-    return new Manifest(new Pins(epoch, hash(data), installed.mirrorManifestSha256()), manifest);
+    var digest = hash(data);
+    // V8 can withdraw a map without changing the publication set.
+    if (prior != null && epoch == prior.epoch() && prior.hash() != null && !digest.equals(prior.hash()))
+      epoch = Math.incrementExact(epoch);
+    return new Manifest(new Pins(epoch, digest, installed.mirrorManifestSha256()), manifest);
   }
 
   // Called inside attempts.publish, before outbox admission. Same lock as V26, no index work here.

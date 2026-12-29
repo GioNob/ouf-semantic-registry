@@ -55,6 +55,7 @@ public final class CodelistV2Store implements CodelistV2Indexes {
 
   @Override public List<ObjectNode> compatible(String tenant, RowModelCatalog.View view, String property, String range) {
     return select(tenant,view,property,range).ready().stream().map(one -> {
+      if (one instanceof CodelistV2Projection.Document document) return document.content().deepCopy();
       var index = checked(((Sealed)one).header());
       var document = JSON.createObjectNode();
       document.set("manifest",index.manifest());
@@ -81,6 +82,14 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     if (schemes.isEmpty()) {
       if (release!=catalog.snapshot()) throw new RowModelRemote.Stale();
       return new Selection(List.of(),Map.of());
+    }
+
+    // A local enum has one explicit scheme in this publication. It is not a mirror-worker run.
+    var index = release.evaluator().second();
+    if (schemes.size()==1 && index.enumeration(property) && index.revision(schemes.getFirst())!=null) {
+      var projection = release.evaluator().localVocabulary(view,property,range,schemes.getFirst(),third);
+      if (release!=catalog.snapshot()) throw new RowModelRemote.Stale();
+      return new Selection(List.of(projection),Map.of());
     }
 
     // A worker can have claimed the generation without inserting its scheme rows yet.
@@ -112,6 +121,20 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     }
     if (release!=catalog.snapshot()) throw new RowModelRemote.Stale();
     return new Selection(ready.stream().<CodelistV2Projection>map(Sealed::new).toList(),Map.copyOf(degraded));
+  }
+
+  static CodelistV2Projection localVocabulary(RowModelCatalog.View view, RowModelIndex index,
+                                               String property, String range, String scheme, boolean third) {
+    var revision = index.revision(scheme).toString();
+    var edition = index.edition(property,range,scheme,revision);
+    var profile = hash(JSON.createArrayNode().add("OUF_SKOS").add(1).add(third));
+    String set = view.catalog().publicationSetId().toString();
+    var key = JSON.createArrayNode().add(scheme).add(view.catalog().hash()).add(revision).add(profile).add(set);
+    var ref = (third ? "urn:ouf:codelist:index:v3:" : "urn:ouf:codelist:index:v2:")+hash(key);
+    var pins = new CodelistV2Index.Pins(ref,revision,CodelistEvidenceReader.generation(view),set,scheme,edition,profile);
+    var direct = index.vocabularyValues(property).scheme(scheme);
+    return CodelistV2Projection.verified(CodelistV2Index.build(pins,
+        it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaValuesV2.published(direct,third),third));
   }
 
   @Override public SemanticReadService.ReleaseTerm vocabulary(RowModelCatalog.View view, String scheme) {

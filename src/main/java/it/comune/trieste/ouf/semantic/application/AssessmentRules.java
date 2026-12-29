@@ -151,7 +151,8 @@ public final class AssessmentRules {
         && rules.reasons.equals(Set.of("OBJECT_RESOLUTION_REQUIRED"))) {
       // A published terminal may have the same IRI but different constraints from the mirror.
       var mirrored = ontology.property(candidate.iri());
-      if (mirrored != null && candidate.domain().declarations().equals(mirrored.domain().declarations())
+      if (index.enumeration(candidate.iri()) && index.revision(candidate.iri()).toString().equals(candidate.release().sourceRef())
+          || mirrored != null && candidate.domain().declarations().equals(mirrored.domain().declarations())
           && candidate.range().declarations().equals(mirrored.range().declarations())) {
         var schemes = index.schemes(candidate.iri()).stream()
             .filter(s -> candidate.vocabularies().allows(s.schemeIri())).toList();
