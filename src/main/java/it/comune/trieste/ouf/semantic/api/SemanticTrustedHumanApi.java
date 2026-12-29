@@ -38,10 +38,11 @@ public class SemanticTrustedHumanApi {
       if(node==null || !node.isObject()) throw new IllegalArgumentException("SEM_REQUEST_INVALID");
       var decision=batches.parse(node);
       var actor=human(request);
+      if(decision.items().stream().anyMatch(row->!"APPROVED".equals(row.decision())))
+        actors.require(actor,"ouf.semantic.reject");
       if(decision.items().stream().anyMatch(row->"APPROVED".equals(row.decision()))) {
         actors.require(actor,"ouf.semantic.approve");actors.require(actor,"ouf.semantic.publish");
       }
-      if(decision.items().stream().anyMatch(row->!"APPROVED".equals(row.decision()))) actors.require(actor,"ouf.semantic.reject");
       return batches.decide(id,decision,actor.subject(),actor.type(),actors.authorizationDecisionRef(request),correlation(headers));
     }
     requireSingleDecisionJson(request,headers);

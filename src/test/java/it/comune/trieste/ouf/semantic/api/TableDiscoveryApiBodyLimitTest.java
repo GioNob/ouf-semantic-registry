@@ -11,6 +11,7 @@ import it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 import java.util.List;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import it.comune.trieste.ouf.semantic.application.DiscoveryAssessmentService;
+import it.comune.trieste.ouf.semantic.application.ReviewBatchGovernance;
 import jakarta.servlet.Filter;
 import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.HttpServletRequest;
@@ -42,6 +43,90 @@ class TableDiscoveryApiBodyLimitTest {
     column.remove("nonNullCount");
     org.assertj.core.api.Assertions.assertThatIllegalArgumentException().isThrownBy(() ->
         TableDiscoveryDelegation.read(mapper, request, type));
+    var summary=(com.fasterxml.jackson.databind.node.ObjectNode)request.get("profileSummary");
+    summary.remove("rowCount");
+    var reduced=TableDiscoveryDelegation.read(mapper,request,type);
+    assertThat(mapper.valueToTree(reduced).get("profileSummary")).isEqualTo(summary);
+    column.putNull("nonNullCount");
+    assertThatIllegalArgumentException().isThrownBy(()->TableDiscoveryDelegation.read(mapper,request,type));
+    column.remove("nonNullCount");
+    summary.putNull("rowCount");
+    assertThatIllegalArgumentException().isThrownBy(()->TableDiscoveryDelegation.read(mapper,request,type));
+  }
+
+  @org.junit.jupiter.api.Test void signedDispatchIsRequiredForReducedRanking() throws Exception {
+    var mapper=new ObjectMapper();
+    var receipts=mock(SemanticReadDelegation.class);
+    var signed=mock(SemanticReadDelegation.SignedRead.class);
+    var principal=mock(it.comune.trieste.ouf.authorization.PrincipalContext.class);
+    when(principal.tenantId()).thenReturn("fixture");
+    when(signed.principal()).thenReturn(principal);
+    var owner=mock(it.comune.trieste.ouf.authorization.OwnerAuthorization.class);
+    when(owner.principal()).thenReturn(principal);
+    when(receipts.signed(any(),anyString())).thenReturn(signed);
+    when(receipts.authorize(any(),eq(signed),anyString(),anyString())).thenReturn(owner);
+    var api=new PublishedBatchApi(receipts,null,mapper,8,5,65536,262144);
+    var search=mock(it.comune.trieste.ouf.semantic.application.ColumnSearch.class);
+    org.springframework.test.util.ReflectionTestUtils.setField(api,"columnSearch",search);
+    org.springframework.test.util.ReflectionTestUtils.setField(api,"columns",true);
+    org.springframework.test.util.ReflectionTestUtils.setField(api,"liveCatalog",true);
+    String cap=SemanticReadDelegation.BATCH;
+    var envelope=mapper.createObjectNode().put("CapabilityID",cap).put("GatewayBindingRef","capability://"+cap)
+        .put("OperationClass","READ").put("Owner","semantic");
+    var args=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.readTree(getClass().getResourceAsStream("/column-request.json"));
+    envelope.set("Arguments",args);
+    args.remove("rowCount");
+    for (var item:args.get("intents"))
+      ((com.fasterxml.jackson.databind.node.ObjectNode)item).putObject("summary").put("dataType","STRING");
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    request.setContent(mapper.writeValueAsBytes(envelope));
+    assertThatIllegalArgumentException().isThrownBy(()->api.search(request)).withMessage("CSV_PROFILE_PROJECTION_MISMATCH");
+    verifyNoInteractions(search);
+    envelope.put("verification","PROFILE_VERIFIED");
+    var verified=new org.springframework.mock.web.MockHttpServletRequest();
+    verified.setContent(mapper.writeValueAsBytes(envelope));
+    assertThat(api.search(verified).getStatusCode().value()).isEqualTo(200);
+    verify(search).search(any(),any());
+    args.put("rowCount",0);
+    var mixed=new org.springframework.mock.web.MockHttpServletRequest();
+    mixed.setContent(mapper.writeValueAsBytes(envelope));
+    assertThatIllegalArgumentException().isThrownBy(()->api.search(mixed));
+  }
+
+  @org.junit.jupiter.api.Test void rejectionPermissionIsIndependentAndExplained() throws Exception {
+    var spec=new ObjectMapper().valueToTree(new org.yaml.snakeyaml.Yaml().<Object>load(
+        java.nio.file.Files.readString(java.nio.file.Path.of("openapi/semantic-ths-v1.yaml"))));
+    var fields=spec.at("/components/schemas/PublishedTerm/properties");
+    for (String field:List.of("datatype","unit","vocabularyRef")) assertThat(fields.has(field)).isTrue();
+    var permissions=spec.findValue("x-ouf-human-capabilities");
+    assertThat(permissions.at("/REJECTED/0").asText()).isEqualTo("ouf.semantic.reject");
+    assertThat(permissions.at("/CHANGES_REQUESTED/0").asText()).isEqualTo("ouf.semantic.reject");
+    var resolver=new TrustedActorResolver();
+    var actor=new TrustedActorResolver.Actor("fixture","HUMAN",java.util.Set.of("ouf.semantic.approve"));
+    var failure=org.junit.jupiter.api.Assertions.assertThrows(
+        it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden.class,
+        ()->resolver.require(actor,"ouf.semantic.reject"));
+    var batches=mock(ReviewBatchGovernance.class);
+    when(batches.isBatch(any(),any())).thenReturn(true);
+    var decisions=List.of(
+        new ReviewBatchGovernance.Choice(1,java.util.UUID.randomUUID(),"APPROVED",null),
+        new ReviewBatchGovernance.Choice(2,java.util.UUID.randomUUID(),"REJECTED",null));
+    when(batches.parse(any())).thenReturn(new ReviewBatchGovernance.Decision(
+        "a".repeat(64),decisions));
+    var req=new org.springframework.mock.web.MockHttpServletRequest();
+    req.setContent("{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    var actors=spy(resolver);
+    doReturn(actor).when(actors).actor(req);
+    var ths=new SemanticTrustedHumanApi(null,null,actors,batches,new ObjectMapper(),null);
+    var mixed=org.junit.jupiter.api.Assertions.assertThrows(
+        it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden.class,
+        ()->ths.decide(java.util.UUID.randomUUID(),req,new org.springframework.http.HttpHeaders()));
+    assertThat(mixed.getMessage()).isEqualTo(failure.getMessage());
+    verify(batches,never()).decide(any(),any(),any(),any(),any(),any());
+    var response=new ProblemHandler().forbidden(failure,req);
+    assertThat(response.getStatusCode().value()).isEqualTo(403);
+    assertThat(response.getBody().getDetail()).contains("rifiutare","ouf.semantic.reject");
+    assertThat(ProblemHandler.explanation("SEM_REVIEW_BATCH_ENUM_INCOMPLETE")).contains("almeno una voce");
   }
 
   @ParameterizedTest

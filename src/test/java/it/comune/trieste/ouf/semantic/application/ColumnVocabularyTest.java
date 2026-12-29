@@ -90,20 +90,23 @@ class ColumnVocabularyTest {
 
   @Test void nativeEnumAndUnitSurviveColumnRanking() throws Exception {
     var all=new HashMap<>(terms);
+    var vector=RowModelJson.JSON.readTree(getClass().getResourceAsStream("/review-batch/term-details.json"));
     String category="urn:ouf:structure", unit="urn:ouf:unit";
+    String scheme=vector.at("/hitDetails/1/vocabularyRef").asText();
     var codec=new it.comune.trieste.ouf.semantic.domain.RdfInterchangeCodec(
         new it.comune.trieste.ouf.semantic.domain.SafeRdfParser());
     for (String id : List.of(category,unit)) {
       var definition=RowModelJson.JSON.createObjectNode();
       definition.putArray("domainRefs").add(F+"Faro");
-      if (id.equals(category)) definition.put("vocabularyRef","urn:ouf:materials");
-      else definition.put("datatype",CsvReaderProofs.XSD+"integer").putObject("unit").put("label","pezzi");
+      if (id.equals(category)) definition.put("vocabularyRef",scheme);
+      else definition.put("datatype",vector.at("/terms/0/definition/datatype").asText())
+          .set("unit",vector.at("/terms/0/definition/unit"));
       var model=codec.nativeView(id,"PROPERTY",null,null,definition);
       try {
         all.put(id,ColumnIndex.project(id,UUID.randomUUID(),"1.0.0","PROPERTY",
             Map.of("it",id.equals(category)?"Materiale":"Quantità"),model,null,all.keySet(),
             p -> List.of(new RowModelIndex.Scheme(org.apache.jena.vocabulary.SKOS.Concept.getURI(),
-                "urn:ouf:materials","Materiali"))));
+                scheme,"Materiali"))));
       } finally { model.close(); }
     }
     var catalog=new ColumnIndex(all,GENERICS);
@@ -114,12 +117,16 @@ class ColumnVocabularyTest {
     assertThat(legacy.findValues("unit")).isEmpty();
     assertThat(legacy.findValues("vocabularyRef")).isEmpty();
     var args=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(getClass().getResourceAsStream("/column-request.json"));
-    args.put("rowClassRef",F+"Faro").put("includeTermDetails",true);
+    args.put("rowClassRef",F+"Faro").set("includeTermDetails",vector.get("includeTermDetails"));
     ((com.fasterxml.jackson.databind.node.ObjectNode)args.at("/intents/0")).put("intent","materiale");
     assertThat(catalog.search(parse(args)).results().getFirst().hits().getFirst().vocabularyRef())
-        .isEqualTo("urn:ouf:materials");
+        .isEqualTo(scheme);
     var details=catalog.search(new Request(SET,F+"Faro",3,5,List.of(number),true));
-    assertThat(details.results().getFirst().hits().getFirst().unit()).containsEntry("label","pezzi");
+    var hit=details.results().getFirst().hits().getFirst();
+    assertThat(json.valueToTree(hit).get("unit")).isEqualTo(vector.at("/hitDetails/0/unit"));
+    assertThat(json.valueToTree(hit).has("vocabularyRef")).isFalse();
+    assertThat(hit.revisionId()).isEqualTo(all.get(unit).revision());
+    assertThat(catalog.search(new Request(SET,F+"Faro",3,5,List.of(number),true))).isEqualTo(details);
     args.put("includeTermDetails",false);
     assertThat(json.valueToTree(catalog.search(parse(args))).findValues("vocabularyRef")).isEmpty();
     args.put("includeTermDetails","true");

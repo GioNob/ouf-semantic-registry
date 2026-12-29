@@ -289,6 +289,60 @@ class CodelistDiscoveryTest {
     var pins = new RowModelPins("tenant",catalog,gateway,db,java.time.Clock.systemUTC(),RowModelLimits.CONTRACT,false,true);
     String hash = release.view().catalog().hash().substring(7);
     assertNull(pins.discovery("tenant",profile,hash).codelists());
+    pin.put("accessPolicyRef",RowModelLocalKey.POLICY);
+    var chat=pin.deepCopy();
+    chat.remove(List.of("sharedLists","points","fileHash"));
+    chat.put("verification","PROFILE_VERIFIED").put("columnCount",1).putArray("keyDecisions")
+        .addObject().put("ordinal",0).put("code","UNKNOWN");
+    var source=JSON.createObjectNode().put("mode","CSV").put("sourceId","source").put("schemaVersion","v1");
+    var projection=source.putObject("projection").put("encoding","UTF-8").put("quote",Character.toString(34)).put("delimiter",",");
+    projection.putArray("header").add("nome");
+    projection.putObject("columns").putObject("nome").put("type","string");
+    var schema=JSON.createObjectNode().put("schemaVersion","v1");
+    schema.set("projection",projection);
+    source.put("schemaHash",hash(schema));
+    var unit=hash(JSON.createArrayNode().add("TABLE").add(",").add(projection.get("header")));
+    source.set("unitProfileRef",((ObjectNode)chat.get("unitProfileRef")).put("schemaHash",unit));
+    chat.put("profileHash",hash(source));
+    var compact=new Profile(profile.profileId(),1,"table:0",unit.substring(7),hash(source).substring(7));
+    var paired=JSON.createObjectNode();
+    paired.set("pin",pin);
+    paired.set("csvPin",chat);
+    paired.set("csvSource",source);
+    when(gateway.pin(any(),eq(1),any(),eq(false))).thenAnswer(call -> JSON.writeValueAsBytes(paired));
+    var reduced=pins.discovery("tenant",compact,hash);
+    assertEquals(hash(pin),reduced.pinHash());
+    reduced.csv().check(new ProfileSummary(null,List.of(new Column(0,"nome",DataType.STRING,null))));
+    assertThrows(IllegalArgumentException.class,()->reduced.csv().check(
+        new ProfileSummary(null,List.of(new Column(0,"altro",DataType.STRING,null)))));
+    assertThrows(IllegalArgumentException.class,()->reduced.csv().check(
+        new ProfileSummary(1L,List.of(new Column(0,"nome",DataType.STRING,1L)))));
+    for (String key : List.of("tenant","practiceRef","generation","profileHash","verification","rowCount","fileHash")) {
+      var wrong=chat.deepCopy().put(key,"alterato");
+      paired.set("csvPin",wrong);
+      assertThrows(IllegalArgumentException.class,()->pins.discovery("tenant",compact,hash),key);
+    }
+    var tech=pin.deepCopy();
+    var body=tech.putObject("readerProofs").put("contract",CsvReaderProofs.PROOFS_V1)
+        .put("profileHash",pin.get("profileHash").textValue()).put("fileHash",pin.get("fileHash").textValue()).put("rowCount",1);
+    body.set("unitProfileRef",pin.get("unitProfileRef"));
+    body.putArray("columns").add(CsvReaderProofs.sealed(CsvReaderProofs.PROOFS_V1,
+        pin.get("profileHash").textValue(),0,List.of("42")));
+    tech.putObject("typedColumns").put("contract",CsvReaderProofs.PROOFS_V1).put("proofHash",hash(body));
+    var proofs=CsvReaderProofs.from(tech,RowModelLimits.CONTRACT).projection(hash(source));
+    var marker=chat.putObject("typedColumns").put("contract",CsvReaderProofs.PROOFS_V1).put("proofHash",hash(proofs));
+    paired.set("pin",tech);
+    paired.set("csvPin",chat);
+    var envelope=paired.putObject("csvSource").put("contract",CsvReaderProofs.PROOFS_V1);
+    envelope.set("source",source);
+    envelope.set("readerProofs",proofs);
+    var typedPins=new RowModelPins("tenant",catalog,gateway,db,java.time.Clock.systemUTC(),RowModelLimits.CONTRACT,true,true);
+    assertEquals(hash(proofs),typedPins.discovery("tenant",compact,hash).proofs().digest());
+    ((ObjectNode)proofs.at("/columns/0")).put("reader","DATE_ISO_V1");
+    marker.put("proofHash",hash(proofs));
+    assertThrows(IllegalArgumentException.class,()->typedPins.discovery("tenant",compact,hash));
+    when(gateway.pin(any(),eq(1),any(),eq(false))).thenAnswer(call -> JSON.writeValueAsBytes(pin));
+    pin.remove("accessPolicyRef");
     pin.put("practiceState","DRAFT").putArray("extensions").add(CODELIST);
     pin.putArray("evidenceHashes");
     assertSame(release.evaluator().second(),pins.discovery("tenant",profile,hash).codelists());

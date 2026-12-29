@@ -46,6 +46,7 @@ class ReviewBatchRuntimeTest {
   @Autowired ProposalObservation single;
   @Autowired ArtifactService artifacts;
   @Autowired GovernanceService governance;
+  @Autowired SemanticReadService reads;
   @Autowired ReviewBatchGovernance ths;
   @Autowired ReviewBatchObservation observations;
   @Autowired ReviewBatchCard cards;
@@ -137,6 +138,76 @@ class ReviewBatchRuntimeTest {
     var matches=json.valueToTree(created.get("possibleDuplicates"));
     assertThat(matches.path(0).path("semanticId").asText()).isEqualTo(root+"Count");
     assertThat(matches.path(0).path("status").asText()).isEqualTo("ACTIVE");
+  }
+
+  @Test void sixTermsOneDecisionAndPublishedDetails() throws Exception {
+    var root="urn:terms:"+key()+":";
+    var vector=fixture("term-details.json");
+    var domain=new CreateArtifact(root+"Spazio","CLASS",root,"Spazio","owner","authority","1.0.0",
+        Map.of("it","Spazio"),Map.of());
+    var setup=context();
+    var domainBatch=add(setup,validate(id(commands.create(tenant,actor,"HUMAN",key(),domain,"test").get("revisionId")),0));
+    submit(setup,domainBatch);
+    decide(domainBatch,decision(domainBatch,"APPROVED"));
+    var revisions=new ArrayList<UUID>();
+    var ctx=context();
+    UUID batch=null;
+    var terms=json.readTree(vector.get("terms").toString().replace("urn:fixture:",root));
+    for (var term : terms) {
+      String name=term.get("name").asText();
+      var body=new CreateArtifact(root+name,term.get("artifactType").asText(),root,name,"owner","authority","1.0.0",
+          Map.of("it",name),json.convertValue(term.get("definition"),new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}));
+      var revision=id(commands.create(tenant,actor,"HUMAN",key(),body,"test").get("revisionId"));
+      revisions.add(revision);
+      var collected=add(ctx,validate(revision,0));
+      if(batch==null) batch=collected;
+      assertThat(collected).isEqualTo(batch);
+    }
+    submit(ctx,batch);
+    var submitted=batch;
+    var partial=decision(batch,"APPROVED","APPROVED","APPROVED","REJECTED","REJECTED","APPROVED");
+    assertThatThrownBy(()->decide(submitted,partial)).hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+    assertThat(reads.publishedTerms(revisions).terms()).isEmpty();
+    var approve=decision(batch,"APPROVED");
+    var result=decide(batch,approve);
+    assertThat(json.valueToTree(result).at("/counts/published").asInt()).isEqualTo(6);
+    assertThat(decide(batch,approve)).isEqualTo(result);
+    var published=reads.publishedTerms(revisions);
+    assertThat(published.missing()).isEmpty();
+    assertThat(published.terms()).hasSize(6);
+    for (int i=0;i<6;i++) {
+      var expected=terms.get(i).get("definition");
+      var actual=json.valueToTree(published.terms().get(i));
+      assertThat(actual.path("publicationSetId").asText()).isEqualTo(result.get("publicationSetId").toString());
+      for (String field : List.of("datatype","unit","vocabularyRef"))
+        assertThat(actual.path(field)).as(field).isEqualTo(expected.path(field));
+      if(expected.has("description")) assertThat(actual.at("/description/it")).isEqualTo(expected.at("/description/it"));
+    }
+    var number=json.convertValue(terms.get(0).get("definition"),new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){});
+    for (String name : List.of("Capienza","Disponibilita")) {
+      var copy=new CreateArtifact(root+name,"PROPERTY",root,name,"owner","authority","1.0.0",Map.of("it",name),number);
+      var principal=name.equals("Capienza") ? actor : actor+"-other";
+      var k=key();
+      var created=commands.create(tenant,principal,"HUMAN",k,copy,"test");
+      if (!actor.equals(principal)) {
+        var expected=vector.get("possibleDuplicates").deepCopy();
+        ((ObjectNode)expected.get(0)).put("semanticId",root+"Posti").put("revisionId",revisions.getFirst().toString());
+        assertThat(json.readTree(json.writeValueAsBytes(created.get("possibleDuplicates")))).isEqualTo(expected);
+        assertThat(commands.create(tenant,principal,"HUMAN",k,copy,"test")).isEqualTo(created);
+      }
+    }
+  }
+
+  @Test void vocabularyAloneCannotBeApprovedAsABatch() {
+    var root="urn:terms:"+key()+":";
+    var command=new CreateArtifact(root+"Elenco","VOCABULARY",root,"Elenco","owner","authority","1.0.0",
+        Map.of("it","Elenco"),Map.of());
+    var ctx=context();
+    var item=validate(id(commands.create(tenant,actor,"HUMAN",key(),command,"test").get("revisionId")),0);
+    var batch=add(ctx,item);
+    submit(ctx,batch);
+    assertThatThrownBy(()->decide(batch,decision(batch,"APPROVED"))).hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+    assertThat(read(batch)).containsEntry("state","UNDER_REVIEW");
   }
 
   @Test void collectionReceiptsOwnershipMoveRemoveAndSinglePath() {
@@ -559,7 +630,16 @@ class ReviewBatchRuntimeTest {
         .contentType("application/json").content(" ".repeat(61440)+json.writeValueAsString(choices)))
         .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
     post(route,choices,Set.of("ouf.semantic.approve","ouf.semantic.reject"),403);
-    post(route,choices,Set.of("ouf.semantic.approve","ouf.semantic.publish"),403);
+    assertThat(post(route,choices,Set.of("ouf.semantic.approve"),403).path("detail").asText())
+        .contains("rifiutare","ouf.semantic.reject");
+    var denied=post(route,choices,Set.of("ouf.semantic.approve","ouf.semantic.publish"),403);
+    assertThat(denied.path("detail").asText()).contains("rifiutare","ouf.semantic.reject");
+    var reject=choices.deepCopy();
+    for(var row:reject.path("items")) {
+      ((ObjectNode)row).put("decision","REJECTED").remove("comment");
+    }
+    assertThat(post(route,reject,Set.of("ouf.semantic.approve"),403).path("detail").asText())
+        .contains("rifiutare","ouf.semantic.reject");
     assertThat(read(batch)).containsEntry("state","UNDER_REVIEW");
     var explicitNull=choices.deepCopy();
     ((ObjectNode)explicitNull.at("/items/0")).putNull("comment");

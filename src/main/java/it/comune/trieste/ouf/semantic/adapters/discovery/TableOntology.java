@@ -326,10 +326,10 @@ public class TableOntology {
     var labels = new Observations();
     var wholeNames = new HashMap<String,Integer>();
     for (var column : columns) {
-      if (historical && column.nonNullCount() == 0) continue;
+      if (historical && column.knownEmpty()) continue;
       // A whole-column match may compete for a place even when a spelling variant
       // is too weak to support a recommendation. Namespace and sector play no role.
-      if (!historical && column.nonNullCount() > 0)
+      if (!historical && !column.knownEmpty())
         names.historical(column.name()).keySet().forEach(iri -> wholeNames.merge(iri,1,Integer::sum));
       classMatches(column.name(), historical).forEach((iri, match) -> {
         String code = historical || match == EXACT ? "COLUMN_CLASS_LABEL" : "COLUMN_CLASS_LABEL_CONTAINED";
@@ -455,7 +455,7 @@ public class TableOntology {
 
   private Signals domainSignals(List<Column> columns, Observations domains, Set<String> specificDomains) {
     for (var column : columns) {
-      if (column.nonNullCount() == 0) continue;
+      if (column.knownEmpty()) continue;
       var best = new HashMap<String, Evidence>();
       var weak = new HashMap<String, Evidence>();
       var matches = attributes.match(column.name());
@@ -465,8 +465,7 @@ public class TableOntology {
         if (hit.unsupportedDomain() || hit.domains().size() != 1) continue;
         String domain = hit.domains().iterator().next();
         if (OWL.Thing.getURI().equals(domain) || !hasClass(domain)) continue;
-        var evidence = new Evidence(compatibility(hit, column), column.ordinal(), Map.of("propertyIri", iri,
-            "domain", domain, "dataType", column.dataType(), "nonNullCount", column.nonNullCount()));
+        var evidence = observation(compatibility(hit, column), column, Map.of("propertyIri", iri,"domain",domain));
         if (matches.get(iri) == WEAK) weak.putIfAbsent(domain, evidence);
         else best.merge(domain, evidence, (a, b) -> weight(b) > weight(a) ? b : a);
       }
@@ -501,12 +500,12 @@ public class TableOntology {
           return name.equals("istitutoriferimento") || name.equals("istitutodiriferimento")
               || name.contains("denominazione") || name.contains("nome");
         }).findFirst();
-    var siteFlags = columns.stream().filter(c -> c.nonNullCount() > 0 && c.dataType() == DataType.BOOLEAN)
+    var siteFlags = columns.stream().filter(c -> !c.knownEmpty() && c.dataType() == DataType.BOOLEAN)
         .filter(c -> {
           var words = ItalianDiscoveryText.tokens(c.name());
           return words.stream().anyMatch(w -> w.startsWith("sede") || w.startsWith("plesso") || w.startsWith("indicazionesede"));
         }).limit(2).toList();
-    var localCode = columns.stream().filter(c -> c.nonNullCount() > 0)
+    var localCode = columns.stream().filter(c -> !c.knownEmpty())
         .filter(c -> Set.of("codice_meccanografico", "codicescuola", "codice_scuola", "codiceistituto")
             .contains(c.name().toLowerCase(Locale.ROOT))).findFirst();
 
@@ -541,7 +540,7 @@ public class TableOntology {
 
   private static boolean institutionReference(Column column) {
     String name = columnKey(column);
-    return column.nonNullCount() > 0 && name.contains("riferimento")
+    return !column.knownEmpty() && name.contains("riferimento")
         && (name.contains("istitut") || name.contains("circolo"));
   }
 
@@ -568,8 +567,14 @@ public class TableOntology {
   }
 
   private static Evidence observation(String code, Column column) {
-    return new Evidence(code, column.ordinal(), Map.of("name", column.name(), "dataType", column.dataType(),
-        "nonNullCount", column.nonNullCount()));
+    return observation(code, column, Map.of("name",column.name()));
+  }
+
+  private static Evidence observation(String code, Column column, Map<String,String> facts) {
+    var details = new HashMap<String,Object>(facts);
+    details.put("dataType",column.dataType());
+    if (column.nonNullCount()!=null) details.put("nonNullCount",column.nonNullCount());
+    return new Evidence(code,column.ordinal(),details);
   }
 
   private Definition definition(OntopiaIndex.Entry entry) {

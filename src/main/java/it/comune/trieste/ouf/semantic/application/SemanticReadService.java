@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.application;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
@@ -112,14 +113,33 @@ public class SemanticReadService {
   public record LocalizedText(String it, String en) {}
   public record PublishedTerm(UUID revisionId, String semanticId, String artifactType, String semanticVersion,
       LocalizedText label, LocalizedText description, String publisher, String license, String licenseWarning,
-      UUID publicationSetId, String status) {}
+      UUID publicationSetId, String status,
+      @JsonInclude(JsonInclude.Include.NON_NULL) String datatype,
+      @JsonInclude(JsonInclude.Include.NON_NULL) Map<String,String> unit,
+      @JsonInclude(JsonInclude.Include.NON_NULL) String vocabularyRef) {
+    public PublishedTerm(UUID revisionId, String semanticId, String artifactType, String semanticVersion,
+        LocalizedText label, LocalizedText description, String publisher, String license, String licenseWarning,
+        UUID publicationSetId, String status) {
+      this(revisionId,semanticId,artifactType,semanticVersion,label,description,publisher,license,licenseWarning,
+          publicationSetId,status,null,null,null);
+    }
+  }
   public record PublishedTerms(List<PublishedTerm> terms, List<UUID> missing) {}
 
   public PublishedTerms publishedTerms(List<UUID> revisionIds) {
     var rows = db.sql("""
         select r.revision_id, a.semantic_id, a.artifact_type, r.semantic_version, r.lifecycle_status,
                r.label_json->>'it' label_it, r.label_json->>'en' label_en,
-               r.description_json->>'it' description_it, r.description_json->>'en' description_en,
+               coalesce(nullif(r.definition_json #>> '{description,it}',''),
+                        case when jsonb_typeof(r.definition_json->'description')='string'
+                             then nullif(r.definition_json->>'description','') end,
+                        r.description_json->>'it') description_it, r.description_json->>'en' description_en,
+               case when a.artifact_type='PROPERTY' and jsonb_typeof(r.definition_json->'datatype')='string'
+                    then nullif(r.definition_json->>'datatype','') end datatype,
+               case when a.artifact_type='PROPERTY' then r.definition_json #>> '{unit,label}' end unit_label,
+               r.definition_json #>> '{unit,iri}' unit_iri,
+               case when a.artifact_type in ('PROPERTY','CONCEPT') and jsonb_typeof(r.definition_json->'vocabularyRef')='string'
+                    then nullif(r.definition_json->>'vocabularyRef','') end vocabulary_ref,
                coalesce(case when b.revision_id is not null or auto.revision_id is not null
                              then r.definition_json #>> '{adoptionProvenance,publisher}' end,
                         a.authority_ref) publisher,
@@ -140,12 +160,16 @@ public class SemanticReadService {
         where r.revision_id in (:ids) and r.lifecycle_status='ACTIVE' and a.retired_at is null
         """).param("ids", revisionIds).query((rs, n) -> {
           String license = rs.getString("license");
+          String label=rs.getString("unit_label"), iri=rs.getString("unit_iri");
+          Map<String,String> unit=label==null || label.isBlank() ? null
+              : iri==null ? Map.of("label",label) : Map.of("label",label,"iri",iri);
           return new PublishedTerm(rs.getObject("revision_id", UUID.class), rs.getString("semantic_id"),
               rs.getString("artifact_type"), rs.getString("semantic_version"),
               new LocalizedText(rs.getString("label_it"), rs.getString("label_en")),
               new LocalizedText(rs.getString("description_it"), rs.getString("description_en")),
               rs.getString("publisher"), license, license == null ? "licenza mancante" : null,
-              rs.getObject("publication_set_id", UUID.class), rs.getString("lifecycle_status"));
+              rs.getObject("publication_set_id", UUID.class), rs.getString("lifecycle_status"),
+              rs.getString("datatype"),unit,rs.getString("vocabulary_ref"));
         }).list();
     var byId = new HashMap<UUID, PublishedTerm>();
     for (var term : rows) byId.put(term.revisionId(), term);

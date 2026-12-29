@@ -91,7 +91,7 @@ public class PublishedBatchApi {
         envelope = json.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(raw)).toString());
       } catch (IOException malformed) { throw invalid(); }
       fields(envelope,Set.of("CapabilityID","GatewayBindingRef","Owner","OperationClass","Arguments",
-          "MaxResultBytes","Identity","AuthorizationDecisionRef","CorrelationID","IdempotencyKey","AttemptID","RequestHash"));
+          "verification","MaxResultBytes","Identity","AuthorizationDecisionRef","CorrelationID","IdempotencyKey","AttemptID","RequestHash"));
       if (!SemanticReadDelegation.matchesDispatch(envelope,CAP,"READ")) throw invalid();
       int resultBytes = maxResponseBytes;
       if (envelope.has("MaxResultBytes")) {
@@ -100,6 +100,11 @@ public class PublishedBatchApi {
         resultBytes = negotiated.bigIntegerValue().min(java.math.BigInteger.valueOf(maxResponseBytes)).intValueExact();
       }
       var args = envelope.path("Arguments");
+      // The signed dispatch attests the owner check. This endpoint ranks only, never issues a FIT receipt.
+      boolean reduced = columns && liveCatalog && ColumnMeaning.CONTRACT.equals(args.path("contract").textValue())
+          && !args.has("rowCount");
+      if (reduced ? !"PROFILE_VERIFIED".equals(envelope.path("verification").textValue()) : envelope.has("verification"))
+        throw new IllegalArgumentException("CSV_PROFILE_PROJECTION_MISMATCH");
       java.util.function.Predicate<UUID> visible = id -> {
         var resource = new ResourceContext("semantic.artifact",id.toString(),tenant,null,Map.of("module","SEMANTIC"));
         return owner.decide(CAP,resource).allowed() && owner.decide(SemanticReadDelegation.SEARCH,resource).allowed();

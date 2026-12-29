@@ -53,6 +53,38 @@ class ReviewBatchAdmissionTest {
     verify(query, times(2)).update();
     verify(query, times(2)).param("ctx", context);
   }
+  @Test void decisionRequiresAtLeastOneEntryAndAllSixCanPassTogether() throws Exception {
+    var db=mock(JdbcClient.class);
+    var id=UUID.randomUUID();
+    var query=mock(JdbcClient.StatementSpec.class,RETURNS_SELF);
+    var result=mock(JdbcClient.ResultQuerySpec.class);
+    when(db.sql(anyString())).thenReturn(query);
+    when(query.query()).thenReturn(result);
+    var existing=mock(JdbcClient.MappedQuerySpec.class);
+    when(query.query(String.class)).thenReturn(existing);
+    when(existing.list()).thenReturn(java.util.List.of());
+    var terms=new ObjectMapper().readTree(getClass().getResourceAsStream("/review-batch/term-details.json")).get("terms");
+    var rows=new java.util.ArrayList<java.util.Map<String,Object>>();
+    for (var term:terms) {
+      var kind=term.path("artifactType").asText();
+      var member=new java.util.HashMap<String,Object>();
+      member.put("artifact_type",kind);
+      member.put("revision_id",UUID.randomUUID());
+      member.put("scheme",kind.equals("VOCABULARY") ? "urn:fixture:"+term.path("name").asText()
+          : term.at("/definition/vocabularyRef").textValue());
+      rows.add(member);
+    }
+    when(result.listOfRows()).thenReturn(rows);
+    ReviewBatchService.requireWholeEnums(db,id,(i,r)->true);
+    assertThatThrownBy(()->ReviewBatchService.requireWholeEnums(db,id,(i,r)->i!=3 && i!=4))
+        .hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+    rows.removeIf(member->"CONCEPT".equals(member.get("artifact_type")));
+    assertThatThrownBy(()->ReviewBatchService.requireWholeEnums(db,id,(i,r)->true))
+        .hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+    when(existing.list()).thenReturn(java.util.List.of("urn:fixture:Materiali"));
+    ReviewBatchService.requireWholeEnums(db,id,(i,r)->true);
+  }
+
   @Test void submitCannotSeparateAnEnumFromItsLastConcept() {
     var db = mock(JdbcClient.class);
     var locks = mock(ReviewBatchLocks.class);

@@ -24,7 +24,7 @@ final class RowModelProfile {
   final BitSet notRecords;
   final List<String> header;
   final Set<String> included = new HashSet<>();
-  final JsonNode plan;
+  final JsonNode plan, source;
   final Map<String, String> pointRanges = new HashMap<>();
   final Map<String, JsonNode> evidence, nodes, groups, leaves, maps;
   final Map<String, JsonNode> columns = new LinkedHashMap<>();
@@ -42,7 +42,7 @@ final class RowModelProfile {
   RowModelProfile(JsonNode model, RowModelCsv.Evidence csv) {
     var csvColumns = csv.columns();
     notRecords = csv.notRecords();
-    var source = model.get("source");
+    source = model.get("source");
     v2 = V2.equals(model.path("contract").asText());
     rowCount = source.at("/observed/rowCount").asLong();
     var projection = source.get("projection");

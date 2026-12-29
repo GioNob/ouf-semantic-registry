@@ -140,7 +140,7 @@ public class ReviewBatchService {
   // For a resubmission the original card, not a subsequently edited draft, defines the group.
   static void requireWholeEnums(JdbcClient db, UUID batch, java.util.function.BiPredicate<Integer,UUID> selected) {
     var members=db.sql("""
-        select i.revision_id,case when a.origin_kind='OUF' then
+        select i.revision_id,a.artifact_type,case when a.origin_kind='OUF' then
           case when a.artifact_type='VOCABULARY' then a.semantic_id
                when a.artifact_type in ('PROPERTY','CONCEPT') then
                  coalesce(i.submitted_content->'definition_json',r.definition_json)->>'vocabularyRef'
@@ -150,12 +150,29 @@ public class ReviewBatchService {
         where i.review_batch_id=:id order by i.added_at,i.revision_id
         """).param("id",batch).query().listOfRows();
     var groups=new HashMap<String,Boolean>();
+    var vocabularies=new HashSet<String>();
+    var entries=new HashSet<String>();
     for(int i=0;i<members.size();i++) {
       var member=members.get(i);
       if(!(member.get("scheme") instanceof String scheme)) continue;
       boolean included=selected.test(i,(UUID)member.get("revision_id"));
+      if(included && "VOCABULARY".equals(member.get("artifact_type"))) vocabularies.add(scheme);
+      if(included && "CONCEPT".equals(member.get("artifact_type"))) entries.add(scheme);
       var prior=groups.putIfAbsent(scheme,included);
       if(prior!=null && prior!=included)
+        throw new ReviewBatchProblem("ENUM_INCOMPLETE",Map.of("reviewBatchId",batch));
+    }
+    vocabularies.removeAll(entries);
+    if(!vocabularies.isEmpty()) {
+      // A revision of an existing vocabulary can retain its already published entries.
+      var available=db.sql("""
+          select distinct r.definition_json->>'vocabularyRef'
+          """ + SemanticReadService.SEARCH_JOINS + """
+          where a.artifact_type='CONCEPT' and r.lifecycle_status='ACTIVE'
+            and r.definition_json->>'vocabularyRef' in (:schemes) and
+          """ + SemanticReadService.CURRENT_PUBLISHED)
+          .param("schemes",vocabularies).query(String.class).list();
+      if(!available.containsAll(vocabularies))
         throw new ReviewBatchProblem("ENUM_INCOMPLETE",Map.of("reviewBatchId",batch));
     }
   }

@@ -37,6 +37,13 @@ class RowClassRecallTest {
     String[] headings = {"indirizzo", "provincia", "comune", "geometria", "identificatore"};
     for (String hint : List.of("rivendita di giornali", "rivendita di giornali, punto di interesse")) {
       var request = withHint(hint, headings);
+      var reduced = new RowClassesRequest(request.analysisId(),request.profile(),request.catalogHash(),
+          new ProfileSummary(null,request.profileSummary().columns().stream()
+              .map(c -> new Column(c.ordinal(),c.name(),c.dataType(),null)).toList()),request.hints());
+      var projected = table.rowClasses(reduced);
+      assertThat(projected.candidates()).extracting(RowClass::classRef)
+          .containsExactlyElementsOf(table.rowClasses(request).candidates().stream().map(RowClass::classRef).toList());
+      assertThat(projected.toString()).doesNotContain("nonNullCount");
       for (var result : List.of(table.rowClasses(request), table.historicalRowClasses(request))) {
         assertThat(result.candidates()).hasSize(5);
         assertThat(result.candidates().getFirst().classRef()).isEqualTo(BASE + "A");
@@ -89,7 +96,15 @@ class RowClassRecallTest {
         request("archivio", "coordinate")))
       soft.assertThat(table.rowClasses(input).recommendedRef()).as(input.toString()).isNull();
     for (var pair : Map.of("schools", "E", "indirizzi", "F", "libro scaffale", "G", "libri scaffali", "G").entrySet()) {
-      var result = table.rowClasses(request(pair.getKey().split(" ")));
+      var original=request(pair.getKey().split(" "));
+      var result = table.rowClasses(original);
+      var projected = new ProfileSummary(null,original.profileSummary().columns().stream()
+          .map(c->new Column(c.ordinal(),c.name(),c.dataType(),null)).toList());
+      var reduced=table.rowClasses(new RowClassesRequest(original.analysisId(),original.profile(),original.catalogHash(),
+          projected,original.hints()));
+      soft.assertThat(reduced.candidates()).as(pair.getKey()).extracting(RowClass::classRef)
+          .containsExactlyElementsOf(result.candidates().stream().map(RowClass::classRef).toList());
+      soft.assertThat(reduced.recommendedRef()).isEqualTo(result.recommendedRef());
       soft.assertThat(result.candidates()).as(pair.getKey()).extracting(RowClass::classRef)
           .containsExactly(BASE + pair.getValue());
       soft.assertThat(result.recommendedRef()).isNull();

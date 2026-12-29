@@ -15,7 +15,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 /** Onboarding owns the head. The local high-water mark cannot authorize a read. */
 public final class RowModelPins {
   public record Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash, CsvReaderProofs proofs,
-                          RowModelIndex codelists) {
+                          RowModelIndex codelists, CsvDiscoveryProfile csv) {
+    public Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash, CsvReaderProofs proofs,
+        RowModelIndex codelists) {
+      this(view,ontology,pinHash,proofs,codelists,null);
+    }
     public Selection(RowModelCatalog.View view, TableOntology ontology, String pinHash, CsvReaderProofs proofs) {
       this(view, ontology, pinHash, proofs, null);
     }
@@ -24,7 +28,11 @@ public final class RowModelPins {
     }
   }
   record Pin(RowModelNegotiation.Source source, String digest, UUID practice, UUID asset, String fileHash,
-      long version, JsonNode evidenceHashes, CsvReaderProofs proofs) {
+      long version, JsonNode evidenceHashes, CsvReaderProofs proofs, CsvDiscoveryProfile csv) {
+    Pin(RowModelNegotiation.Source source, String digest, UUID practice, UUID asset, String fileHash,
+        long version, JsonNode evidenceHashes, CsvReaderProofs proofs) {
+      this(source,digest,practice,asset,fileHash,version,evidenceHashes,proofs,null);
+    }
     Pin(RowModelNegotiation.Source source, String digest, UUID practice, UUID asset, String fileHash,
         long version, JsonNode evidenceHashes) {
       this(source, digest, practice, asset, fileHash, version, evidenceHashes, null);
@@ -111,14 +119,16 @@ public final class RowModelPins {
     UUID id = UUID.fromString(profile.profileId());
     if (!id.toString().equals(profile.profileId())) throw new SecurityException();
     var pin = fetch(id, profile.profileVersion(), release, false, () -> {}, candidate -> {
+      if (candidate.csv()!=null && profile.equals(candidate.csv().profile())) return;
       var source = candidate.source();
       if (!source.profileHash().equals("sha256:" + profile.profileDigest())
           || !source.schemaHash().equals("sha256:" + profile.schemaHash())
           || !source.unitRef().equals(profile.unitRef())) throw new SecurityException();
     }, true);
     if (release != catalog.snapshot()) throw new RowModelRemote.Stale();
-    return new Selection(release.view(), release.evaluator().table(), pin.digest(), pin.proofs(),
-        live() && exchangeEnabled && pin.evidenceHashes() != null ? release.evaluator().second() : null);
+    var csv=pin.csv()!=null && profile.equals(pin.csv().profile()) ? pin.csv() : null;
+    return new Selection(release.view(), release.evaluator().table(), pin.digest(), csv==null ? pin.proofs() : csv.proofs(),
+        live() && exchangeEnabled && pin.evidenceHashes() != null ? release.evaluator().second() : null, csv);
   }
 
   record Membership(RowModelGateway.Selectors group, Map<String,String> attestations) {
@@ -335,6 +345,20 @@ public final class RowModelPins {
       if (raw==null || raw.length==0) throw new RowModelGateway.Rejected();
       throw malformed;
     }
+    // Keep the technical locator, its digest and all revocation fences identical across both projections.
+    CsvDiscoveryProfile csv=null;
+    if (pin.has("csvPin") || pin.has("csvSource")) {
+      require(!technical && !collection && pin.size()==3+(pin.has("codelistSummaries")?1:0)
+          && pin.path("pin").isObject()
+          && pin.path("csvPin").isObject() && pin.path("csvSource").isObject(), CsvDiscoveryProfile.INVALID);
+      var head=(ObjectNode)pin.get("pin");
+      tenant(head.path("tenant").textValue());
+      if (search) {
+        csv=CsvDiscoveryProfile.read((ObjectNode)pin.get("csvPin"),pin.get("csvSource"),head,limits);
+        if (pin.has("codelistSummaries")) csv.checkSummaries(pin.get("codelistSummaries"),head.at("/extensions/0").asText(""));
+      }
+      pin=head;
+    }
     tenant(pin.path("tenant").textValue());
     var ref = pin.path("unitProfileRef");
     var serial = pin.path("version");
@@ -392,7 +416,10 @@ public final class RowModelPins {
     }
     new RowModelNegotiation(true, List.of(source)).source(source.sourceId(), source.profileHash());
     var candidate = new Pin(source, digest, practice, asset, pin.path("fileHash").textValue(),
-        serial.longValue(), codes ? pin.get("evidenceHashes") : null, typed ? CsvReaderProofs.from(pin, limits) : null);
+        serial.longValue(), codes ? pin.get("evidenceHashes") : null, typed ? CsvReaderProofs.from(pin, limits) : null, csv);
+    if (csv!=null && csv.proofs()!=null)
+      require(candidate.proofs().projection("sha256:"+csv.profile().profileDigest()).equals(csv.proofs().transport()),
+          CsvReaderProofs.MISMATCH);
     // Discovery seeds the first codelist selector before VERIFYING. Never seed from another release.
     boolean active = "ACTIVE".equals(pin.get("state").textValue());
     if (active && (!JSON.valueToTree(release.view().catalog()).equals(pin.get("catalog"))

@@ -57,7 +57,8 @@ public class ProblemHandler {
   @ExceptionHandler(it.comune.trieste.ouf.semantic.application.ReviewBatchProblem.class)
   ResponseEntity<ProblemDetail> reviewBatch(it.comune.trieste.ouf.semantic.application.ReviewBatchProblem e,HttpServletRequest r) {
     var response=problem(e.status(),e.getMessage(),r);
-    response.getBody().setDetail("The requested review batch operation could not be completed.");
+    if (!"SEM_REVIEW_BATCH_ENUM_INCOMPLETE".equals(e.getMessage()))
+      response.getBody().setDetail("The requested review batch operation could not be completed.");
     e.fields().forEach(response.getBody()::setProperty);
     return response;
   }
@@ -75,5 +76,27 @@ public class ProblemHandler {
   private static String logCode(String code) {
     return code==null?"-":code.matches("[A-Z][A-Z0-9_-]{0,127}")?code:"UNCODED";
   }
-  private ResponseEntity<ProblemDetail> problem(HttpStatus status,String code,HttpServletRequest request){String safe=(code==null||code.isBlank())?"SEM_INTERNAL_ERROR":code;var p=ProblemDetail.forStatusAndDetail(status,safe);p.setType(URI.create("urn:ouf:error:"+safe.replaceAll("[^A-Za-z0-9._:-]","_")));p.setProperty("code",safe);Object correlation=request.getAttribute(RequestObservabilityFilter.CORRELATION_ATTRIBUTE);if(correlation!=null)p.setProperty("correlationId",correlation);return ResponseEntity.status(status).body(p);}
+  static String explanation(String code) {
+    return switch (code) {
+      case "SEM_CAPABILITY_REQUIRED:ouf.semantic.reject" ->
+          "Per rifiutare o chiedere modifiche serve il permesso ouf.semantic.reject.";
+      case "SEM_REVIEW_BATCH_ENUM_INCOMPLETE", "SEMANTIC_VOCABULARY_INVALID" ->
+          "Approva insieme elenco, voci e proprietà collegata. L’elenco deve avere almeno una voce.";
+      case "CSV_PROFILE_PROJECTION_MISMATCH" ->
+          "Il profilo riservato non corrisponde alla pratica verificata o alle sue colonne.";
+      case "CSV_READER_PROOF_MISMATCH" ->
+          "Il contratto, le colonne o l’impronta della prova del lettore non corrispondono al profilo.";
+      case "SEM_ASSESS_TARGET_CONTEXT_MISMATCH", "CSV_READER_BINDING_MISMATCH" ->
+          "Controlla la posizione della colonna, il tipo e il lettore dichiarato nella pratica.";
+      case "SEM_DISCOVERY_ARGUMENTS_INVALID" ->
+          "Controlla il formato del profilo e delle colonne. I conteggi devono essere completi oppure assenti.";
+      case "SEM_BATCH_ARGUMENTS_INVALID" ->
+          "Controlla il formato della ricerca e dei riepiloghi. Non mescolare colonne con e senza conteggi.";
+      case "CSV_VOCABULARY_SUMMARY_INVALID" ->
+          "Controlla la versione, la colonna e lo stato del riepilogo riservato del vocabolario.";
+      default -> code;
+    };
+  }
+
+  private ResponseEntity<ProblemDetail> problem(HttpStatus status,String code,HttpServletRequest request){String safe=(code==null||code.isBlank())?"SEM_INTERNAL_ERROR":code;var p=ProblemDetail.forStatusAndDetail(status,explanation(safe));p.setType(URI.create("urn:ouf:error:"+safe.replaceAll("[^A-Za-z0-9._:-]","_")));p.setProperty("code",safe);Object correlation=request.getAttribute(RequestObservabilityFilter.CORRELATION_ATTRIBUTE);if(correlation!=null)p.setProperty("correlationId",correlation);return ResponseEntity.status(status).body(p);}
 }

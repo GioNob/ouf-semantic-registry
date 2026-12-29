@@ -187,11 +187,17 @@ public final class AssessmentRules {
     else if (!"IDENTITY".equals(target.transform().id()) || target.transform().version() != 1
         || !target.transform().args().isEmpty()) gap("TRANSFORM_UNSUPPORTED");
     else evidence.add(new Evidence("IDENTITY_TRANSFORM", target.ordinal(), Map.of("version", 1)));
-    if (missingValues(profile.nonNullCount())) gap("VALUE_EVIDENCE_MISSING");
-    if (profile.invalidCount() != 0 && (column == null || !CsvReaderProofs.applies(column, target.transform().id()))) reject("TARGET_VALUES_INVALID");
-    evidence.add(new Evidence("TYPED_TARGET_PROFILE", target.ordinal(), Map.of("dataType", profile.dataType(),
-        "nonNullCount", profile.nonNullCount(), "invalidCount", profile.invalidCount(),
-        "targetContextDigest", context.targetContextDigest())));
+    var facts = new HashMap<String,Object>();
+    facts.put("dataType",profile.dataType());
+    facts.put("targetContextDigest",context.targetContextDigest());
+    if (profile.nonNullCount()!=null) {
+      if (missingValues(profile.nonNullCount())) gap("VALUE_EVIDENCE_MISSING");
+      if (profile.invalidCount()!=0 && (column==null || !CsvReaderProofs.applies(column,target.transform().id())))
+        reject("TARGET_VALUES_INVALID");
+      facts.put("nonNullCount",profile.nonNullCount());
+      facts.put("invalidCount",profile.invalidCount());
+    }
+    evidence.add(new Evidence("TYPED_TARGET_PROFILE", target.ordinal(), facts));
     if (incompatible || !releaseAdmitted || !ontology.hasClass(context.rowClassRef())) return;
 
     Set<String> subjects = Set.of(context.rowClassRef());
@@ -244,13 +250,18 @@ public final class AssessmentRules {
     var details = new HashMap<String,Object>(Map.ofEntries(
         Map.entry("contract", contract), Map.entry("reader", reader), Map.entry("readerVersion", 1),
         Map.entry("physicalType", "string"), Map.entry("dataType", profile.dataType()), Map.entry("rangeIri", range),
-        Map.entry("nonNullCount", profile.nonNullCount()), Map.entry("invalidCount", profile.invalidCount()),
-        Map.entry("validCount", column.get(reader).get("validCount").intValue()),
-        Map.entry("proofHash", target.transform().args().get("proofHash").textValue()),
-        Map.entry("columnHash", column.get("columnHash").textValue())));
-    // A doubt on the order of day and month never blocks: the person settles it on the card.
-    var ambiguous = column.get(reader).get("ambiguousCount");
-    if (ambiguous != null) details.put("ambiguousCount", ambiguous.intValue());
+        Map.entry("proofHash", target.transform().args().get("proofHash").textValue())));
+    if (profile.nonNullCount()==null) {
+      for (String flag : List.of("partial","requiresBigInteger","requiresConfirmation"))
+        if (column.has(flag)) details.put(flag,column.get(flag).booleanValue());
+    } else {
+      details.put("nonNullCount",profile.nonNullCount());
+      details.put("invalidCount",profile.invalidCount());
+      details.put("validCount",column.get(reader).get("validCount").intValue());
+      details.put("columnHash",column.get("columnHash").textValue());
+      var ambiguous = column.get(reader).get("ambiguousCount");
+      if (ambiguous != null) details.put("ambiguousCount", ambiguous.intValue());
+    }
     evidence.add(new Evidence("CSV_READER_PROVEN", target.ordinal(), details));
   }
 

@@ -82,6 +82,7 @@ public class DiscoveryAssessmentService {
   public RowClasses rowClasses(RowClassesRequest request) {
     requireEnabled();
     if (pins != null) throw new SecurityException();
+    if (request.profileSummary().rowCount()==null) throw new IllegalArgumentException(CsvDiscoveryProfile.INVALID);
     return ontology.historicalRowClasses(request);
   }
 
@@ -89,11 +90,13 @@ public class DiscoveryAssessmentService {
     requireEnabled();
     if (pins == null) return rowClasses(request);
     var summary = request.profileSummary();
-    pins.pageSize(summary.rowCount(), summary.columns().size());
+    if (summary.rowCount()!=null) pins.pageSize(summary.rowCount(), summary.columns().size());
     if (!request.analysisId().matches("[0-9a-f]{64}")
         || summary.columns().stream().anyMatch(c -> c.ordinal() >= summary.columns().size()))
       throw new IllegalArgumentException("SEM_DISCOVERY_ARGUMENTS_INVALID");
     var selected = pins.discovery(principal.tenantId(), request.profile(), request.catalogHash());
+    if (selected.csv()!=null) selected.csv().check(summary);
+    else if (summary.rowCount()==null) throw new IllegalArgumentException(CsvDiscoveryProfile.INVALID);
     var result = selected.ontology().rowClasses(request);
     var set = selected.view().catalog().publicationSetId();
     var classes = result.candidates().stream().map(candidate -> {
@@ -128,13 +131,17 @@ public class DiscoveryAssessmentService {
     if (pins != null) {
       var target = RowModelJson.JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(context.targetProfile());
       if (context.targetProfile().valueClassRef() == null) target.remove("valueClassRef");
-      pins.pageSize(context.targetProfile().nonNullCount(), request.target().ordinal() + 1);
+      if (context.targetProfile().nonNullCount()!=null)
+        pins.pageSize(context.targetProfile().nonNullCount(), request.target().ordinal() + 1);
       if (!request.analysisId().matches("[0-9a-f]{64}") ||
           context.catalogMembership() != null ||
           !RowModelJson.hash(target).equals("sha256:" + context.targetContextDigest()))
         throw new IllegalArgumentException("SEM_ASSESS_TARGET_CONTEXT_MISMATCH");
     }
     var selected = pins == null ? null : pins.discovery(principal.tenantId(), context.profile(), context.catalogHash());
+    if (selected!=null && selected.csv()!=null)
+      selected.csv().check(request.target(),context.targetProfile(),context.rowClassRef());
+    else if (context.targetProfile().nonNullCount()==null) throw new IllegalArgumentException(CsvDiscoveryProfile.INVALID);
     if (request.target().transform().typed()) {
       if (selected == null || selected.proofs() == null) throw new IllegalArgumentException(CsvReaderProofs.CONTEXT);
       selected.proofs().check(request.target(), context.targetProfile());
@@ -312,6 +319,8 @@ public class DiscoveryAssessmentService {
     var result = binding.result();
     var identity = new ArrayList<Object>(List.of(binding.scope(), request.analysisId(),
         request.expectedRevision(), request.target().ordinal(), request.candidate()));
+    if (binding.context().targetProfile().nonNullCount()==null)
+      identity.add(List.of("PROFILE_VERIFIED",binding.context().profile().profileDigest()));
     // Every typed column has reader rules, with or without a union or the column rules.
     boolean reader = request.target().transform().typed();
     if (reader) {
@@ -443,6 +452,9 @@ public class DiscoveryAssessmentService {
     boolean column = AssessmentRules.columnRules(binding.rules());
     if (column && (selected == null || !selected.ontology().columnRules())) throw stale();
     if (column && binding.result().conditional() && selected.codelists()==null) throw stale();
+    if (selected!=null && selected.csv()!=null)
+      selected.csv().check(binding.request().target(),context.targetProfile(),context.rowClassRef());
+    else if (context.targetProfile().nonNullCount()==null) throw stale();
     if (binding.request().target().transform().typed()) {
       if (selected == null || selected.proofs() == null) throw stale();
       selected.proofs().check(binding.request().target(), context.targetProfile());

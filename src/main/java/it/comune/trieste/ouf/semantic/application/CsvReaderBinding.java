@@ -51,6 +51,7 @@ final class CsvReaderBinding {
     var result = new LinkedHashMap<String,Selection>();
     var batch = new Batch(group.batchId(), group.expectedRevision());
     var used = new HashSet<String>();
+    String projectedProfile = null, projectedProof = null;
     for (int i = 0; i < profile.header.size(); i++) {
       String field = profile.header.get(i);
       var leaf = profile.leaves.get(field);
@@ -84,13 +85,27 @@ final class CsvReaderBinding {
       var assessed = request.path("target");
       var path = path(profile, target);
       var assessedBatch = Batch.from(request);
+      // A chat receipt carries the digest of the projection. The model still proves the full
+      // file, column and reader above, and the same technical pin, batch and authority below.
+      var facts=binding.at("/context/targetProfile");
+      boolean reduced=facts.isObject() && !facts.has("nonNullCount") && !facts.has("invalidCount");
+      if (reduced) {
+        if (projectedProof==null) {
+          projectedProfile=CsvDiscoveryProfile.profileHash(profile.source);
+          projectedProof=hash(proofs.projection(projectedProfile));
+        }
+        require(projectedProfile.equals("sha256:"+binding.at("/context/profile/profileDigest").asText(""))
+            && facts.path("ordinal").isInt() && facts.get("ordinal").intValue()==i
+            && proofs.readers().get(id).type().name().equals(facts.path("dataType").textValue()),BINDING);
+      }
+      String expectedProof=reduced ? projectedProof : proofs.digest();
       // First what the proof is about: a proof of something else is refused and never verified again.
       require(batch.equals(assessedBatch) && authority != null
           && "FIT".equals(binding.at("/result/verdict").textValue())
           && profile.plan.at("/roots/record").equals(binding.at("/context/rowClassRef"))
           && path.equals(strings(assessed.path("path"))) && assessed.path("ordinal").asInt(-1) == i
           && id.equals(assessed.at("/transform/id").asText()) && assessed.at("/transform/version").asInt() == 1
-          && proofs.digest().equals(assessed.at("/transform/args/proofHash").textValue()), BINDING);
+          && expectedProof.equals(assessed.at("/transform/args/proofHash").textValue()), BINDING);
       // Then what it was verified under. When that has changed the proposal is not wrong, the proof is out of date.
       String rules = binding.path("rules").textValue();
       if (!(RULES.equals(rules) || UNION_RULES.equals(rules) || columns && AssessmentRules.columnRules(rules))
@@ -102,8 +117,9 @@ final class CsvReaderBinding {
       int matches = 0;
       for (var item : binding.at("/result/evidence")) if ("CSV_READER_PROVEN".equals(item.path("code").asText())
           && item.path("ordinal").asInt(-1) == i && iri.equals(item.at("/details/rangeIri").asText())
-          && id.equals(item.at("/details/reader").asText()) && c.get("columnHash").equals(item.at("/details/columnHash"))
-          && proofs.digest().equals(item.at("/details/proofHash").asText())) matches++;
+          && id.equals(item.at("/details/reader").asText()) && (reduced ? !item.path("details").has("columnHash")
+              : c.get("columnHash").equals(item.at("/details/columnHash")))
+          && expectedProof.equals(item.at("/details/proofHash").asText())) matches++;
       require(matches == 1, BINDING);
       result.put(field, new Selection(i, iri, field, id, c.path("partial").booleanValue()));
     }

@@ -32,6 +32,12 @@ final class TableDiscoveryDelegation {
 
   static <T> T read(ObjectMapper mapper, JsonNode node, Class<T> type) {
     if (node == null || !node.isObject()) throw invalid();
+    var summary = node.path("profileSummary");
+    var target = node.path("targetProfile");
+    if (summary.path("rowCount").isNull() || target.path("nonNullCount").isNull()
+        || target.path("invalidCount").isNull()) throw invalid();
+    for (var column : summary.path("columns"))
+      if (column.path("nonNullCount").isNull()) throw invalid();
     try { return mapper.treeToValue(node, type); }
     catch (com.fasterxml.jackson.core.JsonProcessingException e) { throw invalid(); }
   }

@@ -431,6 +431,46 @@ class ColumnMeaningTest {
     assertThatThrownBy(() -> parse(args)).isInstanceOf(IllegalArgumentException.class);
   }
 
+  @Test void reservedColumnsKeepTheOrderAndRejectMixedEvidence() throws Exception {
+    var args=(com.fasterxml.jackson.databind.node.ObjectNode)RowModelJson.JSON.readTree(
+        getClass().getResourceAsStream("/column-request.json"));
+    args.put("rowClassRef",B+"Opera");
+    args.withArray("intents").remove(1);
+    var item=(com.fasterxml.jackson.databind.node.ObjectNode)args.at("/intents/0");
+    var summary=(com.fasterxml.jackson.databind.node.ObjectNode)item.get("summary");
+    for (String title : List.of("temperatura","giornata","tinta","ereditata","chiave")) {
+      args.put("rowClassRef",B+(title.equals("chiave") ? "Rotore" : "Opera"));
+      item.put("intent",title);
+      var cells=Collections.nCopies(100,switch(title) {
+        case "giornata" -> "2024-02-29";
+        case "tinta" -> "verde";
+        case "chiave" -> "007";
+        default -> "42";
+      });
+      var proof=CsvReaderProofs.sealed(CsvReaderProofs.PROOFS_V1,"profile",0,cells);
+      proof.remove(List.of("ordinal","columnHash","nullCount"));
+      summary.set("readers",proof);
+      var before=index.search(parse(args)).results().getFirst().hits();
+      assertThat(before).as(title).extracting(Hit::semanticId).startsWith(B+title);
+      var reduced=args.deepCopy();
+      reduced.remove("rowCount");
+      var s=(com.fasterxml.jackson.databind.node.ObjectNode)reduced.at("/intents/0/summary");
+      s.remove(List.of("nullCount","distinctCount"));
+      var reader=s.putObject("readers");
+      if (title.equals("tinta") || title.equals("chiave")) reader.put("reader","IDENTITY");
+      else reader.put("reader",title.equals("giornata") ? "DATE_ISO_V1" : "INTEGER_V1").put("partial",false);
+      var after=index.search(parse(reduced)).results().getFirst().hits();
+      assertThat(after).as(title).extracting(Hit::path).containsExactlyElementsOf(before.stream().map(Hit::path).toList());
+      for (var field : List.of("nullCount","distinctCount","fileHash","sample")) {
+        s.putNull(field);
+        assertThatThrownBy(() -> parse(reduced)).isInstanceOf(IllegalArgumentException.class);
+        s.remove(field);
+      }
+      reader.put("validCount",0);
+      assertThatThrownBy(() -> parse(reduced)).isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
   @Test void isolatedLexicon() throws Exception {
     try (var files = Files.list(Path.of("src/main/java/it/comune/trieste/ouf/semantic/application"))) {
       for (var file : files.filter(p -> p.getFileName().toString().startsWith("Column")).toList())

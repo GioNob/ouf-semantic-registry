@@ -108,9 +108,80 @@ record CsvReaderProofs(JsonNode transport, String digest) {
     return n.intValue();
   }
 
+  /** Reconcile a published assessment with the private proof already held for compilation. */
+  ObjectNode projection(String profileHash) {
+    require(!reduced() && profileHash.matches("sha256:[a-f0-9]{64}"), MISMATCH);
+    var result=JSON.createObjectNode().put("contract",contract()).put("profileHash",profileHash);
+    var columns=result.putArray("columns");
+    for (var c : transport.get("columns")) {
+      var column=columns.addObject().put("ordinal",c.get("ordinal").intValue()).put("reader","IDENTITY");
+      for (var id : readers().keySet()) {
+        var proof=c.get(id);
+        if (!applies(c,id) || proof.get("validCount").intValue()<=0) continue;
+        if (INTEGER.equals(id)) {
+          if (proof.get("overLimitCount").intValue()>0 || proof.get("leadingZeroCount").intValue()>0) continue;
+          if (proof.get("outsideIntCount").intValue()>0) column.put("requiresBigInteger",true);
+        }
+        if (proof.has(AMBIGUOUS) && proof.get(AMBIGUOUS).intValue()>0) column.put("requiresConfirmation",true);
+        column.put("reader",id).put("partial",c.path("partial").booleanValue());
+      }
+    }
+    return result.put("columnCount",columns.size());
+  }
+
+  boolean reduced() { return transport.has("columnCount"); }
+
+  /** Validates both the owner column and its ordinal-free projection in a search intent. */
+  static String reading(JsonNode c, String contract, boolean ordinal) {
+    var readers = CONTRACTS.get(contract);
+    String id = c.path("reader").asText("");
+    int size = ordinal ? 2 : 1;
+    require(c.isObject() && readers != null, MISMATCH);
+    if ("IDENTITY".equals(id)) {
+      require(c.size() == size, MISMATCH);
+      return null;
+    }
+    require(readers.containsKey(id) && c.path("partial").isBoolean()
+        && (!c.get("partial").booleanValue() || partial(contract)), MISMATCH);
+    if (c.has("requiresConfirmation")) {
+      require(readers.get(id).counters().contains(AMBIGUOUS) && c.get("requiresConfirmation").booleanValue()
+          && !c.get("partial").booleanValue(), MISMATCH);
+      size++;
+    }
+    if (c.has("requiresBigInteger")) {
+      require(INTEGER.equals(id) && c.get("requiresBigInteger").booleanValue(), MISMATCH);
+      size++;
+    }
+    require(c.size() == size+1, MISMATCH);
+    return id;
+  }
+
+  static CsvReaderProofs reduced(JsonNode pin, JsonNode s, RowModelLimits limits) {
+    var marker=pin.path("typedColumns");
+    require("PROFILE_VERIFIED".equals(pin.path("verification").textValue()) && !pin.has("fileHash")
+        && !pin.has("rowCount") && marker.isObject() && marker.size()==2 && s.isObject() && s.size()==4
+        && s.path("contract").isTextual() && s.get("contract").equals(marker.get("contract"))
+        && s.path("profileHash").asText().matches("sha256:[0-9a-f]{64}")
+        && s.get("profileHash").equals(pin.get("profileHash")), MISMATCH);
+    var columns = s.path("columns");
+    int width = count(s,"columnCount",512);
+    require(columns.isArray() && width>0 && width==columns.size() && s.get("columnCount").equals(pin.get("columnCount"))
+        && canonical(s).getBytes(StandardCharsets.UTF_8).length<=262144, MISMATCH);
+    limits.checkWidth(width);
+    String digest=hash(s);
+    require(digest.equals(marker.path("proofHash").textValue()), MISMATCH);
+    for (int i=0;i<width;i++) {
+      var column=columns.get(i);
+      require(count(column,"ordinal",511)==i, MISMATCH);
+      reading(column,s.get("contract").textValue(),true);
+    }
+    return new CsvReaderProofs(s,digest);
+  }
+
   static CsvReaderProofs from(JsonNode pin, RowModelLimits limits) {
     var marker = pin.path("typedColumns");
     var s = pin.path("readerProofs");
+    if (pin.has("verification")) return reduced(pin,s,limits);
     var readers = CONTRACTS.get(s.path("contract").asText());
     boolean partial = partial(s.path("contract").textValue());
     require(marker.isObject() && marker.size() == 2 && readers != null && s.isObject() && s.size() == (partial ? 7 : 6)
@@ -248,14 +319,22 @@ record CsvReaderProofs(JsonNode transport, String digest) {
   }
 
   static String problem(JsonNode c, String reader, String range) {
+    if (c.has("reader")) {
+      if (!reader.equals(c.path("reader").textValue())) return "TARGET_VALUES_INVALID";
+      return rangeProblem(reader,range,c.path("requiresBigInteger").booleanValue());
+    }
     if (c.path("nonNullCount").intValue() == 0) return "VALUE_EVIDENCE_MISSING";
     var p = c.path(reader);
     if (!applies(c, reader)) return "TARGET_VALUES_INVALID";
     if (p.path("overLimitCount").intValue() != 0) return "CSV_READER_LIMIT";
     if (p.path("leadingZeroCount").intValue() != 0) return "CSV_READER_LEADING_ZERO";
+    return rangeProblem(reader,range,p.path("outsideIntCount").intValue()!=0);
+  }
+
+  private static String rangeProblem(String reader, String range, boolean outside) {
     if (!Set.of(XSD+"int",XSD+"integer",XSD+"date").contains(range)) return "DATATYPE_RANGE_UNSUPPORTED";
     if ((type(reader) == DataType.DATE) != range.equals(XSD+"date")) return "RANGE_TYPE_INCOMPATIBLE";
-    if (range.equals(XSD+"int") && p.path("outsideIntCount").intValue() != 0) return "CSV_INT32_OUT_OF_RANGE";
+    if (range.equals(XSD+"int") && outside) return "CSV_INT32_OUT_OF_RANGE";
     return null;
   }
 
@@ -266,8 +345,9 @@ record CsvReaderProofs(JsonNode transport, String digest) {
     require(c.isObject() && reader != null && transform.typed() && digest.equals(transform.args().path("proofHash").textValue())
         && profile.dataType() == reader.type()
         && profile.ordinal().equals(target.ordinal()) && profile.subjectRef().equals(target.subjectRef())
-        && profile.nonNullCount() == c.path("nonNullCount").longValue()
-        && profile.invalidCount() == c.path(transform.id()).path("invalidCount").longValue(), CONTEXT);
+        && (reduced() ? profile.nonNullCount()==null && transform.id().equals(c.path("reader").textValue())
+            : profile.nonNullCount()!=null && profile.nonNullCount() == c.path("nonNullCount").longValue()
+              && profile.invalidCount() == c.path(transform.id()).path("invalidCount").longValue()), CONTEXT);
     return c;
   }
 }

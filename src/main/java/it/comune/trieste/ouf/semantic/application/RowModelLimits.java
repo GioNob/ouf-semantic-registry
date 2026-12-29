@@ -10,6 +10,11 @@ record RowModelLimits(int rows, int columns, int cells, int pageRows) {
   }
 
   void check(long count, int width) {
-    if (count < 0 || count > rows || width < 1 || width > columns || count * width > cells) throw new RowModelRemote.TooLarge();
+    checkWidth(width);
+    if (count < 0 || count > rows || count * width > cells) throw new RowModelRemote.TooLarge();
+  }
+
+  void checkWidth(int width) {
+    if (width < 1 || width > columns) throw new RowModelRemote.TooLarge();
   }
 }

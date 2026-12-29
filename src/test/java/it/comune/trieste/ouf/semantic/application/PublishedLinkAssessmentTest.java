@@ -104,5 +104,34 @@ class PublishedLinkAssessmentTest {
     assertThat(result.terms()).isEmpty();
     verify(insert).param("verdict","INSUFFICIENT_EVIDENCE");
     verify(insert,never()).param("verdict","FIT");
+
+    var name=NS+"Occultazione";
+    var projected=JSON.createObjectNode().put("contract",CsvReaderProofs.PROOFS_V1)
+        .put("profileHash","sha256:"+profile.profileDigest()).put("columnCount",1);
+    projected.putArray("columns").addObject().put("ordinal",0).put("reader","INTEGER_V1").put("partial",false);
+    var proofs=new CsvReaderProofs(projected,hash(projected));
+    var compact=new TargetProfile(0,name,DataType.INTEGER,null,null,null);
+    var reduced=JSON.createObjectNode().put("ordinal",0).put("subjectRef",name).put("dataType","INTEGER");
+    var reducedContext=new AssessContext(profile,context.catalogHash(),name,hash(reduced).substring(7),compact,null,null);
+    var args=JSON.createObjectNode().put("proofHash",proofs.digest());
+    var typed=new AssessRequest(request.analysisId(),1L,request.candidate(),
+        new Target(0,name,request.target().path(),new Transform("INTEGER_V1",1,args)));
+    assertThatThrownBy(()->service.assess(actor,authority,()->authority,typed,reducedContext))
+        .hasMessage(CsvDiscoveryProfile.INVALID);
+    when(pins.discovery(eq("tenant"), any(), anyString())).thenReturn(
+        new RowModelPins.Selection(view,ontology,"sha256:"+"f".repeat(64),proofs,null,
+            new CsvDiscoveryProfile(profile,List.of("focale"),proofs)));
+    assertThatThrownBy(()->service.assess(actor,authority,()->authority,request,context))
+        .hasMessage(CsvReaderProofs.CONTEXT);
+    when(statement("insert into ouf_sem.csv_reader_practice").update()).thenReturn(1);
+    var pending=mock(JdbcClient.MappedQuerySpec.class);
+    when(pending.optional()).thenReturn(Optional.empty());
+    var superseded=statement("select assess_ref from ouf_sem.discovery_assessment");
+    doReturn(pending).when(superseded).query(UUID.class);
+    var checked=service.assess(actor,authority,()->authority,typed,reducedContext);
+    assertThat(checked.reasonCodes()).containsExactly("PUBLISHED_LINK_MISMATCH");
+    args.put("proofHash","sha256:"+"e".repeat(64));
+    assertThatThrownBy(()->service.assess(actor,authority,()->authority,typed,reducedContext))
+        .hasMessage(CsvReaderProofs.CONTEXT);
   }
 }

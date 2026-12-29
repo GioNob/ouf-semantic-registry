@@ -27,20 +27,26 @@ public final class TableDiscovery {
     }
   }
 
+  @JsonInclude(JsonInclude.Include.NON_NULL)
   public record Column(Integer ordinal, String name, DataType dataType, Long nonNullCount) {
     public Column {
-      position(ordinal); text(name); counts(nonNullCount, 0L);
+      position(ordinal); text(name);
+      require(nonNullCount == null || nonNullCount >= 0);
       require(dataType != null);
     }
+    public boolean knownEmpty() { return Long.valueOf(0).equals(nonNullCount); }
   }
 
+  @JsonInclude(JsonInclude.Include.NON_NULL)
   public record ProfileSummary(Long rowCount, List<Column> columns) {
     public ProfileSummary {
-      require(rowCount != null && rowCount >= 0);
+      require(rowCount == null || rowCount >= 0);
       require(columns != null && !columns.isEmpty() && columns.size() <= 512);
       var seen = new HashSet<Integer>();
       for (var column : columns)
-        require(column != null && column.nonNullCount() <= rowCount && seen.add(column.ordinal()));
+        require(column != null && seen.add(column.ordinal()) && (rowCount == null
+            ? column.nonNullCount() == null && column.dataType() == DataType.STRING
+            : column.nonNullCount() != null && column.nonNullCount() <= rowCount));
       columns = List.copyOf(columns);
     }
   }
@@ -98,10 +104,12 @@ public final class TableDiscovery {
     }
   }
 
-  public record TargetProfile(Integer ordinal, String subjectRef, DataType dataType, Long nonNullCount,
-                              Long invalidCount, String valueClassRef) {
+  public record TargetProfile(Integer ordinal, String subjectRef, DataType dataType,
+                              @JsonInclude(JsonInclude.Include.NON_NULL) Long nonNullCount,
+                              @JsonInclude(JsonInclude.Include.NON_NULL) Long invalidCount, String valueClassRef) {
     public TargetProfile {
-      position(ordinal); text(subjectRef); counts(nonNullCount, invalidCount);
+      position(ordinal); text(subjectRef);
+      if (nonNullCount != null || invalidCount != null) counts(nonNullCount, invalidCount);
       require(dataType != null);
       if (valueClassRef != null) {
         iri(valueClassRef);

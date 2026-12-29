@@ -142,7 +142,7 @@ public class ReviewBatchGovernance {
     }
     var approved=decision.items().stream().filter(choice -> "APPROVED".equals(choice.decision()))
         .map(Choice::revisionId).toList();
-    if(!approved.isEmpty() && approved.size()<entries.size())
+    if(!approved.isEmpty())
       ReviewBatchService.requireWholeEnums(db,id,(i,revision)->approved.contains(revision));
     var incompatible=db.sql("""
         with choices as (select * from jsonb_to_recordset(cast(:payload as jsonb)) as x(position int,decision text))

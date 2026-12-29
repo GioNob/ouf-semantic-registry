@@ -70,6 +70,22 @@ class ReaderUnionTest {
     return AssessmentRules.evaluate(table,request,context,table.property(term),true,proofs);
   }
 
+  @Test void projectedReaderProvesRangeWithoutStatistics(@TempDir Path temp) throws Exception {
+    var table=new TableOntology(mirror(temp.resolve("mirror"),"xsd:integer"),true,Map.of());
+    var body=proofs(WHOLE).projection("sha256:"+HASH);
+    var pin=JSON.createObjectNode().put("verification","PROFILE_VERIFIED").put("profileHash","sha256:"+HASH).put("columnCount",1);
+    pin.set("readerProofs",body);
+    pin.putObject("typedColumns").put("contract",PROOFS_V1).put("proofHash",hash(body));
+    var proofs=CsvReaderProofs.from(pin,RowModelLimits.CONTRACT);
+    var profile=new TargetProfile(0,"row",DataType.INTEGER,null,null,null);
+    var ctx=new AssessContext(new Profile("id",1,"table:0",HASH,HASH),HASH,ROW,HASH,profile,null,null);
+    var request=new AssessRequest("test",1L,new CandidateRef(null,null,UUID.randomUUID()),target(TERM,INTEGER,proofs));
+    var result=AssessmentRules.evaluate(table,request,ctx,table.property(TERM),true,proofs);
+    assertThat(result.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(JSON.writeValueAsString(result.evidence())).contains("CSV_READER_PROVEN",proofs.digest())
+        .doesNotContain("Count","fileHash","columnHash");
+  }
+
   @ParameterizedTest(name = "{index} {0} {1}")
   @CsvSource(delimiter = '|', value = {
       // The order of the alternatives never matters.

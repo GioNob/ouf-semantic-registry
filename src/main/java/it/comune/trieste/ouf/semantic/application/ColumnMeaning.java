@@ -64,7 +64,8 @@ public final class ColumnMeaning {
   public static Request parse(JsonNode args) {
     var details = args.path("includeTermDetails");
     if (!details.isMissingNode() && !details.isBoolean()) throw invalid();
-    object(args, details.isMissingNode() ? 7 : 8);
+    boolean reduced = !args.has("rowCount");
+    object(args, (reduced ? 6 : 7) + (details.isMissingNode() ? 0 : 1));
     if (!CONTRACT.equals(args.path("contract").textValue())) throw invalid();
     String pin = text(args, "publicationSetId", 36);
     UUID set;
@@ -72,7 +73,7 @@ public final class ColumnMeaning {
     catch (IllegalArgumentException malformed) { throw invalid(); }
     String root = text(args, "rowClassRef", 512);
     if (!set.toString().equals(pin) || !iri(root)) throw invalid();
-    long rows = count(args, "rowCount", 9007199254740991L);
+    Long rows = reduced ? null : count(args, "rowCount", 9007199254740991L);
     int depth = (int) count(args, "maxDepth", 3), limit = (int) count(args, "limitPerIntent", 5);
     var items = args.path("intents");
     if (depth == 0 || limit == 0 || !items.isArray() || items.isEmpty() || items.size() > 8) throw invalid();
@@ -89,10 +90,20 @@ public final class ColumnMeaning {
       for (var lang : langs)
         if (!isLanguage(lang.textValue()) || !selected.add(lang.textValue().toLowerCase(Locale.ROOT))) throw invalid();
       var summary = item.path("summary");
-      object(summary, summary.has("readers") ? 4 : 3);
+      object(summary, (reduced ? 1 : 3) + (summary.has("readers") ? 1 : 0));
       DataType type;
       try { type = DataType.valueOf(text(summary, "dataType", 8)); }
       catch (IllegalArgumentException malformed) { throw invalid(); }
+      if (reduced) {
+        if (type != DataType.STRING) throw invalid();
+        var declared = summary.path("readers");
+        String reader = declared.isMissingNode() ? null : reading(declared,PROOFS_V3,false);
+        // IDENTITY can denote text, a code or a column of unknown shape.
+        Shape shape = reader == null ? Shape.UNCERTAIN : INTEGER.equals(reader) ? Shape.INTEGER : Shape.DATE;
+        intents.add(new Intent(id,text(item,"intent",256),List.copyOf(selected),type,shape,
+            declared.path("requiresBigInteger").booleanValue(),reader));
+        continue;
+      }
       long available = rows - count(summary, "nullCount", rows);
       count(summary, "distinctCount", available);
       Shape shape = Shape.UNCERTAIN;

@@ -97,6 +97,29 @@ class RowModelV2Test {
     return new Typed(extended,index,keys,pin,policy,b,receipt);
   }
 
+  @Test void reducedReceiptReconcilesOnlyAgainstTheSamePrivateProof() throws Exception {
+    var cells=List.of("12","34");
+    var typed=typed(CsvReaderProofs.PROOFS_V1,"INTEGER_V1","int",cells);
+    var pin=typed.pin();
+    var profile=new RowModelProfile(basis,Map.of("titolo",cells,"sigla",typed.keys()));
+    var group=new RowModelGateway.Selectors(pin.practice(),"a".repeat(64),UUID.randomUUID(),3);
+    var binding=typed.binding();
+    var context=(ObjectNode)binding.get("context");
+    var compactHash=CsvDiscoveryProfile.profileHash(basis.get("source"));
+    context.putObject("profile").put("profileDigest",compactHash.substring(7));
+    context.putObject("targetProfile").put("ordinal",1).put("dataType","INTEGER");
+    var projected=pin.proofs().projection(compactHash);
+    var details=(ObjectNode)binding.at("/result/evidence/0/details");
+    details.remove("columnHash");
+    details.put("proofHash",hash(projected));
+    ((ObjectNode)binding.at("/request/target/transform/args")).put("proofHash",hash(projected));
+    CsvReaderBinding.Receipts receipts=(id,digest)->binding;
+    assertThat(CsvReaderBinding.bind(profile,pin,receipts,typed.policy(),generation,group)).containsOnlyKeys("titolo");
+    ((ObjectNode)context.get("profile")).put("profileDigest","d".repeat(64));
+    assertThatThrownBy(()->CsvReaderBinding.bind(profile,pin,receipts,typed.policy(),generation,group))
+        .hasMessage(CsvReaderProofs.BINDING);
+  }
+
   @Test void typedR1ChecksTheWholeColumnBeforeGroupSelection() throws Exception {
     var cells = List.of("-2147483648","2147483647");
     var typed = typed(CsvReaderProofs.PROOFS_V1,"INTEGER_V1","int",cells);
