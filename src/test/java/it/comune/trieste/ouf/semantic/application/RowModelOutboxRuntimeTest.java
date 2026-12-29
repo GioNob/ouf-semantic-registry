@@ -167,9 +167,9 @@ class RowModelOutboxRuntimeTest {
     doThrow(new RowModelGateway.Rejected()).when(denied).catalogChanged(any());
     var late = restart(0);
     doAnswer(call -> {
-      restart(1).deliver(denied, release(2).revision());
+      restart(59).deliver(denied, release(2).revision());
       verifyNoInteractions(denied);
-      restart(31).deliver(denied, release(2).revision());
+      restart(61).deliver(denied, release(2).revision());
       return null;
     }).when(gateway).catalogChanged(any());
     late.deliver(gateway, release(2).revision());

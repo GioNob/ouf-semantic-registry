@@ -19,10 +19,16 @@ import org.springframework.test.web.servlet.MockMvc;
 @WebMvcTest(controllers = RowModelApi.class, properties = {
     "ouf.semantic.row-model.enabled=true", "ouf.semantic.row-model.remote-enabled=true",
     "ouf.semantic.row-model.v2-enabled=true", "ouf.iam.enabled=true"})
-@ContextConfiguration(classes = RowModelApi.class)
+@ContextConfiguration(classes = {RowModelApi.class, RowModelAssessmentHttpTest.Metrics.class, it.comune.trieste.ouf.semantic.api.RequestObservabilityFilter.class})
 @EnableConfigurationProperties(RowModelNegotiation.class)
 @ImportAutoConfiguration(Jackson2AutoConfiguration.class)
 class RowModelAssessmentHttpTest {
+  @org.springframework.boot.test.context.TestConfiguration
+  static class Metrics {
+    @org.springframework.context.annotation.Bean io.micrometer.core.instrument.MeterRegistry meters() {
+      return new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+    }
+  }
   @Autowired MockMvc mvc;
   @MockitoBean RowModelRemote remote;
   @MockitoBean RowModelRemoteProperties settings;
@@ -37,7 +43,11 @@ class RowModelAssessmentHttpTest {
     var receipt = JSON.createObjectNode().put("state", "PASS").put("version", 4)
         .put("receiptRef", UUID.randomUUID().toString());
     receipt.putObject("next").put("action", "DONE");
-    when(remote.assess(eq(command), eq(tenant), any())).thenReturn(receipt);
+    when(remote.assess(eq(command), eq(tenant), any())).thenAnswer(call -> {
+      assertThat(OwnerDeadline.limit(java.time.Duration.ofMinutes(1)))
+          .isPositive().isLessThanOrEqualTo(java.time.Duration.ofSeconds(45));
+      return receipt;
+    }).thenReturn(receipt);
 
     var boot = http.post(mvc, command);
     assertThat(boot.getStatus()).isEqualTo(200);

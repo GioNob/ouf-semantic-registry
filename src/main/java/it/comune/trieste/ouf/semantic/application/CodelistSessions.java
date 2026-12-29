@@ -214,6 +214,12 @@ final class CodelistSessions {
     });
   }
 
+  OwnerDeadline callbackWindow(Claim c) {
+    if ("DONE".equals(c.state())) return null;
+    return OwnerDeadline.until(clock, "OPEN".equals(c.state()) || c.next().isBefore(c.deadline())
+        ? c.next() : c.deadline());
+  }
+
   void check(Claim c) {
     if (!current(c.tenant(), c.operation()).equals(c)) throw new RowModelRemote.Stale();
     if (!"OPEN".equals(c.state()) && !clock.instant().isBefore(c.deadline()))

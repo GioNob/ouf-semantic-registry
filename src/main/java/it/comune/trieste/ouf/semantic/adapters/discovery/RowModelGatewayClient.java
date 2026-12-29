@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import it.comune.trieste.ouf.semantic.application.OwnerDeadline;
 import it.comune.trieste.ouf.semantic.application.RowModelCatalog;
 import it.comune.trieste.ouf.semantic.application.RowModelRemote;
 import it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties;
@@ -153,13 +154,15 @@ public final class RowModelGatewayClient implements RowModelGateway {
   private record Probe(java.security.cert.X509Certificate iam, HttpResponse<byte[]> gateway) {}
 
   private Probe readerProbe(URI uri, ClientCredentialsTokenSource tokens, String scope, String cause) throws Exception {
-    var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5))
+    var request = HttpRequest.newBuilder(uri)
         .header("Cache-Control", "no-cache").method("HEAD", HttpRequest.BodyPublishers.noBody());
     if (cause != null) request.header("OUF-Ready-Scope", scope).header("OUF-Ready-Cause", cause);
     String route = cause == null ? "IAM" : cause;
     try {
-      var iam = tokens.probePeer(System.nanoTime() + Duration.ofSeconds(5).toNanos());
+      var iam = tokens.probePeer(tokenDeadline());
       if (cause == null) route = "EVIDENCE";
+      // The unscoped TLS challenge is a local health check, not an Onboarding route.
+      request.timeout(OwnerDeadline.limit(cause == null ? Duration.ofSeconds(5) : OwnerDeadline.CALLBACK));
       var response = BoundedResponseBody.send(http, request.build(), 1024);
       var decision = ProviderFailurePolicy.verification(response.statusCode(), response.headers());
       if (!decision.retryAfter().isZero()) throw new Unavailable(decision.retryAfter(), decision.code(), route);
@@ -198,6 +201,10 @@ public final class RowModelGatewayClient implements RowModelGateway {
     } catch (Exception unavailable) { return false; }
   }
 
+  private static long tokenDeadline() {
+    return System.nanoTime() + OwnerDeadline.limit(Duration.ofSeconds(5)).toNanos();
+  }
+
   private byte[] exchange(URI destination, ClientCredentialsTokenSource tokens, byte[] body, boolean durable, Runnable check) {
     try {
       return dispatch(destination, tokens, body, durable, check, false);
@@ -227,15 +234,16 @@ public final class RowModelGatewayClient implements RowModelGateway {
         }
         if (selector == null || selector.isBlank()) throw new Rejected();
       }
-      long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+      long deadline = tokenDeadline();
       String token = joint ? tokens.get(deadline,true,selector,durable,verification,true)
           : verification ? tokens.get(deadline,true,selector,durable,true)
           : tokens.get(deadline,v2 || !receipt || tokens == evidence, selector, durable);
-      var builder = HttpRequest.newBuilder(destination).timeout(Duration.ofSeconds(5))
+      var builder = HttpRequest.newBuilder(destination)
           .header("Accept", "application/json").header("Authorization", "Bearer " + token);
       if (body == null) builder.GET();
       else builder.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body));
       check.run();
+      builder.timeout(OwnerDeadline.limit(OwnerDeadline.CALLBACK));
       var response = tokens == invalidate
           ? BoundedResponseBody.send(http, builder.build(), BoundedResponseBody.handler(65536, status -> true))
           : BoundedResponseBody.send(http, builder.build(), joint || tokens == evidence || tokens == pin
@@ -267,7 +275,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
       throw local;
     } catch (Unavailable failure) {
       if (!joint && verification && "CLIENT_CERTIFICATE_MISSING".equals(failure.getMessage())) throw new Rejected();
-      if ("CLIENT_CERTIFICATE_INVALID".equals(failure.getMessage()))
+      if ("CLIENT_CERTIFICATE_INVALID".equals(failure.getMessage()) || "PROVIDER_TIMEOUT".equals(failure.getMessage()))
         throw new Unavailable(failure.retryAfter, failure.getMessage(), route(tokens));
       throw failure;
     } catch (CredentialFailure | Rejected | SecurityException | RowModelRemote.Stale
@@ -299,7 +307,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
         throw new Rejected();
       }
       // TLS and unrecognized transport failures included: nothing was refused.
-      throw new Unavailable(decision.retryAfter(), decision.code());
+      throw new Unavailable(decision.retryAfter(), decision.code(), route(tokens));
     }
   }
 

@@ -26,7 +26,7 @@ public final class RowModelOutbox {
       where tenant_id=? and state not in ('BASELINE','ACKED')
       """;
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(RowModelOutbox.class);
-  private static final int LEASE = 30;
+  private static final int LEASE = OwnerDeadline.CALLBACK_LEASE_SECONDS;
   private static final Duration WINDOW = Duration.ofHours(24);
   private final JdbcTemplate db;
   private final TransactionTemplate tx;
@@ -247,7 +247,7 @@ public final class RowModelOutbox {
   void deliver(RowModelGateway gateway, Revision validated) {
     var claim = claim(validated);
     if (claim == null) return;
-    try {
+    try (var window = OwnerDeadline.until(clock, claim.next)) {
       gateway.catalogChanged(canonical(JSON.valueToTree(notice(claim.event))).getBytes(UTF_8));
     } catch (RuntimeException failure) {
       var requested = RowModelFailure.retryAfter(failure);

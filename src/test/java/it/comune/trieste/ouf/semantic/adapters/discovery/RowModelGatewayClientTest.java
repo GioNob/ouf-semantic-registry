@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
+import it.comune.trieste.ouf.semantic.application.OwnerDeadline;
+import java.time.Duration;
 import java.net.http.HttpResponse;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.X509Certificate;
@@ -12,6 +14,63 @@ import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.Test;
 
 public class RowModelGatewayClientTest {
+  @Test void callbacksSpendTheSameBudgetIncludingAdmissionAndStopBeforeAnotherDispatch() {
+    var timeouts = new java.util.ArrayList<Duration>();
+    var gateway = recordingGateway(timeouts);
+    var now = new java.util.concurrent.atomic.AtomicLong();
+    var body = "{\"practiceRef\":\"sample\"}".getBytes();
+    try (var request = new OwnerDeadline(OwnerDeadline.ROWS, now::get)) {
+      now.set(Duration.ofSeconds(36).toNanos());
+      assertThatThrownBy(() -> gateway.csvEvidence(body, () -> now.addAndGet(Duration.ofSeconds(2).toNanos())))
+          .isInstanceOf(RowModelGateway.Unavailable.class);
+      now.set(Duration.ofSeconds(44).toNanos());
+      assertThatThrownBy(() -> gateway.attest(body)).isInstanceOf(RowModelGateway.Unavailable.class);
+      assertThatThrownBy(() -> gateway.pin(java.util.UUID.randomUUID(), 1,
+          () -> now.set(Duration.ofSeconds(45).toNanos()), false))
+          .isInstanceOf(RowModelGateway.Unavailable.class).hasMessage("PROVIDER_TIMEOUT");
+      assertThatThrownBy(() -> gateway.csvEvidence(body)).isInstanceOf(RowModelGateway.Unavailable.class);
+    }
+    assertThat(timeouts).hasSize(2);
+    assertThat(timeouts.getFirst()).isBetween(Duration.ofSeconds(6), Duration.ofSeconds(7));
+    assertThat(timeouts.getLast()).isBetween(Duration.ofMillis(500), Duration.ofSeconds(1));
+    assertThat(OwnerDeadline.limit(Duration.ofSeconds(40))).isEqualTo(Duration.ofSeconds(40));
+  }
+
+  @Test void callbacksAllowFortySecondsIncludingVerificationAndReadiness() {
+    var timeouts = new java.util.ArrayList<java.time.Duration>();
+    var gateway = recordingGateway(timeouts);
+    var id = java.util.UUID.randomUUID();
+    var body = "{\"practiceRef\":\"sample\"}".getBytes();
+    for (Runnable send : java.util.List.<Runnable>of(
+        () -> gateway.pin(id, 1),
+        () -> gateway.verificationPin(id, 1, () -> {}, null),
+        () -> gateway.verificationPinV2(id, 1, () -> {}, null),
+        () -> gateway.csvEvidence(body), () -> gateway.attest(body), () -> gateway.catalogChanged(body)))
+      assertThatThrownBy(send::run).isInstanceOf(RowModelGateway.Unavailable.class);
+    assertThat(gateway.readerProbe("scope", "PIN")).isFalse();
+    assertThat(timeouts).hasSize(7).allSatisfy(timeout ->
+        assertThat(timeout).isBetween(java.time.Duration.ofSeconds(39), java.time.Duration.ofSeconds(40)));
+  }
+
+  private static RowModelGatewayClient recordingGateway(java.util.List<java.time.Duration> timeouts) {
+    var base = java.net.URI.create("https://gateway.invalid/row-model/");
+    var unused = java.nio.file.Path.of("unused").toAbsolutePath();
+    var settings = new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant","owner",unused,unused,base.resolve("attest"),base.resolve("catalog-changed"),
+        base.resolve("token"),"fixture",unused);
+    RowModelGatewayClient gateway;
+    try (var tokens = mockConstruction(ClientCredentialsTokenSource.class)) {
+      gateway = new RowModelGatewayClient(settings,new com.fasterxml.jackson.databind.ObjectMapper(),true);
+    }
+    var client = mock(java.net.http.HttpClient.class);
+    when(client.sendAsync(any(),org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<byte[]>>any())).thenAnswer(call -> {
+      timeouts.add(call.getArgument(0, java.net.http.HttpRequest.class).timeout().orElseThrow());
+      return java.util.concurrent.CompletableFuture.failedFuture(new java.net.http.HttpTimeoutException("timeout"));
+    });
+    org.springframework.test.util.ReflectionTestUtils.setField(gateway,"http",client);
+    return gateway;
+  }
+
   @Test void freshIssuerAndGatewayEvidenceMustShareOneVerifiedSigner(
       @org.junit.jupiter.api.io.TempDir java.nio.file.Path temp) throws Exception {
     var file = java.nio.file.Files.writeString(temp.resolve("fixture"), "synthetic");

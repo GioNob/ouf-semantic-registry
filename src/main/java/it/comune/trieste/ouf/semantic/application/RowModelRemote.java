@@ -346,7 +346,7 @@ public final class RowModelRemote {
       if (collection) authority.require(id);
       else authority.requireDraft(id);
     };
-    try {
+    try (var window = sessions.callbackWindow(claim)) {
       authorize.run();
       if (collection != negotiation.collection(id, profile)) throw new SecurityException();
       if (collection) {

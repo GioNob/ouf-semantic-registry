@@ -229,13 +229,13 @@ class RowModelCsvStoreRuntimeTest {
     restart(0).open(scope,intent);
     db.update("update ouf_sem.row_model_csv_checkpoint set attempt=126 where scope_hash=?",scope);
     long interval = 900;
-    for (long time : new long[]{31, 1200, 1200+interval, 1200+48*3600}) {
+    for (long time : new long[]{61, 1200, 1200+interval, 1200+48*3600}) {
       var current = restart(time);
       current.readers.poll(gateway,null);
       var claim = current.open(scope,intent);
       assertThatThrownBy(() -> current.attempt(claim, () -> { throw new RuntimeException("private"); }))
           .isInstanceOf(RowModelGateway.Unavailable.class);
-      if (time == 31) {
+      if (time == 61) {
         assertThat(state()).isEqualTo("PAUSED/127/0");
         continue;
       }
@@ -263,7 +263,7 @@ class RowModelCsvStoreRuntimeTest {
     assertThatThrownBy(() -> db.update("update ouf_sem.row_model_csv_checkpoint set state='READING' where scope_hash=?",scope))
         .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
     db.update("update ouf_sem.row_model_csv_checkpoint set attempt=127 where scope_hash=?",scope);
-    var last = restart(31);
+    var last = restart(61);
     var claim = last.open(scope,intent);
     assertThat(claim.attempt()).isEqualTo(128);
     assertThatThrownBy(() -> last.attempt(claim, () -> {
@@ -528,23 +528,23 @@ class RowModelCsvStoreRuntimeTest {
     String snapshot = "select (to_jsonb(c)-'requires_codelist')::text from ouf_sem.row_model_csv_checkpoint c where scope_hash=?";
     var before = db.queryForObject(snapshot, String.class, scope);
     var remote = new RowModelRemote(null, null, new RowModelNegotiation(true, java.util.List.of()),
-        null, restart(31), org.mockito.Mockito.mock(RowModelPins.class));
+        null, restart(61), org.mockito.Mockito.mock(RowModelPins.class));
     remote.deliverPending(actor -> { throw new AssertionError("disabled callback claimed"); });
     assertThat(db.queryForObject(snapshot, String.class, scope)).isEqualTo(before);
-    assertThat(restart(32).due(false)).isNull();
+    assertThat(restart(62).due(false)).isNull();
     String next = scope + "-next";
     try {
       var ordinary = new RowModelCsvStore.Review(scope, 5, 2, "second", next, "pin", "identity");
       var change = RowModelJson.JSON.createObjectNode().put("previousRevision", 1).put("previousBasisHash", "first");
       var second = store.admit(scope, ordinary, "intent-2", change).claim();
       store.sending(second, ordinary, "{\"model\":{}}".getBytes(UTF_8));
-      var delivery = restart(33).due(false);
+      var delivery = restart(63).due(false);
       assertThat(delivery.review()).isEqualTo(ordinary);
-      restart(33).acknowledge(delivery.claim(), ordinary, "{}");
+      restart(63).acknowledge(delivery.claim(), ordinary, "{}");
     } finally {
       db.update("delete from ouf_sem.row_model_csv_checkpoint where scope_hash=?", next);
     }
-    var resumed = restart(34).due(true);
+    var resumed = restart(64).due(true);
     assertThat(resumed.body()).isEqualTo(body);
     assertThat(resumed.claim().attempt()).isEqualTo(2);
   }
@@ -558,12 +558,13 @@ class RowModelCsvStoreRuntimeTest {
         java.util.Set.of("ouf.semantic.row-model.assess"));
     store.sending(claim, review, page, actor);
     store.beforeSend(claim, review);
-    assertThat(restart(29).due()).isNull();
+    assertThat(restart(40).due()).isNull();
+    assertThat(restart(59).due()).isNull();
     try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
       var barrier = new java.util.concurrent.CyclicBarrier(2);
       java.util.concurrent.Callable<RowModelCsvStore.Delivery> work = () -> {
         barrier.await(10, java.util.concurrent.TimeUnit.SECONDS);
-        return restart(31).due();
+        return restart(61).due();
       };
       var first = pool.submit(work);
       var second = pool.submit(work);
@@ -576,7 +577,7 @@ class RowModelCsvStoreRuntimeTest {
       assertThat(delivery.claim().session()).isEqualTo(claim.session());
       assertThat(delivery.claim().deadline()).isEqualTo(claim.deadline());
       assertThatThrownBy(() -> store.acknowledge(claim, review, "{}")).isInstanceOf(RowModelRemote.Stale.class);
-      restart(32).acknowledge(delivery.claim(), review, "{}");
+      restart(62).acknowledge(delivery.claim(), review, "{}");
       assertThat(restart(120).due()).isNull();
       assertThat(db.queryForObject("select phase from ouf_sem.row_model_csv_status where scope_hash=?",
           String.class, scope)).isEqualTo("ACKED");
@@ -641,12 +642,12 @@ class RowModelCsvStoreRuntimeTest {
   @Test void expiredWorkerCannotPublishOrEraseAndDriftInvalidatesThePrefix() {
     var first = restart(0).open(scope, "a");
     assertThatThrownBy(() -> restart(1).open(scope, "a")).isInstanceOf(RowModelGateway.Unavailable.class);
-    var next = restart(31);
+    var next = restart(61);
     var second = next.open(scope, "a");
     next.append(second, second.cursor(), 1, page);
     assertThatThrownBy(() -> next.block(first)).isInstanceOf(RowModelRemote.Stale.class);
     assertThat(next.pause(second, Duration.ZERO)).isBetween(Duration.ofSeconds(15), Duration.ofSeconds(18));
-    assertThatThrownBy(() -> restart(60).open(scope, "b")).isInstanceOf(RowModelRemote.Stale.class);
+    assertThatThrownBy(() -> restart(80).open(scope, "b")).isInstanceOf(RowModelRemote.Stale.class);
     assertThat(state()).isEqualTo("BLOCKED/2/0");
     assertThatThrownBy(() -> restart(90).open(scope, "a")).isInstanceOf(RowModelRemote.Stale.class);
   }
@@ -750,7 +751,7 @@ class RowModelCsvStoreRuntimeTest {
     var first = restart(0).open(scope, "a");
     restart(0).append(first, first.cursor(), 1, page);
     db.update("update ouf_sem.row_model_csv_checkpoint set attempt=127 where scope_hash=?", scope);
-    var last = restart(31);
+    var last = restart(61);
     var claim = last.open(scope, "a");
     assertThat(last.pause(claim, Duration.ZERO)).isGreaterThanOrEqualTo(Duration.ofMinutes(15));
     assertThat(state()).isEqualTo("PAUSED/128/1");

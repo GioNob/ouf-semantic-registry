@@ -707,7 +707,7 @@ class RowModelReplicaTest {
       store.append(claim, claim.cursor(), 1, command);
       status.setRollbackOnly();
     });
-    var restarted = new RowModelCsvStore(db, tx, key, Clock.fixed(START.plusSeconds(31), ZoneOffset.UTC));
+    var restarted = new RowModelCsvStore(db, tx, key, Clock.fixed(START.plusSeconds(61), ZoneOffset.UTC));
     var next = restarted.open(scope, "pin");
     assertThat(next.cursor()).isEqualTo(claim.cursor());
     restarted.append(next, next.cursor(), 1, command);

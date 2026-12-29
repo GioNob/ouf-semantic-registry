@@ -18,7 +18,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** One authorized assessment attempt at a time. Never hold a transaction over the gateway. */
 final class RowModelCsvStore {
-  private static final int LEASE = 30;
+  private static final int LEASE = OwnerDeadline.CALLBACK_LEASE_SECONDS;
   private static final Duration WINDOW = Duration.ofHours(24);
   private static final int ATTEMPTS = 128;
   // Until V39 the intent was a bare hash that included the whole permission policy. Nobody can tell such a stop
@@ -560,7 +560,7 @@ final class RowModelCsvStore {
   }
 
   <T> T attempt(Claim claim, java.util.function.Supplier<T> work) {
-    try {
+    try (var window = OwnerDeadline.until(clock, claim.deadline())) {
       return work.get();
     } catch (RuntimeException failure) {
       if (claim.typed()) {
