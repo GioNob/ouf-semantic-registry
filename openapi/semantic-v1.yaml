@@ -21,7 +21,7 @@ paths:
                 properties:
                   incidentOpen:
                     type: boolean
-                    description: One incident per current publication reservation from 24 hours until success or supersession.
+                    description: Open for a prolonged reservation, an abnormal loss or terms retained in the current release.
                 oneOf:
                   - properties:
                       status: {enum: [DISABLED, PENDING]}
@@ -36,7 +36,7 @@ paths:
                       retryAt: {type: string, format: date-time}
                       reason: {enum: [CATALOG_REJECTED, RETRY_EXHAUSTED, ONTOPIA_SCOPE_CHANGED,
                         ONTOPIA_SUPERSEDED, ONTOPIA_EMPTY_SCOPE, ONTOPIA_NOT_VERIFIED, ONTOPIA_PIN_CHANGED,
-                        ONTOPIA_AMBIGUOUS_IDENTITY, ONTOPIA_REJECTED]}
+                        ONTOPIA_AMBIGUOUS_IDENTITY, ONTOPIA_REMOVAL_UNPROVEN, ONTOPIA_ABNORMAL_LOSS, ONTOPIA_REJECTED]}
                   - required: [commit, manifestSha256, classes, properties, relations, excluded]
                     properties:
                       status: {const: PUBLISHED}
@@ -45,6 +45,22 @@ paths:
                       classes: {type: integer, minimum: 0}
                       properties: {type: integer, minimum: 0}
                       relations: {type: integer, minimum: 0}
+                      retainedTruncated: {type: boolean}
+                      retained:
+                        description: Active revisions kept from earlier copies, ordered by consumer count then IRI. Absent when resolved.
+                        type: array
+                        maxItems: 10000
+                        items:
+                          type: object
+                          required: [iri, name, reason, revisionId, manifestSha256, sourceLocation, fileSha256]
+                          properties:
+                            iri: {type: string}
+                            name: {type: string}
+                            reason: {type: string}
+                            revisionId: {type: string, format: uuid}
+                            manifestSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+                            sourceLocation: {type: string}
+                            fileSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
                       excluded:
                         description: All exclusions and conflicts in IRI order, omitting terms removed from the mirror.
                         type: array

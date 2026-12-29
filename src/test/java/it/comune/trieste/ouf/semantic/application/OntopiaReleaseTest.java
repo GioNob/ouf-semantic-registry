@@ -124,15 +124,128 @@ class OntopiaReleaseTest {
   @Test void activeAmbiguousTermCannotBeRetiredByTheNextCopy() throws Exception {
     var dir=temp.resolve("ambiguous");
     RowModelMirror.load(dir,TTL+"x:Strumento a owl:DatatypeProperty .");
+    var revision=UUID.randomUUID();
+    var plan=prepareActive(dir,A+"Strumento","CLASS",revision);
+    assertThat(plan.removals()).isEmpty();
+    assertThat(plan.retained()).containsExactly(entry(revision,"ONTOPIA_AMBIGUOUS_IDENTITY"));
+    assertThat(plan.data()).contains(A+"focale");
+  }
+
+  private OntopiaPublication.Plan prepareActive(Path dir,String iri,String kind,UUID revision) throws Exception {
     var config=RowModelMirror.settings(dir);
     var mirror=new OntopiaMirrorProvider(config,true);
     var db=mock(org.springframework.jdbc.core.JdbcTemplate.class);
     when(db.queryForList(contains("artifact_active_revision"))).thenReturn(List.of(Map.of(
-        "semantic_id",A+"Strumento","revision_id",UUID.randomUUID(),"artifact_type","CLASS","used",true)));
+        "semantic_id",iri,"revision_id",revision,"artifact_type",kind,"source_path","Ontologie/Fixture/v1.0/model.ttl",
+        "source_hash","f".repeat(64))));
     var publisher=new OntopiaPublication(db,mock(DiscoveryService.class),config,"D-180");
     var pins=new RowModelCatalog.Pins(2,"a".repeat(64),config.manifestSha256());
-    assertThatThrownBy(()->publisher.prepare(pins,new LiveCatalog.Head(UUID.randomUUID(),1,null),mirror))
-        .hasMessage("ONTOPIA_AMBIGUOUS_IDENTITY");
+    return publisher.prepare(pins,new LiveCatalog.Head(UUID.randomUUID(),1,null),mirror);
+  }
+
+  @Test void reasonsAreLocalAndOnlyProvenWithdrawalRetires() throws Exception {
+    var revision=UUID.randomUUID();
+    var iri=A+"Strumento";
+    for (var change : Map.of(
+        "rdfs:label \"senza tipo\"","ONTOPIA_REMOVAL_UNPROVEN",
+        "a owl:DatatypeProperty","ONTOPIA_AMBIGUOUS_IDENTITY",
+        "a owl:Class ; owl:deprecated true, false","ONTOPIA_AMBIGUOUS_IDENTITY",
+        "a owl:Class ; dct:publisher \"Uno\", \"Due\"","CANDIDATE_METADATA_AMBIGUOUS",
+        "a owl:Class ; owl:deprecated true","RETIRED",
+        "a owl:Class","OK").entrySet()) {
+      var dir=temp.resolve(UUID.randomUUID().toString());
+      RowModelMirror.load(dir,TTL.replace("x:Strumento a owl:Class","x:Strumento "+change.getKey()));
+      var plan=prepareActive(dir,iri,"CLASS",revision);
+      assertThat(plan.removals()).isEqualTo("RETIRED".equals(change.getValue()) ? Set.of(revision) : Set.of());
+      if (Set.of("OK","RETIRED").contains(change.getValue())) assertThat(plan.retained()).isEmpty();
+      else {
+        assertThat(plan.retained()).containsExactly(entry(revision,change.getValue()));
+        assertThat(OntopiaPublicationStatus.reason(change.getValue())).isNotEqualTo("Termine non ammesso");
+      }
+    }
+    var missing=temp.resolve("missing");
+    RowModelMirror.load(missing,Map.of("Ontologie/Fixture/v1.0/other.ttl",TTL.replace("Strumento","Nuovo")));
+    assertThat(prepareActive(missing,iri,"CLASS",revision).retained())
+        .containsEntry(revision,"ONTOPIA_REMOVAL_UNPROVEN");
+    var broken=temp.resolve("domain");
+    RowModelMirror.load(broken,TTL.replace("rdfs:domain x:Strumento ;",""));
+    assertThat(prepareActive(broken,A+"focale","PROPERTY",revision).retained())
+        .containsEntry(revision,"DOMAIN_MISSING");
+  }
+
+  @Test void oneUnreadableDefinitionInAVerifiedSnapshotIsIsolated() throws Exception {
+    var dir=temp.resolve("rdf");
+    RowModelMirror.load(dir,TTL);
+    var resources=dir.resolve("resources.json");
+    var manifest=dir.resolve("manifest.json");
+    var json=RowModelJson.JSON;
+    var definitions=json.readTree(Files.readAllBytes(resources));
+    var pin=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(Files.readAllBytes(manifest));
+    var revision=UUID.randomUUID();
+    for (boolean all : List.of(false,true)) {
+      for (var def : definitions) if (all || (A+"Strumento").equals(def.path("uri").asText()))
+        ((com.fasterxml.jackson.databind.node.ObjectNode)def).put("rdf","invalid");
+      var bytes=json.writeValueAsBytes(definitions);
+      Files.write(resources,bytes);
+      Files.write(manifest,json.writeValueAsBytes(pin.put("artifactSha256",OntopiaPublication.digest(bytes))));
+      if (all) assertThatThrownBy(()->prepareActive(dir,A+"Strumento","CLASS",revision)).hasMessage("ONTOPIA_EMPTY_SCOPE");
+      else assertThat(prepareActive(dir,A+"Strumento","CLASS",revision).retained())
+          .containsEntry(revision,"ONTOPIA_TERM_RDF_INVALID");
+    }
+  }
+
+  @Test void mixedIndexesUseOriginalClassAndDerivedPropertyWithoutReadoption() throws Exception {
+    var old=RowModelMirror.load(temp.resolve("old"),TTL);
+    var originals=OntopiaRelease.prepare(old);
+    var current=RowModelMirror.load(temp.resolve("current"),TTL.replace("Strumento","Nuovo")
+        .replace("m:specifica","m:diversa")+"x:Strumento a owl:DatatypeProperty .");
+    var rows=new ArrayList<RowModelIndex.Published>();
+    var proofs=new HashMap<String,TableOntology.Proof>();
+    for (var iri : List.of(A+"Strumento",B+"specifica")) {
+      var item=originals.get(iri);
+      var candidate=item.candidate();
+      var revision=UUID.randomUUID();
+      var origin=new RowModelIndex.Origin(OntopiaRelease.pin(old),candidate.sourceLocation(),item.fileHash(),
+          OntopiaPublication.digest(candidate.ontologyProvenance()),item.name());
+      rows.add(new RowModelIndex.Published(iri,candidate.artifactType(),revision,"1.0.0",
+          new String(candidate.content(),java.nio.charset.StandardCharsets.UTF_8),origin));
+      if (!item.derivation().isEmpty())
+        proofs.put(iri,new TableOntology.Proof(revision,item.domain(),item.range(),item.derivation()));
+    }
+    var base=new RowModelAssessmentService(current,"sha256:"+"a".repeat(64),true);
+    var prepared=new RowModelAssessmentService(base,null,rows);
+    for (var mixed : List.of(new RowModelAssessmentService(prepared,proofs),new RowModelAssessmentService(base,proofs,rows))) {
+      var index=mixed.second();
+      assertThat(mixed.generation()).isEqualTo(base.generation());
+      assertThat(index.publishedCount()).isEqualTo(2);
+      assertThat(index.conflicts()).isEmpty();
+      index.step(B+"specifica",B+"Opera",A+"Strumento",false);
+      index.step(B+"strumento",B+"Opera",A+"Nuovo",false);
+      var table=mixed.table();
+      assertThat(table.property(A+"Strumento")).isNull();
+      assertThat(table.property(B+"specifica").ranges()).containsExactly(A+"Strumento");
+      assertThat(table.property(B+"specifica").release().ref()).isEqualTo(OntopiaRelease.pin(old));
+      var request=new RowClassesRequest("a".repeat(64),new Profile(UUID.randomUUID().toString(),1,"table:0",
+          "b".repeat(64),"c".repeat(64)),"d".repeat(64),
+          new ProfileSummary(2L,List.of(new Column(0,"Strumento",DataType.STRING,2L))),List.of());
+      assertThat(table.rowClasses(request).candidates()).anyMatch(c -> c.classRef().equals(A+"Strumento")
+          && c.definition().release().equals(OntopiaRelease.pin(old)));
+      var path=table.csvTerms(B+"Opera",List.of(B+"specifica"),null);
+      assertThat(path).hasSize(3);
+      assertThat(path.getFirst().definition().release()).isEqualTo(OntopiaRelease.pin(current));
+      assertThat(path.getLast().definition().release()).isEqualTo(OntopiaRelease.pin(old));
+      assertThat(path.getLast().definition().fileSha256()).isEqualTo(originals.get(A+"Strumento").fileHash());
+      assertThatThrownBy(()->table.csvCandidate(A+"Strumento","CLASS")).hasMessage("SEM_ASSESS_BINDING_STALE");
+    }
+    var proof=proofs.get(B+"specifica");
+    var stale=new RowModelAssessmentService(prepared,Map.of(B+"specifica",
+        new TableOntology.Proof(UUID.randomUUID(),proof.domain(),proof.range(),proof.derivation())));
+    assertThat(stale.table().property(B+"specifica").ranges()).isEmpty();
+    assertThatThrownBy(()->stale.second().step(B+"specifica",B+"Opera",A+"Strumento",false))
+        .isInstanceOf(RowModelIndex.Violation.class);
+    var clean=new RowModelAssessmentService(prepared,Map.of(),List.of());
+    assertThat(clean.table().hasClass(A+"Strumento")).isFalse();
+    assertThat(clean.table().property(B+"specifica")).isNull();
   }
 
   @Test void noRetirementOnLostTypeOrUncertainDeprecation() throws Exception {
@@ -192,6 +305,14 @@ class OntopiaReleaseTest {
     verify(outbox,never()).observe(any());
     verify(live,never()).recordRelease(any());
     verify(attempts).failed(attempt,null);
+  }
+
+  @Test void lossCountsRetainedAndRetiredUsedTermsTogetherOnlyAboveOneQuarter() {
+    assertThat(OntopiaPublication.abnormalLoss(1,0,1)).isFalse();
+    assertThat(OntopiaPublication.abnormalLoss(8,1,1)).isFalse();
+    assertThat(OntopiaPublication.abnormalLoss(7,1,1)).isTrue();
+    assertThat(OntopiaPublication.abnormalLoss(7,0,2)).isTrue();
+    assertThat(OntopiaPublication.abnormalLoss(7,2,0)).isTrue();
   }
 
   @Test void abnormalLossOpensThePublicationIncidentImmediately() {

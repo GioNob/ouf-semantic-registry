@@ -60,7 +60,7 @@ public class OntopiaPublicationStatus {
                count(*) filter(where a.artifact_type='RELATIONSHIP') as relations
         from ouf_sem.ontopia_result r join ouf_sem.artifact_revision v using(revision_id)
         join ouf_sem.semantic_artifact a using(artifact_id)
-        where r.publication_set_id=? and r.outcome in ('ADDED','CHANGED','UNCHANGED')
+        where r.publication_set_id=? and r.outcome in ('ADDED','CHANGED','UNCHANGED','RETAINED')
         """, release.set());
     // A confirmed deprecation retains its reason in the history.
     var excluded = db.query("""
@@ -72,10 +72,29 @@ public class OntopiaPublicationStatus {
             reason(rs.getString(2))),
         release.set(), MAX_EXCLUDED + 1);
     if (excluded.size() > MAX_EXCLUDED) throw new RowModelCatalog.Unavailable();
+    // Only the latest release opens a warning. A clear definition or a proven
+    // retirement closes it without changing the audit history of earlier sets.
+    var retained = db.query("""
+        select h.semantic_id,coalesce(nullif(v.label_json->>'it',''),h.semantic_id),h.reason,
+               h.revision_id,origin.manifest_sha256,v.definition_json #>> '{adoptionProvenance,sourceLocation}',
+               v.definition_json #>> '{adoptionProvenance,fileSha256}'
+        from ouf_sem.ontopia_result h join ouf_sem.artifact_revision v using(revision_id)
+        join ouf_sem.ontopia_revision o using(revision_id)
+        join ouf_sem.ontopia_release origin on origin.publication_set_id=o.publication_set_id
+        where h.publication_set_id=? and h.outcome='RETAINED'
+        order by h.consumer_count desc,h.semantic_id collate "C" limit ?
+        """, (rs,i) -> Map.of("iri",rs.getString(1),"name",rs.getString(2),
+            "reason",reason(rs.getString(3)),"revisionId",rs.getString(4),
+            "manifestSha256",rs.getString(5),"sourceLocation",rs.getString(6),"fileSha256",rs.getString(7)),
+        release.set(),MAX_EXCLUDED+1);
     var result = new LinkedHashMap<String,Object>();
+    if (!retained.isEmpty()) {
+      result.put("retained",retained.subList(0,Math.min(MAX_EXCLUDED,retained.size())));
+      result.put("retainedTruncated",retained.size()>MAX_EXCLUDED);
+    }
     if (valuesV3) result.put("codelistV3",CodelistV2Store.status(db,tenant,release.set(),true));
     if (valuesV2) result.put("codelistV2",CodelistV2Store.status(db,tenant,release.set()));
-    result.putAll(Map.of("status","PUBLISHED","incidentOpen",false,"commit",release.commit(),"manifestSha256",manifest,
+    result.putAll(Map.of("status","PUBLISHED","incidentOpen",!retained.isEmpty(),"commit",release.commit(),"manifestSha256",manifest,
         "classes",counts.get("classes"),"properties",counts.get("properties"),
         "relations",counts.get("relations"),"excluded",excluded));
     return result;
@@ -134,7 +153,11 @@ public class OntopiaPublicationStatus {
       case "PUBLISHED_KIND_CONFLICT" -> "Resta la revisione del Comune. OntoPiA propone un tipo di termine diverso (classe o proprietà)";
       case "PUBLISHED_PROPERTY_CONFLICT" -> "Resta la revisione del Comune. OntoPiA propone un tipo di proprietà diverso";
       case "PUBLISHED_DATATYPE_CONFLICT" -> "Resta la revisione del Comune. OntoPiA propone un tipo di dato diverso";
-      case "ONTOPIA_AMBIGUOUS_IDENTITY" -> "OntoPiA dichiara lo stesso IRI come classe e proprietà";
+      case "ONTOPIA_AMBIGUOUS_IDENTITY" -> "Tipo del termine o dichiarazione di deprecazione ambigui";
+      case "ONTOPIA_REMOVAL_UNPROVEN" -> "La nuova copia non dimostra il ritiro del termine";
+      case "ONTOPIA_TERM_RDF_INVALID" -> "Definizione RDF illeggibile nella nuova copia";
+      case "CANDIDATE_METADATA_AMBIGUOUS" -> "Editore o licenza con più valori discordanti";
+      case "CANDIDATE_METADATA_UNRESOLVED" -> "Editore o licenza non leggibili";
       case "DOMAIN_MISSING" -> "Dominio mancante";
       case "RANGE_MISSING" -> "Codominio mancante";
       case "DOMAIN_EXPRESSION_UNRESOLVED" -> "Dominio non risolto";

@@ -23,8 +23,9 @@ with latest as (
   left join ouf_sem.revision_interchange_snapshot src on src.revision_id=r.revision_id
 ), compared as (
   select coalesce(i.iri,p.semantic_id) as semantic_id,coalesce(p.artifact_id,gen_random_uuid()) as aid,
-         p.old_id, coalesce(p.revision_no,0)+1 as next_no,
+         coalesce(kept.revision_id,p.old_id) as old_id, coalesce(p.revision_no,0)+1 as next_no,
          case
+           when kept.reason is not null then 'RETAINED'
            when p.artifact_id is not null and (p.owned is not true or p.artifact_type<>i.kind) then 'CONFLICT'
            when i.reason is not null and i.reason<>'DEPRECATED' then 'EXCLUDED'
            when i.reason='DEPRECATED' or i.iri is null then
@@ -32,13 +33,18 @@ with latest as (
            when p.active_id is null then 'ADDED'
            when p.content_hash=i.definition #>> '{adoptionProvenance,rdfSha256}' and p.proof=i.proof then 'UNCHANGED'
            else 'CHANGED' end as outcome,
-         case when i.iri is null then 'REMOVED' else i.reason end as reason,
+         coalesce(kept.reason,case when i.iri is null then 'REMOVED' else i.reason end) as reason,
          case when p.active_id is not null then i.conflict_reason end as conflict_reason
   from d180_input i full join previous p on p.semantic_id=i.iri
-  where i.iri is not null or (p.owned and p.active_id is not null)
+  -- Match the active automatic revision, even if a human draft now exists above it.
+  left join (select o.revision_id,k.value as reason from d180_context c
+             cross join lateral jsonb_each_text(c.retained) k
+             join ouf_sem.ontopia_revision o on o.revision_id=k.key::uuid) kept
+    on kept.revision_id=p.active_id
+  where i.iri is not null or kept.revision_id is not null or (p.owned and p.active_id is not null)
 )
 select c.*,case when outcome in ('ADDED','CHANGED') then gen_random_uuid()
-                when outcome='UNCHANGED' then old_id end as new_id,
+                when outcome in ('UNCHANGED','RETAINED') then old_id end as new_id,
        coalesce(consumers.n,0) as consumer_count
 from compared c left join (
   select revision_id,count(*) n from ouf_sem.semantic_consumer_reference group by revision_id
@@ -115,11 +121,23 @@ from d180_delta d where d.outcome='RETIRED' and r.revision_id=d.old_id;
 update ouf_sem.artifact_revision r set lifecycle_status='RETIRED'
 from d180_delta d where d.outcome='RETIRED' and r.revision_id=d.old_id;
 
-insert into ouf_sem.ontopia_result
+-- Keep the last verified file for future removal checks, even through multiple
+-- bad copies. The revision's original RDF and companion remain immutable.
+insert into ouf_sem.ontopia_result(publication_set_id,semantic_id,outcome,reason,previous_revision,
+  revision_id,consumer_count,source_path,source_hash,source_set_id)
+with prior as (
+  select publication_set_id from ouf_sem.ontopia_release join ouf_sem.semantic_publication_set using(publication_set_id)
+  where status='PUBLISHED' order by publication_no desc limit 1
+)
 select c.publication_set_id,d.semantic_id,d.outcome,
        case when d.outcome='CONFLICT' then coalesce(d.conflict_reason,'EXISTING_IDENTITY') else d.reason end,
-       d.old_id,d.new_id,d.consumer_count,i.source_path,i.source_hash
-from d180_delta d left join d180_input i on i.iri=d.semantic_id cross join d180_context c;
+       d.old_id,d.new_id,d.consumer_count,
+       case when d.outcome='RETAINED' then h.source_path else i.source_path end,
+       case when d.outcome='RETAINED' then h.source_hash else i.source_hash end,
+       case when d.outcome='RETAINED' then h.source_set_id when i.iri is not null then c.publication_set_id end
+from d180_delta d left join d180_input i on i.iri=d.semantic_id cross join d180_context c
+left join ouf_sem.ontopia_result h on h.publication_set_id=(select publication_set_id from prior)
+  and h.semantic_id=d.semantic_id and h.revision_id=d.old_id;
 
 insert into ouf_sem.audit_event
 select gen_random_uuid(),case when d.outcome='RETIRED' then 'SEMANTIC_RETIRED' else 'SEMANTIC_PUBLISHED' end,

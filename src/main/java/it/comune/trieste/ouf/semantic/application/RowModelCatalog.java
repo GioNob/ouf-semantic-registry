@@ -429,7 +429,7 @@ public final class RowModelCatalog {
       LiveCatalog.Head head, OntopiaPublication.Plan plan) throws IOException {
     var installed = ready.installed();
     var target = new LiveCatalog.Head(plan.set(), Math.incrementExact(head.number()), head.previous());
-    var rows = head.set() == null ? List.<RowModelIndex.Published>of() : live.published(head.set());
+    var rows = head.set() == null ? List.<RowModelIndex.Published>of() : live.preparing(head.set(),plan.retained().keySet());
     var derived = LiveCatalog.derive(installed, manifest(installed), target, rows);
     var prepared = load(derived.pins(), derived.bytes(), installed, ready);
     if (Thread.currentThread().isInterrupted() || !installed.equals(readPins())) throw new Temporary();

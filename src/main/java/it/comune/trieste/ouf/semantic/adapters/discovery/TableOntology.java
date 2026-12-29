@@ -37,6 +37,9 @@ public class TableOntology {
   }
   private final Map<String,Proof> proofs;
   private final boolean columnRules;
+  private final Map<String,RowModelIndex.Retained> retained;
+  private final Map<String,OntopiaIndex.Entry> classes;
+  private final OntopiaIndex.Corpus classCorpus;
   private final Map<String, OntopiaIndex.Entry> properties;
   private final Map<String, OntopiaIndex.Entry> relationships;
   private final RowClassMatcher names;
@@ -53,13 +56,21 @@ public class TableOntology {
   }
 
   public TableOntology(OntopiaMirrorProvider mirror, boolean live, Map<String,Proof> proofs) {
+    this(mirror,live,proofs,null);
+  }
+
+  public TableOntology(OntopiaMirrorProvider mirror, boolean live, Map<String,Proof> proofs, RowModelIndex index) {
+    this.retained = index == null ? Map.of() : index.retained();
     this.proofs = proofs;
     this.columnRules = proofs != null && proofs.values().stream().anyMatch(Proof::columnRule);
     this.mirror = mirror;
     this.live = live;
     this.properties = entries("PROPERTY");
     this.relationships = entries("RELATIONSHIP");
-    names = new RowClassMatcher(entries("CLASS").values());
+    classes = entries("CLASS");
+    classCorpus = !retained.isEmpty() ? OntopiaIndex.Corpus.of(List.copyOf(new TreeMap<>(classes).values()))
+        : mirror.tableIndex()==null ? null : mirror.tableIndex().corpus("CLASS");
+    names = new RowClassMatcher(classes.values());
     var terms = new ArrayList<>(properties.values());
     terms.addAll(relationships.values());
     attributes = new RowClassMatcher(terms);
@@ -73,6 +84,14 @@ public class TableOntology {
       if (corpus != null) for (var entry : corpus.terms())
         if (mirror.admits(entry.uri())) entries.put(entry.uri(), entry);
     }
+    // Reserve the entire identity, including a conflicting projection of the opposite kind.
+    retained.forEach((iri,kept) -> {
+      entries.remove(iri);
+      var entry = kept.entry();
+      if (kind.equals(entry.definition().type().name())
+          || "RELATIONSHIP".equals(kind) && entry.types().contains(OWL.ObjectProperty.getURI()))
+        entries.put(iri,entry);
+    });
     return Map.copyOf(entries);
   }
 
@@ -115,7 +134,7 @@ public class TableOntology {
   }
 
   public boolean hasClass(String ref) {
-    return mirror.tableIndex() != null && mirror.admits(ref) && mirror.tableIndex().classEntry(ref) != null;
+    return classes.containsKey(ref);
   }
 
   public boolean live() { return live; }
@@ -133,9 +152,11 @@ public class TableOntology {
       default -> null;
     };
     if (entry == null) return null;
-    return effective(new Term(ref, entry.definition().type().name(), entry.types(), entry.domain(), entry.range(),
-        new Release(mirror.tableRelease(), mirror.tableSource(entry),
-        mirror.tableContentHash(entry), mirror.tableCompanionHash(entry))));
+    var kept = retained.get(ref);
+    var release = kept == null
+        ? new Release(mirror.tableRelease(), mirror.tableSource(entry), mirror.tableContentHash(entry), mirror.tableCompanionHash(entry))
+        : new Release(kept.origin().manifest(), kept.revision().toString(), mirror.tableContentHash(entry), kept.origin().companionHash());
+    return effective(new Term(ref, type, entry.types(), entry.domain(), entry.range(), release));
   }
 
   public boolean automatic() { return proofs != null; }
@@ -144,6 +165,9 @@ public class TableOntology {
   // Never apply mirror deductions to an unrelated local revision with the same IRI.
   public Proof proof(Term term) {
     var proof = proofs == null ? null : proofs.get(term.iri());
+    var kept = retained.get(term.iri());
+    if (kept != null && (proof == null || !kept.revision().equals(proof.revision())
+        || !kept.revision().toString().equals(term.release().sourceRef()))) return null;
     return proof != null && (proof.revision().toString().equals(term.release().sourceRef())
         || mirror.tableRelease().equals(term.release().ref())) ? proof : null;
   }
@@ -158,7 +182,7 @@ public class TableOntology {
   private OntopiaIndex.Entry csvEntry(String iri, String kind) {
     if (!mirror.admits(iri)) return null;
     return switch (kind) {
-      case "CLASS" -> mirror.tableIndex().classEntry(iri);
+      case "CLASS" -> classes.get(iri);
       case "PROPERTY" -> properties.get(iri);
       default -> null;
     };
@@ -166,7 +190,8 @@ public class TableOntology {
 
   public it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate csvCandidate(String iri, String kind) {
     var entry = csvEntry(iri, kind);
-    if (entry == null) throw new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE");
+    // A retained revision is usable only as a published member. Never mint a candidate for this mount.
+    if (entry == null || retained.containsKey(iri)) throw new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE");
     return mirror.exact(entry);
   }
 
@@ -232,7 +257,7 @@ public class TableOntology {
   public String classRelease() { return mirror.tableRelease(); }
 
   public Set<String> classParents(String child) {
-    return hasClass(child) ? mirror.tableIndex().classEntry(child).parents() : Set.of();
+    return hasClass(child) ? classes.get(child).parents() : Set.of();
   }
 
   // Keep the conservative graph separate from subclass proofs and build it only on first use.
@@ -245,7 +270,7 @@ public class TableOntology {
       if (families == null) {
         var all = new HashMap<>(relationships);
         all.putAll(properties);
-        families = new FamilyHierarchy(entries("CLASS"), all.values(), proofs);
+        families = new FamilyHierarchy(classes, all.values(), proofs);
       }
       return families;
     }
@@ -291,13 +316,15 @@ public class TableOntology {
     while (!queue.isEmpty()) {
       var path = queue.removeFirst();
       if (!hasClass(path.ref())) continue;
-      var entry = mirror.tableIndex().classEntry(path.ref());
+      var entry = classes.get(path.ref());
       for (String ref : new TreeSet<>(entry.parents())) {
         if (!seen.add(ref)) continue;
         // Legacy receipts can end on an asserted leaf outside the mirror.
         if (live && (OWL.Thing.getURI().equals(ref) || !hasClass(ref))) continue;
         var proof = new ArrayList<>(path.proof());
-        proof.add(new Triple(path.ref(), RDFS.subClassOf.getURI(), ref, mirror.tableRelease()));
+        var kept = retained.get(path.ref());
+        proof.add(new Triple(path.ref(), RDFS.subClassOf.getURI(), ref,
+            kept == null ? mirror.tableRelease() : kept.origin().manifest()));
         if (ref.equals(parent)) return List.copyOf(proof);
         queue.addLast(new Path(ref, proof));
       }
@@ -329,7 +356,7 @@ public class TableOntology {
 
   private RowClasses rank(RowClassesRequest request, boolean historical) {
     generation();
-    var corpus = mirror.tableIndex().corpus("CLASS");
+    var corpus = classCorpus;
     if (corpus == null) return new RowClasses(List.of(), null);
     var columns = request.profileSummary().columns().stream().sorted(Comparator.comparing(Column::ordinal)).toList();
     var labels = new Observations();
@@ -591,7 +618,7 @@ public class TableOntology {
     try {
       RDFParser.fromString(entry.definition().rdf()).lang(Lang.NTRIPLES).parse(model);
       var subject = model.getResource(entry.uri());
-      var historical = mirror.historicalLabel(entry);
+      var historical = retained.containsKey(entry.uri()) ? null : mirror.historicalLabel(entry);
       for (var predicate : List.of(SKOS.definition, RDFS.comment, DCTerms.description, DC.description,
           SKOS.prefLabel, RDFS.label, DCTerms.title, DC.title, SKOS.altLabel)) {
         var quote = objects(subject, predicate).stream().filter(RDFNode::isLiteral).map(RDFNode::asLiteral)
@@ -612,6 +639,9 @@ public class TableOntology {
   }
 
   private Definition citation(OntopiaIndex.Entry entry, Property predicate, String value) {
+    var kept = retained.get(entry.uri());
+    if (kept != null) return new Definition(value,predicate.getURI(),kept.origin().source(),
+        kept.origin().manifest(),kept.origin().fileHash());
     return new Definition(value, predicate.getURI(), mirror.tableSource(entry), mirror.tableRelease(), entry.definition().fileSha256());
   }
 

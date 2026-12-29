@@ -63,7 +63,15 @@ BEGIN
 END $$;
 
 -- Bind the selected file even when an unchanged revision moves to another file.
-ALTER TABLE ouf_sem.ontopia_result ADD COLUMN source_path text, ADD COLUMN source_hash text;
+ALTER TABLE ouf_sem.ontopia_result
+  ADD COLUMN source_path text, ADD COLUMN source_hash text,
+  ADD COLUMN source_set_id uuid REFERENCES ouf_sem.ontopia_release(publication_set_id),
+  DROP CONSTRAINT ontopia_result_outcome_check,
+  ADD CHECK (outcome IN ('ADDED','CHANGED','UNCHANGED','RETAINED','RETIRED','EXCLUDED','CONFLICT')),
+  ADD CHECK (outcome <> 'RETAINED' OR
+    (reason IS NOT NULL AND revision_id IS NOT NULL AND previous_revision IS NOT NULL AND revision_id=previous_revision));
+CREATE INDEX ontopia_retained ON ouf_sem.ontopia_result(publication_set_id,revision_id)
+  WHERE outcome='RETAINED';
 
 -- Extend the V46 public reason allowlist. V58 retained this table constraint.
 DO $$

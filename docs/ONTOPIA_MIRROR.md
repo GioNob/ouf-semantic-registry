@@ -155,9 +155,21 @@ Una disgiunzione resta un gruppo di alternative, anche per tipi letterali nel pe
 Le ricevute dipendenti dalle nuove regole usano `d129-assess-v5`. Quelle che ammettono testo verso `xsd:anyURI` usano le [versioni proprie](LIVE_CATALOG.md#testo-verso-un-indirizzo-xsdanyuri). Per le colonne CSV tipizzate valgono le [versioni proprie](CSV_READER_PROOFS_V1.md#codominio-a-unione-di-tipi). Restano esclusi i ruoli non risolti,
 incluse le enumerazioni anonime `oneOf`. La discovery continua a consultare la copia completa.
 
-Le revisioni con RDF e prova invariati mantengono la provenienza della prima pubblicazione. La rimozione
-o la perdita dei requisiti ritira solo revisioni automatiche. Una revisione locale o manuale prevale e
-produce `CONFLICT`. Un termine automatico assente dalla copia ripristinata esce dalle scelte attive.
+Le revisioni con RDF e prova invariati mantengono la provenienza della prima pubblicazione.
+Una revisione locale o manuale prevale e produce `CONFLICT`. Se la nuova copia è ambigua,
+illeggibile per un termine o non dimostra il suo ritiro, `RETAINED` conserva la revisione
+automatica attiva anche negli indici CSV. Il campo `retained` di
+`GET /api/semantic/v1/ontopia/publication` indica nome, IRI, motivo, revisione, manifesto e file
+di origine. La pubblicazione è `PUBLISHED` con `incidentOpen=true`. La lista mostra fino a 10.000
+termini, prima quelli con più riferimenti, e `retainedTruncated` segnala eventuali omissioni.
+Alla prima copia chiara il termine esce dalla lista. Lo storico conserva l'esito e l'ultimo file
+verificato per valutare eventuali rimozioni successive.
+
+La pubblicazione si ferma se la copia è illeggibile nel suo insieme oppure se ritiri e
+conservazioni riguardano almeno due termini automatici utilizzati e superano il 25% di quelli
+utilizzati (`ONTOPIA_ABNORMAL_LOSS`). Ogni revisione conta una volta, anche con più consumatori.
+Anche al ritorno a una copia precedente, una rimozione provata o una deprecazione certa
+ritira il termine dalle scelte attive.
 La pratica conserva `semanticId`, `revisionId` e `publicationSetId` originali. La risoluzione storica
 singola e in batch restituisce la revisione `RETIRED`. La scheda THS la indica in `missing` e la
 verifica della revisione attiva la rifiuta. Se il termine ricompare, riceve una nuova revisione.

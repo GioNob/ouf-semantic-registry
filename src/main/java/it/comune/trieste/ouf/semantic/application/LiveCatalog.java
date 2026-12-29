@@ -27,26 +27,56 @@ final class LiveCatalog {
     this.tenant = tenant;
   }
 
-  private static final String PUBLISHED = ColumnSearch.ACTIVE + PublishedReferences.JOIN + ColumnSearch.FILTER + """
-          and ((a.artifact_type in ('CLASS','PROPERTY') and not exists
-                (select from ouf_sem.ontopia_revision o where o.revision_id=r.revision_id))
+  private static final String PUBLISHED = ColumnSearch.ACTIVE + PublishedReferences.JOIN + """
+        left join ouf_sem.ontopia_revision o on o.revision_id=r.revision_id
+        left join ouf_sem.ontopia_release origin on origin.publication_set_id=o.publication_set_id
+        """ + ColumnSearch.FILTER + """
+          and ((a.artifact_type in ('CLASS','PROPERTY') and (o.revision_id is null or r.revision_id in (%s)))
                or a.artifact_type in ('VOCABULARY','CONCEPT','VALUE_MAP'))
         """;
+  // A later municipal publication can carry these exact members forward.
+  private static final String ADMITTED = PUBLISHED.formatted("""
+      select revision_id from ouf_sem.ontopia_result where outcome='RETAINED' and publication_set_id=(
+        select publication_set_id from ouf_sem.ontopia_release join ouf_sem.semantic_publication_set using(publication_set_id)
+        where status='PUBLISHED' and publication_no <= (
+          select publication_no from ouf_sem.semantic_publication_set where publication_set_id=?)
+        order by publication_no desc limit 1)
+      """);
 
   // Within an immutable set an active revision can only leave. V8 does not create another set.
   boolean withdrawn(UUID set, int count) {
-    return db.queryForObject("select count(*)"+PUBLISHED,Long.class,set) < count;
+    return db.queryForObject("select count(*)"+ADMITTED,Long.class,set,set) < count;
   }
 
   List<RowModelIndex.Published> published(UUID set) {
+    return published(set,ADMITTED,set);
+  }
+
+  List<RowModelIndex.Published> preparing(UUID set, java.util.Set<UUID> retained) {
+    var rows = published(set,PUBLISHED.formatted("select value::uuid from jsonb_array_elements_text(?::jsonb)"),
+        JSON.valueToTree(retained).toString());
+    if (rows.stream().filter(row -> row.origin()!=null).count()!=retained.size()) throw new Temporary();
+    return rows;
+  }
+
+  private List<RowModelIndex.Published> published(UUID set, String filter, Object selection) {
     var codec = new RdfInterchangeCodec(new SafeRdfParser());
     return db.query("""
         select a.semantic_id,a.artifact_type,r.revision_id,r.semantic_version,r.label_json,r.definition_json,
-               rdf.content_bytes,rdf.media_type,rdf.content_hash
-        """ + PUBLISHED, (row,i) -> {
+               rdf.content_bytes,rdf.media_type,rdf.content_hash,origin.manifest_sha256,
+               r.definition_json #>> '{adoptionProvenance,sourceLocation}',
+               r.definition_json #>> '{adoptionProvenance,fileSha256}',o.companion_sha256,r.label_json->>'it'
+        """ + filter, (row,i) -> {
           String iri = row.getString(1), kind = row.getString(2);
           var revision = row.getObject(3,UUID.class);
           String version = row.getString(4);
+          if (row.getString(10)!=null) {
+            byte[] rdf = row.getBytes(7);
+            PublishedRdfSnapshot.verifyHash(rdf,row.getString(9));
+            var origin = new RowModelIndex.Origin(row.getString(10),row.getString(11),row.getString(12),
+                row.getString(13),row.getString(14));
+            return new RowModelIndex.Published(iri,kind,revision,version,new String(rdf,UTF_8),origin);
+          }
           try {
             if ("VALUE_MAP".equals(kind))
               return new RowModelIndex.Published(iri,kind,revision,version,canonical(read(row.getBytes(6))));
@@ -62,7 +92,7 @@ final class LiveCatalog {
             // Keep the reservation and withdrawal count. No fallback to a different definition.
             return new RowModelIndex.Published(iri,kind,revision,version,null);
           }
-        }, set);
+        }, set,selection);
   }
 
   // The live manifest pins the set, while the immutable revision owns the RDF.

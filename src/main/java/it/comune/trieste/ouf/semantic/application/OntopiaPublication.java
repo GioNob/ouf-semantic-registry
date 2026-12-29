@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.application;
 
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.JSON;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
+import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import java.util.*;
 import org.apache.jena.vocabulary.OWL;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -29,12 +30,14 @@ final class OntopiaPublication {
     this.scope = JSON.valueToTree(OntopiaRelease.namespaces(config)).toString();
   }
 
-  record Plan(UUID set, String manifest, String commit, String data, long generation, String conflicts, Set<UUID> removals) {
+  record Plan(UUID set, String manifest, String commit, String data, long generation, String conflicts,
+              Set<UUID> removals, Map<UUID,String> retained) {
     Plan(UUID set, String manifest, String commit, String data, long generation) {
-      this(set,manifest,commit,data,generation,"{}",Set.of());
+      this(set,manifest,commit,data,generation,"{}",Set.of(),Map.of());
     }
     Plan withConflicts(Map<String,String> reasons) {
-      return reasons.isEmpty() ? this : new Plan(set,manifest,commit,data,generation,JSON.valueToTree(reasons).toString(),removals);
+      return reasons.isEmpty() ? this : new Plan(set,manifest,commit,data,generation,
+          JSON.valueToTree(reasons).toString(),removals,retained);
     }
   }
 
@@ -84,8 +87,14 @@ final class OntopiaPublication {
     var verified = OntopiaMirrorProvider.forCatalog(config, mirror);
     if (verified != mirror) throw new IllegalStateException("ONTOPIA_NOT_VERIFIED");
     var items = OntopiaRelease.prepare(mirror, columns);
-    if (items.isEmpty() && prior.isEmpty()) throw new IllegalStateException("ONTOPIA_EMPTY_SCOPE");
+    var invalid = new HashMap<String,String>();
+    var data = payload(items,invalid);
+    boolean unreadable = items.isEmpty() ? OntopiaRelease.unreadable(mirror)
+        : items.size()==invalid.size() && invalid.values().stream().allMatch("ONTOPIA_TERM_RDF_INVALID"::equals);
+    if (unreadable || items.isEmpty() && prior.isEmpty())
+      throw new IllegalStateException("ONTOPIA_EMPTY_SCOPE");
     var removals = new HashSet<UUID>();
+    var retained = new HashMap<UUID,String>();
     var defined = OntopiaRelease.defined(mirror);
     var active = db.queryForList("""
         with last_release as (
@@ -101,59 +110,86 @@ final class OntopiaPublication {
     for (var row : active) {
       String iri = (String)row.get("semantic_id");
       var item = items.get(iri);
-      if (item != null) {
-        if (!item.candidate().artifactType().equals(row.get("artifact_type"))
-            || "ONTOPIA_AMBIGUOUS_IDENTITY".equals(item.reason()))
-          throw new IllegalStateException("ONTOPIA_AMBIGUOUS_IDENTITY");
-        if (item.reason() == null) continue;
+      var revision = (UUID)row.get("revision_id");
+      String problem = invalid.get(iri);
+      if (OntopiaRelease.unreadable(mirror,iri)) problem = "ONTOPIA_TERM_RDF_INVALID";
+      else if (item != null && !item.candidate().artifactType().equals(row.get("artifact_type")))
+        problem = "ONTOPIA_AMBIGUOUS_IDENTITY";
+      if (problem == null) {
+        if (item != null && item.reason() == null) continue;
+        if (OntopiaRelease.removalProven(mirror, (String)row.get("source_path"), (String)row.get("source_hash"),
+            iri, item, defined)) {
+          removals.add(revision);
+          continue;
+        }
+        problem = item == null || "DEPRECATED".equals(item.reason()) ? "ONTOPIA_REMOVAL_UNPROVEN" : item.reason();
       }
-      if (!OntopiaRelease.removalProven(mirror, (String)row.get("source_path"), (String)row.get("source_hash"),
-          iri, item, defined)) throw new IllegalStateException("ONTOPIA_REMOVAL_UNPROVEN");
-      removals.add((UUID)row.get("revision_id"));
+      retained.put(revision,problem);
     }
-    return new Plan(UUID.randomUUID(), hash, OntopiaRelease.commit(config, hash), payload(items), generation,
-        "{}",Set.copyOf(removals));
+    return new Plan(UUID.randomUUID(), hash, OntopiaRelease.commit(config, hash), data, generation,
+        "{}",Set.copyOf(removals),Map.copyOf(retained));
   }
 
   static String payload(Map<String,OntopiaRelease.Item> items) {
+    return payload(items,new HashMap<>());
+  }
+
+  private static String payload(Map<String,OntopiaRelease.Item> items, Map<String,String> invalid) {
     var rows = JSON.createArrayNode();
     items.forEach((iri, item) -> {
       var candidate = item.candidate();
       var row = rows.addObject().put("iri", iri).put("kind", candidate.artifactType()).put("reason", item.reason());
       row.put("source_path",item.sourceFile()).put("source_hash",item.fileHash());
       if (item.reason() != null) return;
-      var model = new PublishedRdfSnapshot().verifiedModel(candidate.content(), candidate.mediaType(),
-          digest(candidate.content()));
       try {
-        var subject = model.getResource(iri);
-        var definition = row.putObject("definition");
-        if (!"CLASS".equals(candidate.artifactType())) {
-          definition.set("domainRefs", JSON.valueToTree(item.domain().named()));
-          if (subject.hasProperty(org.apache.jena.vocabulary.RDF.type, OWL.ObjectProperty))
-            definition.set("rangeRefs", JSON.valueToTree(item.range().named()));
-        }
-        var proof = row.putObject("proof");
-        if (!item.derivation().isEmpty()) {
-          proof.set("derivation", JSON.valueToTree(item.derivation()));
-          proof.set("domain", JSON.valueToTree(item.domain()));
-          proof.set("range", JSON.valueToTree(item.range()));
-          definition.set("derivation", proof.get("derivation"));
-        }
-        var companion = candidate.ontologyProvenance();
-        var provenance = definition.putObject("adoptionProvenance").put("providerId", OntopiaMirrorProvider.ID)
-            .put("canonicalUri", iri).put("sourceLocation", candidate.sourceLocation())
-            .put("fileSha256", item.fileHash()).put("rdfSha256", digest(candidate.content()))
-            .put("ontologySha256", digest(companion));
-        row.put("ns", item.namespace()).put("localname", item.name()).put("statements", item.statements())
-            .put("rdf", candidate.content()).put("companion", companion);
-        row.set("labels", labels(candidate.labels(), item.copiedLabel(), item.name(), provenance));
-        var metadata = CandidateAdoptionService.metadata(subject, companion, digest(companion));
-        row.set("descriptions", JSON.valueToTree(metadata.descriptions()));
-        provenance.put("publisher", metadata.publisher()).put("license", metadata.license())
-            .put("licenseWarning", metadata.license() == null ? "licenza mancante" : null);
-      } finally { model.close(); }
+        describe(row,iri,item);
+        return;
+      } catch (SafeRdfParser.UnsafeRdf malformed) {
+        invalid.put(iri,"ONTOPIA_TERM_RDF_INVALID");
+      } catch (GovernanceService.Conflict metadata) {
+        if (!"CANDIDATE_METADATA_AMBIGUOUS".equals(metadata.getMessage())
+            && !"CANDIDATE_METADATA_UNRESOLVED".equals(metadata.getMessage())) throw metadata;
+        invalid.put(iri,metadata.getMessage());
+      }
+      row.retain("iri","kind","source_path","source_hash").put("reason",invalid.get(iri));
     });
     return rows.toString();
+  }
+
+  private static void describe(com.fasterxml.jackson.databind.node.ObjectNode row, String iri, OntopiaRelease.Item item) {
+    var candidate = item.candidate();
+    if (candidate.content().length > SafeRdfParser.MAX_BYTES
+        || candidate.ontologyProvenance().length > 65536)
+      throw new SafeRdfParser.UnsafeRdf("RDF_SIZE_LIMIT");
+    var model = new PublishedRdfSnapshot().verifiedModel(candidate.content(), candidate.mediaType(), digest(candidate.content()));
+    try {
+      var subject = model.getResource(iri);
+      var definition = row.putObject("definition");
+      if (!"CLASS".equals(candidate.artifactType())) {
+        definition.set("domainRefs", JSON.valueToTree(item.domain().named()));
+        if (subject.hasProperty(org.apache.jena.vocabulary.RDF.type, OWL.ObjectProperty))
+          definition.set("rangeRefs", JSON.valueToTree(item.range().named()));
+      }
+      var proof = row.putObject("proof");
+      if (!item.derivation().isEmpty()) {
+        proof.set("derivation", JSON.valueToTree(item.derivation()));
+        proof.set("domain", JSON.valueToTree(item.domain()));
+        proof.set("range", JSON.valueToTree(item.range()));
+        definition.set("derivation", proof.get("derivation"));
+      }
+      var companion = candidate.ontologyProvenance();
+      var provenance = definition.putObject("adoptionProvenance").put("providerId", OntopiaMirrorProvider.ID)
+          .put("canonicalUri", iri).put("sourceLocation", candidate.sourceLocation())
+          .put("fileSha256", item.fileHash()).put("rdfSha256", digest(candidate.content()))
+          .put("ontologySha256", digest(companion));
+      row.put("ns", item.namespace()).put("localname", item.name()).put("statements", item.statements())
+          .put("rdf", candidate.content()).put("companion", companion);
+      row.set("labels", labels(candidate.labels(), item.copiedLabel(), item.name(), provenance));
+      var metadata = CandidateAdoptionService.metadata(subject, companion, digest(companion));
+      row.set("descriptions", JSON.valueToTree(metadata.descriptions()));
+      provenance.put("publisher", metadata.publisher()).put("license", metadata.license())
+          .put("licenseWarning", metadata.license() == null ? "licenza mancante" : null);
+    } finally { model.close(); }
   }
 
   // The review page needs an Italian name. The verified copy may keep one that the term's own
@@ -197,6 +233,11 @@ final class OntopiaPublication {
     return Map.copyOf(proofs);
   }
 
+  static boolean abnormalLoss(long used, long retired, long retained) {
+    long affected = retired + retained;
+    return affected >= 2 && affected * 4 > used;
+  }
+
   // No network or RDF parsing while holding the publication fence.
   void publish(Plan plan, int attempts) {
     if (checkFrame() != plan.generation) throw new ArtifactService.Conflict(DiscoveryFrame.DENIED);
@@ -212,8 +253,8 @@ final class OntopiaPublication {
         """, plan.set, plan.manifest, plan.commit, scope, plan.generation, attempts, columns ? COLUMNS : ORIGINAL);
     db.update("""
         create temporary table d180_context on commit drop as
-        select * from ouf_sem.ontopia_release where publication_set_id=?
-        """, plan.set);
+        select *,?::jsonb as retained from ouf_sem.ontopia_release where publication_set_id=?
+        """, JSON.valueToTree(plan.retained).toString(), plan.set);
     db.update("""
         create temporary table d180_input on commit drop as
         select iri,kind,reason,source_path,source_hash,?::jsonb ->> iri as conflict_reason,ns,localname,statements,definition,proof,labels,descriptions,
@@ -221,19 +262,21 @@ final class OntopiaPublication {
         from jsonb_to_recordset(?::jsonb) i(iri text,kind text,reason text,source_path text,source_hash text,ns text,localname text,
              statements bigint,definition jsonb,proof jsonb,labels jsonb,descriptions jsonb,rdf text,companion text)
         """, plan.conflicts, plan.data);
-    if (plan.removals.size() >= 2)
+    if (plan.removals.size() + plan.retained.size() >= 2)
       db.execute("lock table ouf_sem.semantic_consumer_reference in share mode nowait");
     try {
       db.execute(new org.springframework.core.io.ClassPathResource("ontopia-publication.sql")
           .getContentAsString(java.nio.charset.StandardCharsets.UTF_8));
       // Validate the actual locked delta before committing any effects, including the outbox.
       var retired = db.queryForList("select old_id from d180_delta where outcome='RETIRED'", UUID.class);
+      var retained = db.queryForList("select old_id from d180_delta where outcome='RETAINED'", UUID.class);
       if (!plan.removals.containsAll(retired)) throw new IllegalStateException("ONTOPIA_REMOVAL_UNPROVEN");
-      if (retired.size() >= 2 && Boolean.TRUE.equals(db.queryForObject("""
-          select count(*) filter(where outcome='RETIRED') >= 2
-             and 4 * count(*) filter(where outcome='RETIRED') > count(*)
-          from d180_delta where consumer_count>0 and outcome in ('RETIRED','UNCHANGED','CHANGED')
-          """, Boolean.class))) throw new IllegalStateException("ONTOPIA_ABNORMAL_LOSS");
+      if (!plan.retained.keySet().equals(Set.copyOf(retained))) throw new RowModelCatalog.Temporary();
+      if (retired.size() + retained.size() >= 2 && Boolean.TRUE.equals(db.queryForObject("""
+          select count(*), count(*) filter(where outcome='RETIRED'), count(*) filter(where outcome='RETAINED')
+          from d180_delta where consumer_count>0 and outcome in ('RETIRED','RETAINED','UNCHANGED','CHANGED')
+          """, (rs,i) -> abnormalLoss(rs.getLong(1),rs.getLong(2),rs.getLong(3)))))
+        throw new IllegalStateException("ONTOPIA_ABNORMAL_LOSS");
     } catch (java.io.IOException missing) {
       throw new IllegalStateException("ONTOPIA_SQL_MISSING", missing);
     }

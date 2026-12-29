@@ -40,13 +40,13 @@ public final class RowModelAssessmentService {
       this.proofs = proofs;
     }
     private TableOntology value;
-    synchronized TableOntology get(OntopiaMirrorProvider mirror) {
-      if (value == null) value = new TableOntology(mirror, live, proofs);
+    synchronized TableOntology get(OntopiaMirrorProvider mirror, RowModelIndex index) {
+      if (value == null) value = new TableOntology(mirror, live, proofs, index);
       return value;
     }
   }
   private final TableIndex table;
-  TableOntology table() { return table.get(mirror); }
+  TableOntology table() { return table.get(mirror,index); }
   private final String catalogHash;
   private final RowModelIndex second;
 

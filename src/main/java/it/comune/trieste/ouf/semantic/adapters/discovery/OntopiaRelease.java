@@ -51,6 +51,20 @@ public final class OntopiaRelease {
     return iris;
   }
 
+  public static boolean unreadable(OntopiaMirrorProvider mirror) {
+    // An empty but readable ontology may prove the removal of its last term.
+    // Unrelated vocabulary errors must not turn it into a broken release.
+    var manifest = mirror.snapshot().manifest();
+    return manifest.files().keySet().stream().noneMatch(path -> path.startsWith("Ontologie/")
+        && !manifest.excludedFiles().containsKey(path))
+        || mirror.snapshot().definitions().stream().anyMatch(d -> d.sourceFile().startsWith("Ontologie/")
+            && mirror.admits(d.uri()) && unreadable(mirror,d.uri()));
+  }
+
+  public static boolean unreadable(OntopiaMirrorProvider mirror, String iri) {
+    return mirror.tableIndex().unreadable(iri);
+  }
+
   public static boolean removalProven(OntopiaMirrorProvider mirror, String file, String oldHash,
       String iri, Item replacement, Set<String> defined) {
     if (file == null || oldHash == null || mirror.tableIndex().incomplete(file)) return false;
@@ -93,15 +107,13 @@ public final class OntopiaRelease {
           boolean typed = subject.hasProperty(RDF.type, OWL.DeprecatedClass)
               || subject.hasProperty(RDF.type, OWL.DeprecatedProperty);
           var flags = subject.listProperties(OWL2.deprecated).toList();
-          boolean positive = flags.stream().allMatch(s -> s.getObject().isLiteral()
-              && Boolean.TRUE.equals(s.getLiteral().getValue()));
-          boolean negative = flags.stream().allMatch(s -> s.getObject().isLiteral()
-              && Boolean.FALSE.equals(s.getLiteral().getValue()));
+          boolean positive = flags.stream().allMatch(s -> flag(s,true));
+          boolean negative = flags.stream().allMatch(s -> flag(s,false));
           boolean ambiguous = !positive && (typed || !negative)
               || subject.hasProperty(RDF.type, OWL.ObjectProperty) && subject.hasProperty(RDF.type, OWL.DatatypeProperty);
           boolean deprecated = typed || !flags.isEmpty() && positive;
           boolean incomplete = false;
-          if (!deprecated && !kind.equals("CLASS")) {
+          if (!deprecated && !ambiguous && !kind.equals("CLASS")) {
             for (var predicate : List.of(OWL.inverseOf, RDFS.subPropertyOf)) {
               for (var statement : subject.listProperties(predicate).toList()) {
                 if (!statement.getObject().isURIResource()) { incomplete = true; continue; }
@@ -152,6 +164,14 @@ public final class OntopiaRelease {
           OntopiaMirrorProvider.copiedLabel(entry)));
     });
     return Collections.unmodifiableMap(plan);
+  }
+
+  private static boolean flag(Statement statement, boolean expected) {
+    try {
+      return statement.getObject().isLiteral() && Boolean.valueOf(expected).equals(statement.getLiteral().getValue());
+    } catch (org.apache.jena.datatypes.DatatypeFormatException invalid) {
+      return false;
+    }
   }
 
   // Never complete a partially understood expression. Conjoin independent declarations,

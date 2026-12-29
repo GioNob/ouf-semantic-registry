@@ -18,8 +18,17 @@ public final class RowModelIndex {
   private final String generation;
   private final RowModelOntology ontology;
 
+  /** Present only for an automatic revision retained from an older release. */
+  public record Origin(String manifest, String source, String fileHash, String companionHash, String label) {}
   /** N-Triples for a published term, or the canonical definition for a VALUE_MAP. */
-  public record Published(String iri, String kind, UUID revision, String version, String content) {}
+  public record Published(String iri, String kind, UUID revision, String version, String content, Origin origin) {
+    public Published(String iri, String kind, UUID revision, String version, String content) {
+      this(iri,kind,revision,version,content,null);
+    }
+  }
+  record Retained(OntopiaIndex.Entry entry, UUID revision, Origin origin) {}
+  private final Map<String,Retained> retained;
+  Map<String,Retained> retained() { return retained; }
   private final Map<String,Published> publication;
   private final Map<String,OntopiaIndex.Entry> local;
   private final CodelistValues localValues;
@@ -53,7 +62,8 @@ public final class RowModelIndex {
 
   public boolean enumeration(String property) {
     var term = local.get(property);
-    return term != null && !term.schemes().isEmpty() && "PROPERTY".equals(publication.get(property).kind());
+    return term != null && !retained.containsKey(property) && !term.schemes().isEmpty()
+        && "PROPERTY".equals(publication.get(property).kind());
   }
 
   public CodelistValues vocabularyValues(String property) {
@@ -86,6 +96,7 @@ public final class RowModelIndex {
     publishedCount = rows.size();
     reserved = new HashSet<>();
     var collisions = new TreeMap<String,String>();
+    var kept = new HashMap<String,Retained>();
     // D-180 carries independent publications forward. Only membership can replace one.
     // Equal copies collapse. Two different rows claiming the same pin have no proven winner.
     var unique = new TreeMap<String,Published>();
@@ -115,22 +126,26 @@ public final class RowModelIndex {
         continue;
       }
       OntopiaIndex.Entry entry;
-      try { entry = OntopiaIndex.published(row.iri(),row.kind(),row.content()); }
+      try { entry = OntopiaIndex.published(row.iri(),row.kind(),row.content(),
+          row.origin()==null ? null : row.origin().label()); }
       catch (org.apache.jena.riot.RiotException malformed) {
         CatalogTerm.exclude(row.revision(),"SEM_TERM_RDF_INVALID");
         continue;
       }
-      if (!describes(row.kind(),entry.types())) {
+      if (!describes(row.kind(),entry.types()) && !(row.origin()!=null && "PROPERTY".equals(row.kind())
+          && entry.types().contains(OWL.AnnotationProperty.getURI()))) {
         CatalogTerm.exclude(row.revision(),"SEM_TERM_RDF_INVALID");
         continue;
       }
-      String conflict = conflict(row,entry);
+      if (row.origin()!=null) kept.put(row.iri(),new Retained(entry,row.revision(),row.origin()));
+      String conflict = row.origin()==null ? conflict(row,entry) : null;
       if (conflict != null) collisions.put(row.iri(),conflict);
       publication.put(row.iri(),row);
       local.put(row.iri(),entry);
       if ("VOCABULARY".equals(row.kind())) schemes.put(row.iri(),entry);
       if ("CONCEPT".equals(row.kind())) concepts.put(row.iri(),entry);
     }
+    retained = Map.copyOf(kept);
     conflicts = Map.copyOf(collisions);
     if (!conflicts.isEmpty()) {
       var counts = new TreeMap<String,Integer>();
@@ -167,10 +182,12 @@ public final class RowModelIndex {
     generation = base.generation;
     publishedCount = base.publishedCount;
     reserved = base.reserved;
+    retained = base.retained;
     conflicts = base.conflicts;
     if (proofs != null && !reserved.isEmpty()) {
       proofs = new HashMap<>(proofs);
-      proofs.keySet().removeAll(reserved);
+      proofs.entrySet().removeIf(e -> reserved.contains(e.getKey()) &&
+          (!retained.containsKey(e.getKey()) || !retained.get(e.getKey()).revision().equals(e.getValue().revision())));
     }
     ontology = new RowModelOntology(proofs);
     publication = base.publication;
@@ -187,6 +204,7 @@ public final class RowModelIndex {
     this.localValues = null;
     publishedCount = 0;
     reserved = Set.of();
+    retained = Map.of();
     conflicts = Map.of();
     publication = Map.of();
     local = Map.of();

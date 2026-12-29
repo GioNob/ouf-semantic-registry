@@ -66,6 +66,112 @@ abstract class OntopiaSwitchFixture extends OntopiaRuntimeFixture {
 
 }
 
+class OntopiaRetentionRuntimeTest extends OntopiaSwitchFixture {
+  @Test void retainedAcrossRestartLocalPublicationReturnAndProvenRemoval() throws Exception {
+    var first=temp.resolve("first");
+    var second=temp.resolve("ambiguous");
+    var third=temp.resolve("unproven");
+    var last=temp.resolve("removed");
+    var ttl=LiveCatalogTest.TURTLE;
+    var old=RowModelMirror.load(first,ttl);
+    RowModelMirror.load(second,ttl.replace("Focale","Lunghezza focale")+"""
+        @prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+        x:Strumento a owl:DatatypeProperty .
+        x:elenco a skos:ConceptScheme .
+        x:voce a skos:Concept, x:Strumento ; skos:inScheme x:elenco ; skos:notation "NUOVO" .
+        """);
+    RowModelMirror.load(third,Map.of("Ontologie/Fixture/v1.0/other.ttl",ttl.replace("Strumento","Nuovo")));
+    RowModelMirror.load(last,ttl.replace("Strumento","Nuovo"));
+    String iri=A+"Strumento";
+    activate(first,0);
+    var initial=worker(first,1,queue());
+    var original=published(initial);
+    var pin=member(original,iri);
+    var file=OntopiaRelease.prepare(old).get(iri);
+    db.update("""
+        insert into ouf_sem.semantic_consumer_reference(consumer_type,consumer_id,semantic_id,revision_id,publication_set_id)
+        values ('PRACTICE','csv',?,?,?)
+        """,iri,pin,original);
+    var epoch=initial.snapshot().pins().epoch();
+    activate(second,1);
+    var next=worker(second,2,queue());
+    var mixed=published(next);
+    assertThat(next.snapshot().pins().epoch()).isGreaterThan(epoch);
+    assertThat(member(mixed,iri)).isEqualTo(pin);
+    assertThat(member(mixed,A+"focale")).isNotEqualTo(member(original,A+"focale"));
+    var status=publication(second);
+    assertThat(status).containsEntry("classes",2L).containsEntry("incidentOpen",true).containsEntry("excluded",List.of());
+    var warning=JSON.valueToTree(status).at("/retained/0");
+    assertThat(warning.path("name").asText()).isEqualTo("Strumento");
+    assertThat(warning.path("reason").asText()).contains("ambigui");
+    assertThat(warning.path("manifestSha256").asText()).isEqualTo(OntopiaRelease.pin(old));
+    assertThat(warning.path("fileSha256").asText()).isEqualTo(file.fileHash());
+    assertThat(warning.path("sourceLocation").asText()).isEqualTo(file.candidate().sourceLocation());
+    assertThat(reads.exact(iri,pin,mixed).status()).isEqualTo("ACTIVE");
+    var restarted=worker(second,2,queue()).poll();
+    assertThat(restarted.revision()).isEqualTo(next.snapshot().revision());
+    assertThat(queue().pending()).isZero();
+    for (var release : List.of(next.snapshot(),restarted)) {
+      release.evaluator().second().checkClass(iri);
+      assertThat(release.evaluator().table().property(iri)).isNull();
+      assertThat(release.evaluator().table().csvTerms(iri,List.of(A+"focale"),null)).hasSize(2);
+    }
+    // The range comes from the retained class. Both indexes belong to the incoming set.
+    assertThat(restarted.evaluator().second().schemes(A+"osservataCon")).anyMatch(s ->
+        s.rangeIri().equals(iri) && s.schemeIri().equals(A+"elenco"));
+    var config=new RowModelNegotiation(true,List.of(),false,true,List.of(),false,true);
+    new CodelistV2Worker(db,tx,TENANT,config).advance(restarted);
+    var store=new CodelistV2Store(db,TENANT);
+    for (boolean thirdFormat : List.of(false,true)) {
+      var index=store.index(A+"elenco",restarted.view().generation(),thirdFormat);
+      assertThat(index.manifest().path("publicationSetId").asText()).isEqualTo(mixed.toString());
+      assertThat(index.manifest().path("generation").asText()).isEqualTo("sha256:"+restarted.view().generation());
+      assertThat(index.pages().getFirst().at("/concepts/0/iri").asText()).isEqualTo(A+"voce");
+    }
+
+    approvedClass();
+    var local=published(next);
+    assertThat(member(local,iri)).isEqualTo(pin);
+    assertThat(next.snapshot().evaluator().second().revision(iri)).isEqualTo(pin);
+    // Same preservation predicate as the installer after an independent municipal publication.
+    assertThat(db.queryForObject("""
+        select not exists(select from ouf_sem.semantic_publication_member required
+          join ouf_sem.ontopia_revision owned using(revision_id)
+          where required.publication_set_id=? and not exists(
+            select from ouf_sem.semantic_publication_member current_member
+            join ouf_sem.artifact_revision v using(revision_id)
+            join ouf_sem.artifact_active_revision ar using(artifact_id,revision_id)
+            where current_member.publication_set_id=? and current_member.semantic_id=required.semantic_id
+              and current_member.revision_id=required.revision_id and v.lifecycle_status='ACTIVE'))
+        """,Boolean.class,mixed,local)).isTrue();
+
+    activate(first,2);
+    var back=published(worker(first,3,queue()));
+    assertThat(member(back,iri)).isEqualTo(pin);
+    assertThat(publication(first)).containsEntry("incidentOpen",false).doesNotContainKey("retained");
+    activate(second,3);
+    published(worker(second,4,queue()));
+    activate(third,4);
+    var missing=worker(third,5,queue());
+    var still=published(missing);
+    assertThat(member(still,iri)).isEqualTo(pin);
+    assertThat(missing.snapshot().evaluator().table().hasClass(iri)).isTrue();
+    assertThat(db.queryForMap("""
+        select outcome,reason,source_path,source_hash,source_set_id from ouf_sem.ontopia_result
+        where publication_set_id=? and semantic_id=?
+        """,still,iri)).containsEntry("outcome","RETAINED").containsEntry("reason","ONTOPIA_REMOVAL_UNPROVEN")
+        .containsEntry("source_path",file.sourceFile()).containsEntry("source_hash",file.fileHash()).containsEntry("source_set_id",back);
+    activate(last,5);
+    var removed=published(worker(last,6,queue()));
+    assertThat(publication(last)).containsEntry("incidentOpen",false).doesNotContainKey("retained");
+    assertThat(reads.resolve(iri,pin,original)).containsEntry("status","RETIRED");
+    assertThat(reads.resolve(iri,pin,mixed)).containsEntry("status","RETIRED");
+    assertThatThrownBy(()->reads.resolve(iri,pin,removed)).isInstanceOf(NoSuchElementException.class);
+    assertThat(batches.resolve(List.of(new ReferenceBatchService.Pin(iri,pin,original))).results().getFirst())
+        .containsEntry("outcome","RESOLVED");
+  }
+}
+
 class OntopiaLossRuntimeTest extends OntopiaSwitchFixture {
   @Test void brokenCopiesKeepThePublishedSetAndItsCsvReferences() throws Exception {
     var first=temp.resolve("active");
@@ -79,21 +185,21 @@ class OntopiaLossRuntimeTest extends OntopiaSwitchFixture {
           """,iri,iri,member(original,iri),original);
     }
     int epoch=1;
-    for (var reason : List.of("ONTOPIA_AMBIGUOUS_IDENTITY","ONTOPIA_REMOVAL_UNPROVEN","ONTOPIA_ABNORMAL_LOSS")) {
-      var dir=temp.resolve(reason);
+    for (var problem : List.of("twoRetained","retainedAndRemoved","twoRemoved")) {
+      var dir=temp.resolve(problem);
       var ttl=LiveCatalogTest.TURTLE;
-      switch (reason) {
-        case "ONTOPIA_AMBIGUOUS_IDENTITY" -> RowModelMirror.load(dir,ttl+"x:Strumento a owl:DatatypeProperty .");
-        case "ONTOPIA_REMOVAL_UNPROVEN" -> RowModelMirror.load(dir,Map.of(
-            "Ontologie/Fixture/v1.0/other.ttl",ttl.replace("Strumento","Nuovo")));
+      switch (problem) {
+        case "retainedAndRemoved" -> RowModelMirror.load(dir,ttl.replace("focale","altra")+"x:Strumento a owl:DatatypeProperty .");
+        case "twoRetained" -> RowModelMirror.load(dir,Map.of(
+            "Ontologie/Fixture/v1.0/other.ttl",ttl.replace("Strumento","Nuovo").replace("focale","altra")));
         default -> RowModelMirror.load(dir,ttl.replace("Strumento","Nuovo").replace("focale","altra"));
       }
       activate(dir,epoch++);
       var replacement=worker(dir,epoch,queue());
       assertThatThrownBy(replacement::poll).isInstanceOf(RowModelCatalog.Updating.class);
       assertThatThrownBy(replacement::snapshot).isInstanceOf(RowModelCatalog.Updating.class);
-      assertThat(publication(dir)).containsEntry("status","REJECTED").containsEntry("reason",reason);
-      if (reason.equals("ONTOPIA_ABNORMAL_LOSS")) assertThat(publication(dir)).containsEntry("incidentOpen",true);
+      assertThat(publication(dir)).containsEntry("status","REJECTED").containsEntry("reason","ONTOPIA_ABNORMAL_LOSS")
+          .containsEntry("incidentOpen",true);
       assertThat(queue().pending()).isZero();
       assertThat(db.queryForObject("select publication_set_id from ouf_sem.row_model_live_catalog",UUID.class))
           .isEqualTo(original);
