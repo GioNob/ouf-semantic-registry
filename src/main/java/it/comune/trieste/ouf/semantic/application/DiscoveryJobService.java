@@ -23,8 +23,13 @@ public class DiscoveryJobService {
   private final JdbcClient db;
   private final DiscoveryService discovery;
   private final ObjectMapper json;
+  private final DiscoveryLocalCatalog localCatalog;
   public DiscoveryJobService(JdbcClient db,DiscoveryService discovery,List<SemanticDiscoveryProvider> providers,ObjectMapper json){
-    this.db=db;this.discovery=discovery;this.json=json;
+    this(db,discovery,json,null);
+  }
+  @org.springframework.beans.factory.annotation.Autowired
+  public DiscoveryJobService(JdbcClient db,DiscoveryService discovery,ObjectMapper json,DiscoveryLocalCatalog localCatalog){
+    this.db=db;this.discovery=discovery;this.json=json;this.localCatalog=localCatalog;
   }
   @Transactional
   public Map<String,Object> request(String type,String intent,List<String> languages,String actor,String key){
@@ -47,7 +52,10 @@ public class DiscoveryJobService {
     if(actor==null || actor.isBlank())throw new IllegalArgumentException("SEM_DISCOVERY_ACTOR_REQUIRED");
     intent=intent.strip();
     languages=languages.stream().map(x->x.toLowerCase(Locale.ROOT)).distinct().toList();
-    if(key==null)return status(discovery.request(type,intent,languages,actor,context),actor);
+    if(key==null){
+      var hits=localHits(type,intent,context);
+      return status(discovery.enqueue(type,intent,languages,actor,context,hits),actor);
+    }
     if(!key.matches("[A-Za-z0-9._:-]{16,128}"))throw new IllegalArgumentException("SEM_DISCOVERY_IDEMPOTENCY_KEY_INVALID");
     String keyHash=hash(key);
     var request=new RequestIdentity(type,intent,languages,context);
@@ -56,7 +64,7 @@ public class DiscoveryJobService {
     db.sql("select pg_advisory_xact_lock(hashtextextended(?,0))").param(actor+":"+keyHash).query().singleRow();
     var previous=existing(actor,keyHash);
     if(!previous.isEmpty())return replay(previous.getFirst(),request,actor);
-    var policy=discovery.requestPolicy(type,intent,context,selfcheck!=null);
+    var policy=discovery.requestPolicy(context,selfcheck!=null?List.of():localHits(type,intent,context));
     if(selfcheck!=null)policy.put("selfcheck",selfcheck);
     var fingerprint=fingerprintV2(request);
     policy.put("requestFingerprint",fingerprint);
@@ -75,6 +83,20 @@ public class DiscoveryJobService {
     if(!inserted.isEmpty())discovery.completeLocalOnly(id,actor,policy);
     return inserted.isEmpty()?replay(existing(actor,keyHash).getFirst(),request,actor):status(id,actor);
   }
+  // Visibility belongs to the requesting principal, never to startup or the background worker.
+  private List<DiscoveryLocalCatalog.Hit> localHits(String type,String intent,SemanticDiscoveryProvider.Context context){
+    return localCatalog==null?List.of():localCatalog.search(type,intent,context);
+  }
+
+  private List<DiscoveryLocalCatalog.Hit> localMatches(String saved){
+    if(localCatalog==null)return List.of();
+    try{
+      return Arrays.stream(json.readValue(saved,DiscoveryLocalCatalog.Hit[].class)).filter(localCatalog::visible).toList();
+    }catch(com.fasterxml.jackson.core.JsonProcessingException invalid){
+      throw new IllegalStateException(DiscoveryRecovery.INVALID,invalid);
+    }
+  }
+
   private record RequestIdentity(String type,String intent,List<String> languages,SemanticDiscoveryProvider.Context context){
     List<Object> arguments(){
       var args=new ArrayList<Object>(List.of(type,intent,languages));
@@ -161,7 +183,7 @@ public class DiscoveryJobService {
     if(row.get("completed_candidate_count")!=null)out.put("completedCandidateCount",row.get("completed_candidate_count"));
     if(row.get("source_provider_ids") instanceof String ids)out.put("sourceProviderIds",DiscoveryService.sourceProviderIds(json,ids));
     if(row.get("local_only_reason") instanceof String reason)out.put("localOnlyReason",reason);
-    if(row.get("local_matches") instanceof String saved)out.put("localMatches",discovery.localMatches(saved));
+    if(row.get("local_matches") instanceof String saved)out.put("localMatches",localMatches(saved));
     if(row.get("catalog_waits") instanceof String waits){
       try{
         var messages=new LinkedHashMap<String,String>();

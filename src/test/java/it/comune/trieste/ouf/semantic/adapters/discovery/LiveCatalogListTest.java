@@ -17,6 +17,29 @@ class LiveCatalogListTest {
   private final ApplicationContextRunner context=new ApplicationContextRunner()
       .withUserConfiguration(LiveCatalogPropertiesTest.Binding.class);
 
+  @Test void pairwiseCatalogRequiresFixedVerifiedMetadata(){
+    context.withUserConfiguration(LiveCatalogRegistry.class)
+        .withBean(ObjectMapper.class,ObjectMapper::new)
+        .withInitializer(new org.springframework.boot.test.context.ConfigDataApplicationContextInitializer())
+        .withPropertyValues("spring.config.import=classpath:pairwise-catalog.yml")
+        .run(ctx->{
+          var settings=ctx.getBean(LiveCatalogRegistry.Settings.class);
+          assertThat(ctx.getBean(LiveCatalogRegistry.Inventory.class).entries())
+              .extracting(LiveCatalogProvider::providerId).containsExactly("public");
+          var auth=org.springframework.boot.context.properties.bind.Binder.get(ctx.getEnvironment())
+              .bind("ouf.semantic.providers.live.gateway-auth",GatewayOAuthProperties.class).get();
+          assertThat(auth.enabled()).isTrue();
+          assertThat(auth.scope()).isEqualTo("fixture.gateway.invoke");
+          assertThat(settings.catalogs()).singleElement().satisfies(entry->{
+            assertThat(entry.id()).isEqualTo("public");
+            assertThat(entry.authority()).isEqualTo("HIGH");
+            assertThat(entry.admits("https://w3id.org/italia/onto/CLV/Address")).isTrue();
+            assertThat(MeaningTerms.eligible(SemanticDiscoveryProvider.Context.EMPTY,entry.maxSearchWords())).isFalse();
+            assertThat(MeaningTerms.eligible(CatalogFixture.terms("Address"),entry.maxSearchWords())).isTrue();
+          });
+        });
+  }
+
   @Test void exampleBindsTwoIndependentGraphs(){
     context.withInitializer(new org.springframework.boot.test.context.ConfigDataApplicationContextInitializer())
         .withPropertyValues("spring.config.location=file:docs/live-catalogs.example.yml")
@@ -110,7 +133,8 @@ class LiveCatalogListTest {
     for(String root:List.of("src/main/java","scripts"))try(var files=Files.walk(Path.of(root))){
       for(var file:files.filter(Files::isRegularFile).toList()){
         assertThat(file.toString()).doesNotContainPattern(forbidden);
-        assertThat(Files.readString(file)).as(file.toString()).doesNotContainPattern(forbidden);
+        // Scan every byte, including generated binary files. The forbidden patterns are ASCII.
+        assertThat(Files.readString(file,java.nio.charset.StandardCharsets.ISO_8859_1)).as(file.toString()).doesNotContainPattern(forbidden);
       }
     }
   }

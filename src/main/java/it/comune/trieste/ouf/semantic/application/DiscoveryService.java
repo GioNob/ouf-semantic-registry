@@ -70,7 +70,7 @@ public class DiscoveryService {
   @Autowired
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
-      LiveCatalogRegistry.Inventory inventory, DiscoveryLocalCatalog localCatalog,
+      LiveCatalogRegistry.Inventory inventory,
       @Value("${ouf.semantic.providers.source-policy:MIRROR_THEN_LIVE}") DiscoverySourcePolicy sourcePolicy,
       DiscoveryRecoveryPolicy recovery,
       @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId,
@@ -78,9 +78,7 @@ public class DiscoveryService {
       @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publicationPolicy){
     this(db,java.util.stream.Stream.concat(providers.stream(),inventory.entries().stream()).toList(),
         parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,publish,publicationPolicy);
-    this.localCatalog=localCatalog;
   }
-  private DiscoveryLocalCatalog localCatalog;
   public List<SemanticDiscoveryProvider> providers(){return sourcePolicy.select(providers);}
 
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
@@ -131,7 +129,12 @@ public class DiscoveryService {
   }
   @Transactional public UUID request(String type,String intent,List<String> languages,String actor,
       SemanticDiscoveryProvider.Context context){
-    var policy=requestPolicy(type,intent,context,false);
+    return enqueue(type,intent,languages,actor,context,List.of());
+  }
+
+  UUID enqueue(String type,String intent,List<String> languages,String actor,
+      SemanticDiscoveryProvider.Context context,List<DiscoveryLocalCatalog.Hit> hits){
+    var policy=requestPolicy(context,hits);
     UUID id=UUID.randomUUID();
     db.sql("""
         insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,preferred_languages,state,
@@ -156,8 +159,7 @@ public class DiscoveryService {
         """).param(id).param(actor).param(id.toString()).update();
   }
 
-  Map<String,Object> requestPolicy(String type,String intent,SemanticDiscoveryProvider.Context context,boolean selfcheck){
-    var hits=localCatalog==null || selfcheck?List.<DiscoveryLocalCatalog.Hit>of():localCatalog.search(type,intent,context);
+  Map<String,Object> requestPolicy(SemanticDiscoveryProvider.Context context,List<DiscoveryLocalCatalog.Hit> hits){
     var enabled=hits.isEmpty()?enabledProviders(providers).stream().filter(p->p.eligible(context)).toList()
         :List.<SemanticDiscoveryProvider>of();
 
@@ -173,12 +175,6 @@ public class DiscoveryService {
     if(context.present())policy.put("discoveryContext",context);
     policy.put("admittedProviderIds",enabled.stream().map(SemanticDiscoveryProvider::providerId).toList());
     return policy;
-  }
-  List<DiscoveryLocalCatalog.Hit> localMatches(String saved){
-    if(localCatalog==null)return List.of();
-    try{
-      return Arrays.stream(json.readValue(saved,DiscoveryLocalCatalog.Hit[].class)).filter(localCatalog::visible).toList();
-    }catch(JsonProcessingException invalid){throw new IllegalStateException(INVALID);}
   }
 
   private SemanticDiscoveryProvider.Context discoveryContext(Object policy){
@@ -202,6 +198,8 @@ public class DiscoveryService {
 
   private List<Map<String,Object>> candidateEvidence(List<Map<String,Object>> rows) {
     for (var row : rows) {
+      // Preserve the wire format of candidates published before V56.
+      if(row.get("provider_name")==null)row.remove("provider_name");
       for (String field : List.of("match_reasons", "gaps")) {
         if (!(row.get(field) instanceof List<?> values) || !values.stream().allMatch(String.class::isInstance))
           throw new IllegalStateException("SEM_DISCOVERY_EVIDENCE_INVALID");
@@ -320,9 +318,11 @@ public class DiscoveryService {
             .filter(String.class::isInstance).map(String.class::cast).filter(value->!value.isBlank()).findFirst().orElse(term));
     var truncated=new ArrayList<String>();
     out.put("candidateId",row.get("candidate_id"));
-    out.put("providerId",row.get("provider_id"));
-    out.put("providerName",row.get("provider_name"));
-    out.put("providerTrust",row.get("provider_trust"));
+    if(row.get("provider_name")!=null){
+      out.put("providerId",row.get("provider_id"));
+      out.put("providerName",row.get("provider_name"));
+      out.put("providerTrust",row.get("provider_trust"));
+    }
     out.put("canonicalUri",uri);
     out.put("term",shortText(term,"term",truncated));
     out.put("label",shortText(label,"label",truncated));

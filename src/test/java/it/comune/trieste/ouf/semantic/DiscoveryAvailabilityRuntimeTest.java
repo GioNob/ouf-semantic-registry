@@ -10,6 +10,8 @@ import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -57,14 +59,16 @@ class DiscoveryAvailabilityRuntimeTest extends DiscoveryInstallation {
   private UUID queued(DiscoveryService worker){
     return worker.request("CLASS","availability-test",List.of(),"availability-test");
   }
-  @Test void noProviderCompletesWithoutSchedulingOrWaiting(){
+  @ParameterizedTest
+  @ValueSource(booleans={false,true})
+  void noProviderCompletesWithoutSchedulingOrWaiting(boolean configured){
     var calls=new AtomicInteger();
-    for(var worker:List.of(service(),service(provider(false,calls,false)))){
-      var id=worker.request("CLASS","teatro",List.of("it"),"caller");
-      assertThat(jobs.status(id,"caller")).containsEntry("state","SUCCEEDED")
-          .containsEntry("completedCandidateCount",0).containsEntry("sourceProviderIds",List.of())
-          .doesNotContainKeys("errorCode","pollAfterSeconds");
-    }
+    var worker=configured?service(provider(false,calls,false)):service();
+    worker.initializeFrame();
+    var id=worker.request("CLASS","teatro",List.of("it"),"caller");
+    assertThat(jobs.status(id,"caller")).containsEntry("state","SUCCEEDED")
+        .containsEntry("completedCandidateCount",0).containsEntry("sourceProviderIds",List.of())
+        .doesNotContainKeys("errorCode","pollAfterSeconds");
     assertThat(calls).hasValue(0);
   }
   @Test void previouslyQueuedRequestFailsExplicitlyWhenAllProvidersAreDisabled(){
@@ -119,9 +123,11 @@ class DiscoveryAvailabilityRuntimeTest extends DiscoveryInstallation {
     }
   }
   @Test void authorizedNativeRequestCompletesLocally() throws Exception {
+    installed.initializeFrame();
     http.perform(post("/api/semantic/v1/discovery-requests").contentType("application/json")
       .content("{\"requestedArtifactType\":\"CLASS\",\"intent\":\"teatro\",\"preferredLanguages\":[\"it\"]}")
       .with(request->{it.comune.trieste.ouf.authorization.TestAuthorization.bind(request,"reader","SERVICE",Set.of("ouf.semantic.discovery"));return request;}))
-      .andExpect(status().isOk()).andExpect(jsonPath("$.state").value("SUCCEEDED"));
+      .andExpect(status().isOk()).andExpect(jsonPath("$.state").value("SUCCEEDED"))
+      .andExpect(jsonPath("$.attemptCount").value(0)).andExpect(jsonPath("$.sourceProviderIds").isEmpty());
   }
 }

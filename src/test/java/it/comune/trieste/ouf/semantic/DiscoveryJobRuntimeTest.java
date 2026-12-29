@@ -173,12 +173,13 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
     var local=new DiscoveryLocalCatalog(reads,ignored->true);
     var providers=List.of(adapter("TEST",true));
     var discovery=new DiscoveryService(db,providers,parser,json,transactions,null,capacity,
-        new it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogRegistry.Inventory(List.of()),local,
-        DiscoverySourcePolicy.MIRROR_THEN_LIVE,recovery,"",false,"");
-    var jobs=new DiscoveryJobService(db,discovery,providers,json);
-    var result=transactions.execute(tx->jobs.request("CLASS","term",List.of(),unique(),unique()));
-    assertThat(result).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",0);
-    assertThat((List<?>)result.get("localMatches")).hasSize(1);
+        DiscoverySourcePolicy.MIRROR_THEN_LIVE,recovery);
+    var jobs=new DiscoveryJobService(db,discovery,json,local);
+    for(String key:Arrays.asList(null,unique())){
+      var result=transactions.execute(tx->jobs.request("CLASS","term",List.of(),unique(),key));
+      assertThat(result).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",0);
+      assertThat((List<?>)result.get("localMatches")).hasSize(1);
+    }
   }
 
   @Test void changingMeaningTermsCannotReplayAnExistingRequest(){

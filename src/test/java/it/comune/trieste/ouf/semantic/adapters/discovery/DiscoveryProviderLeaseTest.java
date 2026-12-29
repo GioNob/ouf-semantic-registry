@@ -181,7 +181,7 @@ class DiscoveryProviderLeaseTest {
     active.executeOne();
     assertThat(frameState()).isEqualTo("DRAINED");
     assertThat(active.executeOne()).isZero();
-    var successor=worker(new ProviderCapacityProfile("default","first","2",1,2,60,300,30));
+    var successor=worker(new ProviderCapacityProfile("default","live","2",1,2,60,300,30));
     db.sql("update ouf_sem.discovery_provider_slot set outcome='UNCERTAIN',ended_at=null").update();
     assertThat(frameState()).isNotEqualTo("DRAINED");
     assertThat(activate(successor.configurationDigest())).isFalse();
@@ -449,15 +449,24 @@ class DiscoveryProviderLeaseTest {
   }
 
   @Test void drainRetiresExhaustionButPreservesIncidentHoldAndCounters(){
-    server.createContext("/search",x->{x.getResponseHeaders().set("Retry-After","7200");respond(x,true,false,429);});
+    server.createContext("/search",x->{x.getResponseHeaders().set("Retry-After","90000");respond(x,true,false,429);});
     var active=worker();
     UUID id=queue(active,"scope");
     assertThat(active.executeOne()).isOne();
     var before=db.sql("select * from ouf_sem.discovery_dependency").query().singleRow();
     assertThat(before).containsEntry("state","PAUSED_EXHAUSTED").containsEntry("cumulative_attempts",1L);
+    assertThat(db.sql("select retry_not_before>budget_deadline from ouf_sem.discovery_dependency")
+        .query(Boolean.class).single()).isTrue();
     UUID dependent=queue(active,"scope");
     assertThat(active.executeOne()).isOne();
     assertThat(searches).hasValue(1);
+    assertThat(db.sql("""
+        select r.attempt_count=0 and r.recovery_state='PAUSED_EXHAUSTED'
+          and r.provider_policy->>'deniedIncident'=d.incident_id::text
+          and r.provider_policy->>'deniedProvider'=d.provider_id
+        from ouf_sem.discovery_request r join ouf_sem.discovery_dependency d
+          on d.scope_subject=r.created_by_subject and d.provider_id='first' where r.request_id=?
+        """).param(dependent).query(Boolean.class).single()).isTrue();
     drain();
     active.executeOne();
     active.executeOne();
@@ -672,7 +681,7 @@ class DiscoveryProviderLeaseTest {
     assertThat(count("select sum(generation) from ouf_sem.discovery_dependency where state='HEALTHY'")).isEqualTo(generations+2);
     assertThat(count("select count(*) from ouf_sem.discovery_incident where state='RESOLVED'")).isEqualTo(2);
     assertThat(count("select count(*) from ouf_sem.discovery_attempt")).isEqualTo(2);
-    var next=first.request("CLASS","comune",List.of("it"),"mirror");
+    var next=first.request("CLASS","comune",List.of("it"),"mirror",CatalogFixture.terms("comune"));
     assertThat(second.executeOne()).isOne();
     assertThat(state(next)).isEqualTo("SUCCEEDED");
     assertThat(searches).hasValue(missing?1:0);
@@ -714,7 +723,7 @@ class DiscoveryProviderLeaseTest {
     worker().initializeFrame();
     assertThat(count("select count(*) from ouf_sem.discovery_execution")).isOne();
     advance(121);
-    var changed=worker(new ProviderCapacityProfile("default","first","2",1,2,60,300,30));
+    var changed=worker(new ProviderCapacityProfile("default","live","2",1,2,60,300,30));
     assertThatThrownBy(changed::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
     var successor=worker();
     var waiting=pool.submit(successor::executeOne);
@@ -943,7 +952,7 @@ class DiscoveryProviderLeaseTest {
     assertThat(searches).hasValue(1);
   }
 
-  @ParameterizedTest @CsvSource({"false,2","true,2","false,3601"})
+  @ParameterizedTest @CsvSource({"false,2","true,2","false,3601","false,86401"})
   @DisplayName("SEM-55F-01 denied GET consumes no fetch quota")
   void deniedFetch(boolean waitExceedsBudget,int downtime) throws Exception {
     var fetchReady=new CountDownLatch(1);
@@ -1008,7 +1017,7 @@ class DiscoveryProviderLeaseTest {
     }finally{allowFetch.countDown();release.countDown();}
     assertThat(second.get(10,TimeUnit.SECONDS)).isOne();
     advance(downtime);
-    if(downtime>3600){
+    if(downtime>Duration.ofHours(24).toSeconds()){
       assertThat(a.executeOne()).isZero();
       assertThat(db.sql("""
           select r.recovery_state,r.attempt_count,a.outcome,d.state,d.budget_deadline,d.active_request,d.cumulative_attempts

@@ -89,7 +89,8 @@ class DiscoverySelfcheckRuntimeTest extends SelfcheckInstallation {
         where r.created_by_subject=? and r.state='SUCCEEDED' and r.worker_generation>0
           and r.preferred_languages=array['it','en'] and r.provider_policy->>'frameDigest'=f.configuration_digest
           and (r.provider_policy->>'frameGeneration')::bigint=f.generation
-          and r.request_fingerprint='5c8079de7623aea1f168758518c122c399fd94c4273533b6331b348a556941b7'
+          and r.provider_policy->'requestFingerprint'->>'version'='2'
+          and r.request_fingerprint=r.provider_policy->'requestFingerprint'->>'sha256'
           and r.provider_policy->'requestFingerprint'->>'sha256'='81be63ca2eee6578e5da907b494a8d37bafe6c662aa8c9a933559dd60cf78174'
           and e.event_type='DISCOVERY_COMPLETED' and e.resource_id=r.request_id::text
           and c.canonical_uri=? and c.artifact_type='CLASS' and c.provider_id='ONTOPIA_MIRROR'

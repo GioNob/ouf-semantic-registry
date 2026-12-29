@@ -42,6 +42,22 @@ class AuthenticatedSemanticFixtureTest {
       assertThat(response.getStatus()).isEqualTo(403);assertThat(called).isFalse();
     }
   }
+  @Test void addressLookupIsFixedByTheFixtureAndRequiresAuthentication() throws Exception {
+    var request=new MockHttpServletRequest("POST",AuthenticatedSemanticFixture.ADDRESS);
+    var denied=new MockHttpServletResponse();
+    filter.doFilter(request,denied,(req,res)->fail("missing credential"));
+    assertThat(denied.getStatus()).isEqualTo(401);
+    request.addHeader("Authorization","Bearer "+TOKEN);
+    request.setContent("{\"meaningTerms\":[\"unexpected\"]}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    var jobs=org.mockito.Mockito.mock(it.comune.trieste.ouf.semantic.application.DiscoveryJobService.class);
+    var endpoint=new AuthenticatedSemanticFixture.AddressLookup(jobs,new TrustedActorResolver());
+    filter.doFilter(request,new MockHttpServletResponse(),(req,res)->endpoint.lookup((HttpServletRequest)req));
+    org.mockito.Mockito.verify(jobs).request("CLASS","Address",java.util.List.of("en","it"),
+        "pairwise-discovery-service",null,AuthenticatedSemanticFixture.addressTerms());
+    assertThat(AuthenticatedSemanticFixture.addressTerms().meaningTerms()).containsExactly("Address");
+    assertThat(AuthenticatedSemanticFixture.addressTerms().verifiedTerms()).isTrue();
+  }
+
   @Test void fixtureCannotStartWithoutExplicitCredential(){
     assertThatThrownBy(()->new AuthenticatedSemanticFixture.FixtureIdentityFilter(null)).isInstanceOf(IllegalArgumentException.class);
   }

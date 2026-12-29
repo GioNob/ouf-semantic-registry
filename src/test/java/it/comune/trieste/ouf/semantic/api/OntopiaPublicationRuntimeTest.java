@@ -49,10 +49,17 @@ class OntopiaPublicationRuntimeTest extends SignedProposalFixture {
     }
   }
 
+  // A 503 holds this subject's provider lease across jobs, including subsequent tests.
+  private final String subject="agent-"+UUID.randomUUID();
+  @Override String proposalSubject(){return subject;}
+
   private record Selection(UUID request,UUID candidate){}
   private Selection discover()throws Exception{
+    // A non-exact search must still exercise the provider after publication.
     var request=delegated("discovery/request",DISCOVERY_SCOPE,DISCOVERY_SCOPE,"COMMAND",
-        Map.of("requestedArtifactType","CLASS","intent",INTENT,"preferredLanguages",List.of("it"),"idempotencyKey",UUID.randomUUID().toString()));
+        Map.of("requestedArtifactType","CLASS","intent",INTENT,"meaningTerms",List.of("punto","interesse"),
+            "preferredLanguages",List.of("it"),"idempotencyKey",UUID.randomUUID().toString()));
+    assertThat(request.required("state").asText()).isEqualTo("PENDING");
     UUID job=UUID.fromString(request.required("requestId").asText());
     // Give the fixture precedence over unfinished jobs from other runtime tests.
     db.sql("update ouf_sem.discovery_request set created_at=timestamp '1800-01-01' where request_id=?").param(job).update();
@@ -73,9 +80,16 @@ class OntopiaPublicationRuntimeTest extends SignedProposalFixture {
   private RequestPostProcessor grant(String capability,String scope,String operation)throws Exception{
     var now=Instant.now();
     var descriptor=new CapabilityDescriptor(capability,operation,scope,Set.of(PrincipalContext.ActorType.HUMAN));
-    var grant=new Grant("grant",capability,"tenant-a","agent",null,null,now.minusSeconds(60),now.plusSeconds(600));
+    var grant=new Grant("grant",capability,"tenant-a",subject,null,null,now.minusSeconds(60),now.plusSeconds(600));
     var runtime=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
-    TestAuthorization.install(runtime,new PolicyBundle("fixture",1,now,List.of(descriptor),List.of(grant)));
+    var descriptors=new ArrayList<>(List.of(descriptor));
+    var grants=new ArrayList<>(List.of(grant));
+    if(DISCOVERY_SCOPE.equals(capability)){
+      descriptors.add(new CapabilityDescriptor(SemanticReadDelegation.SEARCH,"READ",SemanticReadDelegation.SEARCH,
+          Set.of(PrincipalContext.ActorType.HUMAN)));
+      grants.add(new Grant("search",SemanticReadDelegation.SEARCH,"tenant-a",subject,null,null,now.minusSeconds(60),now.plusSeconds(600)));
+    }
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",1,now,descriptors,grants));
     return request->{request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);return request;};
   }
   private JsonNode adopt(Selection selection,int expected)throws Exception{
@@ -93,9 +107,13 @@ class OntopiaPublicationRuntimeTest extends SignedProposalFixture {
         "OperationClass",operation,"Arguments",args));
     long now=Instant.now().getEpochSecond();
     var receipt=new SemanticReadDelegation.Receipt(1,purpose,"POST",path,hash(raw),capability,now,now+30,
-        ISSUER,"gateway","workload","agent","tenant-a","fixture","",scope);
+        ISSUER,"gateway","workload",subject,"tenant-a","fixture","",
+        DISCOVERY_SCOPE.equals(capability)?scope+" "+SemanticReadDelegation.SEARCH:scope);
+    var proof=(com.fasterxml.jackson.databind.node.ObjectNode)json.valueToTree(receipt);
+    if(route.equals("discovery/request"))
+      proof.put("termsOrigin","MCP_ONBOARDING_METADATA_V1");
     return json.readTree(http.perform(post(path).with(grant(capability,scope,operation))
-        .header(discovery?"X-OUF-Semantic-Discovery-Receipt":"X-OUF-Semantic-Read-Receipt",sign("ouf-"+purpose+"-v1",receipt))
+        .header(discovery?"X-OUF-Semantic-Discovery-Receipt":"X-OUF-Semantic-Read-Receipt",sign("ouf-"+purpose+"-v1",proof))
         .contentType(MediaType.APPLICATION_JSON).content(raw)).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
   }
   private RequestPostProcessor reviewer(String capability){
@@ -122,6 +140,9 @@ class OntopiaPublicationRuntimeTest extends SignedProposalFixture {
     String revision=draft.required("revisionId").asText();
     long version=draft.required("expectedRowVersion").asLong();
     JsonNode provenance=draft.required("provenance");
+    assertThat(provenance.required("providerId").asText()).isEqualTo("first");
+    assertThat(provenance.required("providerName").asText()).isEqualTo("Primo");
+    assertThat(provenance.required("providerTrust").asText()).isEqualTo("HIGH");
     assertThat(provenance.required("publisher").asText()).isEqualTo(AGID);
     assertThat(provenance.required("license").isNull()).isTrue();
     assertThat(provenance.required("licenseWarning").asText()).isEqualTo("licenza mancante");
@@ -196,6 +217,13 @@ class OntopiaPublicationRuntimeTest extends SignedProposalFixture {
       assertThat(row.required("label").required("it").asText()).isEqualTo("Punto di Interesse");
       assertThat(row.required("label").required("en").asText()).isEqualTo("Point of Interest");
     }
+    var exact=delegated("discovery/request",DISCOVERY_SCOPE,DISCOVERY_SCOPE,"COMMAND",
+        Map.of("requestedArtifactType","CLASS","intent",INTENT,"meaningTerms",List.of("punto","di","interesse"),
+            "preferredLanguages",List.of("it"),"idempotencyKey",UUID.randomUUID().toString()));
+    assertThat(exact.required("state").asText()).isEqualTo("SUCCEEDED");
+    assertThat(exact.required("attemptCount").asInt()).isZero();
+    assertThat(exact.required("localMatches").required(0).required("revisionId").asText()).isEqualTo(revision);
+    fixture.verifyOntologyFetches(1);
     var second=discover();
     assertThat(second.request()).isNotEqualTo(first.request());
     assertThat(second.candidate()).isNotEqualTo(first.candidate());

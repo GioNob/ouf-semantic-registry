@@ -10,6 +10,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
@@ -40,12 +41,15 @@ class DiscoveryCandidatePageRuntimeTest {
         var tx=new TransactionTemplate(manager);
         tx.setReadOnly(true);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
-        var service=new DiscoveryService(db,List.of(),new SafeRdfParser(),JSON,tx);
+        var write=new TransactionTemplate(manager);
         UUID request=seed(db,TOTAL);
         seed(db,2000);
-        var predecessor=service.candidates(request);
+        var predecessor=legacyEvidence(db,request);
         assertThat(predecessor).hasSize(TOTAL);
         assertThat(flyway.target("25").load().migrate().migrationsExecuted).isOne();
+        assertThat(legacyEvidence(db,request)).containsExactlyInAnyOrderElementsOf(predecessor);
+        assertThat(flyway.target("56").load().migrate().targetSchemaVersion).isEqualTo("56");
+        var service=new DiscoveryService(db,List.of(),new SafeRdfParser(),JSON,write);
         db.sql("analyze ouf_sem.discovery_candidate").update();
 
         assertThat(service.candidates(request)).containsExactlyInAnyOrderElementsOf(predecessor);
@@ -86,9 +90,14 @@ class DiscoveryCandidatePageRuntimeTest {
         String uri="https://fixture.test/"+term;
         String labelPrefix="\u0001".repeat(26)+"abc";
         String label=labelPrefix+"\uD83D\uDE00";
+        // Exercise the old SQL signature only after an authorized return to the predecessor.
+        service.initializeFrame();
+        assertThat(db.sql("select ouf_sem.begin_discovery_drain(0,30,'fixture')").query(Boolean.class).single()).isTrue();
+        assertThat(service.executeOne()).isZero();
+        assertThat(db.sql("select ouf_sem.activate_discovery_frame(0,'LEGACY','fixture')").query(Boolean.class).single()).isTrue();
         var afterUpgrade=publishThroughV24Signature(db,uri,label);
         assertThat(service.candidates(afterUpgrade)).hasSize(2);
-        assertContinuationExpiresBetweenValidationAndQuery(db,new TransactionTemplate(manager),tx,service,afterUpgrade);
+        assertContinuationExpiresBetweenValidationAndQuery(db,write,tx,service,afterUpgrade);
         var legacy=service.candidates(afterUpgrade);
         assertThat(legacy).hasSize(1);
         var remaining=tx.execute(status->service.candidatePage(afterUpgrade,ACTOR,LIMIT,true,null));
@@ -144,6 +153,14 @@ class DiscoveryCandidatePageRuntimeTest {
         """).param("request",request).param("uri",uri).param("label",label).query(Boolean.class).single();
     assertThat(published).isTrue();
     return request;
+  }
+
+  private static List<Map<String,Object>> legacyEvidence(JdbcClient db,UUID request) {
+    return JsonbRows.decode(JSON,db.sql("""
+        select candidate_id,provider_id,canonical_uri,artifact_type,provider_trust,score,match_reasons,gaps,expires_at
+        from ouf_sem.discovery_candidate where request_id=? and expires_at>transaction_timestamp()
+        order by score desc,canonical_uri collate "C"
+        """).param(request).query().listOfRows());
   }
 
   private static UUID seed(JdbcClient db,int count) {

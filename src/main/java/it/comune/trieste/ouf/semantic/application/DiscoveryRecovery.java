@@ -617,19 +617,23 @@ final class DiscoveryRecovery {
       if(denied!=null){
         closeOpen(job,parked,denied.code());
         release(job);
-        if("RETRY_WAIT".equals(denied.state()))waitFor(job,PAUSED,denied.next());
-        else {
-          // A dependent job denied before dispatch has no attempt of its own.
-          // Preserve the exact incident under the existing dependency lock.
-          if("PAUSED_EXHAUSTED".equals(denied.state()))db.sql("""
-              update ouf_sem.discovery_request r set provider_policy=r.provider_policy ||
-                jsonb_build_object('deniedIncident',d.incident_id,'deniedProvider',d.provider_id)
-              from ouf_sem.discovery_dependency d
-              where r.request_id=? and d.scope_subject=r.created_by_subject and d.provider_id=?
-                and d.state='PAUSED_EXHAUSTED' and d.incident_id is not null
-              """).param(job.id()).param(provider).update();
+        if("RETRY_WAIT".equals(denied.state())){
+          // A monitored provider may have a probe scheduled beyond this job's deadline.
+          if(waitFor(job,PAUSED,denied.next()))return null;
+        }else{
           pause(job,denied.state(),denied.code(),null);
+          if(!"PAUSED_EXHAUSTED".equals(denied.state()))return null;
         }
+        // No attempt was dispatched. Preserve only the proven exhausted dependency
+        // under its existing lock, so drain does not open a second queue incident.
+        db.sql("""
+            update ouf_sem.discovery_request r set provider_policy=r.provider_policy ||
+              jsonb_build_object('deniedIncident',d.incident_id,'deniedProvider',d.provider_id)
+            from ouf_sem.discovery_dependency d
+            where r.request_id=? and r.worker_generation=? and r.recovery_state='PAUSED_EXHAUSTED'
+              and d.scope_subject=r.created_by_subject and d.provider_id=?
+              and d.state='PAUSED_EXHAUSTED' and d.incident_id is not null
+            """).param(job.id()).param(job.generation()).param(provider).update();
         return null;
       }
     }

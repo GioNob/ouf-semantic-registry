@@ -136,13 +136,7 @@ docker run -d --name "$semantic_name" --network host \
   -e SPRING_DATASOURCE_URL=jdbc:postgresql://127.0.0.1:"$postgres_port"/ouf_semantic \
   -e SPRING_DATASOURCE_USERNAME=ouf_semantic \
   -e SPRING_DATASOURCE_PASSWORD=ouf_semantic \
-  -e OUF_SCHEMA_GOV_ENABLED=true \
-  -e OUF_SCHEMA_GOV_GATEWAY_BASE_URL=https://127.0.0.1:18090 \
-  -e OUF_SCHEMA_GOV_GATEWAY_AUTH_ENABLED=true \
-  -e OUF_SCHEMA_GOV_TOKEN_ENDPOINT=https://127.0.0.1:18090/fixture/oauth/token \
-  -e OUF_SCHEMA_GOV_CLIENT_ID=fixture-semantic \
-  -e OUF_SCHEMA_GOV_CLIENT_SECRET_FILE=/fixture/client-secret \
-  -e OUF_SCHEMA_GOV_WORKLOAD_SCOPE=fixture.gateway.invoke \
+  -e SPRING_CONFIG_IMPORT=classpath:pairwise-catalog.yml \
   -e JAVA_TOOL_OPTIONS='-Djavax.net.ssl.trustStore=/fixture/trust.p12 -Djavax.net.ssl.trustStorePassword=fixture-password' \
   --mount type=bind,src="$fixture_auth_dir/client-secret",dst=/fixture/client-secret,readonly \
   --mount type=bind,src="$fixture_auth_dir/trust.p12",dst=/fixture/trust.p12,readonly \
@@ -159,10 +153,19 @@ test "$status" = 401
 status=$(curl --silent --show-error --max-time 10 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $OUF_PAIRWISE_TOKEN" -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:18080/api/trusted-human/v1/semantic-approval-challenges/00000000-0000-0000-0000-000000000000/decision)
 test "$status" = 403
 
-request_json=$(curl --fail --silent --show-error --max-time 10 \
+local_json=$(curl --fail --silent --show-error --max-time 10 \
   -H 'Content-Type: application/json' -H "Authorization: Bearer $OUF_PAIRWISE_TOKEN" \
   --data '{"requestedArtifactType":"CLASS","intent":"Address","preferredLanguages":["en","it"]}' \
   http://127.0.0.1:18080/api/semantic/v1/discovery-requests)
+python3 -c '
+import json,sys
+job=json.load(sys.stdin)
+if job["state"]!="SUCCEEDED" or job["attemptCount"]!=0 or job["localOnlyReason"]!="TERMS_ORIGIN_UNVERIFIED":
+    sys.exit("Unverified native intent did not stay local.")
+' <<<"$local_json"
+
+request_json=$(curl --fail --silent --show-error --max-time 10 -X POST \
+  -H "Authorization: Bearer $OUF_PAIRWISE_TOKEN" http://127.0.0.1:18080/api/semantic/v1/fixture/address)
 request_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["requestId"])' <<<"$request_json")
 
 discovery_url="http://127.0.0.1:18080/api/semantic/v1/discovery-requests/$request_id"
@@ -188,11 +191,11 @@ candidate_id=$(python3 -c '
 import json, sys
 rows = json.load(sys.stdin)
 for row in rows:
-    if row["canonical_uri"] == "https://w3id.org/italia/onto/CLV/Address" and row["provider_id"] == "SCHEMA_GOV_IT":
+    if row["canonical_uri"] == "https://w3id.org/italia/onto/CLV/Address" and row["provider_id"] == "public" and row["provider_name"] == "Schema.gov.it" and row["provider_trust"] == "HIGH":
         print(row["candidate_id"])
         break
 else:
-    sys.exit(f"Discovery succeeded with {len(rows)} candidates but SCHEMA_GOV_IT did not return CLV/Address. See discovery-status.json.")
+    sys.exit(f"Discovery succeeded with {len(rows)} candidates but the public catalog did not return CLV/Address. See discovery-status.json.")
 ' <<<"$candidates")
 
 adoption=$(curl --fail --silent --show-error --max-time 10 \

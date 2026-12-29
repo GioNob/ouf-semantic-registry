@@ -22,7 +22,11 @@ public record ProviderCapacityProfile(
   }
   ProviderCapacityProfile forProvider(it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider provider) {
     if(!(provider instanceof it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.GatewayCatalog catalog))return this;
-    return new ProviderCapacityProfile(installationId,provider.providerId(),profileVersion,providerSlots,
+    // Keep existing default slot keys. A custom logical namespace must survive catalog selection
+    // so the database can detect drift for the same adapter across generations.
+    String logical="live".equals(logicalProviderId)?provider.providerId()
+        :DiscoveryJobService.hash(logicalProviderId+"\n"+provider.providerId());
+    return new ProviderCapacityProfile(installationId,logical,profileVersion,providerSlots,
         Math.min(installationProviderInFlight,catalog.concurrency()),slotMaxSeconds,reconciliationTimeoutSeconds,slotWaitMaxSeconds);
   }
   static ProviderCapacityProfile defaults() {

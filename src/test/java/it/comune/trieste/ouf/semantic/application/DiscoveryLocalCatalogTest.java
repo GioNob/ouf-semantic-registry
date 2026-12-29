@@ -22,6 +22,42 @@ class DiscoveryLocalCatalogTest {
     assertThat(new DiscoveryLocalCatalog(reads,x->false).search("PROPERTY","nome",SemanticDiscoveryProvider.Context.EMPTY)).isEmpty();
   }
 
+  @Test void capacityKeepsBothLogicalIdentityAndCatalogBoundary(){
+    var first=mock(Live.class);
+    var second=mock(Live.class);
+    when(first.providerId()).thenReturn("first");
+    when(second.providerId()).thenReturn("second");
+    when(first.concurrency()).thenReturn(2);
+    when(second.concurrency()).thenReturn(2);
+    var profile=new ProviderCapacityProfile("installation","logical","A",1,3,60,300,30);
+    var changed=new ProviderCapacityProfile("installation","other","A",1,3,60,300,30);
+    assertThat(profile.forProvider(first).logicalProviderId())
+        .isNotEqualTo(changed.forProvider(first).logicalProviderId())
+        .isNotEqualTo(profile.forProvider(second).logicalProviderId());
+    assertThat(profile.forProvider(first).installationProviderInFlight()).isEqualTo(2);
+    assertThat(ProviderCapacityProfile.defaults().forProvider(first).logicalProviderId()).isEqualTo("first");
+  }
+
+  @Test void fullEvidenceKeepsLegacyShapeAndNewCatalogNames(){
+    var db=mock(org.springframework.jdbc.core.simple.JdbcClient.class,RETURNS_DEEP_STUBS);
+    var id=UUID.randomUUID();
+    var old=new LinkedHashMap<String,Object>();
+    old.put("provider_id","ONTOPIA_MIRROR");
+    old.put("provider_name",null);
+    old.put("provider_trust","HIGH");
+    old.put("match_reasons",List.of("LABEL_MATCH"));
+    old.put("gaps",List.of());
+    var current=new LinkedHashMap<>(old);
+    current.put("provider_id","first");
+    current.put("provider_name","Primo");
+    when(db.sql(anyString()).param("r",id).query().listOfRows()).thenReturn(List.of(old,current));
+    var worker=new DiscoveryService(db,List.of(),new it.comune.trieste.ouf.semantic.domain.SafeRdfParser(),
+        new com.fasterxml.jackson.databind.ObjectMapper(),null);
+    var rows=worker.candidates(id);
+    assertThat(rows.getFirst()).containsOnlyKeys("provider_id","provider_trust","match_reasons","gaps");
+    assertThat(rows.getLast()).containsEntry("provider_name","Primo").containsEntry("provider_trust","HIGH");
+  }
+
   @Test void pausedFirstCatalogDoesNotBlockNextOrMirror(){
     var mirror=mock(SemanticDiscoveryProvider.class);
     when(mirror.providerId()).thenReturn("ONTOPIA_MIRROR");
