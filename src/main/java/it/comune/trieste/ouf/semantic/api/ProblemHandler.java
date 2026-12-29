@@ -46,8 +46,6 @@ public class ProblemHandler {
   @ExceptionHandler(SecurityException.class)
   ResponseEntity<Void> denied() { return ResponseEntity.status(HttpStatus.FORBIDDEN).build(); }
 
-  @ExceptionHandler(it.comune.trieste.ouf.semantic.application.DiscoveryService.ProviderUnavailable.class)
-  ResponseEntity<ProblemDetail> discoveryUnavailable(RuntimeException e,HttpServletRequest r){return problem(HttpStatus.SERVICE_UNAVAILABLE,"SEM_DISCOVERY_NO_ENABLED_PROVIDER",r);}
   @ExceptionHandler(Conflict.class) ResponseEntity<ProblemDetail> conflict(Conflict e,HttpServletRequest r){logConflict(e.getMessage(),null,r);return problem(HttpStatus.CONFLICT,e.getMessage(),r);}
   @ExceptionHandler(it.comune.trieste.ouf.semantic.application.GovernanceService.Conflict.class) ResponseEntity<ProblemDetail> governanceConflict(
       it.comune.trieste.ouf.semantic.application.GovernanceService.Conflict e,HttpServletRequest r){

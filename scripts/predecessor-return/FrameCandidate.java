@@ -8,7 +8,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** CI only. Leave two interrupted attempts for the real V33 poller, with its normal leases. */
 public class FrameCandidate {
-  private static final String PROVIDER = "SCHEMA_GOV_IT";
+  private static final String PROVIDER = "first";
 
   public static void main(String[] args) throws InterruptedException {
     var ds = new DriverManagerDataSource(System.getenv("OUF_SEM_DB_URL"),
@@ -58,7 +58,7 @@ public class FrameCandidate {
             'requestFingerprint',provider_policy->'requestFingerprint')
         from ouf_sem.discovery_request where state='SUCCEEDED'
           and provider_policy->'requestFingerprint'->>'version'='2'
-          and provider_policy->'admittedProviderIds'='["SCHEMA_GOV_IT"]'::jsonb
+          and provider_policy->'admittedProviderIds'='["first"]'::jsonb
         """).param(actor).update();
     if (rows != 1) throw new AssertionError("Expected one successful candidate discovery");
   }

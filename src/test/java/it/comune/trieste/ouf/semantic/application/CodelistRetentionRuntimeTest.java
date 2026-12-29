@@ -20,7 +20,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.jdbc.core.JdbcTemplate;
 
-@SpringBootTest(properties = {"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+@SpringBootTest(properties = {"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs="})
 class CodelistRetentionRuntimeTest {
   private static final CodelistArchive LIMITS = CodelistArchive.DEFAULT;
   @Autowired JdbcTemplate db;

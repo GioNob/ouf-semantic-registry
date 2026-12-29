@@ -272,7 +272,7 @@ class OntopiaMirrorProviderTest {
   }
 
   @Test void ignoresRequestMetalanguageIncludingMixedCaseOntopia() throws IOException {
-    assertThat(ItalianDiscoveryText.concepts(SchemaGovProviderTest.THEATRE_INTENT))
+    assertThat(ItalianDiscoveryText.concepts(LiveCatalogProviderTest.THEATRE_INTENT))
         .contains("teatr","comune","indirizzo").doesNotContain("classe","ontopia","rappresentar");
     var directory = temp.resolve("snap");
     OntopiaSnapshotBuilder.write(fixture(), directory);

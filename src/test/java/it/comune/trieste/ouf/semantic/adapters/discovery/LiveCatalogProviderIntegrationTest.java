@@ -25,23 +25,32 @@ import org.apache.jena.vocabulary.RDF;
 import org.apache.jena.vocabulary.RDFS;
 import org.junit.jupiter.api.*;
 
-class SchemaGovProviderIntegrationTest {
+class LiveCatalogProviderIntegrationTest {
   HttpServer gateway; URI base; AtomicInteger fetches;
   @BeforeEach void start() throws Exception {
     gateway=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);fetches=new AtomicInteger();
     base=URI.create("http://127.0.0.1:"+gateway.getAddress().getPort());gateway.start();
   }
+  private void route(String path,com.sun.net.httpserver.HttpHandler handler){
+    gateway.createContext(path,x->{
+      var headers=x.getResponseHeaders();
+      headers.add("X-OUF-Catalog","first");
+      headers.add("X-OUF-Authority","HIGH");
+      if("/fetch".equals(path))headers.add("X-OUF-RDF-Scope","OUTGOING_ASSERTED_SUBJECT_TRIPLES");
+      handler.handle(x);
+    });
+  }
   @AfterEach void stop(){gateway.stop(0);}
 
   @Test void probeReservesAndReleasesEachExchange(){
-    gateway.createContext("/search",x->{
-      try(x){reply(x,200,"application/json","{\"results\":{\"bindings\":[{\"ok\":{\"value\":\"1\"}}]}}".getBytes(UTF_8));}
+    route("/search",x->{
+      try(x){reply(x,200,"application/json","{\"results\":{\"bindings\":[{\"resource\":{\"value\":\"https://w3id.org/italia/onto/CLV/lat\"}}]}}".getBytes(UTF_8));}
     });
-    gateway.createContext("/fetch",x->{
+    route("/fetch",x->{
       try(x){reply(x,200,"text/turtle","<https://w3id.org/italia/onto/CLV/lat> a <urn:fixture> .".getBytes(UTF_8));}
     });
-    var cfg=new SchemaGovProperties(true,base,"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(3),
-        8192,1,1,Duration.ofMillis(100),3,Duration.ofSeconds(30),List.of("https://w3id.org/italia/onto/"));
+    var cfg=CatalogFixture.config(base,"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(3),
+        8192,1,List.of("https://w3id.org/italia/onto/"));
     var events=new CopyOnWriteArrayList<String>();
     var traffic=new DiscoveryTraffic(){
       public Reservation acquire(){
@@ -52,13 +61,13 @@ class SchemaGovProviderIntegrationTest {
       }
       public void sent(Route route,String resource){events.add(route.name());}
     };
-    new SchemaGovProvider(cfg,new ObjectMapper()).probe(java.time.Instant.now().plusSeconds(10),null,traffic);
+    new LiveCatalogProvider(cfg,new ObjectMapper()).probe(java.time.Instant.now().plusSeconds(10),null,traffic);
     assertThat(events).containsExactly("reserved","search","SUCCESS","reserved","fetch","SUCCESS");
   }
 
   @Test void scopedSearchFallsBackToPortableRecallAfterVirtuosoSparqlError400(){
     var queries=new CopyOnWriteArrayList<String>();
-    gateway.createContext("/sparql",exchange->{
+    route("/sparql",exchange->{
       try(exchange){
         String query=JenaSparqlFixture.readQuery(exchange);
         queries.add(query);
@@ -70,9 +79,9 @@ class SchemaGovProviderIntegrationTest {
         reply(exchange,200,"application/sparql-results+json","{\"results\":{\"bindings\":[]}}".getBytes(UTF_8));
       }
     });
-    var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+    var provider=new LiveCatalogProvider(config(1,2),new ObjectMapper());
 
-    assertThat(provider.search(new Query("CLASS","Address",List.of("en"),java.time.Instant.now().plusSeconds(120),
+    assertThat(provider.search(CatalogFixture.query("CLASS","Address",List.of("en"),java.time.Instant.now().plusSeconds(120),
         new it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context("Address",List.of())))).isEmpty();
     assertThat(queries).hasSize(3);
     assertThat(queries.getFirst()).contains("bif:contains","OPTION (score");
@@ -80,13 +89,13 @@ class SchemaGovProviderIntegrationTest {
   }
 
   @Test void searchesThroughGatewayDeduplicatesBoundsAndFetchesRdf() {
-    gateway.createContext("/sparql",x->{byte[] b=("{\"results\":{\"bindings\":["+
+    route("/sparql",x->{byte[] b=("{\"results\":{\"bindings\":["+
       "{\"resource\":{\"value\":\"https://w3id.org/italia/onto/CLV/City\"},\"label\":{\"value\":\"Città\",\"xml:lang\":\"it\"}},"+
       "{\"resource\":{\"value\":\"https://w3id.org/italia/onto/CLV/City\"}}]}}").getBytes(StandardCharsets.UTF_8);
       x.getResponseHeaders().add("Content-Type","application/sparql-results+json");x.sendResponseHeaders(200,b.length);x.getResponseBody().write(b);x.close();});
-    gateway.createContext("/fetch",x->{fetches.incrementAndGet();byte[] b="@prefix owl: <http://www.w3.org/2002/07/owl#> . <https://w3id.org/italia/onto/CLV/City> a owl:Class .".getBytes(StandardCharsets.UTF_8);x.getResponseHeaders().add("Content-Type","text/turtle");x.sendResponseHeaders(200,b.length);x.getResponseBody().write(b);x.close();});
-    var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
-    var result=provider.search(new Query("CLASS","città",List.of("it")));
+    route("/fetch",x->{fetches.incrementAndGet();byte[] b="@prefix owl: <http://www.w3.org/2002/07/owl#> . <https://w3id.org/italia/onto/CLV/City> a owl:Class .".getBytes(StandardCharsets.UTF_8);x.getResponseHeaders().add("Content-Type","text/turtle");x.sendResponseHeaders(200,b.length);x.getResponseBody().write(b);x.close();});
+    var provider=new LiveCatalogProvider(config(1,2),new ObjectMapper());
+    var result=provider.search(CatalogFixture.query("CLASS","città",List.of("it")));
     assertThat(result).hasSize(1);assertThat(fetches).hasValue(1);
     assertThat(result.getFirst().reasons()).contains("label: Città [it]").anyMatch(reason->reason.startsWith("TOKEN_MATCH:"));
   }
@@ -113,15 +122,15 @@ class SchemaGovProviderIntegrationTest {
             .addProperty(RDF.type,OWL.DatatypeProperty);
       }
       serveRdfSearch(model);
-      var provider=new SchemaGovProvider(config(1,2,4),new ObjectMapper());
+      var provider=new LiveCatalogProvider(config(1,2,4),new ObjectMapper());
 
-      var italian=provider.search(new Query("PROPERTY","indirizzo completo",List.of("it")));
+      var italian=provider.search(CatalogFixture.query("PROPERTY","indirizzo completo",List.of("it")));
       assertThat(italian).isNotEmpty();
       assertThat(italian.getFirst().canonicalUri()).isEqualTo(ns+"fullAddress");
       assertThat(italian.getFirst().reasons()).contains("label: Indirizzo completo [it]");
       assertThat(italian.stream().skip(1)).allMatch(candidate->candidate.score()<italian.getFirst().score());
 
-      var english=provider.search(new Query("PROPERTY","school code",List.of("en")));
+      var english=provider.search(CatalogFixture.query("PROPERTY","school code",List.of("en")));
       assertThat(english).extracting(Candidate::canonicalUri).containsExactly(
           ns+"dExactEnglish",ns+"bExactItalian",ns+"cReorderedEnglish");
       assertThat(english.getFirst().reasons()).contains("label: School code [en]");
@@ -145,9 +154,9 @@ class SchemaGovProviderIntegrationTest {
       model.createResource(ns+"zBest").addProperty(RDFS.label,"School code","en")
           .addProperty(RDF.type,OWL.DatatypeProperty);
       serveRdfSearch(model);
-      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+      var provider=new LiveCatalogProvider(config(1,2),new ObjectMapper());
 
-      assertThat(provider.search(new Query("PROPERTY","school code",List.of("en"))))
+      assertThat(provider.search(CatalogFixture.query("PROPERTY","school code",List.of("en"))))
           .extracting(Candidate::canonicalUri).containsExactly(ns+"zBest");
     } finally {
       model.close();
@@ -165,9 +174,9 @@ class SchemaGovProviderIntegrationTest {
       model.createResource(ns+"zShort").addProperty(RDFS.label,"School code","en")
           .addProperty(RDF.type,OWL.DatatypeProperty);
       serveRdfSearch(model);
-      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+      var provider=new LiveCatalogProvider(config(1,2),new ObjectMapper());
 
-      assertThat(provider.search(new Query("PROPERTY","school code",List.of("en"))))
+      assertThat(provider.search(CatalogFixture.query("PROPERTY","school code",List.of("en"))))
           .extracting(Candidate::canonicalUri).containsExactly(ns+"zShort");
     } finally {
       model.close();
@@ -181,8 +190,8 @@ class SchemaGovProviderIntegrationTest {
       model.createResource(ns+"theatre").addProperty(RDF.type,OWL.Class).addProperty(RDFS.label,"Teatro","it");
       model.createResource(ns+"comment").addProperty(RDF.type,OWL.Class).addProperty(RDFS.comment,"Teatro","it");
       serveRdfSearch(model);
-      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
-      var result=provider.searchWithExclusions(new Query("CLASS",SchemaGovProviderTest.THEATRE_INTENT,List.of("it")));
+      var provider=new LiveCatalogProvider(config(1,2),new ObjectMapper());
+      var result=provider.searchWithExclusions(CatalogFixture.query("CLASS","teatro luogo spettacolo",List.of("it")));
       assertThat(result.candidates()).isEmpty();
       assertThat(result.diagnostics().code()).isEqualTo("NO_CREDIBLE_CANDIDATE");
     } finally { model.close(); }
@@ -197,9 +206,9 @@ class SchemaGovProviderIntegrationTest {
       model.createResource(ns+"zWholeWord").addProperty(RDFS.label,"Posta elettronica certificata","en")
           .addProperty(RDF.type,OWL.DatatypeProperty);
       serveRdfSearch(model);
-      var provider=new SchemaGovProvider(config(1,2),new ObjectMapper());
+      var provider=new LiveCatalogProvider(config(1,2),new ObjectMapper());
 
-      assertThat(provider.search(new Query("PROPERTY","PEC",List.of("it"))))
+      assertThat(provider.search(CatalogFixture.query("PROPERTY","PEC",List.of("it"))))
           .extracting(Candidate::canonicalUri).containsExactly(ns+"zWholeWord");
     } finally {
       model.close();
@@ -214,11 +223,11 @@ class SchemaGovProviderIntegrationTest {
       model.createResource(ns+"referenceId").addProperty(RDFS.label,"Code","en")
           .addProperty(RDF.type,OWL.DatatypeProperty);
       serveRdfSearch(model);
-      var provider=new SchemaGovProvider(config(1,2,2),new ObjectMapper());
+      var provider=new LiveCatalogProvider(config(1,2,2),new ObjectMapper());
 
-      assertThat(provider.search(new Query("PROPERTY","the code of",List.of("en"))))
+      assertThat(provider.search(CatalogFixture.query("PROPERTY","the code of",List.of("en"))))
           .extracting(Candidate::canonicalUri).containsExactly(ns+"referenceId");
-      assertThat(provider.search(new Query("PROPERTY","code",List.of("en"))))
+      assertThat(provider.search(CatalogFixture.query("PROPERTY","code",List.of("en"))))
           .extracting(Candidate::canonicalUri).containsExactly(ns+"referenceId");
     } finally {
       model.close();
@@ -241,9 +250,9 @@ class SchemaGovProviderIntegrationTest {
           :Unrelated a owl:Class ; rdfs:label "Unrelated"@en .
           """).lang(Lang.TURTLE).parse(model);
       serveRdfSearch(model);
-      var provider=new SchemaGovProvider(config(1,2,4),new ObjectMapper());
+      var provider=new LiveCatalogProvider(config(1,2,4),new ObjectMapper());
 
-      var candidates=provider.search(new Query("CLASS","Address",List.of("en","it")));
+      var candidates=provider.search(CatalogFixture.query("CLASS","Address",List.of("en","it")));
       assertThat(candidates).extracting(Candidate::canonicalUri)
           .containsExactly(ns+"Address",ns+"fullAddress");
       assertThat(candidates.getFirst().reasons()).contains("label: Address [en]");
@@ -255,9 +264,9 @@ class SchemaGovProviderIntegrationTest {
 
   private void serveRdfSearch(Model model){
     var dataset=DatasetFactory.create();
-    dataset.addNamedModel(SchemaGovProperties.HLazy.DEFAULT.graph().toString(),model);
-    gateway.createContext("/sparql",x->JenaSparqlFixture.select(x,dataset));
-    gateway.createContext("/fetch",x->{
+    dataset.addNamedModel(CatalogFixture.DEFAULT.graph().toString(),model);
+    route("/sparql",x->JenaSparqlFixture.select(x,dataset));
+    route("/fetch",x->{
       try(x){
         String uri=URLDecoder.decode(x.getRequestURI().getRawQuery().substring("uri=".length()),UTF_8);
         reply(x,200,"text/turtle",("<"+uri+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .").getBytes(UTF_8));
@@ -266,12 +275,12 @@ class SchemaGovProviderIntegrationTest {
   }
 
   @Test void transportDoesNotMultiplyOwnerRetries() {
-    AtomicInteger calls=new AtomicInteger();gateway.createContext("/sparql",x->{int n=calls.incrementAndGet();if(n==1){x.sendResponseHeaders(503,-1);x.close();return;}byte[] b="{\"results\":{\"bindings\":[]}}".getBytes();x.getResponseHeaders().add("Content-Type","application/sparql-results+json");x.sendResponseHeaders(200,b.length);x.getResponseBody().write(b);x.close();});
-    var provider=new SchemaGovProvider(config(2,2),new ObjectMapper());
-    assertThatThrownBy(()->provider.search(new Query("CLASS","x",List.of()))).isInstanceOf(BoundedGatewayClient.ProviderFailure.class);
+    AtomicInteger calls=new AtomicInteger();route("/sparql",x->{int n=calls.incrementAndGet();if(n==1){x.sendResponseHeaders(503,-1);x.close();return;}byte[] b="{\"results\":{\"bindings\":[]}}".getBytes();x.getResponseHeaders().add("Content-Type","application/sparql-results+json");x.sendResponseHeaders(200,b.length);x.getResponseBody().write(b);x.close();});
+    var provider=new LiveCatalogProvider(config(2,2),new ObjectMapper());
+    assertThatThrownBy(()->provider.search(CatalogFixture.query("CLASS","luogo",List.of()))).isInstanceOf(BoundedGatewayClient.ProviderFailure.class);
     assertThat(calls).hasValue(1);
-    assertThat(provider.search(new Query("CLASS","x",List.of()))).isEmpty();assertThat(calls).hasValue(2);
+    assertThat(provider.search(CatalogFixture.query("CLASS","luogo",List.of()))).isEmpty();assertThat(calls).hasValue(2);
   }
-  private SchemaGovProperties config(int attempts,int threshold){return config(attempts,threshold,1);}
-  private SchemaGovProperties config(int attempts,int threshold,int maxCandidates){return new SchemaGovProperties(true,base,"/sparql","/fetch",Duration.ofSeconds(1),Duration.ofSeconds(2),1024*1024,maxCandidates,attempts,Duration.ofMillis(1),threshold,Duration.ofSeconds(30),List.of("https://w3id.org/italia/onto/"));}
+  private LiveCatalogProperties config(int attempts,int threshold){return config(attempts,threshold,1);}
+  private LiveCatalogProperties config(int attempts,int threshold,int maxCandidates){return CatalogFixture.config(base,"/sparql","/fetch",Duration.ofSeconds(1),Duration.ofSeconds(2),1024*1024,maxCandidates,List.of("https://w3id.org/italia/onto/"));}
 }

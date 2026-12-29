@@ -24,7 +24,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.interceptor.TransactionProxyFactoryBean;
 
-@SpringBootTest(properties = {"ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.providers.schema-gov.enabled=false",
+@SpringBootTest(properties = {"ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.providers.catalogs=",
     "ouf.semantic.review-batch.enabled=true"})
 @Transactional
 class TermGovernanceRuntimeTest extends IsolatedDiscoveryContext {

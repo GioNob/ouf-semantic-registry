@@ -3,7 +3,6 @@
 ouf:
   semantic:
     providers:
-      schema-gov:
-        enabled: false
+      catalogs: []
     discovery-worker:
       enabled: false

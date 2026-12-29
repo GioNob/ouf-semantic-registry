@@ -8,7 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.adapters.discovery.ProviderFailurePolicy;
 import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
-import it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider;
+import it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogRegistry;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -49,7 +49,7 @@ public class DiscoveryService {
   }
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity){
-    this(db,providers,parser,json,transactions,build,capacity,DiscoverySourcePolicy.MIRROR_THEN_NATIONAL,
+    this(db,providers,parser,json,transactions,build,capacity,DiscoverySourcePolicy.MIRROR_THEN_LIVE,
         DiscoveryRecoveryPolicy.defaults());
   }
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
@@ -70,11 +70,22 @@ public class DiscoveryService {
   @Autowired
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
-      @Value("${ouf.semantic.providers.source-policy:MIRROR_THEN_NATIONAL}") DiscoverySourcePolicy sourcePolicy,
+      LiveCatalogRegistry.Inventory inventory, DiscoveryLocalCatalog localCatalog,
+      @Value("${ouf.semantic.providers.source-policy:MIRROR_THEN_LIVE}") DiscoverySourcePolicy sourcePolicy,
       DiscoveryRecoveryPolicy recovery,
       @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId,
       @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean publish,
       @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publicationPolicy){
+    this(db,java.util.stream.Stream.concat(providers.stream(),inventory.entries().stream()).toList(),
+        parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,publish,publicationPolicy);
+    this.localCatalog=localCatalog;
+  }
+  private DiscoveryLocalCatalog localCatalog;
+  public List<SemanticDiscoveryProvider> providers(){return sourcePolicy.select(providers);}
+
+  public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
+      TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
+      DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery,String frameId,boolean publish,String publicationPolicy){
     this.capacity=capacity;
     this.recovery=recovery;
     String workerVersion=build==null?null:build.getVersion();
@@ -112,21 +123,15 @@ public class DiscoveryService {
 
   public String configurationDigest(){return frame.digest();}
   private List<SemanticDiscoveryProvider> enabledProviders(List<SemanticDiscoveryProvider> configured){
-    return sourcePolicy.select(configured.stream().sorted(Comparator.comparing(SemanticDiscoveryProvider::providerId)).toList())
+    return sourcePolicy.select(configured)
         .stream().filter(SemanticDiscoveryProvider::enabled).toList();
-  }
-  List<String> rollbackProviderIds(){
-    return sourcePolicy.legacyIds(providers,false);
-  }
-  public static final class ProviderUnavailable extends RuntimeException {
-    public ProviderUnavailable(){super("SEM_DISCOVERY_NO_ENABLED_PROVIDER");}
   }
   @Transactional public UUID request(String type,String intent,List<String> languages,String actor){
     return request(type,intent,languages,actor,SemanticDiscoveryProvider.Context.EMPTY);
   }
   @Transactional public UUID request(String type,String intent,List<String> languages,String actor,
       SemanticDiscoveryProvider.Context context){
-    var policy=requestPolicy(context);
+    var policy=requestPolicy(type,intent,context,false);
     UUID id=UUID.randomUUID();
     db.sql("""
         insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,preferred_languages,state,
@@ -134,18 +139,45 @@ public class DiscoveryService {
         values(:i,:t,:n,:l,'PENDING',:a,cast(:policy as jsonb))
         """).param("i",id).param("t",type).param("n",intent).param("l",languages.toArray(String[]::new))
         .param("a",actor).param("policy",write(policy)).update();
+    completeLocalOnly(id,actor,policy);
     return id;
   }
-  Map<String,Object> requestPolicy(SemanticDiscoveryProvider.Context context){
-    var enabled=enabledProviders(providers);
-    if(enabled.isEmpty())throw new ProviderUnavailable();
+
+  void completeLocalOnly(UUID id,String actor,Map<String,Object> policy){
+    if(!List.of().equals(policy.get("admittedProviderIds")))return;
+    db.sql("""
+        update ouf_sem.discovery_request set state='SUCCEEDED',completed_at=clock_timestamp()
+        where request_id=? and state='PENDING'
+        """).param(id).update();
+    db.sql("""
+        insert into ouf_sem.audit_event(event_id,event_type,subject_ref,resource_type,resource_id,detail_json)
+        values(?,'DISCOVERY_COMPLETED',?,'DISCOVERY_REQUEST',?,
+          '{"completedCandidateCount":0,"sourceProviderIds":[]}'::jsonb)
+        """).param(id).param(actor).param(id.toString()).update();
+  }
+
+  Map<String,Object> requestPolicy(String type,String intent,SemanticDiscoveryProvider.Context context,boolean selfcheck){
+    var hits=localCatalog==null || selfcheck?List.<DiscoveryLocalCatalog.Hit>of():localCatalog.search(type,intent,context);
+    var enabled=hits.isEmpty()?enabledProviders(providers).stream().filter(p->p.eligible(context)).toList()
+        :List.<SemanticDiscoveryProvider>of();
+
     var policy=new LinkedHashMap<String,Object>();
-    policy.put("frameDigest",frame.digest());
-    policy.put("frameGeneration",requireActiveFrame());
+    if(!hits.isEmpty())policy.put("localMatches",hits);
+    if(!enabled.isEmpty()){
+      policy.put("frameDigest",frame.digest());
+      policy.put("frameGeneration",requireActiveFrame());
+    }
     if(context.present())policy.put("discoveryContext",context);
     policy.put("admittedProviderIds",enabled.stream().map(SemanticDiscoveryProvider::providerId).toList());
     return policy;
   }
+  List<DiscoveryLocalCatalog.Hit> localMatches(String saved){
+    if(localCatalog==null)return List.of();
+    try{
+      return Arrays.stream(json.readValue(saved,DiscoveryLocalCatalog.Hit[].class)).filter(localCatalog::visible).toList();
+    }catch(JsonProcessingException invalid){throw new IllegalStateException(INVALID);}
+  }
+
   private SemanticDiscoveryProvider.Context discoveryContext(Object policy){
     if(policy==null)return SemanticDiscoveryProvider.Context.EMPTY;
     try{
@@ -158,7 +190,7 @@ public class DiscoveryService {
   public List<Map<String,Object>> candidates(UUID request){return candidates(request,false);}
   List<Map<String,Object>> candidates(UUID request,boolean includeAdoption) {
     var rows = JsonbRows.decode(json, db.sql("""
-      select candidate_id,provider_id,canonical_uri,artifact_type,provider_trust,score,match_reasons,gaps,expires_at%s
+      select candidate_id,provider_id,provider_name,canonical_uri,artifact_type,provider_trust,score,match_reasons,gaps,expires_at%s
       from ouf_sem.discovery_candidate where request_id=:r and expires_at>transaction_timestamp()
       order by score desc,canonical_uri collate "C"
       """.formatted(includeAdoption?",adopted_artifact_id":"")).param("r",request).query().listOfRows());
@@ -252,8 +284,8 @@ public class DiscoveryService {
   }
 
   static String candidatePageSql(boolean compact,boolean continuation) {
-    String fields=compact?"candidate_id,provider_id,canonical_uri,score,adopted_artifact_id,discovery_labels::text as labels":
-        "candidate_id,provider_id,canonical_uri,artifact_type,provider_trust,score,match_reasons,gaps,expires_at,adopted_artifact_id";
+    String fields=compact?"candidate_id,provider_id,provider_name,provider_trust,canonical_uri,score,adopted_artifact_id,discovery_labels::text as labels":
+        "candidate_id,provider_id,provider_name,canonical_uri,artifact_type,provider_trust,score,match_reasons,gaps,expires_at,adopted_artifact_id";
     return "select "+fields+CANDIDATE_PAGE_FROM+(continuation?CANDIDATE_PAGE_SEEK:"")+CANDIDATE_PAGE_ORDER;
   }
 
@@ -285,9 +317,9 @@ public class DiscoveryService {
             .filter(String.class::isInstance).map(String.class::cast).filter(value->!value.isBlank()).findFirst().orElse(term));
     var truncated=new ArrayList<String>();
     out.put("candidateId",row.get("candidate_id"));
-    if(OntopiaMirrorProvider.ID.equals(row.get("provider_id"))
-        || it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider.ID.equals(row.get("provider_id")))
-      out.put("providerId",row.get("provider_id"));
+    out.put("providerId",row.get("provider_id"));
+    out.put("providerName",row.get("provider_name"));
+    out.put("providerTrust",row.get("provider_trust"));
     out.put("canonicalUri",uri);
     out.put("term",shortText(term,"term",truncated));
     out.put("label",shortText(label,"label",truncated));
@@ -355,7 +387,8 @@ public class DiscoveryService {
   private Plan plan(Job job,List<SemanticDiscoveryProvider> enabled,long generation){
     if(!Boolean.TRUE.equals(job.row().get("checkpoint_valid")))throw new IllegalStateException(INVALID);
     var selected=new LinkedHashMap<String,SemanticDiscoveryProvider>();
-    for(var p:enabled)if(selected.put(p.providerId(),p)!=null)
+    var context=discoveryContext(job.row().get("provider_policy"));
+    for(var p:enabled)if(p.eligible(context) && selected.put(p.providerId(),p)!=null)
       throw new IllegalStateException("SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID");
     Object policy=job.row().get("provider_policy");
     var saved=mirrorResidual(policy);
@@ -441,7 +474,7 @@ public class DiscoveryService {
       machine.stop(previous,null);
       return new Run(null,null);
     }
-    return new Run(machine.admit(job,phase(plan),resume),plan);
+    return new Run(admitNext(job,plan,resume),plan);
   }
 
   private void probeIdle(long generation){
@@ -455,7 +488,7 @@ public class DiscoveryService {
       if(probe==null)continue;
       ProviderFailurePolicy.Decision result;
       try{
-        var traffic=new ProbeDiscoveryTraffic(db,transactions,capacity,frame,generation,provider.providerId(),
+        var traffic=new ProbeDiscoveryTraffic(db,transactions,capacity.forProvider(provider),frame,generation,provider.providerId(),
             probe,recovery.slotRetry());
         health.probe(java.time.Instant.now().plus(recovery.backoffCap()).minusMillis(100),probe.route(),traffic);
         result=null;
@@ -475,11 +508,31 @@ public class DiscoveryService {
     }
   }
 
-  private static List<String> phase(Plan plan){
+  // Check only one source into the worker lease. Deferred sources stay in the
+  // durable residual list until a suitable result or a fenced retry.
+  private Lease admitNext(Job job,Plan plan,List<Open> resume){
     var remaining=plan.remaining();
-    if(plan.localFirst() && DiscoverySourcePolicy.mirror(remaining.getFirst()))
-      return List.of(OntopiaMirrorProvider.ID);
-    return remaining.stream().map(SemanticDiscoveryProvider::providerId).toList();
+    var first=remaining.getFirst();
+    if(resume.isEmpty() && first instanceof SemanticDiscoveryProvider.GatewayCatalog && remaining.size()>1){
+      var chosen=DiscoverySourcePolicy.available(remaining,id->{
+        var denied=machine.admission(job,id);
+        if(denied!=null)rememberDelay(job,id,denied.state());
+        return denied;
+      });
+      if(chosen!=first){
+        remaining.remove(chosen);
+        remaining.addFirst(chosen);
+        machine.checkpoint(job,checkpoint(plan,null));
+      }
+    }
+    return machine.admit(job,List.of(remaining.getFirst().providerId()),resume);
+  }
+
+  private Lease advance(Job job,Plan plan){
+    return transactions.execute(tx->{
+      if(!machine.lock(job))throw new JobDiscoveryTraffic.Stale();
+      return admitNext(job,plan,List.of());
+    });
   }
 
   @Transactional(propagation=org.springframework.transaction.annotation.Propagation.NEVER)
@@ -492,7 +545,9 @@ public class DiscoveryService {
         frame.retireExecutions();
         if(gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE){
           if(!mirrorRejected)machine.resolveMirrorRejections();
-          machine.resumeTls(frame.digest(),gate.generation());
+          for(var provider:enabledProviders(providers))
+            if(provider instanceof SemanticDiscoveryProvider.GatewayCatalog)
+              machine.resumeTls(frame.digest(),gate.generation(),provider.providerId());
         }
         if(gate.runnable())db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
         return gate;
@@ -543,7 +598,7 @@ public class DiscoveryService {
       var provider=plan.remaining().removeFirst();
       boolean local=plan.localFirst() && DiscoverySourcePolicy.mirror(provider);
       Reading reading;
-      var traffic=new JobDiscoveryTraffic(db,transactions,capacity,recovery,lease);
+      var traffic=new JobDiscoveryTraffic(db,transactions,capacity.forProvider(provider),recovery,lease);
       try{
         reading=readProvider(lease,provider,local,traffic);
         if(reading.step().size()>64 || plan.completed().stream().mapToInt(Step::size).sum()+reading.step().size()>256)
@@ -564,37 +619,55 @@ public class DiscoveryService {
           Thread.currentThread().interrupt();
           return;
         }
+        boolean alternatives=provider instanceof SemanticDiscoveryProvider.GatewayCatalog
+            && !plan.remaining().isEmpty();
         transition(lease,()->{
           DiscoveryRecovery.started(db,recovery,lease,true);
           var outcome=finishProvider(lease,decision);
           machine.recordFailureRoute(lease,traffic.operation());
-          machine.pause(lease.job(),outcome.get("state").toString(),(String)outcome.get("code"),retryAt(outcome.get("next")));
+          rememberDelay(lease.job(),lease.provider(),outcome.get("state").toString());
+          if(alternatives){
+            plan.remaining().add(provider);
+            machine.release(lease.job());
+            machine.checkpoint(lease.job(),checkpoint(plan,null));
+          }else machine.pause(lease.job(),outcome.get("state").toString(),(String)outcome.get("code"),retryAt(outcome.get("next")));
         });
-        return;
+        if(!alternatives)return;
+        current=advance(lease.job(),plan);
+        continue;
       }
       var step=reading.step();
       plan.completed().add(step);
       boolean fallback=local && step.abstains();
-      if(local && !fallback)plan.remaining().removeIf(DiscoverySourcePolicy::national);
+      DiscoverySourcePolicy.afterResult(plan.remaining(),provider,!step.candidates().isEmpty());
       boolean last=plan.remaining().isEmpty();
       var job=lease.job();
       var checkpoint=last?null:checkpoint(plan,fallback?step:null);
       transition(lease,()->{
         if(local && !fallback)DiscoveryRecovery.started(db,recovery,lease,true);
-        if(reading.optionalFailure()!=null || !(provider instanceof SchemaGovProvider gateway)
+        if(reading.optionalFailure()!=null || !(provider instanceof SemanticDiscoveryProvider.GatewayCatalog gateway)
             || !machine.releaseUnproven(lease,route->traffic.covers(gateway.requiredRoutes(route))))
           finishProvider(lease,reading.optionalFailure());
         if(reading.optionalFailure()!=null)machine.recordFailureRoute(lease,traffic.operation());
+        if(reading.optionalFailure()==null)db.sql("""
+            update ouf_sem.discovery_request set provider_policy=provider_policy #- array['catalogWaits',cast(? as text)]
+            where request_id=?
+            """).param(lease.provider()).param(job.id()).update();
         machine.release(job);
         if(last)publish(job,plan.completed());
         else machine.checkpoint(job,checkpoint);
       });
       if(last)return;
-      current=transactions.execute(tx->{
-        if(!machine.lock(job))throw new JobDiscoveryTraffic.Stale();
-        return machine.admit(job,phase(plan),List.of());
-      });
+      current=advance(job,plan);
     }
+  }
+
+  private void rememberDelay(Job job,String provider,String state){
+    db.sql("""
+        update ouf_sem.discovery_request set provider_policy=jsonb_set(provider_policy,'{catalogWaits}',
+          coalesce(provider_policy->'catalogWaits','{}'::jsonb) || jsonb_build_object(cast(? as text),cast(? as text)))
+        where request_id=?
+        """).param(provider).param(state).param(job.id()).update();
   }
 
   private void transition(Lease lease,Runnable action){
@@ -629,7 +702,7 @@ public class DiscoveryService {
     if(Thread.currentThread().isInterrupted())
       throw new it.comune.trieste.ouf.semantic.adapters.discovery.BoundedGatewayClient.ProviderFailure("PROVIDER_INTERRUPTED");
     var started=Instant.now();
-    boolean gateway=provider instanceof SchemaGovProvider;
+    boolean gateway=provider instanceof SemanticDiscoveryProvider.GatewayCatalog;
     long remaining=transactions.execute(tx->{
       DiscoveryFrame.requireExecution(db);
       if(machine.deadline(lease)==null)throw new JobDiscoveryTraffic.Stale();
@@ -652,6 +725,9 @@ public class DiscoveryService {
     int invalid=result.rdfInvalid(),bound=result.rdfBound();
     if(result.candidates().size()>64)throw new IllegalArgumentException("candidate bound");
     for(var c:result.candidates()){
+      if((gateway || DiscoverySourcePolicy.mirror(provider)) &&
+          (!lease.provider().equals(c.providerId()) || !provider.displayName().equals(c.providerName())))
+        throw new IllegalStateException(INVALID);
       SafeRdfParser.Parsed parsed;
       try{parsed=parser.parse(c.content(),c.mediaType());}
       catch(SafeRdfParser.UnsafeRdf rejected){
@@ -660,7 +736,7 @@ public class DiscoveryService {
         continue;
       }
       var item=new LinkedHashMap<String,Object>();
-      item.put("provider",lease.provider());item.put("uri",c.canonicalUri());item.put("source",c.sourceLocation());
+      item.put("provider",lease.provider());item.put("name",provider.displayName());item.put("uri",c.canonicalUri());item.put("source",c.sourceLocation());
       item.put("type",c.artifactType());item.put("trust",c.trust());item.put("score",c.score());
       item.put("reasons",c.reasons());item.put("gaps",c.gaps());item.put("hash",parsed.contentHash());
       item.put("labels",c.labels());
@@ -703,9 +779,8 @@ public class DiscoveryService {
     }
     if(!searchDiagnostics.isEmpty())diagnostics.put("searchDiagnostics",searchDiagnostics);
     if(candidates.isEmpty()){
-      var national=searchDiagnostics.get(SchemaGovProvider.ID);
-      if(national!=null && SchemaGovProvider.FETCH_DENIED.equals(national.code()))
-        diagnostics.put("noCandidateReason",national.code());
+      if(searchDiagnostics.values().stream().anyMatch(item->"CANDIDATE_FETCH_DENIED".equals(item.code())))
+        diagnostics.put("noCandidateReason","CANDIDATE_FETCH_DENIED");
       else if(fetchDenied==0 && invalid==0 && bound==0
           && searchDiagnostics.values().stream().anyMatch(item->NO_CANDIDATE.equals(item.code()))
           && searchDiagnostics.values().stream().allMatch(item->NO_CANDIDATE.equals(item.code())

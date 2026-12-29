@@ -22,7 +22,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties = {"spring.flyway.target=37", "ouf.semantic.row-model.live-catalog=false",
     "ouf.semantic.review-batch.enabled=true", "ouf.semantic.discovery-worker.enabled=false",
-    "ouf.semantic.providers.schema-gov.enabled=false", "ouf.authorization.ths.public-origin=https://ths.example.test"})
+    "ouf.semantic.providers.catalogs=", "ouf.authorization.ths.public-origin=https://ths.example.test"})
 class MirrorUpgradeRuntimeTest extends IsolatedDiscoveryContext {
   private static final String NS = "https://w3id.org/italia/onto/Orbite/";
   private static final String TENANT = "tenant-a", ACTOR = "mapper", ANALYSIS = "a".repeat(64);

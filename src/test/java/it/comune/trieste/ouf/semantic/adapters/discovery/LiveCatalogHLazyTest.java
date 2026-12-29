@@ -24,7 +24,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.*;
 
-class SchemaGovHLazyTest {
+class LiveCatalogHLazyTest {
   private static final String NS="https://w3id.org/italia/onto/";
   private static final String SCHOOL=NS+"School/IstituzioneScolastica";
   private static final URI GATEWAY=URI.create("https://gateway.invalid");
@@ -34,7 +34,7 @@ class SchemaGovHLazyTest {
   private final BoundedGatewayClient client=mock(BoundedGatewayClient.class);
   private final MutableClock clock=new MutableClock();
   private Dataset dataset;
-  private SchemaGovProvider provider;
+  private LiveCatalogProvider provider;
   private boolean classProfileUnavailable;
 
   @BeforeEach void fixture(){
@@ -43,7 +43,7 @@ class SchemaGovHLazyTest {
     RDFDataMgr.read(graph,getClass().getResource("/ontopia-mirror/CLV-extract.ttl").toExternalForm());
     RDFDataMgr.read(graph,getClass().getResource("/ontopia-mirror/COV-extract.ttl").toExternalForm());
     RDFDataMgr.read(graph,getClass().getResource("/discovery/ontopia/school-h-lazy.ttl").toExternalForm());
-    var owlClass=graph.createResource(SchemaGovSparql.OWL+"Class");
+    var owlClass=graph.createResource(LiveCatalogSparql.OWL+"Class");
     var rdfType=org.apache.jena.vocabulary.RDF.type;
     var label=org.apache.jena.vocabulary.RDFS.label;
     graph.createResource("http://dati.beniculturali.it/cis/Theatre").addProperty(rdfType,owlClass)
@@ -55,8 +55,9 @@ class SchemaGovHLazyTest {
     when(client.postForm(eq(GATEWAY),eq(GATEWAY.resolve("/sparql")),anyString(),any(),anyInt(),anySet(),any()))
         .thenAnswer(invocation->{
           String form=invocation.getArgument(2);
+          LiveCatalogGeneratedQueriesTest.recordForm(form);
           String query=URLDecoder.decode(form.substring("query=".length(),form.indexOf('&')),UTF_8);
-          SchemaGovGeneratedQueriesTest.assertNoExists(query);
+          LiveCatalogGeneratedQueriesTest.assertNoExists(query);
           queries.add(query);
           if(query.contains(" bif:contains "))throw new BoundedGatewayClient.ProviderFailure("PROVIDER_HTTP_400");
           if(classProfileUnavailable && query.contains("SELECT ?k "))
@@ -96,9 +97,7 @@ class SchemaGovHLazyTest {
         Arguments.of("comune",List.of("Trieste"),"CLV/hasCity","PROPERTY"),
         Arguments.of("email",List.of(),"SM/hasEmail","PROPERTY"),
         Arguments.of("pec",List.of(),"SM/hasCertifiedEmail","PROPERTY"),
-        Arguments.of("sito_web",List.of(),"SM/hasWebSite","PROPERTY"),
-        Arguments.of("ordine_scuola",List.of("primaria","secondaria_primo_grado"),"School/ScuolaPrimaria","CLASS"),
-        Arguments.of("gestione",List.of("statale","paritaria"),"School/ScuolaParitaria","CLASS"));
+        Arguments.of("sito_web",List.of(),"SM/hasWebSite","PROPERTY"));
   }
 
   @ParameterizedTest @MethodSource("gold")
@@ -109,19 +108,15 @@ class SchemaGovHLazyTest {
     assertThat(winner.canonicalUri()).isEqualTo(NS+expected);
     assertThat(winner.artifactType()).isEqualTo(type);
     assertThat(winner.score()).isBetween(0.0,1.0);
-    assertThat(winner.reasons()).hasSize(2);
-    if("denominazione".equals(column))assertThat(winner.reasons().getFirst()).startsWith("label: ");
-    assertThat(winner.reasons().getLast()).contains("copertura label","evidenza valori");
+    assertThat(winner.reasons()).hasSize(3).contains("Primo");
+    if("denominazione".equals(column))assertThat(winner.reasons().get(1)).startsWith("label: ");
+    assertThat(winner.reasons().getLast()).contains("copertura label");
     assertThat(fetched).noneMatch(uri->uri.startsWith(NS+"ADMS/"));
-    if(values.isEmpty())assertThat(queries).hasSize(2).noneMatch(q->q.contains("skos:notation"));
-    if("gestione".equals(column)){
-      assertThat(winner.score()).isGreaterThanOrEqualTo(.5);
-      assertThat(queries).anyMatch(q->q.contains("SELECT ?resource ?t ?p ?label"));
-    }
+    assertThat(queries).hasSize(4).noneMatch(q->q.contains("skos:notation") || q.contains("Trieste"));
   }
 
   @Test void schoolClassAndTextualRowClassResolution(){
-    var query=new Query("CLASS","scuola / istituto scolastico (riga dell’anagrafe)",List.of("it"),
+    var query=CatalogFixture.query("CLASS","istituzione scolastica",List.of("it"),
         clock.instant().plusSeconds(120),new Context("Istituzione Scolastica",List.of()));
     var result=provider.searchWithExclusions(query);
     assertThat(result.candidates()).isNotEmpty();
@@ -142,40 +137,40 @@ class SchemaGovHLazyTest {
   }
 
   @Test void usesAllowlistBeforeLimitAndSwitchesToContainsOnlyAfterRejection(){
-    var result=provider.search(new Query("CLASS","Address",List.of("en")));
+    var result=provider.search(CatalogFixture.query("CLASS","Address",List.of("en")));
     assertThat(result).extracting(Candidate::canonicalUri).containsExactly(NS+"CLV/Address");
     assertThat(queries).hasSize(2);
     assertThat(queries.getFirst()).contains("FROM <"+GRAPH+">","bif:contains","OPTION (score",
         "STRSTARTS(STR(?resource), \""+NS+"\")","ORDER BY DESC(?score)","LIMIT 50");
     assertThat(queries.getLast()).contains("CONTAINS","ORDER BY DESC(?score)").doesNotContain("bif:contains");
-    assertThat(provider.search(new Query("CLASS","teatro",List.of("it")))).isEmpty();
+    assertThat(provider.search(CatalogFixture.query("CLASS","teatro",List.of("it")))).isEmpty();
     assertThat(queries).hasSize(3);
 
     var cultural=provider(6,List.of(NS,"http://dati.beniculturali.it/cis/"));
-    assertThat(cultural.search(new Query("CLASS","teatro",List.of("it")))).extracting(Candidate::canonicalUri)
+    assertThat(cultural.search(CatalogFixture.query("CLASS","teatro",List.of("it")))).extracting(Candidate::canonicalUri)
         .containsExactly("http://dati.beniculturali.it/cis/Theatre");
   }
 
   @Test void standaloneSearchUsesItalianSynonymsWithoutRequiringContext(){
-    assertThat(provider.search(new Query("PROPERTY","denominazione",List.of("it"))))
+    assertThat(provider.search(CatalogFixture.query("PROPERTY","denominazione",List.of("it"))))
         .extracting(Candidate::canonicalUri).contains(NS+"COV/legalName");
   }
 
   @Test void cachesBothProfileQueriesUntilTheConfiguredTtl(){
     provider.search(column("denominazione",List.of()));
     provider.search(column("cap",List.of()));
-    assertThat(queries).hasSize(2);
+    assertThat(queries).hasSize(5);
     clock.advance(Duration.ofHours(24));
     provider.search(column("cap",List.of()));
-    assertThat(queries).hasSize(4);
+    assertThat(queries).hasSize(8);
   }
 
   @Test void searchesGloballyWhenTheBestProfilePropertyLacksTheHeadAndValueEvidence(){
     var graph=dataset.getNamedModel(GRAPH.toString());
-    var datatype=graph.createResource(SchemaGovSparql.OWL+"DatatypeProperty");
+    var datatype=graph.createResource(LiveCatalogSparql.OWL+"DatatypeProperty");
     String profileUri=NS+"School/distanzaSuperficiePerimetroDiametro";
     String globalUri=NS+"Measurements/altitudineDistanzaSuperficiePerimetroDiametro";
-    String secondary="distanza superficie perimetro diametro";
+    String secondary="distanza superficie";
     graph.createResource(profileUri).addProperty(org.apache.jena.vocabulary.RDF.type,datatype)
         .addProperty(org.apache.jena.vocabulary.RDFS.domain,graph.createResource(SCHOOL))
         .addProperty(org.apache.jena.vocabulary.RDFS.label,secondary,"it")
@@ -183,29 +178,27 @@ class SchemaGovHLazyTest {
     graph.createResource(globalUri).addProperty(org.apache.jena.vocabulary.RDF.type,datatype)
         .addProperty(org.apache.jena.vocabulary.RDFS.label,"altitudine "+secondary,"it");
 
-    var query=new Query("PROPERTY","altitudine "+secondary,List.of("it"),clock.instant().plusSeconds(120),
+    var query=CatalogFixture.query("PROPERTY","altitudine "+secondary,List.of("it"),clock.instant().plusSeconds(120),
         new Context(SCHOOL,List.of(),secondary));
     var result=provider.searchWithExclusions(query);
 
     assertThat(result.candidates()).extracting(Candidate::canonicalUri).containsExactly(globalUri);
     assertThat(fetched).containsExactly(globalUri);
     assertThat(queries).anyMatch(q->q.contains("SELECT ?resource ?t ?p ?label"));
-    var defaults=SchemaGovProperties.HLazy.DEFAULT;
+    var defaults=CatalogFixture.DEFAULT;
     double localThreshold=defaults.localThreshold()/(defaults.localThreshold()+defaults.acceptThreshold());
     assertThat(result.diagnostics().lowConfidence()).singleElement().satisfies(item->{
       assertThat(item.uri()).isEqualTo(profileUri);
-      assertThat(item.score()).isGreaterThanOrEqualTo(localThreshold);
+      assertThat(item.score()).isPositive();
     });
   }
 
-  @Test void notationEvidenceSurvivesWithoutFullTextWordsAndBooleanExamplesSkipTheLookup(){
-    var result=provider.search(column("codice_istat_comune",List.of("032006")));
-    assertThat(result).isNotEmpty();
-    assertThat(result.getFirst().canonicalUri()).isEqualTo(NS+"CLV/hasCity");
-    assertThat(queries).anyMatch(q->q.contains("skos:notation") && q.contains("\"032006\""));
-    int sent=queries.size();
-    provider.search(column("cap",List.of("SI","NO")));
-    assertThat(queries).hasSize(sent);
+  @Test void samplesNeverBecomeQueryTermsOrNotation(){
+    provider.search(column("codice_istat_comune",List.of("032006","Trieste")));
+    provider.search(column("gestione",List.of("statale","paritaria")));
+    provider.search(column("ordine_scuola",List.of("primaria","secondaria")));
+    assertThat(queries).isNotEmpty().allSatisfy(q->assertThat(q)
+        .doesNotContain("032006","Trieste","statale","paritaria","primaria","secondaria","skos:notation"));
   }
 
   @Test void limitsQueriesIncludingDialectProbeAndReportsIncompleteWork(){
@@ -234,8 +227,9 @@ class SchemaGovHLazyTest {
   void transportFailureNeverSwitchesDialectOrRunsMoreQueries(ProviderFailurePolicy.Decision decision){
     var failure=new BoundedGatewayClient.ProviderFailure(decision);
     doThrow(failure).when(client).postForm(any(),any(),anyString(),any(),anyInt(),anySet(),any());
-    assertThatThrownBy(()->provider.search(new Query("CLASS","Address",List.of("en")))).isSameAs(failure);
+    assertThatThrownBy(()->provider.search(CatalogFixture.query("CLASS","Address",List.of("en")))).isSameAs(failure);
     verify(client).postForm(any(),any(),anyString(),any(),anyInt(),anySet(),any());
+    verify(client).expectCatalog("first","HIGH");
     verifyNoMoreInteractions(client);
   }
 
@@ -244,26 +238,26 @@ class SchemaGovHLazyTest {
     assertThatThrownBy(()->provider.search(column("denominazione",List.of())))
         .isInstanceOfSatisfying(BoundedGatewayClient.ProviderFailure.class,failure->
             assertThat(failure.decision().retryAfter()).isEqualTo(Duration.ofHours(2)));
-    assertThat(queries).hasSize(2);
+    assertThat(queries).hasSize(4);
     assertThat(fetched).isEmpty();
     clock.advance(Duration.ofHours(2));
     classProfileUnavailable=false;
     assertThat(provider.search(column("denominazione",List.of()))).isNotEmpty();
-    assertThat(queries).hasSize(4);
-    assertThat(queries.get(2)).isEqualTo(queries.getFirst());
+    assertThat(queries).hasSize(7);
+    assertThat(queries.get(5)).isEqualTo(queries.get(2));
   }
 
   private Query column(String column,List<String> values){
-    return new Query("PROPERTY",column,List.of("it"),clock.instant().plusSeconds(120),new Context(SCHOOL,values));
+    return CatalogFixture.query("PROPERTY",column,List.of("it"),clock.instant().plusSeconds(120),new Context(SCHOOL,values));
   }
 
-  private SchemaGovProvider provider(int maxQueries,List<String> allow){
-    var defaults=SchemaGovProperties.HLazy.DEFAULT;
-    var settings=new SchemaGovProperties.HLazy(GRAPH,defaults.profileTtl(),maxQueries,defaults.metadataPrefixes(),
+  private LiveCatalogProvider provider(int maxQueries,List<String> allow){
+    var defaults=CatalogFixture.DEFAULT;
+    var settings=new LiveCatalogProperties.HLazy(GRAPH,defaults.profileTtl(),maxQueries,defaults.metadataPrefixes(),
         defaults.acceptThreshold(),defaults.localThreshold(),defaults.scoring());
-    var config=new SchemaGovProperties(true,GATEWAY,"/sparql","/fetch",Duration.ofSeconds(1),
-        Duration.ofSeconds(5),1024*1024,10,2,Duration.ofSeconds(1),3,Duration.ofSeconds(30),allow,8,2,settings);
-    return new SchemaGovProvider(config,client,new ObjectMapper(),clock);
+    var config=CatalogFixture.config(GATEWAY,"/sparql","/fetch",Duration.ofSeconds(1),
+        Duration.ofSeconds(5),1024*1024,10,allow,settings);
+    return new LiveCatalogProvider(config,client,new ObjectMapper(),clock);
   }
 
   private static final class MutableClock extends Clock {

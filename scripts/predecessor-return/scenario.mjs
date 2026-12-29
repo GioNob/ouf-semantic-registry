@@ -57,13 +57,13 @@ function requestDiscovery(args) {
 }
 
 async function discover(uri) {
-  const args = {requestedArtifactType: 'CLASS', intent: 'punto di interesse', preferredLanguages: ['it'], idempotencyKey: randomUUID()};
+  const args = {requestedArtifactType: 'CLASS', intent: 'punto di interesse', meaningTerms: ['punto','di','interesse'], preferredLanguages: ['it'], idempotencyKey: randomUUID()};
   const {requestId} = await requestDiscovery(args);
   for (let i = 0; i < 60; i++) {
     const status = await delegated('discovery', 'discovery/status', 'discovery.status', cap('discovery'), {requestId});
     if (status.state === 'SUCCEEDED') {
       const rows = await delegated('discovery', 'discovery/candidates', 'discovery.candidates', cap('discovery'), {requestId});
-      const match = rows.find(row => row.canonical_uri === uri && row.provider_id === 'SCHEMA_GOV_IT');
+      const match = rows.find(row => row.canonical_uri === uri && row.provider_id === 'first');
       assert.ok(match, 'Expected discovered class ' + uri);
       if (phase === 'candidate') writeFileSync('/state/discovery.json', JSON.stringify({args, requestId}));
       return {requestId, candidateId: match.candidate_id};
@@ -81,7 +81,7 @@ function retryAfterDiscovery(route, capability, args, operation = 'READ') {
 }
 
 async function seedRetryAfter() {
-  const args = {requestedArtifactType: 'CLASS', intent: retryAfterIntent, preferredLanguages: ['it'], idempotencyKey: randomUUID()};
+  const args = {requestedArtifactType: 'CLASS', intent: retryAfterIntent, meaningTerms: [retryAfterIntent], preferredLanguages: ['it'], idempotencyKey: randomUUID()};
   const {requestId} = await retryAfterDiscovery('request', 'discovery', args, 'COMMAND');
   for (let i = 0; i < 60; i++) {
     const status = await retryAfterDiscovery('status', 'discovery.status', {requestId});

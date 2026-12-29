@@ -5,7 +5,6 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider;
-import it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider;
 import it.comune.trieste.ouf.semantic.application.*;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider;
@@ -21,7 +20,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.support.TransactionTemplate;
 
-@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs="})
 @AutoConfigureMockMvc
 class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
   @Autowired JdbcClient db;
@@ -67,18 +66,6 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
     var providers=List.of(adapter("JOBS_TEST",enabled));
     return new DiscoveryJobService(db,new DiscoveryService(db,providers,parser,json,transactions),providers,json);
   }
-  @Test void noContextVectorFor45AndHistoricalMirrorRow(){
-    String actor=unique(),key=unique();
-    var request=id(configured(true,true).request("CLASS","teatro",List.of("it","en"),actor,key));
-    // SHA-256 of ["CLASS","teatro",["it","en"],["SCHEMA_GOV_IT"]] as read by #85.
-    assertThat(db.sql("select request_fingerprint from ouf_sem.discovery_request where request_id=?")
-        .param(request).query(String.class).single())
-        .isEqualTo("2c59a0b908bc0ae856778cf8187f859bd32571a2d6c1a930284301bf9fde3628");
-    db.sql("update ouf_sem.discovery_request set provider_policy='{}',request_fingerprint=? where request_id=?")
-        .param("8dac982c0edd0880304a4d4c8f8fafe248288b00d27d2a779a92d4abb8abd399").param(request).update();
-    assertThat(configured(false,true).request("CLASS"," teatro ",List.of("IT","en"),actor,key))
-        .containsEntry("requestId",request);
-  }
   private String unique(){return UUID.randomUUID().toString();}
   private UUID id(Map<String,Object> result){return (UUID)result.get("requestId");}
   private SemanticDiscoveryProvider adapter(String id,boolean enabled){
@@ -88,58 +75,26 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
       public List<Candidate> search(Query query){throw new AssertionError("Unexpected search");}
     };
   }
-  private DiscoveryJobService configured(boolean mirror,boolean national){
-    var providers=List.of(adapter(OntopiaMirrorProvider.ID,mirror),adapter(SchemaGovProvider.ID,national));
+  private DiscoveryJobService configured(boolean mirror,boolean live){
+    var providers=List.of(adapter(OntopiaMirrorProvider.ID,mirror),adapter("first",live));
     return new DiscoveryJobService(db,new DiscoveryService(db,providers,parser,json,transactions),providers,json);
   }
   private String digest(Object value) throws Exception {
     return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
         .digest(json.writeValueAsBytes(value)));
   }
-  @ParameterizedTest @org.junit.jupiter.params.provider.EnumSource(DiscoverySourcePolicy.class)
-  void rollbackUsesSelectedNonMirrorsEvenWhenDisabledAndReplayUsesStoredIds(DiscoverySourcePolicy selection) throws Exception {
-    var providers=List.of(adapter(SchemaGovProvider.ID,true),adapter(OntopiaMirrorProvider.ID,true),
-        adapter("JOBS_TEST",false));
-    var worker=new DiscoveryService(db,providers,parser,json,transactions,null,selection);
-    var jobs=new DiscoveryJobService(db,worker,providers,json);
-    String actor=unique(),key=unique();
-    var request=id(jobs.request("CLASS","teatro",List.of("it","en"),actor,key));
-    List<String> expected=switch(selection){
-      case MIRROR_ONLY -> List.of();
-      case NATIONAL_ONLY -> List.of("SCHEMA_GOV_IT");
-      default -> List.of("JOBS_TEST","SCHEMA_GOV_IT");
-    };
-    var row=db.sql("""
-        select request_fingerprint,(provider_policy->'legacyProviderIds')::text as ids
-        from ouf_sem.discovery_request where request_id=?
-        """).param(request).query().singleRow();
-    assertThat(row.get("request_fingerprint")).isEqualTo(digest(List.of("CLASS","teatro",List.of("it","en"),expected)));
-    assertThat(json.readTree((String)row.get("ids"))).isEqualTo(json.valueToTree(expected));
-    assertThat(service(false).request("CLASS","teatro",List.of("it","en"),actor,key)).containsEntry("requestId",request);
-    db.sql("update ouf_sem.discovery_request set provider_policy=provider_policy-'legacyProviderIds' where request_id=?")
-        .param(request).update();
-    assertThatThrownBy(()->jobs.request("CLASS","teatro",List.of("it","en"),actor,key))
-        .isInstanceOf(ArtifactService.Conflict.class);
-  }
-  @Test void legacyRowsUseWholeHistoricalSelectionsAndNeverArbitrarySubsets() throws Exception {
-    var providers=List.of(adapter(SchemaGovProvider.ID,true),adapter(OntopiaMirrorProvider.ID,false),
-        adapter("JOBS_TEST",false));
-    var jobs=new DiscoveryJobService(db,new DiscoveryService(db,providers,parser,json,transactions,null,
-        DiscoverySourcePolicy.NATIONAL_ONLY),providers,json);
-    String actor=unique(),key=unique();
-    var request=id(jobs.request("CLASS","teatro",List.of("it","en"),actor,key));
-    for(var ids:List.of(List.of("JOBS_TEST","SCHEMA_GOV_IT"),List.of("JOBS_TEST","ONTOPIA_MIRROR","SCHEMA_GOV_IT"))){
-      db.sql("update ouf_sem.discovery_request set provider_policy='{}',request_fingerprint=? where request_id=?")
-          .param(digest(List.of("CLASS","teatro",List.of("it","en"),ids))).param(request).update();
-      assertThat(jobs.request("CLASS","teatro",List.of("it","en"),actor,key)).containsEntry("requestId",request);
-    }
-    db.sql("update ouf_sem.discovery_request set request_fingerprint=? where request_id=?")
-        .param(digest(List.of("CLASS","teatro",List.of("it","en"),List.of("JOBS_TEST")))).param(request).update();
-    assertThatThrownBy(()->jobs.request("CLASS","teatro",List.of("it","en"),actor,key))
-        .isInstanceOf(ArtifactService.Conflict.class);
+  @Test void changingMeaningTermsCannotReplayAnExistingRequest(){
+    var actor=unique();
+    var key=unique();
+    var jobs=configured(true,true);
+    var context=new SemanticDiscoveryProvider.Context(null,List.of(),null,List.of("teatro"),List.of());
+    var changed=new SemanticDiscoveryProvider.Context(null,List.of(),null,List.of("cinema"),List.of());
+    jobs.request("CLASS","sala",List.of("it"),actor,key,context);
+    assertThatThrownBy(()->jobs.request("CLASS","sala",List.of("it"),actor,key,changed))
+        .hasMessage("SEM_DISCOVERY_IDEMPOTENCY_CONFLICT");
   }
   @ParameterizedTest @ValueSource(booleans={false,true})
-  void replayAcrossSwitchesAndRollbackTo85(boolean mirror) throws Exception {
+  void replayAcrossCatalogChanges(boolean mirror) throws Exception {
     String actor=unique(),key=unique();
     var context=new SemanticDiscoveryProvider.Context(" Scuola ",List.of(" statale ","statale")," gestione ");
     var request=id(configured(mirror,true).request("PROPERTY"," gestione ",List.of("IT","it","en"),actor,key,context));
@@ -149,15 +104,14 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
     }
     var stored=db.sql("select request_fingerprint,provider_policy::text as policy from ouf_sem.discovery_request where request_id=?")
         .param(request).query().singleRow();
-    // Frozen #85 input for configuration 45, including the optional fifth element.
-    assertThat(stored.get("request_fingerprint")).isEqualTo(digest(List.of("PROPERTY","gestione",List.of("it","en"),
-        List.of("SCHEMA_GOV_IT"),normalized)));
+    assertThat(stored.get("request_fingerprint")).isEqualTo(
+        digest(List.of("PROPERTY","gestione",List.of("it","en"),normalized)));
     var policy=json.readTree((String)stored.get("policy"));
     assertThat(policy.path("requestFingerprint").path("version").asInt()).isEqualTo(2);
     assertThat(policy.path("requestFingerprint").path("sha256").asText())
         .isEqualTo(digest(List.of("PROPERTY","gestione",List.of("it","en"),normalized)));
     assertThat(policy.get("admittedProviderIds")).isEqualTo(json.valueToTree(mirror
-        ?List.of("ONTOPIA_MIRROR","SCHEMA_GOV_IT"):List.of("SCHEMA_GOV_IT")));
+        ?List.of("ONTOPIA_MIRROR","first"):List.of("first")));
   }
   @Test void changedArgumentsConflictEvenAfterSwitch() throws Exception {
     String actor=unique(),key=unique();
@@ -181,16 +135,16 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
         new SemanticDiscoveryProvider.Context(null,List.of(),"nuovo")))
         .isInstanceOf(ArtifactService.Conflict.class).hasMessage("SEM_DISCOVERY_IDEMPOTENCY_CONFLICT");
   }
-  @Test void historicalRowsRequireBothOriginalArgumentsAndAKnownHistoricalDigest() throws Exception {
+  @Test void unversionedRequestsDoNotReplay() throws Exception {
     var context=new SemanticDiscoveryProvider.Context("Scuola",List.of("statale"));
-    for(var ids:List.of(List.of("SCHEMA_GOV_IT"),List.of("ONTOPIA_MIRROR"),List.of("ONTOPIA_MIRROR","SCHEMA_GOV_IT"))){
+    for(var ids:List.of(List.of("first"),List.of("ONTOPIA_MIRROR"),List.of("ONTOPIA_MIRROR","first"))){
       String actor=unique(),key=unique();
       var jobs=configured(true,true);
       var request=id(jobs.request("PROPERTY","gestione",List.of("it"),actor,key,context));
       db.sql("update ouf_sem.discovery_request set provider_policy=cast(? as jsonb),request_fingerprint=? where request_id=?")
           .param(json.writeValueAsString(Map.of("discoveryContext",context,"namespaceExcluded",1)))
           .param(digest(List.of("PROPERTY","gestione",List.of("it"),ids,context))).param(request).update();
-      assertThat(jobs.request("PROPERTY"," gestione ",List.of("IT"),actor,key,context)).containsEntry("requestId",request);
+      assertThatThrownBy(()->jobs.request("PROPERTY"," gestione ",List.of("IT"),actor,key,context)).isInstanceOf(ArtifactService.Conflict.class);
       assertThatThrownBy(()->jobs.request("PROPERTY","gestione",List.of("it"),actor,key))
           .isInstanceOf(ArtifactService.Conflict.class);
       db.sql("update ouf_sem.discovery_request set intent='altro' where request_id=?").param(request).update();
@@ -203,7 +157,7 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
     var jobs=configured(false,true);
     var request=id(jobs.request("CLASS","teatro",List.of("it"),actor,key));
     for(String policy:List.of("[]","{\"discoveryContext\":null}","{\"discoveryContext\":{\"extra\":1}}",
-        "{\"legacyProviderIds\":[\"SCHEMA_GOV_IT\"]}","{\"requestFingerprint\":null}","{\"requestFingerprint\":{\"version\":3}}",
+        "{\"legacyProviderIds\":[\"first\"]}","{\"requestFingerprint\":null}","{\"requestFingerprint\":{\"version\":3}}",
         "{\"requestFingerprint\":{\"version\":2,\"sha256\":\"bad\"}}","{\"admittedProviderIds\":[]}")){
       db.sql("update ouf_sem.discovery_request set provider_policy=cast(? as jsonb) where request_id=?")
           .param(policy).param(request).update();
@@ -327,7 +281,6 @@ class DiscoveryJobRuntimeTest extends DiscoveryInstallation {
     assertThatThrownBy(()->jobs.request("CLASS","teatro",List.of(),actor,"short")).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(()->jobs.request("CLASS"," ",List.of(),actor,unique())).isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(()->jobs.request("CLASS","teatro",List.of("secret?"),actor,unique())).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(()->service(false).request("CLASS","teatro",List.of(),actor,unique())).isInstanceOf(DiscoveryService.ProviderUnavailable.class);
     assertThat(db.sql("select count(*) from ouf_sem.discovery_request where created_by_subject=:a").param("a",actor).query(Long.class).single()).isZero();
   }
   @Test void nativeHttpStatusIsCallerScopedAndDoesNotExposeProviderErrorText() throws Exception {

@@ -17,6 +17,22 @@ public class BoundedGatewayClient {
   private static final String EXCHANGE_ID = "X-OUF-Exchange-Id";
   private final Duration connectTimeout;
   private volatile SSLContext context;
+  private String catalog,authority;
+
+  void expectCatalog(String id,String trust){
+    if(catalog!=null)throw new IllegalStateException("Gateway client already bound");
+    catalog=id;
+    authority=trust;
+  }
+
+  void verifyCatalog(HttpHeaders headers,Route route){
+    if(catalog==null)return;
+    if(!headers.allValues("X-OUF-Catalog").equals(java.util.List.of(catalog))
+        || !headers.allValues("X-OUF-Authority").equals(java.util.List.of(authority))
+        || route==Route.fetch && !headers.allValues("X-OUF-RDF-Scope").equals(
+            java.util.List.of("OUTGOING_ASSERTED_SUBJECT_TRIPLES")))
+      throw new ProviderFailure("GATEWAY_ORIGIN_VIOLATION");
+  }
   private final java.util.function.Supplier<String> tokenSource;
   private final RateLimitOriginVerifier originVerifier;
   public BoundedGatewayClient(Duration connectTimeout){this(connectTimeout,null);}
@@ -87,6 +103,7 @@ public class BoundedGatewayClient {
       outcome=DiscoveryTraffic.Outcome.KNOWN_ERROR;
       if(res.statusCode()/100==3)throw new ProviderFailure("PROVIDER_REDIRECT_FORBIDDEN");
       if(res.statusCode()!=200)throw new ProviderFailure(ProviderFailurePolicy.http(res.statusCode(),res.headers().firstValue("retry-after").orElse(null),java.time.Clock.systemUTC()));
+      verifyCatalog(res.headers(),route);
       var type=res.headers().firstValue("content-type").orElse("").split(";",2)[0].trim().toLowerCase(java.util.Locale.ROOT);
       if(!mediaTypes.contains(type))throw new ProviderFailure("PROVIDER_MEDIA_TYPE_REJECTED");
       outcome=DiscoveryTraffic.Outcome.SUCCESS;

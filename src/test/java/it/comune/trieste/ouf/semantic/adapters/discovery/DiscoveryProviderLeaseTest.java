@@ -53,7 +53,7 @@ class DiscoveryProviderLeaseTest {
   JdbcClient db;
   TransactionTemplate tx;
   HttpServer server;
-  SchemaGovProperties config;
+  LiveCatalogProperties config;
 
   private String frameState(){
     return db.sql("select state from ouf_sem.discovery_drain_status").query(String.class).single();
@@ -136,8 +136,8 @@ class DiscoveryProviderLeaseTest {
     assertThat(count("select worker_generation from ouf_sem.discovery_request")).isZero();
   }
 
-  private DiscoveryService authorized(SchemaGovProperties cfg,GatewayOAuthProperties auth,RateLimitOriginVerifier verifier){
-    var provider=new SchemaGovProvider(cfg,json,auth,java.util.Optional.of(verifier));
+  private DiscoveryService authorized(LiveCatalogProperties cfg,GatewayOAuthProperties auth,RateLimitOriginVerifier verifier){
+    var provider=new LiveCatalogProvider(cfg,json,auth,java.util.Optional.of(verifier));
     return new DiscoveryService(db,List.of(provider),new SafeRdfParser(),json,tx);
   }
 
@@ -160,16 +160,16 @@ class DiscoveryProviderLeaseTest {
     server.createContext("/search",x->respond(x,true,true,200));
     server.createContext("/fetch",x->respond(x,false,false,200));
     var active=worker();
-    var provider=new SchemaGovProvider(config,json);
+    var provider=new LiveCatalogProvider(config,json);
     var keyed=new DiscoveryService(db,List.of(provider),new SafeRdfParser(),json,tx);
     var jobs=new DiscoveryJobService(db,keyed,List.of(provider),json);
     String key=UUID.randomUUID().toString();
-    var request=jobs.request("CLASS","term",List.of(),"scope",key);
+    var request=jobs.request("CLASS","term",List.of(),"scope",key,CatalogFixture.terms("term"));
     var running=pool.submit(active::executeOne);
     await(entered);
     try{
       drain();
-      assertThat(jobs.request("CLASS","term",List.of(),"scope",key).get("requestId")).isEqualTo(request.get("requestId"));
+      assertThat(jobs.request("CLASS","term",List.of(),"scope",key,CatalogFixture.terms("term")).get("requestId")).isEqualTo(request.get("requestId"));
       assertThatThrownBy(()->queue(active,"other")).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
       assertThatThrownBy(()->jobs.request("CLASS","term",List.of(),"scope",UUID.randomUUID().toString()))
           .hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
@@ -181,7 +181,7 @@ class DiscoveryProviderLeaseTest {
     active.executeOne();
     assertThat(frameState()).isEqualTo("DRAINED");
     assertThat(active.executeOne()).isZero();
-    var successor=worker(new ProviderCapacityProfile("default",SchemaGovProvider.ID,"2",1,2,60,300,30));
+    var successor=worker(new ProviderCapacityProfile("default","first","2",1,2,60,300,30));
     db.sql("update ouf_sem.discovery_provider_slot set outcome='UNCERTAIN',ended_at=null").update();
     assertThat(frameState()).isNotEqualTo("DRAINED");
     assertThat(activate(successor.configurationDigest())).isFalse();
@@ -225,7 +225,7 @@ class DiscoveryProviderLeaseTest {
     for(int i=0;i<5;i++)active.executeOne();
     assertThat(frameState()).isEqualTo("DRAINED");
     assertThat(activate("LEGACY")).isTrue();
-    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT']::text[])")).isZero();
+    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['first']::text[])")).isZero();
     assertThat(count("select count(*) from ouf_sem.claim_discovery_job('predecessor',120)")).isZero();
     assertThat(state(id)).isEqualTo("FAILED");
     assertThat(state(waiting)).isEqualTo("FAILED");
@@ -242,9 +242,9 @@ class DiscoveryProviderLeaseTest {
     // #85 commits both maintenance statements before its four-argument claim.
     db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
     db.sql("select ouf_sem.expire_discovery_dependency()").query().singleRow();
-    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT'],30,60,1)")).isZero();
+    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['first'],30,60,1)")).isZero();
     assertThat(count("select count(*) from ouf_sem.claim_discovery_job('old',30)")).isZero();
-    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT'])")).isZero();
+    assertThat(count("select count(*) from ouf_sem.claim_discovery_owner_job(array['first'])")).isZero();
     assertThat(db.sql("select to_jsonb(r)::text from ouf_sem.discovery_request r order by request_id").query().listOfRows()).isEqualTo(before);
   }
 
@@ -328,7 +328,7 @@ class DiscoveryProviderLeaseTest {
     assertThat(activate("LEGACY")).isTrue();
     var next=legacyRequest("scope");
     assertThat(db.sql("select request_id from ouf_sem.claim_discovery_job('old',30)").query(UUID.class).single()).isEqualTo(next);
-    assertThat(db.sql("select (ouf_sem.reserve_discovery_dependency(?,1,'SCHEMA_GOV_IT')->>'admitted')::boolean")
+    assertThat(db.sql("select (ouf_sem.reserve_discovery_dependency(?,1,'first')->>'admitted')::boolean")
         .param(next).query(Boolean.class).single()).isFalse();
     assertThat(searches).hasValue(1);
   }
@@ -443,9 +443,9 @@ class DiscoveryProviderLeaseTest {
   private DiscoveryService workerWithLimit(int limit){
     var policy=new DiscoveryRecoveryPolicy(Duration.ofMinutes(10),limit,List.of(Duration.ofSeconds(5)),
         Duration.ofSeconds(30),0.2,Duration.ofMinutes(2),Duration.ofSeconds(1));
-    return new DiscoveryService(db,List.of(new SchemaGovProvider(config,json)),new SafeRdfParser(),
-        json,tx,null,new ProviderCapacityProfile("default",SchemaGovProvider.ID,"1",1,1,60,300,30),
-        DiscoverySourcePolicy.MIRROR_THEN_NATIONAL,policy);
+    return new DiscoveryService(db,List.of(new LiveCatalogProvider(config,json)),new SafeRdfParser(),
+        json,tx,null,new ProviderCapacityProfile("default","first","1",1,1,60,300,30),
+        DiscoverySourcePolicy.MIRROR_THEN_LIVE,policy);
   }
 
   @Test void drainRetiresExhaustionButPreservesIncidentHoldAndCounters(){
@@ -497,19 +497,18 @@ class DiscoveryProviderLeaseTest {
     server=HttpServer.create(new InetSocketAddress("localhost",0),0);
     server.setExecutor(pool);
     server.start();
-    config=new SchemaGovProperties(true,URI.create("http://localhost:"+server.getAddress().getPort()),
-        "/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(20),8192,5,1,
-        Duration.ofMillis(100),3,Duration.ofSeconds(30),List.of("https://terms.example.test/"));
+    config=CatalogFixture.config(URI.create("http://localhost:"+server.getAddress().getPort()),
+        "/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(20),8192,5,List.of("https://terms.example.test/"));
   }
   @AfterEach void stop(){release.countDown();server.stop(0);pool.shutdownNow();}
 
   DiscoveryService worker(){return worker(new BoundedGatewayClient(config.connectTimeout()));}
   DiscoveryService worker(BoundedGatewayClient client){
-    var adapter=new SchemaGovProvider(config,client,json,Clock.systemUTC());
+    var adapter=new LiveCatalogProvider(config,client,json,Clock.systemUTC());
     return new DiscoveryService(db,List.of(adapter),new SafeRdfParser(),json,tx);
   }
   DiscoveryService worker(ProviderCapacityProfile profile){
-    var adapter=new SchemaGovProvider(config,new BoundedGatewayClient(config.connectTimeout()),json,Clock.systemUTC());
+    var adapter=new LiveCatalogProvider(config,new BoundedGatewayClient(config.connectTimeout()),json,Clock.systemUTC());
     return new DiscoveryService(db,List.of(adapter),new SafeRdfParser(),json,tx,null,profile);
   }
   void awaitWaiters(int expected) throws InterruptedException {
@@ -518,7 +517,7 @@ class DiscoveryProviderLeaseTest {
       Thread.sleep(10);
     assertThat(count("select count(*) from ouf_sem.discovery_slot_waiter")).isEqualTo(expected);
   }
-  UUID queue(DiscoveryService worker,String scope){return worker.request("CLASS","term",List.of(),scope);}
+  UUID queue(DiscoveryService worker,String scope){return worker.request("CLASS","term",List.of(),scope,CatalogFixture.terms("term"));}
   int metric(String metric){
     return db.sql("select amount from ouf_sem.discovery_slot_metrics where metric=?").param(metric).query(Integer.class).single();
   }
@@ -544,6 +543,9 @@ class DiscoveryProviderLeaseTest {
       String body=search?searchResponse:"<"+java.net.URLDecoder.decode(exchange.getRequestURI().getRawQuery().substring(4),UTF_8)
           +"> a <urn:fixture:Class> .";
       byte[] bytes=body.getBytes(UTF_8);
+      exchange.getResponseHeaders().set("X-OUF-Catalog","first");
+      exchange.getResponseHeaders().set("X-OUF-Authority","HIGH");
+      exchange.getResponseHeaders().set("X-OUF-RDF-Scope","OUTGOING_ASSERTED_SUBJECT_TRIPLES");
       exchange.sendResponseHeaders(status,bytes.length);
       exchange.getResponseBody().write(bytes);
     }finally{active.decrementAndGet();}
@@ -623,7 +625,7 @@ class DiscoveryProviderLeaseTest {
 
   private DiscoveryService mirrorWorker(Path directory,String pin){
     var mirror=OntopiaMirrorProviderTest.provider(directory,pin,OntopiaSnapshot.ONTO);
-    return new DiscoveryService(db,List.of(mirror,new SchemaGovProvider(config,json)),new SafeRdfParser(),json,tx);
+    return new DiscoveryService(db,List.of(mirror,new LiveCatalogProvider(config,json)),new SafeRdfParser(),json,tx);
   }
 
   @ParameterizedTest @ValueSource(booleans={false,true})
@@ -712,7 +714,7 @@ class DiscoveryProviderLeaseTest {
     worker().initializeFrame();
     assertThat(count("select count(*) from ouf_sem.discovery_execution")).isOne();
     advance(121);
-    var changed=worker(new ProviderCapacityProfile("default","SCHEMA_GOV_IT","2",1,2,60,300,30));
+    var changed=worker(new ProviderCapacityProfile("default","first","2",1,2,60,300,30));
     assertThatThrownBy(changed::executeOne).hasMessage("SEM_DISCOVERY_FRAME_NOT_DRAINED");
     var successor=worker();
     var waiting=pool.submit(successor::executeOne);
@@ -858,7 +860,7 @@ class DiscoveryProviderLeaseTest {
           entered.countDown();await(release);
           return new SafeRdfParser().parse(call.getArgument(0),call.getArgument(1));
         });
-    var provider=new SchemaGovProvider(config,new BoundedGatewayClient(config.connectTimeout()),json,Clock.systemUTC());
+    var provider=new LiveCatalogProvider(config,new BoundedGatewayClient(config.connectTimeout()),json,Clock.systemUTC());
     var first=new DiscoveryService(db,List.of(provider),parser,json,tx);
     UUID id=queue(first,"tenant-a/subject-a");
     var running=pool.submit(first::executeOne);
@@ -915,12 +917,12 @@ class DiscoveryProviderLeaseTest {
         exchange.sendResponseHeaders(429,-1);
       }
     });
-    var provider=new SchemaGovProvider(config,new BoundedGatewayClient(config.connectTimeout()),json,Clock.systemUTC());
+    var provider=new LiveCatalogProvider(config,new BoundedGatewayClient(config.connectTimeout()),json,Clock.systemUTC());
     List<SemanticDiscoveryProvider> providers=List.of(provider);
     var worker=new DiscoveryService(db,providers,new SafeRdfParser(),json,tx);
     var jobs=new DiscoveryJobService(db,worker,providers,json);
     String actor="tenant-a/subject-a", key="large-retry-after-key";
-    var request=jobs.request("CLASS","term",List.of(),actor,key);
+    var request=jobs.request("CLASS","term",List.of(),actor,key,CatalogFixture.terms("term"));
     var id=(UUID)request.get("requestId");
 
     assertThat(worker.executeOne()).isOne();
@@ -928,12 +930,12 @@ class DiscoveryProviderLeaseTest {
         select r.recovery_state='PAUSED_EXHAUSTED' and isfinite(r.next_attempt_at)
           and d.state='PAUSED_EXHAUSTED' and d.next_attempt_at is null and not isfinite(d.retry_not_before)
         from ouf_sem.discovery_request r join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject
-        where r.request_id=? and d.provider_id='SCHEMA_GOV_IT'
+        where r.request_id=? and d.provider_id='first'
         """).param(id).query(Boolean.class).single()).isTrue();
     var status=jobs.status(id,actor);
     assertThat(status).containsEntry("state","PENDING").containsEntry("recoveryState","PAUSED_EXHAUSTED")
         .containsEntry("errorCode","SEM_DISCOVERY_RATE_LIMITED");
-    assertThat(jobs.request("CLASS","term",List.of(),actor,key)).isEqualTo(status);
+    assertThat(jobs.request("CLASS","term",List.of(),actor,key,CatalogFixture.terms("term"))).isEqualTo(status);
     var page=jobs.candidatePage(id,actor,1,false,null);
     assertThat(page.recoveryState()).isEqualTo(DiscoveryJobService.RecoveryState.PAUSED_EXHAUSTED);
     assertThat(page.candidates()).isEmpty();
@@ -951,9 +953,9 @@ class DiscoveryProviderLeaseTest {
       if(credentials.incrementAndGet()==2){fetchReady.countDown();await(allowFetch);}
       return "fixture";
     });
-    var a=waitExceedsBudget?new DiscoveryService(db,List.of(new SchemaGovProvider(config,client,json,Clock.systemUTC())),
-        new SafeRdfParser(),json,tx,null,new ProviderCapacityProfile("default",SchemaGovProvider.ID,"1",1,1,60,300,30),
-        DiscoverySourcePolicy.NATIONAL_ONLY,
+    var a=waitExceedsBudget?new DiscoveryService(db,List.of(new LiveCatalogProvider(config,client,json,Clock.systemUTC())),
+        new SafeRdfParser(),json,tx,null,new ProviderCapacityProfile("default","first","1",1,1,60,300,30),
+        DiscoverySourcePolicy.MIRROR_THEN_LIVE,
         new DiscoveryRecoveryPolicy(Duration.ofSeconds(100),128,List.of(Duration.ofSeconds(5)),
             Duration.ofSeconds(900),0,Duration.ofSeconds(120),Duration.ofSeconds(120))):worker(client);
     server.createContext("/search",x->respond(x,true,searches.get()>0,200));
@@ -1054,10 +1056,10 @@ class DiscoveryProviderLeaseTest {
     UUID prior=legacyRequest("tenant-b/subject-b");
     assertThat(db.sql("select request_id from ouf_sem.claim_discovery_job('predecessor',120)")
         .query(UUID.class).single()).isEqualTo(prior);
-    long token=db.sql("select (ouf_sem.reserve_discovery_dependency(?,1,'SCHEMA_GOV_IT','1.0.3')->>'generation')::bigint")
+    long token=db.sql("select (ouf_sem.reserve_discovery_dependency(?,1,'first','1.0.3')->>'generation')::bigint")
         .param(prior).query(Long.class).single();
     db.sql("insert into ouf_sem.discovery_traffic_count values(?,'searchSent','','',1)").param(prior).update();
-    assertThat(db.sql("select ouf_sem.finish_discovery_dependency(?,1,'SCHEMA_GOV_IT',?,'SUCCESS',null,0)")
+    assertThat(db.sql("select ouf_sem.finish_discovery_dependency(?,1,'first',?,'SUCCESS',null,0)")
         .param(prior).param(token).query(Boolean.class).single()).isTrue();
     assertThat(db.sql("select ouf_sem.publish_discovery_candidates(?,1,'[]',0,0,0)").param(prior).query(Boolean.class).single()).isTrue();
     assertThat(db.sql("select amount from ouf_sem.discovery_job_traffic where request_id=? and metric='searchSent'")

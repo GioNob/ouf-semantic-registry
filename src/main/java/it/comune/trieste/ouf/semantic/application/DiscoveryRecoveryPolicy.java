@@ -15,7 +15,7 @@ public record DiscoveryRecoveryPolicy(
     @DefaultValue(DiscoveryRecoveryPolicy.JITTER) double jitter,
     @DefaultValue(DiscoveryRecoveryPolicy.LEASE) Duration workerLease,
     @DefaultValue("PT1S") Duration slotRetry) {
-  private static final String BUDGET = "PT1H";
+  private static final String BUDGET = "PT24H";
   private static final String ATTEMPTS = "128";
   private static final String INITIAL = "PT5S";
   private static final String SECOND = "PT15S";

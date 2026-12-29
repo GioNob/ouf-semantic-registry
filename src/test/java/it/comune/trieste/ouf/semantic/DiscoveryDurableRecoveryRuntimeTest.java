@@ -15,7 +15,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 
-@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs="})
 class DiscoveryDurableRecoveryRuntimeTest extends DiscoveryInstallation {
   @Autowired TransactionTemplate publicationTx;
   @Autowired JdbcClient db; @Autowired ObjectMapper json; @Autowired SafeRdfParser parser;

@@ -88,7 +88,7 @@ class RowModelSwitchRuntimeTest {
     runner = new WebApplicationContextRunner()
         .withPropertyValues("spring.config.location=classpath:/application.yml",
             "spring.datasource.url=" + database.create(),
-            "ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.providers.schema-gov.enabled=false",
+            "ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.providers.catalogs=",
             "ouf.iam.enabled=true", "ouf.iam.audience=fixture",
             "OUF_ONTOPIA_MIRROR_ENABLED=true", "OUF_ONTOPIA_SNAPSHOT_DIRECTORY=" + mirror,
             "OUF_ONTOPIA_MANIFEST_SHA256=" + mirrorPin,

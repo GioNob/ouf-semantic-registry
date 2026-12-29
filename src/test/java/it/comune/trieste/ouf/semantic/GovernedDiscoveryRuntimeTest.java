@@ -7,7 +7,7 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs="})
 @org.springframework.test.annotation.DirtiesContext
 class GovernedDiscoveryRuntimeTest {
  private static final IsolatedSemanticDatabase DATABASE=new IsolatedSemanticDatabase();

@@ -10,17 +10,17 @@ import java.net.URLEncoder;
 import java.time.*;
 
 /** Synthetic Gateway responses for the required description and optional ontology GETs. */
-final class SchemaGovFetchFixture {
+final class LiveCatalogFetchFixture {
   static final String DENIED="https://w3id.org/italia/env/onto/place/lat";
   static final String TEST_NAMESPACE="https://terms.example.test/";
   static final String REMOTE_DENIAL=TEST_NAMESPACE+"absent";
   static final String VALID="https://w3id.org/italia/onto/CLV/lat";
   private final URI base=URI.create("https://gateway.invalid");
   private final BoundedGatewayClient client=mock(BoundedGatewayClient.class);
-  final SchemaGovProvider provider;
+  final LiveCatalogProvider provider;
   private BoundedGatewayClient.Response searchResponse;
 
-  SchemaGovFetchFixture(int maxCandidates,String... uris){
+  LiveCatalogFetchFixture(int maxCandidates,String... uris){
     this(maxCandidates,bindings(uris));
   }
   private static ArrayNode bindings(String[] uris){
@@ -32,11 +32,18 @@ final class SchemaGovFetchFixture {
     }
     return rows;
   }
-  SchemaGovFetchFixture(int maxCandidates,ArrayNode rows){
+  LiveCatalogFetchFixture(int maxCandidates,ArrayNode rows){
+    this(maxCandidates,rows,"first",1,"HIGH");
+  }
+  LiveCatalogFetchFixture(String id,int order,String trust,String... uris){
+    this(1,bindings(uris),id,order,trust);
+  }
+  private LiveCatalogFetchFixture(int maxCandidates,ArrayNode rows,String id,int order,String trust){
     var json=new ObjectMapper();
-    var cfg=new SchemaGovProperties(true,base,"/search","/fetch",Duration.ofSeconds(1),Duration.ofSeconds(2),
-        8192,maxCandidates,1,Duration.ofSeconds(1),3,Duration.ofSeconds(30),List.of("https://w3id.org/italia/onto/",TEST_NAMESPACE));
-    provider=new SchemaGovProvider(cfg,client,json,Clock.systemUTC());
+    var cfg=new LiveCatalogProperties(id,"Catalogo "+id,trust,order,"sparql-v1",base,"/search","/fetch",
+        "latitudine",VALID,List.of("https://w3id.org/italia/onto/",TEST_NAMESPACE),CatalogFixture.DEFAULT,
+        Duration.ofSeconds(1),Duration.ofSeconds(2),65536,8192,maxCandidates,3,2,1);
+    provider=new LiveCatalogProvider(cfg,client,json,Clock.systemUTC());
     var result=json.createObjectNode();
     result.putObject("results").set("bindings",rows);
     searchResponse=new BoundedGatewayClient.Response(result.toString().getBytes(UTF_8),"application/sparql-results+json");

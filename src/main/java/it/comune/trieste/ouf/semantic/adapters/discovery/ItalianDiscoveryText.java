@@ -20,10 +20,6 @@ final class ItalianDiscoveryText {
   private static final Pattern ACCENTS=Pattern.compile("\\p{Mn}+");
   private static final Pattern SEPARATOR=Pattern.compile("[^a-z0-9]+");
   private static final Pattern DIGITS=Pattern.compile("[0-9]+");
-  private static final Pattern DECIMAL=Pattern.compile("-?[0-9]+[.,][0-9]+");
-  private static final Pattern PERIOD=Pattern.compile("[0-9]{4}[/-][0-9]{2,4}");
-  private static final Pattern CODE=Pattern.compile("[A-Z]+:[0-9]+");
-  private static final Set<String> BOOLEAN=Set.of("SI","NO","S","N","TRUE","FALSE","0","1","Y","YES");
 
   record Group(String token,List<List<String>> alternatives,double weight){}
   record Word(String text,boolean prefix){
@@ -131,7 +127,7 @@ final class ItalianDiscoveryText {
     return STOP.contains(word) || DiscoveryStopWords.ignored(word);
   }
 
-  // The R3 recall templates use the #79 tokens, stems and sample classification.
+  // The live grammar uses the original tokenization and stemming.
   static List<Group> groups(String text,int limit){
     return groups(queryTokens(text),limit,ItalianDiscoveryText::queryTokens);
   }
@@ -160,19 +156,6 @@ final class ItalianDiscoveryText {
     return groups.stream().flatMap(group->java.util.stream.Stream.concat(
         java.util.stream.Stream.of(List.of(group.token())),group.alternatives().stream()))
         .map(words->words.stream().map(ItalianDiscoveryText::queryStem).toList()).distinct().toList();
-  }
-
-  static boolean textSamples(List<String> values){
-    return !values.isEmpty() && !values.stream().allMatch(v->BOOLEAN.contains(v.toUpperCase(Locale.ROOT)))
-        && !values.stream().allMatch(DECIMAL.asMatchPredicate())
-        && !values.stream().allMatch(PERIOD.asMatchPredicate())
-        && !values.stream().allMatch(CODE.asMatchPredicate());
-  }
-
-  static List<List<Word>> sampleAlternatives(List<String> values){
-    return values.stream().flatMap(v->queryTokens(v).stream()).filter(w->w.length()>=3 && !ignored(w)
-            && !DIGITS.matcher(w).matches()).distinct().limit(32)
-        .map(w->List.of(w.length()>4?queryStem(w):new Word(w,false))).toList();
   }
 
   private static String stem(String token){
@@ -214,7 +197,7 @@ final class ItalianDiscoveryText {
         .count()/content.size();
   }
 
-  static Score score(List<Group> groups,List<String> labels,String comment,String uri,SchemaGovProperties.Scoring config){
+  static Score score(List<Group> groups,List<String> labels,String comment,String uri,LiveCatalogProperties.Scoring config){
     if(groups.isEmpty())return new Score(0,0,0,0,0,false);
     var local=tokens(localName(uri));
     var effectiveLabels=labels.isEmpty()?List.of(String.join(" ",local)):labels;

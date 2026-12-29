@@ -14,7 +14,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 
 @SpringBootTest(properties={
     "ouf.semantic.discovery-worker.enabled=false",
-    "ouf.semantic.providers.schema-gov.enabled=false"
+    "ouf.semantic.providers.catalogs="
 })
 class DatabaseConcurrencyRuntimeTest extends DiscoveryInstallation {
   @Autowired DataSource dataSource;

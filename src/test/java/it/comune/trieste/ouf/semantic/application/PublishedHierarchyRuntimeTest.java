@@ -27,7 +27,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 
 @SpringBootTest(properties = {"ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.review-batch.enabled=true",
-    "ouf.semantic.row-model.live-catalog=false", "ouf.semantic.providers.schema-gov.enabled=false",
+    "ouf.semantic.row-model.live-catalog=false", "ouf.semantic.providers.catalogs=",
     "ouf.authorization.ths.public-origin=https://ths.example.test"})
 @Transactional
 class PublishedHierarchyRuntimeTest extends IsolatedDiscoveryContext {

@@ -487,6 +487,8 @@ class CandidateAdoptionService {
         join ouf_sem.immutable_semantic_snapshot s on s.snapshot_id=b.snapshot_id
         join ouf_sem.external_semantic_origin o on o.origin_id=s.origin_id and o.artifact_id=a.artifact_id
           and o.provider_id=c.provider_id and o.canonical_uri=c.canonical_uri
+          and (o.provider_id='ONTOPIA_MIRROR' or (o.provider_trust=c.provider_trust
+               and o.provider_name is not distinct from c.provider_name))
         where (c.adopted_artifact_id is null or c.adopted_artifact_id=a.artifact_id)
           and (cast(:target as uuid) is null or r.revision_id=:target)
           and ((s.content_hash=c.content_hash and s.media_type=c.media_type

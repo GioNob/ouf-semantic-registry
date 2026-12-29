@@ -23,7 +23,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 /** Opt-in component benchmark. Run only on an isolated, disposable test database. */
 @EnabledIfSystemProperty(named = "row.load", matches = "true")
-@SpringBootTest(properties = {"ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.providers.schema-gov.enabled=false"})
+@SpringBootTest(properties = {"ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.providers.catalogs="})
 class RowModelLoadTest {
   private static final int SEED = 5031, JOBS = 3000, CLIENTS = 100;
   @Autowired JdbcTemplate db;

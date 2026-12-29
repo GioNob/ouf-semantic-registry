@@ -1,14 +1,14 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
-import static it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider.sparqlLiteral;
+import static it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogProvider.sparqlLiteral;
 
-import it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider.SearchTerms;
+import it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogProvider.SearchTerms;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
 /** R3 wire ordering from Semantic #79 for the bounded SPARQL recall window. */
-final class SchemaGovSparqlOrder {
+final class LiveCatalogSparqlOrder {
   private static final int MAX_LANGUAGE_POINTS=5;
   private static final String SPACE_RUN="[ \t\n\u000b\f\r\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+";
   private static final String EDGE_SPACES="^[ \u001c-\u001f]+|[ \u001c-\u001f]+$";
@@ -17,10 +17,6 @@ final class SchemaGovSparqlOrder {
       +"\u24b6-\u24e9\ud83c\udd30-\ud83c\udd49\ud83c\udd50-\ud83c\udd69\ud83c\udd70-\ud83c\udd89]";
   private static final Pattern SPACES=Pattern.compile(SPACE_RUN);
   private static final Pattern REGEX_META=Pattern.compile("[\\\\.^$|?*+()\\[\\]{}]");
-
-  static String sparqlOrder(Query query,SearchTerms search){
-    return sparqlOrder(query,search,"","");
-  }
 
   static String sparqlOrder(Query query,SearchTerms search,String evidence,String orderPrefix){
     String intent=rankingIntent(search);
@@ -56,5 +52,5 @@ final class SchemaGovSparqlOrder {
     return SPACES.matcher(text).replaceAll(" ").strip().toLowerCase(Locale.ROOT);
   }
 
-  private SchemaGovSparqlOrder(){}
+  private LiveCatalogSparqlOrder(){}
 }

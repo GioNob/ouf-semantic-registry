@@ -1,24 +1,22 @@
 
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
-import static it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider.sparqlLiteral;
+import static it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogProvider.sparqlLiteral;
 import static java.util.stream.Collectors.joining;
 
 import java.util.List;
-import java.util.Locale;
-import java.util.stream.Stream;
 import org.apache.jena.graph.NodeFactory;
 import org.apache.jena.riot.out.NodeFmtLib;
 
-/** Named-graph variants of the four OntoPiA spike templates. */
-final class SchemaGovSparql {
+/** Named-graph variants of the live catalog queries. */
+final class LiveCatalogSparql {
   static final String OWL="http://www.w3.org/2002/07/owl#";
   static final String RDFS="http://www.w3.org/2000/01/rdf-schema#";
   static final String SKOS="http://www.w3.org/2004/02/skos/core#";
   static final String PREFIXES="PREFIX rdfs: <"+RDFS+">\nPREFIX owl: <"+OWL+">\nPREFIX skos: <"+SKOS+">\n";
-  private final SchemaGovProperties config;
+  private final LiveCatalogProperties config;
 
-  SchemaGovSparql(SchemaGovProperties config){this.config=config;}
+  LiveCatalogSparql(LiveCatalogProperties config){this.config=config;}
 
   String text(List<ItalianDiscoveryText.Group> groups,String types,boolean dataColumn,boolean bif){
     return PREFIXES+"""
@@ -86,39 +84,6 @@ final class SchemaGovSparql {
           }
         } GROUP BY ?k ORDER BY ?k LIMIT 2001
         """.formatted(graph(),prefix("?k",List.of(namespace),false),scope("?k",dataColumn));
-  }
-
-  String values(List<String> values,boolean bif){
-    // Numeric notation can match even when the sample has no full-text token.
-    String text=fullText("?lab",ItalianDiscoveryText.sampleAlternatives(values),bif,"",false);
-    String labels=Stream.concat(values.stream().map(v->ItalianDiscoveryText.stripAccents(v.toLowerCase(Locale.ROOT)
-        .replace('_',' '))),values.stream().map(v->v.toLowerCase(Locale.ROOT)))
-        .distinct().map(SchemaGovProvider::sparqlLiteral).collect(joining(", "));
-    String raw=values.stream().map(SchemaGovProvider::sparqlLiteral).collect(joining(", "));
-    return PREFIXES+"""
-        SELECT ?x ?kind ?scheme ?lab ?ct WHERE {
-          GRAPH %s {
-            { ?x skos:prefLabel ?lab ; skos:inScheme ?scheme .
-              %s
-              FILTER(LCASE(STR(?lab)) IN (%s))
-              BIND("concept" AS ?kind)
-              ?x a ?ct . %s FILTER(?ct != skos:Concept)
-            }
-            UNION {
-              ?x skos:notation ?lab ; skos:inScheme ?scheme .
-              FILTER(STR(?lab) IN (%s))
-              BIND("notation" AS ?kind)
-              ?x a ?ct . %s FILTER(?ct != skos:Concept)
-            }
-            UNION {
-              ?x a owl:Class ; rdfs:label ?lab .
-              %s
-              BIND("class" AS ?kind)
-              %s
-            }
-          }
-        } ORDER BY ?kind ?x ?lab LIMIT 200
-        """.formatted(graph(),text,labels,scope("?ct",true),raw,scope("?ct",true),text,scope("?x",true));
   }
 
   String graph(){return iri(config.hLazy().graph().toString());}

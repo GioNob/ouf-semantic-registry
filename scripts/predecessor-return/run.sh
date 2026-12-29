@@ -83,11 +83,17 @@ create_app() {
     -e SPRING_CONFIG_ADDITIONAL_LOCATION=file:/fixture/application.properties \
     -e SPRING_FLYWAY_ENABLED=false -e MANAGEMENT_ENDPOINT_HEALTH_GROUP_CUTOVER_INCLUDE=livenessState,readinessState,db \
     "${test_db[@]}" \
-    -e OUF_SCHEMA_GOV_ENABLED=true -e OUF_DISCOVERY_WORKER_ENABLED=true -e OUF_DISCOVERY_WORKER_DELAY=500ms \
-    -e OUF_SCHEMA_GOV_GATEWAY_BASE_URL=https://127.0.0.1:9443 -e OUF_SCHEMA_GOV_SEARCH_PATH=/search -e OUF_SCHEMA_GOV_FETCH_PATH=/fetch \
-    -e OUF_SCHEMA_GOV_GATEWAY_AUTH_ENABLED=true -e OUF_SCHEMA_GOV_TOKEN_ENDPOINT=https://127.0.0.1:9443/token \
-    -e OUF_SCHEMA_GOV_CLIENT_ID=semantic-ci -e OUF_SCHEMA_GOV_CLIENT_SECRET_FILE=/fixture/provider \
-    -e OUF_SCHEMA_GOV_WORKLOAD_SCOPE=fixture.invoke \
+    -e OUF_DISCOVERY_WORKER_ENABLED=true -e OUF_DISCOVERY_WORKER_DELAY=500ms \
+    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_ID=first -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_NAME=Fixture \
+    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_AUTHORITY=HIGH -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_ORDER=1 \
+    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_PROFILE=sparql-v1 -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_GATEWAYBASEURL=https://127.0.0.1:9443 \
+    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_SEARCHPATH=/search -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_FETCHPATH=/fetch \
+    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_HLAZY_GRAPH=https://catalog.example/graph \
+    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_NAMESPACEPREFIXES=https://w3id.org/italia/onto/ \
+    -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_PROBETERM=latitudine -e OUF_SEMANTIC_PROVIDERS_CATALOGS_0_PROBERESOURCE=https://w3id.org/italia/onto/CLV/lat \
+    -e OUF_LIVE_CATALOG_GATEWAY_AUTH_ENABLED=true -e OUF_LIVE_CATALOG_TOKEN_ENDPOINT=https://127.0.0.1:9443/token \
+    -e OUF_LIVE_CATALOG_CLIENT_ID=semantic-ci -e OUF_LIVE_CATALOG_CLIENT_SECRET_FILE=/fixture/provider \
+    -e OUF_LIVE_CATALOG_WORKLOAD_SCOPE=fixture.invoke \
     -e JAVA_TOOL_OPTIONS='-Djavax.net.ssl.trustStore=/fixture/trust.p12 -Djavax.net.ssl.trustStorePassword=fixture-only' \
     "$@" "$image" >/dev/null
 }
@@ -103,7 +109,7 @@ exhausted_retry_after() {
   # V28 stores the provider hold separately from the finite value read by old images.
   sql "select i.incident_id,d.generation,r.budget_deadline
     from ouf_sem.discovery_request r
-    join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id='SCHEMA_GOV_IT'
+    join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id='first'
     join ouf_sem.discovery_incident i using (incident_id)
     where r.request_id='$retry_after_request' and r.state in ('PENDING','FAILED')
       and r.recovery_state='PAUSED_EXHAUSTED' and r.attempt_count=1 and r.lease_until is null
@@ -242,7 +248,7 @@ no_legacy_claims() {
   [[ "$(sql "select ouf_sem.discovery_quiescent() from ouf_sem.discovery_frame
     where generation=1 and state='ACTIVE' and configuration_digest='LEGACY'")" == t ]]
   # Probe both historical ABIs without committing a claim even on regression.
-  [[ "$(sql "begin; select count(*) from ouf_sem.claim_discovery_owner_job(array['SCHEMA_GOV_IT']::text[]);
+  [[ "$(sql "begin; select count(*) from ouf_sem.claim_discovery_owner_job(array['first']::text[]);
     select count(*) from ouf_sem.claim_discovery_job('ci-predecessor',120); rollback")" == $'0\n0' ]]
 }
 frame_jobs() {

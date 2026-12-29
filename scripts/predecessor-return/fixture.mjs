@@ -12,7 +12,7 @@ const classLabels = {
   POIState: 'Stato del Punto di Interesse',
 };
 export const classes = Object.keys(classLabels);
-export const retryAfterIntent = 'retryafterd080';
+export const retryAfterIntent = 'attesa';
 export const retryAfterSubject = 'retry-after-agent';
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const encoded = value => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -102,6 +102,11 @@ function serve() {
   createServer({key: readFileSync('/private/tls.key'), cert: readFileSync('/private/tls.crt')}, async (req, res) => {
     const url = new URL(req.url, issuer);
     function reply(status, body, type = 'application/json') {
+      if (url.pathname === '/search' || url.pathname === '/fetch') {
+        res.setHeader('X-OUF-Catalog', 'first');
+        res.setHeader('X-OUF-Authority', 'HIGH');
+        if (url.pathname === '/fetch') res.setHeader('X-OUF-RDF-Scope', 'OUTGOING_ASSERTED_SUBJECT_TRIPLES');
+      }
       res.writeHead(status, {'content-type': type});
       res.end(Buffer.isBuffer(body) ? body : JSON.stringify(body));
     }
@@ -130,7 +135,7 @@ function serve() {
           !(query.includes('"punto di interesse"') || (query.includes('"punto"') && query.includes('"interesse"'))))
         return reply(400, {error: 'Unexpected D-080 search query'});
       if (query.includes('?legacyMatch') &&
-          (!query.includes('FROM <https://github.com/italia/daf-ontologie-vocabolari-controllati>') ||
+          (!query.includes('FROM <https://catalog.example/graph>') ||
            !query.includes('STRSTARTS(STR(?resource), "https://w3id.org/italia/onto/")') ||
            !query.includes('ORDER BY DESC(?score)')))
         return reply(400, {error: 'Unexpected scoped D-080 search query'});

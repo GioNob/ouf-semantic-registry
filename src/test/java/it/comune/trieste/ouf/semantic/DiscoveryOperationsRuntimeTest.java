@@ -37,8 +37,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties={
     "ouf.semantic.discovery-worker.enabled=false",
-    "ouf.semantic.providers.source-policy=NATIONAL_THEN_MIRROR",
-    "ouf.semantic.providers.schema-gov.enabled=false",
+    "ouf.semantic.providers.source-policy=MIRROR_THEN_LIVE",
+    "ouf.semantic.providers.catalogs=",
     "ouf.semantic.discovery-recovery.operations-tenant=tenant-a",
     "ouf.semantic.discovery-recovery.operator-role=fixture-operator",
     "ouf.semantic.discovery-recovery.budget=70s",
@@ -405,7 +405,7 @@ class DiscoveryOperationsRuntimeTest {
   private DiscoveryService worker(SemanticDiscoveryProvider provider) {
     var configured=inventory.stream().map(p->p instanceof OpsProvider?provider:p).toList();
     var replica=new DiscoveryService(db,configured,parser,json,tx,build,capacity,
-        DiscoverySourcePolicy.NATIONAL_THEN_MIRROR,policy,frameId);
+        DiscoverySourcePolicy.MIRROR_THEN_LIVE,policy,frameId);
     replica.initializeFrame();
     return replica;
   }

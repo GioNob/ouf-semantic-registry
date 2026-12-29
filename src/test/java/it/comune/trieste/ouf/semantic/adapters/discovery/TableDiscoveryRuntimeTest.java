@@ -26,7 +26,7 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 @SpringBootTest(properties = {"ouf.semantic.review-batch.enabled=true", "ouf.semantic.discovery-worker.enabled=false",
-    "ouf.semantic.providers.schema-gov.enabled=false", "ouf.authorization.ths.public-origin=https://ths.example.test"})
+    "ouf.semantic.providers.catalogs=", "ouf.authorization.ths.public-origin=https://ths.example.test"})
 @Import(TableDiscoveryRuntimeTest.Fixture.class)
 class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedDiscoveryContext {
   private static final String CLV = OntopiaSnapshot.ONTO + "CLV/dt6-" + UUID.randomUUID() + "/";

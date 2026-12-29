@@ -4,11 +4,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Query;
 import java.util.*;
 
-final class SchemaGovRanking {
+final class LiveCatalogRanking {
   record Match(String uri,double score,String label,String language,String reason,String artifactType) {
-    List<String> reasons(){
-      String source=label.isEmpty()?"schema.gov.it SPARQL match":"label: "+label+(language.isEmpty()?"":" ["+language+"]");
-      return List.of(source,reason+" (score "+score+")");
+    List<String> reasons(String name){
+      String source=label.isEmpty()?"Riscontro SPARQL":"label: "+label+(language.isEmpty()?"":" ["+language+"]");
+      return List.of(name,source,reason+" (score "+score+")");
     }
   }
 
@@ -18,7 +18,7 @@ final class SchemaGovRanking {
   }
 
   static List<Match> rank(JsonNode rows, Query query, int wordLimit, int minimum,
-      SchemaGovProperties.HLazy settings) {
+      LiveCatalogProperties.HLazy settings) {
     if (rows.size() > 50) throw invalid();
     var resources = new TreeMap<String, Resource>();
     for (var row : rows) {
@@ -42,7 +42,7 @@ final class SchemaGovRanking {
     var evidence = new DiscoveryLexicalRanking.Evidence(query, wordLimit);
     var weights = settings.scoring();
     double normalization = Math.max(1, weights.labelCoverage() + weights.labelPrecision());
-    // Reuse the national provider's existing weights and its normalized acceptance threshold.
+    // Reuse the catalog weights and its normalized acceptance threshold.
     var scoring = new DiscoveryLexicalRanking.Settings(settings.acceptThreshold()/(settings.acceptThreshold()+normalization),
         .94 * (weights.labelCoverage() + weights.labelPrecision()) / normalization,
         Math.min(.89, .89 * (weights.labelCoverage() + weights.localName()) / normalization),
@@ -67,6 +67,6 @@ final class SchemaGovRanking {
   }
 
   private static BoundedGatewayClient.ProviderFailure invalid() {
-    return new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
+    return new BoundedGatewayClient.ProviderFailure("LIVE_CATALOG_SPARQL_RESULT_INVALID");
   }
 }

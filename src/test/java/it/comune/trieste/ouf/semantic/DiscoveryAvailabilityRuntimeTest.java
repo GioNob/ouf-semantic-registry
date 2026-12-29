@@ -17,7 +17,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 
-@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs="})
 @AutoConfigureMockMvc
 class DiscoveryAvailabilityRuntimeTest extends DiscoveryInstallation {
   @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryJobService jobs;
@@ -57,14 +57,14 @@ class DiscoveryAvailabilityRuntimeTest extends DiscoveryInstallation {
   private UUID queued(DiscoveryService worker){
     return worker.request("CLASS","availability-test",List.of(),"availability-test");
   }
-  @Test void noProviderRejectsBeforePersistingAJob(){
-    long before=db.sql("select count(*) from ouf_sem.discovery_request").query(Long.class).single();
-    assertThatThrownBy(()->service().request("CLASS","teatro",List.of("it"),"caller"))
-      .isInstanceOf(DiscoveryService.ProviderUnavailable.class).hasMessage("SEM_DISCOVERY_NO_ENABLED_PROVIDER");
+  @Test void noProviderCompletesWithoutSchedulingOrWaiting(){
     var calls=new AtomicInteger();
-    assertThatThrownBy(()->service(provider(false,calls,false)).request("CLASS","teatro",List.of("it"),"caller"))
-      .isInstanceOf(DiscoveryService.ProviderUnavailable.class);
-    assertThat(db.sql("select count(*) from ouf_sem.discovery_request").query(Long.class).single()).isEqualTo(before);
+    for(var worker:List.of(service(),service(provider(false,calls,false)))){
+      var id=worker.request("CLASS","teatro",List.of("it"),"caller");
+      assertThat(jobs.status(id,"caller")).containsEntry("state","SUCCEEDED")
+          .containsEntry("completedCandidateCount",0).containsEntry("sourceProviderIds",List.of())
+          .doesNotContainKeys("errorCode","pollAfterSeconds");
+    }
     assertThat(calls).hasValue(0);
   }
   @Test void previouslyQueuedRequestFailsExplicitlyWhenAllProvidersAreDisabled(){
@@ -118,10 +118,10 @@ class DiscoveryAvailabilityRuntimeTest extends DiscoveryInstallation {
           .param("id",id).update();
     }
   }
-  @Test void authorizedNativeRequestReturns503ForDisabledProvider() throws Exception {
+  @Test void authorizedNativeRequestCompletesLocally() throws Exception {
     http.perform(post("/api/semantic/v1/discovery-requests").contentType("application/json")
       .content("{\"requestedArtifactType\":\"CLASS\",\"intent\":\"teatro\",\"preferredLanguages\":[\"it\"]}")
       .with(request->{it.comune.trieste.ouf.authorization.TestAuthorization.bind(request,"reader","SERVICE",Set.of("ouf.semantic.discovery"));return request;}))
-      .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("SEM_DISCOVERY_NO_ENABLED_PROVIDER"));
+      .andExpect(status().isOk()).andExpect(jsonPath("$.state").value("SUCCEEDED"));
   }
 }

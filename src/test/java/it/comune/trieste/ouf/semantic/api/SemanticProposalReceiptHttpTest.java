@@ -22,7 +22,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 
-@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false",
+@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs=",
     "ouf.authorization.ths.public-origin=https://ths.example.test","ouf.semantic.review-batch.enabled=false"})
 @AutoConfigureMockMvc
 @Import(SignedProposalFixture.Fixture.class)

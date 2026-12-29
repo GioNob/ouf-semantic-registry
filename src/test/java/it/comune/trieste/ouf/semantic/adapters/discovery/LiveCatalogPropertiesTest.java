@@ -11,18 +11,29 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.boot.test.context.TestConfiguration;
 
-class SchemaGovPropertiesTest {
+class LiveCatalogPropertiesTest {
   @TestConfiguration(proxyBeanMethods=false)
-  @EnableConfigurationProperties(SchemaGovProperties.class)
+  @EnableConfigurationProperties(LiveCatalogRegistry.Settings.class)
   static class Binding {}
 
-  private final ApplicationContextRunner context=new ApplicationContextRunner().withUserConfiguration(Binding.class);
-  private static final String PROPERTY="ouf.semantic.providers.schema-gov.namespace-prefixes=";
+  private final ApplicationContextRunner context=new ApplicationContextRunner().withUserConfiguration(Binding.class)
+      .withPropertyValues(entry(0,"first",2,"HIGH"));
+
+  static String[] entry(int index,String id,int order,String authority){
+    String prefix="ouf.semantic.providers.catalogs["+index+"].";
+    return Stream.of("id="+id,"order="+order,"name=Catalogo "+id,"authority="+authority,
+        "profile=sparql-v1","gateway-base-url=https://gateway.example",
+        "search-path=/catalogs/"+id+"/search","fetch-path=/catalogs/"+id+"/fetch",
+        "namespace-prefixes=https://example.test/","probe-resource=https://example.test/lat",
+        "probe-term=latitudine","h-lazy.graph=https://example.test/"+id)
+        .map(field->prefix+field).toArray(String[]::new);
+  }
+  private static final String PROPERTY="ouf.semantic.providers.catalogs[0].namespace-prefixes=";
 
   @Test void bindsBothDelimitersAndMatchesLiteralNonEmptySuffix(){
-    context.withPropertyValues(PROPERTY+"https://a.example.test/è/,https://b.example.test/v#").run(ctx->{
-      var cfg=ctx.getBean(SchemaGovProperties.class);
-      assertThat(cfg.maxSearchWords()).isEqualTo(8);
+    context.withPropertyValues("ouf.semantic.providers.catalogs[0].probe-resource=https://b.example.test/v#term",PROPERTY+"https://a.example.test/è/,https://b.example.test/v#").run(ctx->{
+      var cfg=ctx.getBean(LiveCatalogRegistry.Settings.class).catalogs().getFirst();
+      assertThat(cfg.maxSearchWords()).isEqualTo(3);
       assertThat(cfg.minMatchedWords()).isEqualTo(2);
       assertThat(cfg.admits("https://a.example.test/è/term")).isTrue();
       assertThat(cfg.admits("https://b.example.test/v#term")).isTrue();
@@ -34,21 +45,21 @@ class SchemaGovPropertiesTest {
 
   @Test void bindsWordLimitAndThresholdOverrides(){
     context.withPropertyValues(PROPERTY+"https://example.test/",
-        "ouf.semantic.providers.schema-gov.max-search-words=3",
-        "ouf.semantic.providers.schema-gov.min-matched-words=1").run(ctx->{
-      var cfg=ctx.getBean(SchemaGovProperties.class);
+        "ouf.semantic.providers.catalogs[0].max-search-words=3",
+        "ouf.semantic.providers.catalogs[0].min-matched-words=1").run(ctx->{
+      var cfg=ctx.getBean(LiveCatalogRegistry.Settings.class).catalogs().getFirst();
       assertThat(cfg.maxSearchWords()).isEqualTo(3);
       assertThat(cfg.minMatchedWords()).isOne();
     });
   }
 
   @Test void bindsInstallationGraphCacheQuotaAndScoring(){
-    String h="ouf.semantic.providers.schema-gov.h-lazy.";
+    String h="ouf.semantic.providers.catalogs[0].h-lazy.";
     context.withPropertyValues(PROPERTY+"https://example.test/",
         h+"graph=https://example.test/graph",h+"profile-ttl=12h",h+"max-queries=4",
         h+"metadata-prefixes=https://example.test/metadata#",h+"accept-threshold=5.1",
         h+"local-threshold=6.0",h+"scoring.label-coverage=4.0").run(ctx->{
-      var config=ctx.getBean(SchemaGovProperties.class).hLazy();
+      var config=ctx.getBean(LiveCatalogRegistry.Settings.class).catalogs().getFirst().hLazy();
       assertThat(config.graph()).hasToString("https://example.test/graph");
       assertThat(config.profileTtl()).isEqualTo(java.time.Duration.ofHours(12));
       assertThat(config.maxQueries()).isEqualTo(4);
@@ -71,8 +82,8 @@ class SchemaGovPropertiesTest {
     String base="https://example.test/";
     String longest=base+"a".repeat(2047-base.length())+"/";
     var values=Stream.concat(Stream.of(longest),IntStream.range(1,32).mapToObj(i->base+i+"/")).toList();
-    context.withPropertyValues(PROPERTY+String.join(",",values)).run(ctx->
-        assertThat(ctx.getBean(SchemaGovProperties.class).namespacePrefixes()).containsExactlyElementsOf(values));
+    context.withPropertyValues(PROPERTY+String.join(",",values),"ouf.semantic.providers.catalogs[0].probe-resource=https://example.test/1/term").run(ctx->
+        assertThat(ctx.getBean(LiveCatalogRegistry.Settings.class).catalogs().getFirst().namespacePrefixes()).containsExactlyElementsOf(values));
   }
 
   @ParameterizedTest @MethodSource("invalidSettings")

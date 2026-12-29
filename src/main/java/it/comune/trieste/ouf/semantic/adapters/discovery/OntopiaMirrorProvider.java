@@ -82,6 +82,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     labelSources = sources;
   }
 
+  @Override public String displayName() { return "Copia OntoPiA"; }
   @Override public String providerId() { return ID; }
   @Override public String configurationIdentity(){
     return config.toString()+"|"+checkpointIdentity()+"|"+rejection;
@@ -164,7 +165,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     if (corpus == null) return empty(DiscoveryLexicalRanking.NO_CANDIDATE, "Il tipo richiesto è assente nella release locale.");
     var evidence = new DiscoveryLexicalRanking.Evidence(query, 16);
     OntopiaIndex.Profile profile = null;
-    if (query.context().rowClass() != null && SchemaGovHLazy.dataColumn(query)) {
+    if (query.context().rowClass() != null && LiveCatalogHLazy.dataColumn(query)) {
       String row = query.context().rowClassUri() == null
           ? index.resolve(query.context().rowClass(), config::admits)
           : index.resolve(query.context().rowClassUri().toString(), config::admits);
@@ -301,7 +302,7 @@ public class OntopiaMirrorProvider implements NamespaceFilteredDiscoveryProvider
     return new Candidate(definition.uri(), source, definition.type().name(), "HIGH",
         score, reasons, gaps,
         definition.rdf().getBytes(StandardCharsets.UTF_8), "application/n-triples",
-        companion(entry).getBytes(StandardCharsets.UTF_8), Map.copyOf(labels));
+        companion(entry).getBytes(StandardCharsets.UTF_8), Map.copyOf(labels),providerId(),displayName());
   }
 
   String tableContentHash(OntopiaIndex.Entry entry) {

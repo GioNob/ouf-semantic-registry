@@ -6,7 +6,7 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
 @ConfigurationProperties("ouf.semantic.discovery-capacity")
 public record ProviderCapacityProfile(
     @DefaultValue("default") String installationId,
-    @DefaultValue("SCHEMA_GOV_IT") String logicalProviderId,
+    @DefaultValue("live") String logicalProviderId,
     @DefaultValue("1") String profileVersion,
     @DefaultValue("1") int providerSlots,
     @DefaultValue("1") int installationProviderInFlight,
@@ -20,8 +20,13 @@ public record ProviderCapacityProfile(
         || reconciliationTimeoutSeconds > 86400 || slotWaitMaxSeconds < 1 || slotWaitMaxSeconds > 120)
       throw new IllegalArgumentException("DISCOVERY_CAPACITY_CONFIG_INVALID");
   }
+  ProviderCapacityProfile forProvider(it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider provider) {
+    if(!(provider instanceof it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.GatewayCatalog catalog))return this;
+    return new ProviderCapacityProfile(installationId,provider.providerId(),profileVersion,providerSlots,
+        Math.min(installationProviderInFlight,catalog.concurrency()),slotMaxSeconds,reconciliationTimeoutSeconds,slotWaitMaxSeconds);
+  }
   static ProviderCapacityProfile defaults() {
-    return new ProviderCapacityProfile("default","SCHEMA_GOV_IT","1",1,1,60,300,30);
+    return new ProviderCapacityProfile("default","live","1",1,1,60,300,30);
   }
   private static boolean identifier(String value) {
     return value != null && value.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}");

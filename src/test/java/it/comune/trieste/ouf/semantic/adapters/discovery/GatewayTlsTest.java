@@ -67,7 +67,7 @@ class GatewayTlsTest {
   }
 
   @ParameterizedTest @ValueSource(booleans = {false, true})
-  void schemaGovKeepsOneClientPerSend(boolean configured) throws Exception {
+  void liveCatalogKeepsOneClientPerSend(boolean configured) throws Exception {
     var first = bundle();
     var next = bundle();
     if (configured) bundles.registerBundle("ingresso", first);

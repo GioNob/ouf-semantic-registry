@@ -30,9 +30,19 @@ final class OntologyProvenance {
   int namespaceExcluded(){return namespaceExcluded;}
 
   Description inspect(String uri,BoundedGatewayClient.Response description){
+    return inspect(uri,description,false);
+  }
+
+  Description inspectOutgoing(String uri,BoundedGatewayClient.Response description){
+    return inspect(uri,description,true);
+  }
+
+  private Description inspect(String uri,BoundedGatewayClient.Response description,boolean outgoing){
     Model model=parser.model(description.body(),description.mediaType());
     try {
       var subject=model.getResource(uri);
+      if(outgoing && (model.isEmpty() || model.listSubjects().filterDrop(subject::equals).hasNext()))
+        throw new SafeRdfParser.UnsafeRdf("RDF_SUBJECT_MISMATCH");
       var labels=new TreeMap<String,String>();
       subject.listProperties(RDFS.label).forEachRemaining(s->{
         if(s.getObject().isLiteral()){
@@ -102,7 +112,7 @@ final class OntologyProvenance {
     catch(BoundedGatewayClient.ProviderFailure failure){
       if(failure.decision().kind()==ProviderFailurePolicy.Kind.INTERRUPTED || Thread.currentThread().isInterrupted())throw failure;
       String code=failure.decision().code();
-      if(Set.of("PROVIDER_TLS_UNPROVEN","PROVIDER_CERTIFICATE_REVOKED","PROVIDER_UNAVAILABLE","PROVIDER_TIMEOUT").contains(code))throw failure;
+      if(Set.of("GATEWAY_ORIGIN_VIOLATION","PROVIDER_TLS_UNPROVEN","PROVIDER_CERTIFICATE_REVOKED","PROVIDER_UNAVAILABLE","PROVIDER_TIMEOUT").contains(code))throw failure;
       if(failure.decision().kind()==ProviderFailurePolicy.Kind.TRANSIENT)
         traffic.optionalBackoff(code,failure.decision().retryAfter());
       if(code.equals("PROVIDER_HTTP_429_RETRY_AFTER_INVALID"))throw failure;

@@ -36,7 +36,7 @@ public class DiscoveryOperations {
   public Snapshot snapshot(int limit) {
     var rows = db.sql("""
         select d.dependency_id,d.provider_id,d.state,d.generation,d.attempts,d.cumulative_attempts,
-          case when d.state in ('BLOCKED','PAUSED_EXHAUSTED') then %s else d.next_attempt_at end as next_attempt_at,
+          case when d.state='RETRY_WAIT' then coalesce(d.next_attempt_at,%s) end as next_attempt_at,
           d.budget_deadline,i.incident_id,i.code,i.first_seen_at,i.last_seen_at,
           case when isfinite(d.retry_not_before) then d.retry_not_before end as retry_not_before,
           coalesce(not isfinite(d.retry_not_before),false) as retry_hold_indefinite,

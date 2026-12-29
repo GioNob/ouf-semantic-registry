@@ -22,10 +22,9 @@ public class DiscoveryJobService {
   public enum RecoveryState { ACTIVE, RETRY_WAIT, PAUSED_EXHAUSTED, BLOCKED, CANCELLED }
   private final JdbcClient db;
   private final DiscoveryService discovery;
-  private final List<SemanticDiscoveryProvider> providers;
   private final ObjectMapper json;
   public DiscoveryJobService(JdbcClient db,DiscoveryService discovery,List<SemanticDiscoveryProvider> providers,ObjectMapper json){
-    this.db=db;this.discovery=discovery;this.providers=List.copyOf(providers);this.json=json;
+    this.db=db;this.discovery=discovery;this.json=json;
   }
   @Transactional
   public Map<String,Object> request(String type,String intent,List<String> languages,String actor,String key){
@@ -57,11 +56,10 @@ public class DiscoveryJobService {
     db.sql("select pg_advisory_xact_lock(hashtextextended(?,0))").param(actor+":"+keyHash).query().singleRow();
     var previous=existing(actor,keyHash);
     if(!previous.isEmpty())return replay(previous.getFirst(),request,actor);
-    var policy=discovery.requestPolicy(context);
+    var policy=discovery.requestPolicy(type,intent,context,selfcheck!=null);
     if(selfcheck!=null)policy.put("selfcheck",selfcheck);
-    var legacyIds=discovery.rollbackProviderIds();
-    policy.put("legacyProviderIds",legacyIds);
-    policy.put("requestFingerprint",fingerprintV2(request));
+    var fingerprint=fingerprintV2(request);
+    policy.put("requestFingerprint",fingerprint);
     UUID id=UUID.randomUUID();
     var inserted=db.sql("""
         insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,preferred_languages,state,
@@ -72,8 +70,9 @@ public class DiscoveryJobService {
         """)
       .param("id",id).param("type",type).param("intent",intent).param("languages",languages.toArray(String[]::new))
       .param("policy",write(policy))
-      .param("actor",actor).param("key",keyHash).param("fingerprint",legacyFingerprint(request,legacyIds))
+      .param("actor",actor).param("key",keyHash).param("fingerprint",fingerprint.get("sha256"))
       .query(UUID.class).list();
+    if(!inserted.isEmpty())discovery.completeLocalOnly(id,actor,policy);
     return inserted.isEmpty()?replay(existing(actor,keyHash).getFirst(),request,actor):status(id,actor);
   }
   private record RequestIdentity(String type,String intent,List<String> languages,SemanticDiscoveryProvider.Context context){
@@ -85,33 +84,6 @@ public class DiscoveryJobService {
   }
   private Map<String,Object> fingerprintV2(RequestIdentity request){
     return Map.of("version",2,"sha256",hash(write(request.arguments())));
-  }
-  private String legacyFingerprint(RequestIdentity request,List<String> ids){
-    var args=request.arguments();
-    args.add(3,ids);
-    return hash(write(args));
-  }
-  private boolean matchesStoredIds(JsonNode stored,RequestIdentity request,Object column){
-    if(!stored.isArray())return false;
-    var ids=new ArrayList<String>();
-    for(var node:stored){
-      String id=node.textValue();
-      if(id==null || id.isBlank() || DiscoverySourcePolicy.mirrorId(id)
-          || (!ids.isEmpty() && ids.getLast().compareTo(id)>0))return false;
-      ids.add(id);
-    }
-    return legacyFingerprint(request,ids).equals(column);
-  }
-  private boolean matchesHistoricalSelection(RequestIdentity request,Object column){
-    // Unversioned rows have no ID list. Only complete selections from a known
-    // policy and inventory are provable. #85 could never admit an empty one.
-    for(var selection:DiscoverySourcePolicy.values()){
-      for(boolean mirrorEnabled:List.of(false,true)){
-        var ids=selection.legacyIds(providers,mirrorEnabled);
-        if(!ids.isEmpty() && legacyFingerprint(request,ids).equals(column))return true;
-      }
-    }
-    return false;
   }
   private List<Map<String,Object>> existing(String actor,String key){
     return db.sql("""
@@ -131,13 +103,9 @@ public class DiscoveryJobService {
           || !json.readTree((String)row.get("languages")).equals(json.valueToTree(request.languages()))
           || !Objects.equals(policy.get("discoveryContext"),
               request.context().present()?json.valueToTree(request.context()):null))return false;
-      var column=row.get("request_fingerprint");
-      if(policy.has("requestFingerprint")){
-        return policy.get("requestFingerprint").equals(json.valueToTree(fingerprintV2(request)))
-            && matchesStoredIds(policy.path("legacyProviderIds"),request,column);
-      }
-      return !policy.has("admittedProviderIds") && !policy.has("legacyProviderIds")
-          && matchesHistoricalSelection(request,column);
+      var fingerprint=fingerprintV2(request);
+      return fingerprint.get("sha256").equals(row.get("request_fingerprint"))
+          && json.valueToTree(fingerprint).equals(policy.get("requestFingerprint"));
     }catch(com.fasterxml.jackson.core.JsonProcessingException invalid){
       return false;
     }
@@ -153,6 +121,8 @@ public class DiscoveryJobService {
           (e.detail_json->>'completedCandidateCount')::integer as completed_candidate_count,
           (e.detail_json->'sourceProviderIds')::text as source_provider_ids,
           coalesce((r.provider_policy->>'namespaceExcluded')::integer,0) as namespace_excluded_count,
+          (r.provider_policy->'localMatches')::text as local_matches,
+          (r.provider_policy->'catalogWaits')::text as catalog_waits,
           (r.provider_policy->'searchDiagnostics')::text as search_diagnostics,
           (select count(*) from ouf_sem.discovery_candidate c
            where c.request_id=r.request_id and c.expires_at>transaction_timestamp()) as candidate_count,
@@ -174,6 +144,17 @@ public class DiscoveryJobService {
     out.put("createdAt",row.get("created_at"));out.put("completedAt",row.get("completed_at"));out.put("candidateCount",row.get("candidate_count"));
     if(row.get("completed_candidate_count")!=null)out.put("completedCandidateCount",row.get("completed_candidate_count"));
     if(row.get("source_provider_ids") instanceof String ids)out.put("sourceProviderIds",DiscoveryService.sourceProviderIds(json,ids));
+    if(row.get("local_matches") instanceof String saved)out.put("localMatches",discovery.localMatches(saved));
+    if(row.get("catalog_waits") instanceof String waits){
+      try{
+        var messages=new LinkedHashMap<String,String>();
+        json.readTree(waits).fields().forEachRemaining(item->messages.put(item.getKey(),
+            "RETRY_WAIT".equals(item.getValue().asText())
+              ?"Catalogo in attesa. La ricerca riprende automaticamente se serve ancora."
+              :"Catalogo sospeso. Serve l'intervento di un operatore."));
+        if(!messages.isEmpty())out.put("catalogWaits",messages);
+      }catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID");}
+    }
     if(row.get("search_diagnostics") instanceof String diagnostics){
       try{out.put("searchDiagnostics",json.readTree(diagnostics));}
       catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalStateException("SEM_DISCOVERY_DIAGNOSTICS_INVALID",e);}
@@ -190,14 +171,13 @@ public class DiscoveryJobService {
              "ONTOPIA_INDEX_CHANGED","SEM_DISCOVERY_STATE_INVALID" -> code;
         case "PROVIDER_TLS_UNPROVEN","PROVIDER_UNAVAILABLE" -> "RETRY_WAIT".equals(row.get("recovery_state"))
             ?"SEM_DISCOVERY_DEPENDENCY_PAUSED":"SEM_DISCOVERY_PROVIDER_FAILED";
-        case "PROVIDER_HTTP_400","PROVIDER_REQUEST_REJECTED","SCHEMA_GOV_SPARQL_RESULT_INVALID",
+        case "PROVIDER_HTTP_400","PROVIDER_REQUEST_REJECTED","LIVE_CATALOG_SPARQL_RESULT_INVALID",
              "GATEWAY_AUTH_CONFIGURATION_INVALID" -> "SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED";
         case "PROVIDER_HTTP_429","PROVIDER_HTTP_429_RETRY_AFTER_INVALID" -> "SEM_DISCOVERY_RATE_LIMITED";
         default -> "SEM_DISCOVERY_PROVIDER_FAILED";
       };
       out.put("errorCode",publicCode);
-      if("RETRY_WAIT".equals(row.get("recovery_state")) &&
-          ("SEM_DISCOVERY_DEPENDENCY_PAUSED".equals(publicCode) || "PROVIDER_TIMEOUT".equals(code)))
+      if("RETRY_WAIT".equals(row.get("recovery_state")))
         out.put("errorMessage","Ricerca in attesa. OUF riproverà automaticamente.");
       if("SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED".equals(publicCode))
         out.put("errorMessage","Ricerca respinta dal provider di OUF per un errore di configurazione. Serve l’intervento dell’operatore.");

@@ -15,7 +15,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 
 @SpringBootTest(properties={
     "ouf.semantic.discovery-worker.enabled=false",
-    "ouf.semantic.providers.schema-gov.enabled=false"
+    "ouf.semantic.providers.catalogs="
 })
 class DatabaseBehaviorRuntimeTest {
   @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryService frameService;
@@ -95,10 +95,10 @@ class DatabaseBehaviorRuntimeTest {
           (candidate_id,request_id,provider_id,canonical_uri,source_location,
            artifact_type,provider_trust,score,normalized_payload,content_hash,
            media_type,content_bytes,expires_at)
-        values(:c,:r,'SCHEMA_GOV_IT',:uri,:uri,'CLASS','HIGH',0.9,'{}',:h,
+        values(:c,:r,'first',:uri,:uri,'CLASS','HIGH',0.9,'{}',:h,
                'text/turtle',:bytes,transaction_timestamp()+interval '1 hour')
         """).param("c",candidate).param("r",request)
-        .param("uri","https://schema.gov.it/test/"+candidate)
+        .param("uri","https://catalog.example/test/"+candidate)
         .param("h",sha256(payload)).param("bytes",payload).update();
 
     String semanticId="ouf:adopted:"+candidate;

@@ -1,7 +1,7 @@
 
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
-import static it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovSparql.*;
+import static it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogSparql.*;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.*;
@@ -11,20 +11,20 @@ import java.time.Instant;
 import java.util.*;
 import java.util.function.Function;
 
-/** Profile, value evidence and score_column from combined.py in the discovery spike. */
-final class SchemaGovHLazy {
+/** Catalog-local profile cache and ranking. */
+final class LiveCatalogHLazy {
   private static final String CLASS=OWL+"Class", OBJECT=OWL+"ObjectProperty", DATATYPE=OWL+"DatatypeProperty";
   private static final int MAX_PROFILE_ROWS=2000, MAX_CACHED_PROFILES=32;
   private static final Comparator<Scored> ORDER=Comparator.comparingDouble(Scored::raw).reversed()
       .thenComparing(item->item.term().uri());
-  private final SchemaGovProperties config;
-  private final SchemaGovProperties.HLazy settings;
-  private final SchemaGovProperties.Scoring weights;
-  private final SchemaGovSparql sparql;
+  private final LiveCatalogProperties config;
+  private final LiveCatalogProperties.HLazy settings;
+  private final LiveCatalogProperties.Scoring weights;
+  private final LiveCatalogSparql sparql;
   private final Clock clock;
   private final Map<ProfileKey,CachedProfile> profiles=new LinkedHashMap<>(16,.75f,true);
 
-  SchemaGovHLazy(SchemaGovProperties config,SchemaGovSparql sparql,Clock clock){
+  LiveCatalogHLazy(LiveCatalogProperties config,LiveCatalogSparql sparql,Clock clock){
     this.config=config;
     this.settings=config.hLazy();
     this.weights=settings.scoring();
@@ -39,19 +39,14 @@ final class SchemaGovHLazy {
     int sent();
   }
   static final class QueryLimit extends RuntimeException {}
-  record Result(List<SchemaGovRanking.Match> matches,SearchDiagnostics diagnostics){}
+  record Result(List<LiveCatalogRanking.Match> matches,SearchDiagnostics diagnostics){}
   private record Term(String uri,String type,List<String> labels,String comment,int hop,String range){}
   private record Profile(Map<String,Term> properties,Map<String,Term> classes){
     static final Profile EMPTY=new Profile(Map.of(),Map.of());
   }
   private record ProfileKey(String rowClass,boolean dataColumn){}
   private record CachedProfile(Profile profile,Instant expiresAt){}
-  private record Scored(Term term,double raw,ItalianDiscoveryText.Score text,double evidence,double adjustments){}
-  private record ValueEvidence(Map<String,Double> scores,Map<String,Term> classes,Set<String> rangeMatches){
-    static final ValueEvidence EMPTY=new ValueEvidence(Map.of(),Map.of(),Set.of());
-  }
-  private record ValueClass(String uri,String label,int words,boolean local){}
-
+  private record Scored(Term term,double raw,ItalianDiscoveryText.Score text,double adjustments){}
   boolean admits(String uri,boolean dataColumn){
     return config.admits(uri) && (!dataColumn || settings.metadataPrefixes().stream().noneMatch(uri::startsWith));
   }
@@ -62,7 +57,6 @@ final class SchemaGovHLazy {
     boolean dataColumn=dataColumn(query);
     var context=query.context();
     var pool=new HashMap<String,Term>();
-    var evidence=ValueEvidence.EMPTY;
     boolean profileKnown=false;
     boolean limited=false;
     boolean classUnresolved=false;
@@ -73,11 +67,7 @@ final class SchemaGovHLazy {
       profileKnown=rowClass!=null;
       profile.properties().values().stream().filter(term->supports(query,term.type())).forEach(term->pool.put(term.uri(),term));
       profile.classes().values().stream().filter(term->supports(query,term.type())).forEach(term->pool.put(term.uri(),term));
-      if(dataColumn && ItalianDiscoveryText.textSamples(context.sampleValues())){
-        evidence=valueEvidence(context.sampleValues(),profile,calls);
-        if(!profileKnown)evidence.classes().forEach(pool::putIfAbsent);
-      }
-      var local=rank(query,groups,pool,evidence,profileKnown);
+      var local=rank(query,groups,pool,profileKnown);
       if(!queryGroups.isEmpty() && (local.isEmpty() || !adequate(local.getFirst())
           || local.getFirst().raw()<settings.localThreshold())){
         var global=readText(calls.fullText(bif->sparql.text(queryGroups,types(query),dataColumn,bif)),dataColumn);
@@ -86,7 +76,7 @@ final class SchemaGovHLazy {
     }catch(QueryLimit exhausted){
       limited=true;
     }
-    var ranked=rank(query,groups,pool,evidence,profileKnown);
+    var ranked=rank(query,groups,pool,profileKnown);
     var matches=ranked.stream().filter(this::adequate).map(item->match(query,item)).toList();
     String code=null, explanation=null;
     if(limited){
@@ -94,10 +84,10 @@ final class SchemaGovHLazy {
       explanation="Raggiunto il limite di interrogazioni SPARQL. La ricerca è parziale.";
     }else if(matches.isEmpty()){
       code=DiscoveryLexicalRanking.NO_CANDIDATE;
-      explanation="Nessun termine OntoPiA raggiunge la soglia di accettazione o ha riscontri nei valori di esempio.";
+      explanation="Nessun termine raggiunge la soglia di accettazione.";
     }else if(classUnresolved){
       code="ROW_CLASS_UNRESOLVED";
-      explanation="La classe della riga non è stata risolta. I risultati provengono dalla ricerca globale o dai valori.";
+      explanation="La classe della riga non è stata risolta. I risultati provengono dalla ricerca globale.";
     }
     var low=ranked.stream().filter(item->!adequate(item) && diagnosticUri(item.term().uri())).limit(3)
         .map(item->new LowConfidence(item.term().uri(),normalize(item.raw()),"low_confidence")).toList();
@@ -105,7 +95,7 @@ final class SchemaGovHLazy {
   }
 
   private boolean adequate(Scored item){
-    return item.raw()>=settings.acceptThreshold() && (item.text().head() || item.evidence()>0);
+    return item.raw()>=settings.acceptThreshold() && item.text().head();
   }
 
   private static boolean diagnosticUri(String value){
@@ -149,7 +139,6 @@ final class SchemaGovHLazy {
 
   private String resolveClass(Context context,boolean dataColumn,Queries calls){
     if(context.rowClass()==null)return null;
-    if(context.rowClassUri()!=null)return admits(context.rowClass(),dataColumn)?context.rowClass():null;
     var queryGroups=ItalianDiscoveryText.groups(context.rowClass(),config.maxSearchWords());
     if(queryGroups.isEmpty())return null;
     var groups=ItalianDiscoveryText.rankingGroups(context.rowClass(),config.maxSearchWords());
@@ -228,86 +217,16 @@ final class SchemaGovHLazy {
     return result;
   }
 
-  private ValueEvidence valueEvidence(List<String> values,Profile profile,Queries calls){
-    var rows=calls.fullText(bif->sparql.values(values,bif));
-    if(rows.size()>200)throw invalid();
-    var scores=new HashMap<String,Double>();
-    var rangeMatches=new HashSet<String>();
-    var classes=new HashMap<String,Term>();
-    var ranges=new HashMap<String,List<String>>();
-    var rangeSamples=new HashMap<String,Set<String>>();
-    profile.properties().values().stream().filter(term->!term.range().isEmpty())
-        .forEach(term->ranges.computeIfAbsent(term.range(),r->new ArrayList<>()).add(term.uri()));
-    var best=new HashMap<String,ValueClass>();
-    var bySample=new LinkedHashMap<String,List<String>>();
-    for(String sample:values)bySample.put(sample,ItalianDiscoveryText.tokens(sample).stream()
-        .filter(word->!ItalianDiscoveryText.ignored(word)).toList());
-    var order=Comparator.comparingInt(ValueClass::words).thenComparing(item->!item.local())
-        .thenComparing(ValueClass::uri);
-    for(var row:rows){
-      String kind=required(row,"kind");
-      switch(kind){
-        case "concept","notation"->{
-          String type=required(row,"ct");
-          if(!admits(type,true))continue;
-          String label=required(row,"lab");
-          for(String property:ranges.getOrDefault(type,List.of())){
-            var covered=rangeSamples.computeIfAbsent(property,ignored->new HashSet<>());
-            for(String sample:values){
-              if("notation".equals(kind)?label.equals(sample):ItalianDiscoveryText.tokens(label).equals(ItalianDiscoveryText.tokens(sample)))
-                covered.add(sample);
-            }
-          }
-          scores.putIfAbsent(type,weights.conceptTypeEvidence());
-        }
-        case "class"->{
-          String uri=required(row,"x"),label=required(row,"lab");
-          if(!admits(uri,true))continue;
-          var words=ItalianDiscoveryText.tokens(label);
-          var candidate=new ValueClass(uri,label,words.size(),profile.classes().containsKey(uri));
-          bySample.forEach((sample,tokens)->{
-            if(!tokens.isEmpty() && tokens.stream().allMatch(token->ItalianDiscoveryText.matches(token,words))){
-              best.merge(sample,candidate,(a,b)->order.compare(a,b)<=0?a:b);
-            }
-          });
-        }
-        default->throw invalid();
-      }
-    }
-    rangeSamples.forEach((property,covered)->{
-      if(!covered.isEmpty()){
-        rangeMatches.add(property);
-        scores.merge(property,weights.rangeEvidence()*covered.size()/values.size(),Math::max);
-      }
-    });
-    for(String sample:values){
-      var item=best.get(sample);
-      if(item==null)continue;
-      scores.merge(item.uri(),weights.classValueCoverage()/values.size()
-          +(item.local()?weights.profileClassValueBonus():weights.globalClassValueBonus()),Double::sum);
-      classes.putIfAbsent(item.uri(),new Term(item.uri(),CLASS,List.of(item.label()),"",0,""));
-    }
-    return new ValueEvidence(scores,classes,rangeMatches);
-  }
-
-  private List<Scored> rank(Query query,List<ItalianDiscoveryText.Group> groups,Map<String,Term> pool,ValueEvidence evidence,
+  private List<Scored> rank(Query query,List<ItalianDiscoveryText.Group> groups,Map<String,Term> pool,
       boolean profileKnown){
-    boolean conceptValued=evidence.rangeMatches().stream().anyMatch(uri->pool.containsKey(uri) && OBJECT.equals(pool.get(uri).type()));
     var result=new ArrayList<Scored>();
-    var description=ItalianDiscoveryText.rankingGroups(
-        Objects.toString(query.context().description(),""),config.maxSearchWords());
-    var sampleType=DiscoveryLexicalRanking.sense(query.context().sampleValues());
     for(var term:pool.values()){
       var text=ItalianDiscoveryText.score(groups,term.labels(),term.comment(),term.uri(),weights);
-      double value=evidence.scores().getOrDefault(term.uri(),0.0);
-      if(text.raw()<=0 && value<=0)continue;
-      var secondary=ItalianDiscoveryText.score(description,term.labels(),term.comment(),term.uri(),weights);
-      double adjusted=text.raw()+weights.descriptionFactor()*secondary.raw()
-          +weights.sampleTypeWeight()*DiscoveryLexicalRanking.compatibility(
-              sampleType,term.range().isEmpty()?Set.of():Set.of(term.range()));
-      if(DATATYPE.equals(term.type()) && !conceptValued)adjusted+=weights.datatypeBonus();
+      if(text.raw()<=0)continue;
+      double adjusted=text.raw();
+      if(DATATYPE.equals(term.type()))adjusted+=weights.datatypeBonus();
       if(OBJECT.equals(term.type())){
-        adjusted+=conceptValued?weights.objectWithValuesBonus():-weights.objectWithoutValuesPenalty();
+        adjusted-=weights.objectWithoutValuesPenalty();
         if((OWL+"Thing").equals(term.range()))adjusted-=weights.inversePenalty();
       }
       if(term.hop()==0 && profileKnown)adjusted-=weights.outsideProfilePenalty();
@@ -317,22 +236,22 @@ final class SchemaGovHLazy {
           default->0;
         };
       }
-      double raw=adjusted+value;
-      result.add(new Scored(term,raw,text,value,adjusted-text.raw()));
+      double raw=adjusted;
+      result.add(new Scored(term,raw,text,adjusted-text.raw()));
     }
     return result.stream().sorted(ORDER).toList();
   }
 
-  private SchemaGovRanking.Match match(Query query,Scored item){
+  private LiveCatalogRanking.Match match(Query query,Scored item){
     var term=item.term();
     String type=CLASS.equals(term.type())?"CLASS":query.artifactType();
     var score=item.text();
     String reason=String.format(Locale.ITALIAN,
         "H_lazy %.3f, copertura label %.2f, precisione label %.2f, nome locale %.2f, commento %.2f, "
-            +"testa %s, correzioni tipo/profilo %+.2f, evidenza valori %.2f",
+            +"testa %s, correzioni tipo/profilo %+.2f",
         item.raw(),score.labelCoverage(),score.labelPrecision(),score.localName(),score.comment(),
-        score.head()?"presente":"assente",item.adjustments(),item.evidence());
-    return new SchemaGovRanking.Match(term.uri(),normalize(item.raw()),term.labels().stream().findFirst().orElse(""),"",reason,type);
+        score.head()?"presente":"assente",item.adjustments());
+    return new LiveCatalogRanking.Match(term.uri(),normalize(item.raw()),term.labels().stream().findFirst().orElse(""),"",reason,type);
   }
 
   private double normalize(double raw){
@@ -347,6 +266,6 @@ final class SchemaGovHLazy {
     return value;
   }
   private static BoundedGatewayClient.ProviderFailure invalid(){
-    return new BoundedGatewayClient.ProviderFailure("SCHEMA_GOV_SPARQL_RESULT_INVALID");
+    return new BoundedGatewayClient.ProviderFailure("LIVE_CATALOG_SPARQL_RESULT_INVALID");
   }
 }

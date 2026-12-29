@@ -17,7 +17,7 @@ import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
 @SpringBootTest(properties={
     "ouf.semantic.discovery-worker.enabled=false",
-    "ouf.semantic.providers.schema-gov.enabled=false"
+    "ouf.semantic.providers.catalogs="
 })
 @AutoConfigureMockMvc
 class HttpApiRuntimeTest {

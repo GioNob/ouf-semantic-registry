@@ -30,7 +30,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.support.TransactionTemplate;
 
-@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs="})
 @AutoConfigureMockMvc
 class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.DiscoveryInstallation {
   static final String NS="https://terms.example.test/";
@@ -46,14 +46,14 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
   @Autowired MeterRegistry meters;
   @Autowired MockMvc http;
   HttpServer gateway;
-  SchemaGovProperties cfg;
+  LiveCatalogProperties cfg;
 
   @BeforeEach void start() throws IOException {
     gateway=HttpServer.create(new InetSocketAddress("localhost",0),0);
     gateway.start();
     var base=URI.create("http://localhost:"+gateway.getAddress().getPort());
-    cfg=new SchemaGovProperties(true,base,"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(2),
-        8192,8,1,Duration.ofMillis(100),3,Duration.ofSeconds(30),List.of(NS));
+    cfg=CatalogFixture.config(base,"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(2),
+        8192,8,List.of(NS));
   }
 
   @AfterEach void stop(){
@@ -61,12 +61,12 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
   }
 
   DiscoveryService worker(BoundedGatewayClient client){
-    var provider=new SchemaGovProvider(cfg,client,json,Clock.systemUTC());
+    var provider=new LiveCatalogProvider(cfg,client,json,Clock.systemUTC());
     return new DiscoveryService(db,List.of(provider),parser,json,tx);
   }
   DiscoveryService worker(){return worker(new BoundedGatewayClient(cfg.connectTimeout()));}
   UUID queue(DiscoveryService worker){
-    UUID id=worker.request("CLASS","fixture",List.of(),actor);
+    UUID id=worker.request("CLASS","fixture",List.of(),actor,CatalogFixture.terms("fixture"));
     db.sql("update ouf_sem.discovery_request set created_at=timestamp '1800-01-01' where request_id=?").param(id).update();
     return id;
   }
@@ -87,6 +87,9 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
     try(x){
       byte[] bytes=body.getBytes(UTF_8);
       x.getResponseHeaders().add("Content-Type",type);
+      x.getResponseHeaders().set("X-OUF-Catalog","first");
+      x.getResponseHeaders().set("X-OUF-Authority","HIGH");
+      x.getResponseHeaders().set("X-OUF-RDF-Scope","OUTGOING_ASSERTED_SUBJECT_TRIPLES");
       x.sendResponseHeaders(200,bytes.length);
       x.getResponseBody().write(bytes);
     }
@@ -110,8 +113,8 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
   }
 
   @Test void idleProbeDefersAtCapacityThenChargesBothCallsAfterReconciliation(){
-    cfg=new SchemaGovProperties(true,cfg.gatewayBaseUrl(),"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(3),
-        8192,1,1,Duration.ofMillis(100),3,Duration.ofSeconds(30),List.of("https://w3id.org/italia/onto/"));
+    cfg=CatalogFixture.config(cfg.gatewayBaseUrl(),"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(3),
+        8192,1,List.of("https://w3id.org/italia/onto/"));
     gateway.createContext("/search",x->{
       if(searches.incrementAndGet()==1){
         try(x){x.sendResponseHeaders(401,-1);}
@@ -160,7 +163,7 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
     assertThat(db.sql("""
         select s.status from ouf_sem.discovery_dependency d cross join lateral
           ouf_sem.acquire_discovery_slot(d.incident_id,0,d.provider_id,d.generation,
-            'default','SCHEMA_GOV_IT','1',1,60,300,30,gen_random_uuid(),true,true) s
+            'default','first','1',1,60,300,30,gen_random_uuid(),true,true) s
         """).query(String.class).single()).isEqualTo("ACQUIRED");
     assertThat(db.sql("""
         select outcome='RESERVED' and expires_at<=clock_timestamp()+interval '60 seconds'

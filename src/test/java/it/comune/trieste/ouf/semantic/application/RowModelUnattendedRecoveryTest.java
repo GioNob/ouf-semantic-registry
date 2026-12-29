@@ -19,7 +19,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** D-155: what can pass passes without a person, across restarts and beyond every former limit. */
-@SpringBootTest(properties = {"ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.providers.schema-gov.enabled=false"})
+@SpringBootTest(properties = {"ouf.semantic.discovery-worker.enabled=false", "ouf.semantic.providers.catalogs="})
 class RowModelUnattendedRecoveryTest {
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;

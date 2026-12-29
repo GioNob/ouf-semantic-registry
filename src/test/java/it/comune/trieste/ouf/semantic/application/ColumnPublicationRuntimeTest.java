@@ -16,7 +16,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @SpringBootTest(properties={"ouf.semantic.row-model.live-catalog=true","ouf.semantic.column-meaning-enabled=true",
-    "ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+    "ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs="})
 class ColumnPublicationRuntimeTest extends IsolatedDiscoveryContext {
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;

@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.semantic.application;
 
 import java.time.OffsetDateTime;
+import it.comune.trieste.ouf.semantic.adapters.discovery.ProviderFailurePolicy;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Route;
 import java.util.*;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -230,7 +231,7 @@ final class DiscoveryRecovery {
         from ouf_sem.discovery_request r
         where r.recovery_state in ('ACTIVE','RETRY_WAIT') and r.next_attempt_at<=clock_timestamp()
           and (r.state='PENDING' or (r.state='RUNNING' and r.lease_until<=clock_timestamp()))
-          and (r.state='RUNNING' or exists(select from ouf_sem.discovery_dependency own where own.active_request=r.request_id)
+          and (:independent or r.state='RUNNING' or exists(select from ouf_sem.discovery_dependency own where own.active_request=r.request_id)
             or not exists (
               select from ouf_sem.discovery_dependency d
               left join ouf_sem.discovery_request live on live.request_id=d.active_request
@@ -253,6 +254,7 @@ final class DiscoveryRecovery {
                         and a.completed_at is null and a.outcome is null)))))
         order by r.created_at,r.request_id for update of r skip locked limit 1
         """.formatted(STEP_DIGEST)).param("providers",required).param("fallback",fallback)
+        .param("independent",required.length>(fallback?2:1))
         .param("mirror",it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.ID).query().listOfRows();
     if(rows.isEmpty())return null;
     Job job=new Job(rows.getFirst());
@@ -369,12 +371,8 @@ final class DiscoveryRecovery {
     return true;
   }
 
-  // Idle probes and the next search share the same admission time. A search may start once the longest local wait has
-  // passed. Proven recovery closes the incident, another failure restarts the wait. Retry-After stays binding, except
-  // an unrepresentable one, which would never end: that is checked once a day. No decision is recorded here.
   static final String PROBE_AT="""
-      case when isfinite(d.retry_not_before) is false then i.last_seen_at+interval '24 hours'
-        else greatest(d.retry_not_before,i.last_seen_at+make_interval(secs=>:cap)) end
+      greatest(d.next_attempt_at,d.retry_not_before,i.last_seen_at+make_interval(secs=>:cap))
       """;
 
   // Same transaction as finish_owner_dependency, while the dependency is still locked.
@@ -422,49 +420,59 @@ final class DiscoveryRecovery {
     return true;
   }
 
-  // Suspended -> reserved until retry_not_before -> suspended or healthy.
-  // A crash consumes the interval. No request or recovery budget is reopened by a failed probe.
+  // A probe spends one attempt from the same incident, including on process loss.
   Probe reserveProbe(String provider){
     return db.sql("""
         with candidate as (
           select d.dependency_id,i.failed_route from ouf_sem.discovery_dependency d
           join ouf_sem.discovery_incident i on i.incident_id=d.incident_id
-          where d.provider_id=:provider and (d.state in ('BLOCKED','PAUSED_EXHAUSTED')
-            or (d.state='RETRY_WAIT' and d.next_attempt_at is null))
+          where d.provider_id=:provider and d.state='RETRY_WAIT'
+            and d.attempts<d.recovery_attempt_limit and d.budget_deadline>clock_timestamp()
             and d.active_request is null and d.busy_until is null and i.state='OPEN'
             and (i.code ~ '^PROVIDER_HTTP_5[0-9]{2}$' or i.code in ('PROVIDER_HTTP_408','PROVIDER_HTTP_425',
-              'PROVIDER_HTTP_429','PROVIDER_TIMEOUT','PROVIDER_UNAVAILABLE',
-              'PROVIDER_HTTP_401','PROVIDER_HTTP_403','GATEWAY_TOKEN_INVALID'))
+              'PROVIDER_HTTP_429','PROVIDER_TIMEOUT','PROVIDER_UNAVAILABLE'))
             and %s<=clock_timestamp()
           order by i.last_seen_at,d.dependency_id limit 1 for update of d skip locked
+        ), reserved as (
+          update ouf_sem.discovery_dependency d set generation=generation+1,
+            attempts=attempts+1,cumulative_attempts=cumulative_attempts+1,
+            retry_not_before=least(d.budget_deadline,clock_timestamp()+make_interval(secs=>:cap))
+          from candidate c where c.dependency_id=d.dependency_id returning d.incident_id,d.generation,c.failed_route
         )
-        update ouf_sem.discovery_dependency d set generation=generation+1,
-          retry_not_before=clock_timestamp()+make_interval(secs=>:cap)
-        from candidate c where c.dependency_id=d.dependency_id returning d.incident_id,d.generation,c.failed_route
+        update ouf_sem.discovery_incident i set attempts=attempts+1
+        from reserved r where i.incident_id=r.incident_id returning r.incident_id,r.generation,r.failed_route
         """.formatted(PROBE_AT)).param("provider",provider).param("cap",policy.backoffCap().getSeconds())
         .query((rs,n)->new Probe(rs.getObject(1,UUID.class),rs.getLong(2),
             rs.getString(3)==null?null:Route.valueOf(rs.getString(3)))).optional().orElse(null);
   }
 
-  void finishProbe(Probe probe,String code,long delay){
+  void finishProbe(Probe probe, String code,long delay){
     boolean healthy=code==null;
+    boolean retry=!healthy && ProviderFailurePolicy.code(code)
+        .kind()==ProviderFailurePolicy.Kind.TRANSIENT;
     int changed=db.sql("""
-        update ouf_sem.discovery_dependency set
-          state=case when :ok then 'HEALTHY'
-            when state='RETRY_WAIT' and ouf_sem.discovery_operator_recoverable('PAUSED_EXHAUSTED',:code)
-              then 'PAUSED_EXHAUSTED'
-            when state='RETRY_WAIT' then 'BLOCKED' else state end,
+        with due as (
+          select dependency_id,greatest(ouf_sem.discovery_retry_at(clock_timestamp(),:delay),
+            clock_timestamp()+make_interval(secs=>ouf_sem.discovery_backoff(attempts,:steps,:cap,:jitter))) as next
+          from ouf_sem.discovery_dependency where incident_id=:id and generation=:generation
+            and state='RETRY_WAIT' and active_request is null and retry_not_before>clock_timestamp()
+            and budget_deadline>clock_timestamp() for update
+        )
+        update ouf_sem.discovery_dependency d set
+          state=case when :ok then 'HEALTHY' when not :retry then 'BLOCKED'
+            when attempts>=recovery_attempt_limit or due.next>=budget_deadline then 'PAUSED_EXHAUSTED'
+            else 'RETRY_WAIT' end,
           attempts=case when :ok then 0 else attempts end,
           budget_deadline=case when not :ok then budget_deadline end,
           recovery_budget_seconds=case when not :ok then recovery_budget_seconds end,
           recovery_attempt_limit=case when not :ok then recovery_attempt_limit end,
-          retry_not_before=case when not :ok then ouf_sem.discovery_retry_at(clock_timestamp(),:delay) end,
+          next_attempt_at=case when :retry and attempts<recovery_attempt_limit and due.next<budget_deadline then due.next end,
+          retry_not_before=case when :retry then ouf_sem.discovery_retry_at(clock_timestamp(),:delay) end,
           incident_id=case when not :ok then incident_id end
-        where incident_id=:id and generation=:generation and active_request is null
-          and (state in ('BLOCKED','PAUSED_EXHAUSTED') or (state='RETRY_WAIT' and next_attempt_at is null))
-          and retry_not_before>clock_timestamp()
-        """).param("ok",healthy).param("code",code).param("delay",delay).param("id",probe.incident())
-        .param("generation",probe.generation()).update();
+        from due where d.dependency_id=due.dependency_id
+        """).param("ok",healthy).param("retry",retry).param("delay",delay).param("id",probe.incident())
+        .param("steps",policy.backoffSeconds()).param("cap",policy.backoffCap().getSeconds())
+        .param("jitter",policy.jitter()).param("generation",probe.generation()).update();
     if(changed==1 && db.sql("""
         update ouf_sem.discovery_incident set last_seen_at=clock_timestamp(),code=coalesce(:code,code),
           state=case when :ok then 'RESOLVED' else 'OPEN' end,
@@ -474,7 +482,7 @@ final class DiscoveryRecovery {
       throw new IllegalStateException(INVALID);
   }
 
-  void resumeTls(String digest,long generation){
+  void resumeTls(String digest,long generation,String provider){
     db.sql("""
         with candidate as (
           select d.dependency_id,i.blocked_budget_deadline as deadline,
@@ -491,7 +499,7 @@ final class DiscoveryRecovery {
             then 'RETRY_WAIT' else 'PAUSED_EXHAUSTED' end,
           next_attempt_at=case when d.attempts<d.recovery_attempt_limit and greatest(c.due,statement_timestamp())<c.deadline then c.due end
         from candidate c where d.dependency_id=c.dependency_id
-        """).param("provider",it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider.ID)
+        """).param("provider",provider)
         .param("steps",policy.backoffSeconds()).param("cap",policy.backoffCap().getSeconds())
         .param("jitter",policy.jitter()).update();
 
@@ -503,6 +511,7 @@ final class DiscoveryRecovery {
           join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id=?
           where r.state='FAILED' and r.recovery_state='BLOCKED' and r.last_error_code='PROVIDER_TLS_UNPROVEN'
             and r.lease_until is null and d.state<>'BLOCKED'
+            and r.provider_policy->'remainingProviders'->>0=d.provider_id
             and r.provider_policy->>'frameDigest'=? and r.provider_policy->>'frameGeneration'=?
           order by r.completed_at,r.request_id limit 1 for update of r skip locked
         )
@@ -511,7 +520,7 @@ final class DiscoveryRecovery {
           recovery_state=case when c.exhausted is not true and r.attempt_count<r.recovery_attempt_limit
             and greatest(c.due,clock_timestamp())<r.budget_deadline then 'RETRY_WAIT' else 'PAUSED_EXHAUSTED' end
         from candidate c where r.request_id=c.request_id
-        """).param(it.comune.trieste.ouf.semantic.adapters.discovery.SchemaGovProvider.ID)
+        """).param(provider)
         .param(digest).param(Long.toString(generation)).update();
   }
 
@@ -532,25 +541,10 @@ final class DiscoveryRecovery {
         """).update();
   }
 
-  private void probeSuspended(Job job,String provider){
-    db.sql("""
-        update ouf_sem.discovery_dependency d set state='HEALTHY',generation=d.generation+1,attempts=0,
-          budget_deadline=null,recovery_budget_seconds=null,recovery_attempt_limit=null,
-          next_attempt_at=null,retry_not_before=null,busy_until=null,request_generation=null
-        from ouf_sem.discovery_incident i
-        where d.scope_subject=:actor and d.provider_id=:provider and d.state in ('BLOCKED','PAUSED_EXHAUSTED')
-          and d.active_request is null and (d.busy_until is null or d.busy_until<=clock_timestamp())
-          and i.incident_id=d.incident_id and i.state='OPEN'
-          and i.code not in ('PROVIDER_TLS_UNPROVEN','PROVIDER_CERTIFICATE_REVOKED','VETO','REVOKED','CONTENT_CHANGED','CONSENT_EXPIRED','ONTOPIA_SNAPSHOT_REJECTED')
-          and %s<=clock_timestamp()
-        """.formatted(PROBE_AT)).param("actor",job.actor()).param("provider",provider)
-        .param("cap",policy.backoffCap().getSeconds()).update();
-  }
-
-  private record Denial(String state,String code,OffsetDateTime next) {}
+  record Denial(String state,String code,OffsetDateTime next) {}
 
   // Inspect the complete phase without creating attempts for unvisited siblings.
-  private Denial admission(Job job,String provider){
+  Denial admission(Job job,String provider){
     var existing=db.sql("""
         select scope_subject,provider_id,state,active_request,budget_deadline from ouf_sem.discovery_dependency
         where scope_subject=? and provider_id=? for update
@@ -558,7 +552,6 @@ final class DiscoveryRecovery {
     if(existing.isEmpty())return null;
     var dependency=existing.getFirst();
     if(dependency.get("active_request")==null && dependency.get("budget_deadline")!=null)expireLocked(dependency);
-    probeSuspended(job,provider);
     return db.sql("""
         select d.state,i.code,d.active_request,o.request_id,
           greatest(d.next_attempt_at,d.retry_not_before)>clock_timestamp() as cooling,

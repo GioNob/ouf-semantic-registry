@@ -146,7 +146,7 @@ class FileFirstIamHttpRuntimeTest {
     policy(false);
     http.perform(get("/api/semantic/v1/search").param("q",label).header("Authorization","Bearer "+human)).andExpect(status().isForbidden());
     assertThat(context.getBeansOfType(it.comune.trieste.ouf.semantic.application.DiscoveryWorker.class)).isEmpty();
-    assertThat(context.getEnvironment().getProperty("ouf.semantic.providers.schema-gov.enabled")).isEqualTo("false");
+    assertThat(context.getBean(it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogRegistry.Inventory.class).entries()).isEmpty();
   }
   @Test void publicationRequiresCatalogRead() throws Exception {
     String path = "/api/semantic/v1/ontopia/publication";

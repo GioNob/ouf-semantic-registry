@@ -49,13 +49,13 @@ public class SemanticDiscoveryMcpApi {
   }
   @PostMapping("/request") public Object create(@RequestBody byte[] raw,HttpServletRequest request) {
     var in=input(raw,request,"ouf.semantic.discovery","COMMAND",Set.of("requestedArtifactType","intent","preferredLanguages",
-        "idempotencyKey","rowClass","sampleValues","description"));
+        "idempotencyKey","rowClass","sampleValues","description","meaningTerms","classTerms"));
     var a=in.arguments();var langs=a.required("preferredLanguages");
     if(!langs.isArray()||langs.size()>5)throw invalid();
     var languages=new ArrayList<String>();
     for(var language:langs){if(!language.isTextual())throw invalid();languages.add(language.textValue());}
     String type=text(a,"requestedArtifactType"),intent=text(a,"intent"),key=text(a,"idempotencyKey");
-    if(!a.has("rowClass") && !a.has("sampleValues") && !a.has("description"))
+    if(!a.has("meaningTerms") && !a.has("classTerms") && !a.has("rowClass") && !a.has("sampleValues") && !a.has("description"))
       return jobs.request(type,intent,languages,in.actor(),key);
     String rowClass=a.has("rowClass")?text(a,"rowClass"):null;
     String description=a.has("description")?text(a,"description"):null;
@@ -65,7 +65,16 @@ public class SemanticDiscoveryMcpApi {
       if(!samples.isArray() || samples.size()>8)throw invalid();
       for(var value:samples){if(!value.isTextual())throw invalid();values.add(value.textValue());}
     }
-    return jobs.request(type,intent,languages,in.actor(),key,new Context(rowClass,values,description));
+    return jobs.request(type,intent,languages,in.actor(),key,new Context(rowClass,values,description,
+        terms(a,"meaningTerms"),terms(a,"classTerms")));
+  }
+  private static List<String> terms(JsonNode args,String key){
+    if(!args.has(key))return List.of();
+    var items=args.get(key);
+    if(!items.isArray() || items.size()>3)throw invalid();
+    var terms=new ArrayList<String>();
+    for(var item:items){if(!item.isTextual())throw invalid();terms.add(item.textValue());}
+    return terms;
   }
   @PostMapping("/status") public Object status(@RequestBody byte[] raw,HttpServletRequest request) {
     var in=input(raw,request,"ouf.semantic.discovery.status","READ",Set.of("requestId"));
