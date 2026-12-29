@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: GioNob/ouf-source-onboarding
-          ref: 77df1d780f9a7164e3ae5374691be7915a7d715e
+          ref: a55c7f25362091add900f9fd13f73c662d6b33fe
           path: .pairwise/authorization
       - name: Verify canonical SDK source mirror
         run: diff -r .pairwise/authorization/authorization-sdk vendor/authorization-sdk
