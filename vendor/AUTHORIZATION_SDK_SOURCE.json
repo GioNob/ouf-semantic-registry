@@ -1,7 +1,7 @@
 {
   "repository": "GioNob/ouf-source-onboarding",
-  "commit": "77df1d780f9a7164e3ae5374691be7915a7d715e",
+  "commit": "a55c7f25362091add900f9fd13f73c662d6b33fe",
   "path": "authorization-sdk",
-  "coordinates": "it.comune.trieste.ouf:authorization-sdk:1.2.0",
+  "coordinates": "it.comune.trieste.ouf:authorization-sdk:1.3.0",
   "manifest": "authorization-sdk/SOURCE_SHA256SUMS"
 }
