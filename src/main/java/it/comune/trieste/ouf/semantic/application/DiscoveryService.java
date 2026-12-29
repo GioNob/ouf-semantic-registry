@@ -36,6 +36,7 @@ public class DiscoveryService {
   private final DiscoveryFrame frame;
   private final String v32ProviderId;
   private final boolean mirrorRejected;
+  private final boolean ontopiaPublication;
   private final ProviderCapacityProfile capacity;
   private final TransactionTemplate transactions;
   private final DiscoverySourcePolicy sourcePolicy;
@@ -94,6 +95,7 @@ public class DiscoveryService {
       DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery,String frameId,boolean publish,String publicationPolicy,
       String v32ProviderId){
     this.v32ProviderId=v32ProviderId;
+    this.ontopiaPublication=publish && "D-180".equals(publicationPolicy);
     this.capacity=capacity;
     this.recovery=recovery;
     String workerVersion=build==null?null:build.getVersion();
@@ -119,6 +121,14 @@ public class DiscoveryService {
   }
 
   long requireActiveFrame(){return frame.producer();}
+
+  // Both the D-180 authority and the verified provider identity enter configurationDigest().
+  boolean namesPublicationMirror(OntopiaMirrorProvider mirror) {
+    if (!ontopiaPublication) return false;
+    var mirrors = providers.stream().filter(p -> p.enabled() && DiscoverySourcePolicy.mirror(p)).toList();
+    return mirrors.size() == 1 && mirrors.getFirst() instanceof OntopiaMirrorProvider configured
+        && configured.configurationIdentity().equals(mirror.configurationIdentity());
+  }
 
   public String frameReadinessFailure(){return frame.readinessFailure();}
 

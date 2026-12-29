@@ -89,10 +89,20 @@ La prova su tutte le unioni di uno snapshot si esegue con `mvn -o -Dtest=ClassUn
 
 L'opzione `OUF_ONTOPIA_PUBLICATION_ENABLED` è spenta per difetto. Per attivarla impostare anche
 `OUF_ONTOPIA_PUBLICATION_POLICY_REF=D-180`. Servono il mirror verificato, il [catalogo vivo](LIVE_CATALOG.md)
-remoto v2 con IAM e le migrazioni fino a V46. Il pin del mirror e quello del file di rilascio devono coincidere.
+remoto v2 con IAM e le migrazioni fino a V58. Il pin del mirror e quello del file di rilascio devono coincidere.
 L'attivazione, la revoca e il cambio di mirror seguono la transizione D-141. Prima del cambio attendere
 l'ACK delle notifiche precedenti, poi aumentare l'epoca della base installata. La restrizione dei namespace
 dopo una pubblicazione richiede riesame esplicito, per evitare di interpretarla come ritiro di termini.
+
+Per tornare a una copia già sostituita montare i suoi file verificati e impostare
+`OUF_ONTOPIA_MANIFEST_SHA256` e `mirrorManifestSha256` sullo stesso SHA-256. Nel file di rilascio
+usare una nuova `epoch` crescente e il `catalogHash` della base installata. Eseguire la
+[transizione D-141](DISCOVERY_RECOVERY.md) con la generazione uscente, il riferimento alla decisione
+e il `configurationDigest` del successore configurato per quella copia e D-180. Il database deve
+attivare una generazione successiva a quella dell'ultima pubblicazione OntoPiA. Aumentare solo
+`epoch` lascia il ritorno bloccato con `ONTOPIA_SUPERSEDED`. Usare lo stesso procedimento per
+tornare alla copia più recente. Verificare lo stato `PUBLISHED` del pin atteso e la conferma
+dell'evento del catalogo. La sola disponibilità del servizio non prova la pubblicazione.
 
 Il worker carica prima il catalogo e lo rende disponibile anche con il frame `DRAINED`. A registro
 vuoto usa il manifesto installato come `BASELINE` nell'outbox. La prima riga del catalogo vivo
@@ -104,7 +114,10 @@ la replica che segue, la preparazione e la pubblicazione. Il catalogo resta `REA
 fasi. Il worker riprende da solo dopo l'attivazione. Una volta riconosciuta la copia pubblicata
 non rilegge il mirror a ogni ciclo.
 
-La prenotazione V46 è separata dal caricamento V36 e identifica tenant, manifesto e namespace.
+La prenotazione V46 è separata dal caricamento V36 e identifica tenant, manifesto, namespace,
+regole di ammissione e generazione D-141. Applicare V58 prima del cambio di frame, con i vecchi
+worker di pubblicazione fermi. Le prenotazioni preesistenti vengono associate alla generazione
+installata in quel momento, conservando token, contatori e scadenze.
 Un errore temporaneo sospende solo la pubblicazione, con attese di 5, 15, 60, 300 e 900 secondi
 e una variazione fino al 20%. Il limite è di 128 tentativi o 24 ore, compreso il tempo di esecuzione.
 `GET /api/semantic/v1/ontopia/publication` restituisce `WAITING` con `retryAt` durante la pausa
@@ -114,9 +127,10 @@ mirror ha una propria prenotazione.
 
 Il worker prepara i termini fuori transazione. Una sola transazione verifica la prenotazione
 V46, la testa V26 e il frame attivo, registra insieme le revisioni e il nuovo insieme, ammette l'impronta
-V37 e accoda un evento anche alla prima installazione. La chiave della pubblicazione è lo SHA-256 del
-manifesto. Il checksum dell'insieme include anche questo pin, perché due release possono avere membri
-identici. Un arresto prima del commit lascia la vista precedente. Dopo il commit la rilettura riconosce
+V37 e accoda un evento anche alla prima installazione. La chiave della pubblicazione comprende
+lo SHA-256 del manifesto, le regole e la generazione. Il checksum dei nuovi insiemi include questi
+tre valori anche quando i membri sono identici. Un arresto prima del commit lascia la vista precedente.
+Dopo il commit la rilettura riconosce
 la release e l'outbox riprende dallo stesso evento. Il callback usa IAM e il normale budget di consegna.
 
 Sono ammesse solo le definizioni dei file di ontologia nei prefissi configurati. Si usa la proiezione
@@ -133,15 +147,19 @@ incluse le enumerazioni anonime `oneOf`. La discovery continua a consultare la c
 
 Le revisioni con RDF e prova invariati mantengono la provenienza della prima pubblicazione. La rimozione
 o la perdita dei requisiti ritira solo revisioni automatiche. Una revisione locale o manuale prevale e
-produce `CONFLICT`. I riferimenti storici restano consultabili. Per controllare una release e i termini
+produce `CONFLICT`. Un termine automatico assente dalla copia ripristinata esce dalle scelte attive.
+La pratica conserva `semanticId`, `revisionId` e `publicationSetId` originali. La risoluzione storica
+singola e in batch restituisce la revisione `RETIRED`. La scheda THS la indica in `missing` e la
+verifica della revisione attiva la rifiuta. Se il termine ricompare, riceve una nuova revisione.
+Per controllare una release e i termini
 in uso interessati da modifiche o ritiri si può interrogare il resoconto persistente.
 
 ```sql
-select r.manifest_sha256, r.source_commit, i.semantic_id, i.outcome, i.reason,
+select r.frame_generation, r.admission_rules, r.manifest_sha256, r.source_commit, i.semantic_id, i.outcome, i.reason,
        i.previous_revision, i.revision_id, i.consumer_count
 from ouf_sem.ontopia_release r join ouf_sem.ontopia_result i using (publication_set_id)
 where r.manifest_sha256 = :pin and i.outcome <> 'UNCHANGED'
-order by i.outcome, i.semantic_id;
+order by r.frame_generation, r.admission_rules, i.outcome, i.semantic_id;
 ```
 
 Per ripetere il censimento offline usare `mvn -o -Dtest=OntopiaReleaseTest -Dmirror.dir=<directory> test`.

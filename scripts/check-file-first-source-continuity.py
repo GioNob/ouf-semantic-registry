@@ -5,9 +5,16 @@ import json
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
+
+
+def migration_digest(path):
+    # Match the LF source inventory even on a Windows checkout (see source-checksums.py).
+    return hashlib.sha256(path.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+
+
 baseline = json.loads((root / 'evidence/file-first-source-baseline-20261014.json').read_text())
 for path, digest in baseline['migrationSha256'].items():
-    if hashlib.sha256((root / path).read_bytes()).hexdigest() != digest:
+    if migration_digest(root / path) != digest:
         raise SystemExit('retained migration changed: ' + path)
 expected = set(baseline['migrationSha256']) | {baseline['addedMigration']}
 retained = len(expected)
@@ -16,13 +23,13 @@ assert composition['baseSourceCommit'] == 'eccef11a97367f20e278db40b9ed6f45dd980
 assert composition['reusedDiscoverySourceCommit'] == '3ec99277b8383e496913b9fd3bb05c877825abf5'
 assert composition['targetApplyAuthorized'] is False
 proposal = root / baseline['addedMigration']
-if hashlib.sha256(proposal.read_bytes()).hexdigest() != composition['retainedProposalMigrationSha256']:
+if migration_digest(proposal) != composition['retainedProposalMigrationSha256']:
     raise SystemExit('retained proposal migration changed')
 expected_additions = {'src/main/resources/db/migration/V11__discovery_request_idempotency.sql',
                       'src/main/resources/db/migration/V12__discovery_durable_recovery.sql'}
 assert set(composition['appendedMigrations']) == expected_additions
 for path, digest in composition['appendedMigrations'].items():
-    if hashlib.sha256((root / path).read_bytes()).hexdigest() != digest:
+    if migration_digest(root / path) != digest:
         raise SystemExit('composed discovery migration changed: ' + path)
 expected |= expected_additions
 expected.add('src/main/resources/db/migration/V13__governed_discovery_adoption.sql')
@@ -70,9 +77,10 @@ expected.add('src/main/resources/db/migration/V54__codelist_retention.sql')
 expected.add('src/main/resources/db/migration/V55__discovery_transient_http.sql')
 expected.add('src/main/resources/db/migration/V56__catalog_provenance.sql')
 expected.add('src/main/resources/db/migration/V57__live_catalog_map_withdrawal.sql')
+expected.add('src/main/resources/db/migration/V58__ontopia_frame_generation.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
 versions = sorted(int(Path(p).name[1:].split('__', 1)[0]) for p in actual)
-if actual != expected or versions != list(range(1, 58)):
+if actual != expected or versions != list(range(1, 59)):
     raise SystemExit('file-first migration set changed; target compatibility review required')
 for name in ('SemanticIamSecurityConfiguration', 'SemanticConsultationApi', 'SemanticReadDelegation', 'ProposalCommandApi'):
     if not (root / ('src/main/java/it/comune/trieste/ouf/semantic/api/' + name + '.java')).is_file():

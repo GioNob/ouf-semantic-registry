@@ -131,9 +131,9 @@ select c.publication_set_id,a.semantic_id,ar.revision_id
 from ouf_sem.artifact_active_revision ar join ouf_sem.semantic_artifact a using(artifact_id)
 cross join d180_context c;
 
--- Include the pin: two different releases may have exactly the same members.
+-- A governed return may have the same pin, rules and members as the original.
 update ouf_sem.semantic_publication_set s set status='PUBLISHED',checksum=encode(sha256(convert_to(
-  c.manifest_sha256||case when c.admission_rules='D-180/v1' then '' else '|'||c.admission_rules end
+  c.manifest_sha256||'|'||c.admission_rules||'|D-141/'||c.frame_generation::text
   ||'|'||coalesce((select string_agg(m.semantic_id||':'||m.revision_id::text,'|' order by m.semantic_id)
   from ouf_sem.semantic_publication_member m where m.publication_set_id=s.publication_set_id),''),'UTF8')),'hex')
 from d180_context c where s.publication_set_id=c.publication_set_id;

@@ -83,6 +83,7 @@ public class OntopiaPublicationStatus {
     var operation = RowModelCatalogAttempts.operation(tenant, OntopiaPublication.identity(manifest, scope, columns));
     var progress = db.query("""
         select state,next_at,rejected_pin from ouf_sem.ontopia_publication_attempt where operation_id=?
+          and frame_generation=(select generation from ouf_sem.discovery_frame where state='ACTIVE')
         """, rs -> {
           if (!rs.next()) return null;
           return switch (rs.getString(1)) {

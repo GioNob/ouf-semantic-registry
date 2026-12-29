@@ -29,7 +29,7 @@ final class OntopiaPublication {
     this.scope = JSON.valueToTree(OntopiaRelease.namespaces(config)).toString();
   }
 
-  record Plan(UUID set, String manifest, String commit, String data) {}
+  record Plan(UUID set, String manifest, String commit, String data, long generation) {}
 
   String identity() {
     return identity(config.manifestSha256().strip().toLowerCase(Locale.ROOT), scope, columns);
@@ -41,7 +41,7 @@ final class OntopiaPublication {
 
   static String identity(String manifest, String scope) { return manifest + "\n" + scope; }
 
-  void checkFrame() { discovery.requireActiveFrame(); }
+  long checkFrame() { return discovery.requireActiveFrame(); }
 
   void boundTransaction() {
     db.execute("set local lock_timeout='3s'");
@@ -52,25 +52,30 @@ final class OntopiaPublication {
     String hash = pins.mirrorManifestSha256();
     if (!hash.equals(OntopiaRelease.pin(mirror)) || !hash.equalsIgnoreCase(config.manifestSha256().strip()))
       throw new IllegalStateException("ONTOPIA_PIN_CHANGED");
+    long generation = checkFrame();
     var prior = db.queryForList("""
-        select manifest_sha256, admission_rules, namespaces::text as namespaces from ouf_sem.ontopia_release
+        select manifest_sha256, admission_rules, frame_generation, namespaces::text as namespaces
+        from ouf_sem.ontopia_release
         join ouf_sem.semantic_publication_set using(publication_set_id) order by publication_no desc limit 1
         """);
     if (!prior.isEmpty()) {
       var last = prior.getFirst();
       if (!JSON.readTree(scope).equals(JSON.readTree((String)last.get("namespaces"))))
         throw new IllegalStateException("ONTOPIA_SCOPE_CHANGED");
+      long previous = ((Number)last.get("frame_generation")).longValue();
+      if (generation < previous) throw new IllegalStateException("ONTOPIA_SUPERSEDED");
       if (hash.equals(last.get("manifest_sha256"))) {
         if (!columns || COLUMNS.equals(last.get("admission_rules"))) return null;
       } else if (db.queryForObject("select exists(select from ouf_sem.ontopia_release where manifest_sha256=?)",
-          Boolean.class, hash)) throw new IllegalStateException("ONTOPIA_SUPERSEDED");
+          Boolean.class, hash) && (generation == previous || !discovery.namesPublicationMirror(mirror)))
+        throw new IllegalStateException("ONTOPIA_SUPERSEDED");
     }
     if (head.pending()) throw new RowModelCatalog.Temporary();
     var verified = OntopiaMirrorProvider.forCatalog(config, mirror);
     if (verified != mirror) throw new IllegalStateException("ONTOPIA_NOT_VERIFIED");
     var items = OntopiaRelease.prepare(mirror, columns);
     if (items.isEmpty() && prior.isEmpty()) throw new IllegalStateException("ONTOPIA_EMPTY_SCOPE");
-    return new Plan(UUID.randomUUID(), hash, OntopiaRelease.commit(config, hash), payload(items));
+    return new Plan(UUID.randomUUID(), hash, OntopiaRelease.commit(config, hash), payload(items), generation);
   }
 
   static String payload(Map<String,OntopiaRelease.Item> items) {
@@ -153,7 +158,7 @@ final class OntopiaPublication {
 
   // No network or RDF parsing while holding the publication fence.
   void publish(Plan plan, int attempts) {
-    long generation = discovery.requireActiveFrame();
+    if (checkFrame() != plan.generation) throw new ArtifactService.Conflict(DiscoveryFrame.DENIED);
     db.update("""
         insert into ouf_sem.semantic_publication_set
         values (?,nextval('ouf_sem.publication_no_seq'),encode(sha256(convert_to(?,'UTF8')),'hex'),
@@ -163,7 +168,7 @@ final class OntopiaPublication {
         insert into ouf_sem.ontopia_release(publication_set_id,manifest_sha256,source_commit,namespaces,
             frame_generation,policy_ref,actor,attempts,admission_rules)
         values (?,?,?,?::jsonb,?,'D-180','SYSTEM:ONTOPIA',?,?)
-        """, plan.set, plan.manifest, plan.commit, scope, generation, attempts, columns ? COLUMNS : ORIGINAL);
+        """, plan.set, plan.manifest, plan.commit, scope, plan.generation, attempts, columns ? COLUMNS : ORIGINAL);
     db.update("""
         create temporary table d180_context on commit drop as
         select * from ouf_sem.ontopia_release where publication_set_id=?

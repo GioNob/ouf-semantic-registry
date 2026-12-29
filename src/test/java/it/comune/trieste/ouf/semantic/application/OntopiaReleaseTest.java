@@ -33,6 +33,46 @@ class OntopiaReleaseTest {
       """;
   @TempDir Path temp;
 
+  @Test void onlyANewerFrameNamingTheReturningCopyCanPrepareIt() throws Exception {
+    var dir = temp.resolve("return");
+    RowModelMirror.load(dir, TTL);
+    var config = RowModelMirror.settings(dir);
+    var mirror = new OntopiaMirrorProvider(config,true);
+    var db = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+    var pins = new RowModelCatalog.Pins(100,"a".repeat(64),config.manifestSha256());
+    var head = new LiveCatalog.Head(UUID.randomUUID(),42,null);
+    var scope = RowModelJson.JSON.valueToTree(OntopiaRelease.namespaces(config)).toString();
+    when(db.queryForList(contains("ouf_sem.ontopia_release"))).thenReturn(List.of(Map.of(
+        "manifest_sha256","b".repeat(64),"admission_rules",OntopiaPublication.ORIGINAL,
+        "namespaces",scope,"frame_generation",7L)));
+    when(db.queryForObject(contains("exists"),eq(Boolean.class),eq(config.manifestSha256()))).thenReturn(true);
+    var service = frame(mirror);
+    var publisher = new OntopiaPublication(db,service,config,"D-180");
+    for (long generation : List.of(6L,7L)) {
+      doReturn(generation).when(service).requireActiveFrame();
+      assertThatThrownBy(() -> publisher.prepare(pins,head,mirror)).hasMessage("ONTOPIA_SUPERSEDED");
+    }
+    var other = temp.resolve("other");
+    RowModelMirror.load(other,TTL.replace("Focale","Successiva"));
+    var wrong = frame(new OntopiaMirrorProvider(RowModelMirror.settings(other),true));
+    doReturn(8L).when(wrong).requireActiveFrame();
+    assertThatThrownBy(() -> new OntopiaPublication(db,wrong,config,"D-180").prepare(pins,head,mirror))
+        .hasMessage("ONTOPIA_SUPERSEDED");
+    doReturn(8L).when(service).requireActiveFrame();
+    var plan = publisher.prepare(pins,head,mirror);
+    assertThat(plan.manifest()).isEqualTo(config.manifestSha256());
+    doReturn(9L).when(service).requireActiveFrame();
+    assertThatThrownBy(() -> publisher.publish(plan,1)).isInstanceOf(ArtifactService.Conflict.class);
+    verify(db,never()).update(anyString(),any(Object[].class));
+  }
+
+  private DiscoveryService frame(OntopiaMirrorProvider provider) {
+    return spy(new DiscoveryService(mock(org.springframework.jdbc.core.simple.JdbcClient.class),
+        List.of(provider),new it.comune.trieste.ouf.semantic.domain.SafeRdfParser(),RowModelJson.JSON,
+        null,null,ProviderCapacityProfile.defaults(),DiscoverySourcePolicy.MIRROR_ONLY,
+        DiscoveryRecoveryPolicy.defaults(),"fixture",true,"D-180"));
+  }
+
   @Test void unrestrictedPublishedLiteralHasDistinctReceiptAndRowModelProof() throws Exception {
     var provider = RowModelMirror.load(temp.resolve("literal"), TTL + """
         m:segno a owl:DatatypeProperty ; rdfs:isDefinedBy m: ; rdfs:range rdfs:Literal .
@@ -166,7 +206,7 @@ class OntopiaReleaseTest {
     doNothing().when(live).recordRelease(any());
     var attempts = mock(RowModelCatalogAttempts.class);
     var loads = mock(RowModelCatalogAttempts.class);
-    when(loads.publication(anyString())).thenReturn(attempts);
+    when(loads.publication(anyString(),eq(1L))).thenReturn(attempts);
     doAnswer(call -> { call.getArgument(1,Runnable.class).run(); return null; })
         .when(loads).publish(any(),any());
     var attempt = new RowModelCatalogAttempts.Attempt(UUID.randomUUID(),1,java.time.Instant.MAX,
