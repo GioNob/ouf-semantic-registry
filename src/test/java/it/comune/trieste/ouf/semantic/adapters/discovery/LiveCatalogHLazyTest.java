@@ -201,6 +201,18 @@ class LiveCatalogHLazyTest {
         .doesNotContain("032006","Trieste","statale","paritaria","primaria","secondaria","skos:notation"));
   }
 
+  @Test void remainingQueryCanFindGlobalCandidatesWithoutBuildingHalfAProfile(){
+    provider=provider(2,List.of(NS));
+    // Learn the portable dialect before the contextual search.
+    provider.search(CatalogFixture.query("CLASS","Address",List.of("it"),clock.instant().plusSeconds(30)));
+    queries.clear();
+    var result=provider.searchWithExclusions(column("denominazione",List.of()));
+    assertThat(queries).hasSize(2);
+    assertThat(result.candidates()).extracting(Candidate::canonicalUri).contains(NS+"COV/legalName");
+    assertThat(result.diagnostics().code()).isEqualTo("SPARQL_QUERY_BUDGET_EXHAUSTED");
+    assertThat(result.diagnostics().explanation()).contains("parziale");
+  }
+
   @Test void limitsQueriesIncludingDialectProbeAndReportsIncompleteWork(){
     provider=provider(2,List.of(NS));
     var result=provider.searchWithExclusions(column("codice_meccanografico",List.of()));

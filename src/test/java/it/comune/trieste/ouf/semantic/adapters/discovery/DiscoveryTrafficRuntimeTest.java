@@ -14,6 +14,7 @@ import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Origin;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context;
 import java.io.IOException;
 import java.net.*;
 import java.time.*;
@@ -110,6 +111,38 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
     assertThat(count(id,"getExcluded")).isEqualTo(excluded);
     assertThat(count(id,"getUseful")).isEqualTo(useful);
     assertThat(count(id,"getRepeated")).isEqualTo(repeated);
+  }
+
+  @Test void aLocalQueryLimitLeavesTheNextSearchFreeToRun(){
+    var defaults=CatalogFixture.DEFAULT;
+    var settings=new LiveCatalogProperties.HLazy(defaults.graph(),defaults.profileTtl(),2,defaults.metadataPrefixes(),
+        defaults.acceptThreshold(),defaults.localThreshold(),defaults.scoring());
+    cfg=CatalogFixture.config(cfg.gatewayBaseUrl(),"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(2),
+        8192,8,List.of(NS),settings);
+    gateway.createContext("/search",x->{
+      if(searches.incrementAndGet()==1)reply(x,"application/json","""
+          {"results":{"bindings":[{"resource":{"value":"https://terms.example.test/School"},
+            "t":{"value":"http://www.w3.org/2002/07/owl#Class"},
+            "p":{"value":"http://www.w3.org/2000/01/rdf-schema#label"},
+            "label":{"value":"Istituzione scolastica"}}]}}
+          """);
+      else reply(x,"application/json","{\"results\":{\"bindings\":[]}}");
+    });
+    var service=worker();
+    var context=CatalogFixture.context("fixture",new Context("School",List.of()));
+    var first=service.request("PROPERTY","fixture",List.of(),actor,context);
+    db.sql("update ouf_sem.discovery_request set created_at=timestamp '1799-01-01' where request_id=?").param(first).update();
+    var next=queue(service);
+    assertThat(service.executeOne()).isOne();
+    var jobs=new DiscoveryJobService(db,service,service.providers(),json);
+    var result=jobs.status(first,actor);
+    assertThat(result).containsEntry("state","SUCCEEDED").doesNotContainKeys("errorCode","pollAfterSeconds");
+    assertThat(result.get("searchDiagnostics").toString()).contains("SPARQL_QUERY_BUDGET_EXHAUSTED");
+    assertThat(jobs.providerStatus("first",true,actor)).containsEntry("state","HEALTHY").containsEntry("incident_id",null);
+    assertThat(service.executeOne()).isOne();
+    assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED");
+    counts(first,2,0,0,0,0);
+    counts(next,1,0,0,0,0);
   }
 
   @Test void gatewayIntentErrorIsTerminalOnlyForTheRejectedQuery(){

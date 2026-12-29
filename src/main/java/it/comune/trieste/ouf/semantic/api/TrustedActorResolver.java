@@ -37,7 +37,12 @@ public class TrustedActorResolver implements TransactionExecutionListener {
       if(DiscoveryAssessmentService.currentAuthority(
           TableDiscoveryDelegation.pinned(request), () -> TableDiscoveryDelegation.active(request))) return;
     } catch(SecurityException unavailable) { /* missing or expired pinned bundle */ }
-    throw new Forbidden("SEM_AUTHORITY_CHANGED");
+    throw new AuthorityChanged();
+  }
+
+  /** The command rolled back. Any new policy bundle causes this, so only a repeat can tell a revocation. */
+  public static final class AuthorityChanged extends Forbidden {
+    AuthorityChanged() { super("SEM_AUTHORITY_CHANGED"); }
   }
 
   public static final String ACTOR_TYPE="ouf.actorType",CAPABILITIES="ouf.authorizedCapabilities",DECISION_REF="ouf.authorizationDecisionRef",LEGACY_CONTEXT_REF="ouf.authorizationContextRef";

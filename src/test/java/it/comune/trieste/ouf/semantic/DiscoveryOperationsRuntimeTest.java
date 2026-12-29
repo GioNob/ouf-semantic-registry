@@ -349,13 +349,18 @@ class DiscoveryOperationsRuntimeTest {
     var incident=(UUID)blocked.get("incident_id");
     var generation=blocked.get("generation");
     String command=PATH+"/incidents/"+incident+":resume";
+    // Both requests must see the same policy generation throughout their transactions.
+    var operator=auth(Set.of(RESUME),ActorType.HUMAN,true);
     var start=new CyclicBarrier(2);
     try(var pool=Executors.newFixedThreadPool(2)){
       var racing=List.of("Repair one","Repair two").stream().map(reason->pool.submit(()->{
         String body=json.writeValueAsString(Map.of("expectedGeneration",generation,"reason",reason));
         start.await(5,TimeUnit.SECONDS);
-        return http.perform(post(command).contentType("application/json").content(body)
-            .with(auth(Set.of(RESUME),ActorType.HUMAN,true))).andReturn().getResponse().getStatus();
+        var response=http.perform(post(command).contentType("application/json").content(body)
+            .with(operator)).andReturn().getResponse();
+        if(response.getStatus()==409)
+          assertThat(json.readTree(response.getContentAsByteArray()).path("code").asText()).isEqualTo("SEM_DISCOVERY_RECOVERY_CONFLICT");
+        return response.getStatus();
       })).toList();
       assertThat(List.of(racing.get(0).get(10,TimeUnit.SECONDS),racing.get(1).get(10,TimeUnit.SECONDS)))
           .containsExactlyInAnyOrder(200,409);
@@ -430,8 +435,9 @@ class DiscoveryOperationsRuntimeTest {
   }
 
   private static RequestPostProcessor auth(Set<String> capabilities,ActorType type,boolean hasRole) {
+    var runtime=TestAuthorization.runtime("fixture-ops",type.name(),capabilities);
     return request->{
-      TestAuthorization.bind(request,"fixture-ops",type.name(),capabilities);
+      request.getServletContext().setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME,runtime);
       var principal=new PrincipalContext("fixture-ops","tenant-a",type,type==ActorType.SERVICE?"fixture-ops":null,
           "fixture-authentication","fixture-issuer","fixture-audience",capabilities,
           new PrincipalContext.IdentityClaims(hasRole?Set.of("fixture-operator"):Set.of(),null,Set.of(),null));

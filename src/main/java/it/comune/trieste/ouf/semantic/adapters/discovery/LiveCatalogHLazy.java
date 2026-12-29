@@ -39,6 +39,8 @@ final class LiveCatalogHLazy {
     int remaining();
     int sent();
   }
+  static final String LIMIT_CODE="SPARQL_QUERY_BUDGET_EXHAUSTED";
+  static final String LIMIT_MESSAGE="Raggiunto il limite di interrogazioni SPARQL. La ricerca è parziale.";
   static final class QueryLimit extends RuntimeException {}
   record Result(List<LiveCatalogRanking.Match> matches,SearchDiagnostics diagnostics){}
   private record Key(String uri,String type){}
@@ -68,7 +70,10 @@ final class LiveCatalogHLazy {
       String rowClass=calls.globalOnly()?null:resolveClass(context,dataColumn,calls);
       classUnresolved=context.rowClass()!=null && rowClass==null;
       var profile=rowClass==null?Profile.EMPTY:profile(rowClass,dataColumn,calls);
-      profileKnown=rowClass!=null;
+      // A cache miss needs two calls. Spend a lone remaining call on global search.
+      limited=profile==null;
+      profileKnown=rowClass!=null && !limited;
+      if(limited)profile=Profile.EMPTY;
       profile.properties().values().stream().filter(term->supports(query,term.type())).forEach(term->pool.put(term.key(),term));
       profile.classes().values().stream().filter(term->supports(query,term.type())).forEach(term->pool.put(term.key(),term));
       var local=rank(query,groups,pool,profileKnown);
@@ -84,8 +89,8 @@ final class LiveCatalogHLazy {
     var matches=ranked.stream().filter(this::adequate).map(item->match(query,item)).toList();
     String code=null, explanation=null;
     if(limited){
-      code="SPARQL_QUERY_BUDGET_EXHAUSTED";
-      explanation="Raggiunto il limite di interrogazioni SPARQL. La ricerca è parziale.";
+      code=LIMIT_CODE;
+      explanation=LIMIT_MESSAGE;
     }else if(matches.isEmpty()){
       code=DiscoveryLexicalRanking.NO_CANDIDATE;
       explanation="Nessun termine raggiunge la soglia di accettazione.";
@@ -163,7 +168,7 @@ final class LiveCatalogHLazy {
       if(cached!=null && clock.instant().isBefore(cached.expiresAt()))return cached.profile();
       profiles.remove(key);
     }
-    if(calls.remaining()<2)throw new QueryLimit();
+    if(calls.remaining()<2)return null;
     // Do not publish half a profile or hold the cache lock during remote work.
     int separator=Math.max(rowClass.lastIndexOf('/'),rowClass.lastIndexOf('#'));
     String namespace=rowClass.substring(0,separator+1);

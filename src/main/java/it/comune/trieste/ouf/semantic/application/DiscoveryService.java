@@ -997,10 +997,7 @@ public class DiscoveryService {
         :new NamespaceFilteredDiscoveryProvider.FilteredResult(provider.searchWithExclusions(query),0);
     if(gateway)transition(lease,()->DiscoveryRecovery.started(db,recovery,lease,true));
     var result=response.fetched();
-    if(gateway && result.diagnostics()!=null && "SPARQL_QUERY_BUDGET_EXHAUSTED".equals(result.diagnostics().code()))
-      throw new it.comune.trieste.ouf.semantic.adapters.discovery.BoundedGatewayClient.ProviderFailure(
-          new ProviderFailurePolicy.Decision(ProviderFailurePolicy.Kind.TRANSIENT,result.diagnostics().code(),
-              java.time.Duration.ofMinutes(15)));
+    // A local SPARQL limit is a partial answer, including any candidates already found.
     var candidates=new ArrayList<Map<String,Object>>();
     int invalid=result.rdfInvalid(),bound=result.rdfBound();
     if(result.candidates().size()>64)throw new IllegalArgumentException("candidate bound");
@@ -1055,16 +1052,6 @@ public class DiscoveryService {
         decision==null?"SUCCESS":decision.kind().name(),decision==null?null:decision.code(),
         decision==null?0:decision.retrySeconds());
     if(outcome==null)throw new JobDiscoveryTraffic.Stale();
-    // Otherwise a small allowance would pay for the same class lookup forever.
-    // The next window uses the existing global fallback, under the same per-provider cap.
-    if(decision!=null && "SPARQL_QUERY_BUDGET_EXHAUSTED".equals(decision.code())){
-      db.sql("""
-          update ouf_sem.discovery_request set provider_policy=jsonb_set(provider_policy,'{globalSearchOnly}',
-            coalesce(provider_policy->'globalSearchOnly','{}'::jsonb) || jsonb_build_object(cast(? as text),true))
-          where request_id=? and worker_generation=?
-          """).param(lease.provider()).param(lease.job().id()).param(lease.job().generation()).update();
-      DiscoveryRecovery.seal(db,lease.job().id());
-    }
     return outcome;
   }
 

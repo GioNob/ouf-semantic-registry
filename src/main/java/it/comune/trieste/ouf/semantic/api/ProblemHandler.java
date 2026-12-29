@@ -79,6 +79,10 @@ public class ProblemHandler {
     e.fields().forEach(response.getBody()::setProperty);
     return response;
   }
+  @ExceptionHandler(TrustedActorResolver.AuthorityChanged.class)
+  ResponseEntity<ProblemDetail> authorityChanged(TrustedActorResolver.AuthorityChanged e, HttpServletRequest r) {
+    return ResponseEntity.status(503).header("Retry-After","1").body(problem(HttpStatus.SERVICE_UNAVAILABLE,e.getMessage(),r).getBody());
+  }
   @ExceptionHandler(Forbidden.class) ResponseEntity<ProblemDetail> forbidden(Forbidden e,HttpServletRequest r){return problem(HttpStatus.FORBIDDEN,e.getMessage(),r);}
   @ExceptionHandler(UnsafeRdf.class) ResponseEntity<ProblemDetail> unsafeRdf(UnsafeRdf e,HttpServletRequest r){return problem(HttpStatus.UNPROCESSABLE_ENTITY,e.getMessage(),r);}
   @ExceptionHandler(ProviderFailure.class) ResponseEntity<ProblemDetail> provider(ProviderFailure e,HttpServletRequest r) {

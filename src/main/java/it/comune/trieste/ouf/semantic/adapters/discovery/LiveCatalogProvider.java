@@ -150,7 +150,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
             cfg.maxSearchWords(),cfg.minMatchedWords(),cfg.hLazy());
       }catch(LiveCatalogHLazy.QueryLimit exhausted){
         return new FilteredResult(new SearchResult(List.of(),0,calls.invalidBindings,0,new SearchDiagnostics(
-            "SPARQL_QUERY_BUDGET_EXHAUSTED","Raggiunto il limite di interrogazioni SPARQL.",calls.sent(),List.of())),0);
+            LiveCatalogHLazy.LIMIT_CODE,LiveCatalogHLazy.LIMIT_MESSAGE,calls.sent(),List.of())),0);
       }
       if(matches.isEmpty()){
         LOG.debug("LIVE_CATALOG_NO_MATCH queryWords={} minMatchedWords={}",search.terms().size(),search.minMatchedWords());
@@ -208,7 +208,8 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
       candidates.add(new Candidate(match.uri(),match.uri(),artifactType,cfg.authority(),match.score(),match.reasons(cfg.name()),metadata.gaps(),
           body.body(),body.mediaType(),metadata.triples(),metadata.labels(),providerId(),displayName()));
     }
-    if(candidates.isEmpty() && denied>0){
+    boolean partial=diagnostics!=null && LiveCatalogHLazy.LIMIT_CODE.equals(diagnostics.code());
+    if(candidates.isEmpty() && denied>0 && !partial){
       diagnostics=new SearchDiagnostics(FETCH_DENIED,
           "Il recupero RDF è stato negato per uno o più termini pertinenti.",calls.sent(),
           diagnostics==null?List.of():diagnostics.lowConfidence());

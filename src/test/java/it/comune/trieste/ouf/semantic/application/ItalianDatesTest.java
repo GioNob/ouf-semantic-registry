@@ -100,6 +100,8 @@ class ItalianDatesTest {
     }
   }
 
+  // Both digests include evidence[].details.triple.release. Only that manifest pin changed
+  // when the builder began attesting unclassifiedSubjects: [] for these fixtures.
   @Test void theFirstContractIsUntouched() throws Exception {
     assertThat(Files.readAllBytes(CONTRACTS.resolve(PROOFS_V2+"/vectors/v1-01.json"))).isEqualTo(Files.readAllBytes(CONTRACTS.resolve(PROOFS_V1+"/01.json")));
     // Results recorded before the second contract existed.
@@ -108,7 +110,7 @@ class ItalianDatesTest {
     for (var cells : List.of(List.of("2024-02-29","2026-12-24"),List.of("22/10/1999"),List.of("")))
       outcomes.add(JSON.<JsonNode>valueToTree(assess(table,"DATE_ISO_V1",proofs(PROOFS_V1,cells))));
     outcomes.add(JSON.<JsonNode>valueToTree(assess(table("xsd:int"),"INTEGER_V1",proofs(PROOFS_V1,List.of("7","-12")))));
-    assertThat(hash(outcomes)).isEqualTo("sha256:de86570d8489edbbbd990b00fd3d370ba0c46d4dc43927dca6bbc66105fd295b");
+    assertThat(hash(outcomes)).isEqualTo("sha256:83a56ac11314fc99e09ac2bf1cac544c1c621f77a25c5c5aff273921abc30403");
   }
 
   @Test void theSecondContractIsUntouched() throws Exception {
@@ -121,7 +123,7 @@ class ItalianDatesTest {
       outcomes.add(JSON.<JsonNode>valueToTree(assess(table,"DATE_DMY_V1",proofs(PROOFS_V2,cells))));
     outcomes.add(JSON.<JsonNode>valueToTree(assess(table,"DATE_DMY_DASH_V1",proofs(PROOFS_V2,List.of("22-10-1999")))));
     outcomes.add(JSON.<JsonNode>valueToTree(assess(table("xsd:int"),"INTEGER_V1",proofs(PROOFS_V2,List.of("7","-12","n.d.")))));
-    assertThat(hash(outcomes)).isEqualTo("sha256:16d01ba015c1da8ea4e72bbe4529fcdbe7bb026d03684f8fc882d368cdddf5ea");
+    assertThat(hash(outcomes)).isEqualTo("sha256:8a6d0df972b3f20929e6d2c7a8716f28b477a9803c1949004a1023bc303111ca");
   }
 
   @Test void aProofNeverMixesTheContracts() {
