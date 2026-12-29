@@ -39,6 +39,10 @@ class DiscoveryCatalogRoundTest {
   }
 
   private void run(List<SemanticDiscoveryProvider> providers) throws Exception {
+    run(providers, false);
+  }
+
+  private void run(List<SemanticDiscoveryProvider> providers,boolean crash) throws Exception {
     var db=mock(JdbcClient.class);
     when(db.sql(anyString())).thenReturn(statement);
     var scalar=mock(JdbcClient.MappedQuerySpec.class);
@@ -65,10 +69,26 @@ class DiscoveryCatalogRoundTest {
     ReflectionTestUtils.setField(worker,"machine",machine);
     var policy=Map.of("frameDigest","fixture","frameGeneration",0,"admittedProviderIds",
         worker.providers().stream().map(SemanticDiscoveryProvider::providerId).toList());
-    var job=new Job(UUID.randomUUID(),"fixture",1,Map.of("provider_policy",json.writeValueAsString(policy),
+    var row=new HashMap<String,Object>();
+    var job=new Job(UUID.randomUUID(),"fixture",1,row);
+    row.putAll(Map.of("provider_policy",json.writeValueAsString(policy),
         "checkpoint_valid",true,"requested_artifact_type","PROPERTY","intent","test"));
     when(machine.next(any(),anyBoolean())).thenReturn(job);
-    when(machine.history(job)).thenReturn(new HashSet<>());
+    if(crash){
+      var root=(com.fasterxml.jackson.databind.node.ObjectNode)json.valueToTree(policy);
+      root.putArray("remainingProviders").add("b");
+      var step=root.putArray("completedSteps").addObject();
+      step.put("provider","a").put("invalid",0).put("bound",0).put("denied",0).put("excluded",0);
+      step.putObject("namespaces");
+      step.putNull("diagnostics");
+      step.putArray("candidates").addObject().put("provider","a").put("name","a").put("uri","urn:test:u")
+          .put("type","PROPERTY").put("source","urn:test:u").put("trust","HIGH").put("hash","test");
+      row.put("provider_policy",root.toString());
+      row.put("started_round",true);
+      when(machine.verified(job)).thenReturn(List.of(new Open("b",1,Attempt.RESERVED,false)));
+      when(machine.claim(job,true)).thenReturn(job);
+    }
+    when(machine.history(job)).thenReturn(new HashSet<>(crash?Set.of("a","b"):Set.of()));
     when(machine.claim(job,false)).thenReturn(job);
     when(machine.lock(job)).thenReturn(true);
     when(machine.deadline(any())).thenReturn(due);
@@ -78,7 +98,7 @@ class DiscoveryCatalogRoundTest {
       return new Lease(job,id,1);
     });
     assertThat(worker.executeOne()).isOne();
-    assertThat(admitted).hasSize(providers.size());
+    assertThat(admitted).hasSize(providers.size()-(crash?1:0));
   }
 
   @Test void coolingMayEndDuringASiblingCallButNeverReopensTheRound() throws Exception {
@@ -117,5 +137,35 @@ class DiscoveryCatalogRoundTest {
     assertThat(terms.at("/0/provenance/0/providerTrust").asText()).isEqualTo("LOW");
     assertThat(terms.at("/0/provenance/1/providerTrust").asText()).isEqualTo("HIGH");
     assertThat(terms.at("/1/uri").asText()).isEqualTo("urn:test:v");
+  }
+
+
+  @Test void reservedButUnsentCatalogIsReadOnReclaimBeforePublication() throws Exception {
+    run(List.of(new Catalog("a",0,null),new Catalog("b",0,List.of(term("b","v","HIGH")))),true);
+    assertThat(admitted).containsExactly("b");
+    verify(statement).param("count",2);
+  }
+
+  @Test void successfulSiblingDoesNotEraseResidualWork() throws Exception {
+    run(List.of(new Catalog("a",0,List.of(term("a","u","HIGH"))),new Catalog("b",0,null)));
+    verify(machine,atLeastOnce()).checkpoint(any(),contains("\"remainingProviders\":[\"b\"]"));
+    verify(statement).param("count",1);
+    verify(machine).continueRound(any(),isNull(),eq(1));
+  }
+
+  @Test void malformedExternalTextCannotEnterSharedJson() throws Exception {
+    var good=term("a","u","HIGH");
+    var bad=new Candidate("urn:test:v","urn:test:\0","PROPERTY","HIGH",.9,List.of(),List.of(),
+        good.content(),good.mediaType(),null,Map.of("it","bad\ud800"),"a","a");
+    var brokenPublisher=new Candidate("urn:test:p","urn:test:p","PROPERTY","HIGH",.9,List.of(),List.of(),
+        "<urn:test:p> <http://purl.org/dc/terms/publisher> \"x\\u0000\" .".getBytes(),
+        "text/turtle",null,Map.of(),"a","a");
+    var brokenKey=new Candidate("urn:test:k","urn:test:k","PROPERTY","HIGH",.9,List.of(),List.of(),
+        good.content(),good.mediaType(),null,Map.of("it\0","test"),"a","a");
+    var brokenReason=new Candidate("urn:test:r","urn:test:r","PROPERTY","HIGH",.9,List.of("bad\ud800"),List.of(),
+        good.content(),good.mediaType(),null,Map.of(),"a","a");
+    run(List.of(new Catalog("a",0,List.of(good,bad,brokenKey,brokenPublisher,brokenReason)),new Catalog("b",0,List.of())));
+    verify(statement).param("invalid",4);
+    verify(statement).param("count",1);
   }
 }

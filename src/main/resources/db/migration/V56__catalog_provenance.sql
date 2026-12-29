@@ -1,3 +1,8 @@
+-- Persist the probe schedule separately from business attempts and Retry-After.
+ALTER TABLE ouf_sem.discovery_incident
+ ADD COLUMN catalog_probe_step integer,
+ ADD COLUMN catalog_probe_after timestamptz;
+
 -- Capture the declaration at discovery time. Existing immutable revisions keep their exact JSON.
 ALTER TABLE ouf_sem.discovery_candidate
  ADD COLUMN provider_name varchar(100),
@@ -54,7 +59,13 @@ BEGIN
      ontology_rdf,ontology_sha256,discovery_labels,expires_at,catalog_priority,provenance,other_declarations)
    VALUES(gen_random_uuid(),p_request,c->>'provider',c->>'name',c->>'uri',c->>'source',c->>'type',c->>'trust',(c->>'score')::numeric,
      c->'reasons',c->'gaps','{}',c->>'hash',c->>'mediaType',decode(c->>'bytes','base64'),
-     ontology,encode(sha256(ontology),'hex'),coalesce(c->'labels','{}'::jsonb),clock_timestamp()+interval '24 hours',
+     ontology,encode(sha256(ontology),'hex'),coalesce(c->'labels','{}'::jsonb),
+      -- A later publication must not extend the validity of an inherited assertion.
+      coalesce((SELECT previous.expires_at FROM ouf_sem.discovery_candidate previous
+        WHERE previous.request_id=(r.provider_policy->>'continuedFrom')::uuid
+          AND previous.provider_id=c->>'provider' AND previous.canonical_uri=c->>'uri'
+          AND previous.artifact_type=c->>'type' AND previous.content_hash=c->>'hash'),
+        clock_timestamp()+interval '24 hours'),
      coalesce((c->>'priority')::integer,0),c->'provenance',c->'otherDeclarations');
   END LOOP;
   -- Parsing/inserts/lock acquisition consume lease time too. Failure rolls back the whole set.

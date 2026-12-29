@@ -184,6 +184,8 @@ public class DiscoveryJobService {
           r.provider_policy->>'localOnlyReason' as local_only_reason,
           (r.provider_policy->'localMatches')::text as local_matches,
           (r.provider_policy->'catalogWaits')::text as catalog_waits,
+          (r.provider_policy->'catalogStates')::text as catalog_states,
+          cast(r.provider_policy->>'continuationRequestId' as uuid) as continuation_id,
           (r.provider_policy->'searchDiagnostics')::text as search_diagnostics,
           (select count(*) from ouf_sem.discovery_candidate c
            where c.request_id=r.request_id and r.state in ('RUNNING','SUCCEEDED') and c.expires_at>transaction_timestamp()) as candidate_count,
@@ -207,6 +209,11 @@ public class DiscoveryJobService {
     if(row.get("source_provider_ids") instanceof String ids)out.put("sourceProviderIds",DiscoveryService.sourceProviderIds(json,ids));
     if(row.get("local_only_reason") instanceof String reason)out.put("localOnlyReason",reason);
     if(row.get("local_matches") instanceof String saved)out.put("localMatches",localMatches(saved));
+    if(row.get("continuation_id") instanceof UUID next)out.put("continuationRequestId",next);
+    if(row.get("catalog_states") instanceof String states){
+      try{out.put("catalogStates",json.readTree(states));}
+      catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalStateException(DiscoveryRecovery.INVALID);}
+    }
     if(row.get("catalog_waits") instanceof String waits){
       try{
         var messages=new LinkedHashMap<String,String>();
@@ -214,7 +221,10 @@ public class DiscoveryJobService {
             "RETRY_WAIT".equals(item.getValue().asText())
               ?"Catalogo in attesa. La ricerca riprende automaticamente se serve ancora."
               :"Catalogo non disponibile."));
-        if(!messages.isEmpty())out.put("catalogWaits",messages);
+        if(!messages.isEmpty()){
+          out.put("catalogWaits",messages);
+          out.put("missingProviderIds",messages.keySet().stream().sorted().toList());
+        }
       }catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID");}
     }
     if(row.get("search_diagnostics") instanceof String diagnostics){

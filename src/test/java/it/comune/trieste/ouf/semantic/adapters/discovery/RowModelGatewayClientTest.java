@@ -11,7 +11,7 @@ import java.util.Optional;
 import javax.net.ssl.SSLSession;
 import org.junit.jupiter.api.Test;
 
-class RowModelGatewayClientTest {
+public class RowModelGatewayClientTest {
   @Test void componentScanStartsWithRemoteModuleOff() {
     try (var context = new org.springframework.context.annotation.AnnotationConfigApplicationContext()) {
       context.register(it.comune.trieste.ouf.semantic.application.RowModelRemoteConfiguration.class);
@@ -107,6 +107,31 @@ class RowModelGatewayClientTest {
       assertThat(gateway.readerProbe("scope", "ATTEST")).isFalse();
       http.verify(() -> BoundedResponseBody.send(any(), any(), eq(32768)), times(2));
       http.verifyNoMoreInteractions();
+      when(down.headers()).thenReturn(java.net.http.HttpHeaders.of(
+          java.util.Map.of("Retry-After",java.util.List.of("600"),"Content-Length",java.util.List.of("90000")),(k,v)->true));
+      var ordinary=new RowModelGatewayClient(settings,new com.fasterxml.jackson.databind.ObjectMapper(),false);
+      @org.springframework.web.bind.annotation.RestController
+      class Controller {
+        @org.springframework.web.bind.annotation.GetMapping("/ordinary")
+        byte[] read(){return ordinary.attest("{}".getBytes());}
+      }
+      var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(new Controller())
+          .setControllerAdvice(new it.comune.trieste.ouf.semantic.api.ProblemHandler()).build();
+      var result=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/ordinary"))
+          .andReturn().getResponse();
+      assertThat(result.getStatus()).isEqualTo(503);
+      assertThat(result.getHeader("Retry-After")).isEqualTo("600");
+      var oauth=new ClientCredentialsTokenSource(new GatewayOAuthProperties(true,endpoint.resolve("token"),
+          "fixture",file,"assess",java.time.Duration.ofSeconds(2),java.time.Duration.ZERO,32768),
+          new com.fasterxml.jackson.databind.ObjectMapper());
+      long deadline=System.nanoTime()+5_000_000_000L;
+      for(java.util.function.Supplier<String> acquisition:java.util.List.<java.util.function.Supplier<String>>of(
+          oauth::get,()->oauth.discoveryToken(deadline),()->oauth.get(deadline,true,"selector",true,true),
+          ()->oauth.get(deadline,true,"selector",true,true,true))){
+        assertThatThrownBy(acquisition::get).hasMessage("PROVIDER_HTTP_503")
+            .satisfies(e->assertThat(ProviderFailurePolicy.exception(e).retrySeconds()).isEqualTo(600));
+      }
+      verify(down,never()).body();
     }
   }
 
@@ -431,5 +456,76 @@ class RowModelGatewayClientTest {
     assertThat(request.get()).isEqualTo("synthetic");
     source.discard();
     assertThatThrownBy(request::get).hasMessage("GATEWAY_TOKEN_INVALID");
+  }
+
+
+  @Test void invalidationReadsTheEntireDecisionWithinItsOwnLimit() throws Exception {
+    var info=mock(HttpResponse.ResponseInfo.class);
+    when(info.statusCode()).thenReturn(403);
+    var subscriber=BoundedResponseBody.handler(65536,status->true).apply(info);
+    subscriber.onSubscribe(mock(java.util.concurrent.Flow.Subscription.class));
+    var decision=("{\"padding\":\""+"x".repeat(5000)+"\",\"code\":\"REVOKED\"}").getBytes();
+    subscriber.onNext(java.util.List.of(java.nio.ByteBuffer.wrap(decision)));
+    subscriber.onComplete();
+    assertThat(subscriber.getBody().toCompletableFuture().get()).isEqualTo(decision);
+  }
+
+
+  public static RowModelGateway revokedRecipient(java.util.concurrent.atomic.AtomicInteger calls) {
+    var base=java.net.URI.create("https://gateway.invalid/row-model/");
+    var unused=java.nio.file.Path.of("unused").toAbsolutePath();
+    var settings=new it.comune.trieste.ouf.semantic.application.RowModelRemoteProperties(
+        "tenant","owner",unused,unused,base.resolve("attest"),base.resolve("catalog-changed"),
+        base.resolve("token"),"fixture",unused);
+    RowModelGatewayClient gateway;
+    try(var tokens=mockConstruction(ClientCredentialsTokenSource.class,(source,context)->
+        when(source.get(anyLong(),anyBoolean(),anyString(),anyBoolean())).thenReturn("synthetic"))){
+      gateway=new RowModelGatewayClient(settings,new com.fasterxml.jackson.databind.ObjectMapper(),false);
+    }
+    var client=mock(java.net.http.HttpClient.class);
+    when(client.sendAsync(any(),org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<byte[]>>any())).thenAnswer(call->{
+      calls.incrementAndGet();
+      var info=mock(HttpResponse.ResponseInfo.class);
+      when(info.statusCode()).thenReturn(403);
+      var subscriber=call.<HttpResponse.BodyHandler<byte[]>>getArgument(1).apply(info);
+      subscriber.onSubscribe(mock(java.util.concurrent.Flow.Subscription.class));
+      var decision=("{\"padding\":\""+"x".repeat(5000)+"\",\"code\":\"REVOKED\"}").getBytes();
+      subscriber.onNext(java.util.List.of(java.nio.ByteBuffer.wrap(decision)));
+      subscriber.onComplete();
+      return subscriber.getBody().thenApply(bytes->{
+        var response=mock(HttpResponse.class);
+        when(response.statusCode()).thenReturn(403);
+        when(response.body()).thenReturn(bytes);
+        return response;
+      }).toCompletableFuture();
+    });
+    org.springframework.test.util.ReflectionTestUtils.setField(gateway,"http",client);
+    return gateway;
+  }
+
+  @Test void catalogChangeDecodesLargeOwnerDecision(){
+    var calls=new java.util.concurrent.atomic.AtomicInteger();
+    var recipient=revokedRecipient(calls);
+    assertThatThrownBy(()->recipient.catalogChanged("{}".getBytes()))
+        .isInstanceOfSatisfying(RowModelGateway.Rejected.class,
+            error->assertThat(error.denial).isEqualTo(RowModelGateway.Denial.REVOKED));
+    assertThat(calls).hasValue(1);
+  }
+
+
+  @Test void errorDocumentsKeepTheirOwnUpperBounds(){
+    var info=mock(HttpResponse.ResponseInfo.class);
+    when(info.statusCode()).thenReturn(422);
+    for(int bound:java.util.List.of(4096,65536)){
+      var sub=BoundedResponseBody.handler(65536,status->status==422,bound).apply(info);
+      var subscription=mock(java.util.concurrent.Flow.Subscription.class);
+      sub.onSubscribe(subscription);
+      sub.onNext(java.util.List.of(java.nio.ByteBuffer.allocate(bound)));
+      verify(subscription,never()).cancel();
+      sub.onNext(java.util.List.of(java.nio.ByteBuffer.allocate(1)));
+      verify(subscription).cancel();
+      assertThatThrownBy(()->sub.getBody().toCompletableFuture().join())
+          .hasRootCauseMessage("PROVIDER_RESPONSE_TOO_LARGE");
+    }
   }
 }

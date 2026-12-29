@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
+import it.comune.trieste.ouf.semantic.domain.DiscoveryText;
 import com.fasterxml.jackson.databind.*;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.application.NamespaceFilteredDiscoveryProvider;
@@ -148,7 +149,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
         matches=LiveCatalogRanking.rank(calls.fullText(bif->standaloneQuery(q,search,groups,bif)),q,
             cfg.maxSearchWords(),cfg.minMatchedWords(),cfg.hLazy());
       }catch(LiveCatalogHLazy.QueryLimit exhausted){
-        return new FilteredResult(new SearchResult(List.of(),0,0,0,new SearchDiagnostics(
+        return new FilteredResult(new SearchResult(List.of(),0,calls.invalidBindings,0,new SearchDiagnostics(
             "SPARQL_QUERY_BUDGET_EXHAUSTED","Raggiunto il limite di interrogazioni SPARQL.",calls.sent(),List.of())),0);
       }
       if(matches.isEmpty()){
@@ -219,7 +220,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
               diagnostics==null?List.of():diagnostics.lowConfidence())
           :new SearchDiagnostics(diagnostics.code(),diagnostics.explanation()+" "+note,calls.sent(),diagnostics.lowConfidence());
     }
-    return new FilteredResult(new SearchResult(candidates,denied,invalid,bound,diagnostics),
+    return new FilteredResult(new SearchResult(candidates,denied,invalid+calls.invalidBindings+evidence.invalidText(),bound,diagnostics),
         namespaceExcluded+evidence.namespaceExcluded(),excludedNamespaces);
   }
 
@@ -231,7 +232,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
   private final class QueryCalls implements LiveCatalogHLazy.Queries {
     private final Instant deadline;
     private final DiscoveryTraffic traffic;
-    private int sent;
+    private int sent, invalidBindings;
 
     QueryCalls(Instant deadline,DiscoveryTraffic traffic){this.deadline=deadline;this.traffic=traffic;}
 
@@ -266,7 +267,13 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
         JsonNode root=json.readTree(response.body());
         if(root!=null && root.path("results").path("bindings").isArray()){
           traffic.succeeded(DiscoveryTraffic.Route.search);
-          return root.path("results").path("bindings");
+          // Validate the entire binding before ranking, namespace accounting or another GET.
+          var accepted=json.createArrayNode();
+          for(var row:root.path("results").path("bindings")){
+            if(DiscoveryText.valid(row))accepted.add(row);
+            else invalidBindings++;
+          }
+          return accepted;
         }
       }catch(java.io.IOException invalid){
         throw new BoundedGatewayClient.ProviderFailure("LIVE_CATALOG_SPARQL_RESULT_INVALID",invalid);

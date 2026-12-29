@@ -879,6 +879,22 @@ components:
         localOnlyReason:
           type: string
           enum: [TERMS_ORIGIN_UNVERIFIED, LIVE_TERMS_OR_CATALOG_UNAVAILABLE]
+        continuationRequestId:
+          type: string
+          format: uuid
+          description: >
+            A separate automatic search for missing catalogs. Read its status with the
+            same authority. Each successful publication has its own immutable count,
+            candidate IDs and source evidence. Follow the link for the merged results.
+        missingProviderIds:
+          type: array
+          items: {type: string}
+          description: Catalogs unavailable or outstanding at this observation or publication.
+        catalogStates:
+          type: object
+          additionalProperties:
+            type: string
+            enum: [NEVER_SENT, SENT, ANSWERED, WAITING, REJECTED]
         completedCandidateCount:
           type: integer
           minimum: 0

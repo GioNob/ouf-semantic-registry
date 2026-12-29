@@ -94,7 +94,7 @@ public class BoundedGatewayClient {
     var outstanding=new AtomicReference<>(req.headers().firstValue(EXCHANGE_ID).orElseThrow());
     var limited=new AtomicReference<Origin>();
     var boundedBody=BoundedResponseBody.handler(maxBytes,
-        status->status==422 && route==Route.search && catalog!=null);
+        status->status==422 && route==Route.search && catalog!=null,Math.min(4096,maxBytes));
     var reservation=traffic.acquire();
     var outcome=DiscoveryTraffic.Outcome.UNCERTAIN;
     Duration retryAfter=null;

@@ -452,4 +452,22 @@ class LiveCatalogProviderTest {
     assertThat(ranking.search(property,calls).matches()).extracting(LiveCatalogRanking.Match::artifactType)
         .containsExactlyInAnyOrder("CLASS","PROPERTY");
   }
+
+
+  @Test void badBindingsAreCountedIndividuallyBeforeRankingAndFetch(){
+    var rows=new ObjectMapper().createArrayNode();
+    for(var field:List.of("resource","label","matchedComment","xml:lang","valid")){
+      var row=rows.addObject();
+      row.putObject("resource").put("value",VALID);
+      row.putObject("label").put("value","latitudine").put("xml:lang","it");
+      if(!field.equals("valid"))row.withObject("/"+("xml:lang".equals(field)?"label":field))
+          .put("xml:lang".equals(field)?field:"value","latitudine\0");
+    }
+    var catalog=new LiveCatalogFetchFixture(1,rows);
+    catalog.describe(VALID,"<"+VALID+"> a <urn:test:Property> .");
+    var result=catalog.provider.searchWithExclusions(property);
+    assertThat(result.rdfInvalid()).isEqualTo(4);
+    assertThat(result.candidates()).hasSize(1);
+    catalog.verifyFetches(VALID,1);
+  }
 }

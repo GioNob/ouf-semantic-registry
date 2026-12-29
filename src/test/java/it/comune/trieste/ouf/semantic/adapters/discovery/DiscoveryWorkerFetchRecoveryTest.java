@@ -90,6 +90,14 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
         """).param(request).query(Boolean.class).single()).isTrue();
     first.verifySearches(1);
     second.verifySearches(1);
+    var jobs=new DiscoveryJobService(db,worker,configured,json);
+    var next=(UUID)jobs.status(request,actor).get("continuationRequestId");
+    first.describe(VALID,"<"+VALID+"> a <urn:first> .");
+    retryDue(next);
+    assertThat(worker.executeOne()).isOne();
+    assertThat(jobs.status(next,actor)).containsEntry("sourceProviderIds",List.of("first","second"));
+    first.verifySearches(2);
+    second.verifySearches(1);
   }
 
   @Test void rejectedIntentFailsOnlyOneJob(){
@@ -1723,16 +1731,32 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     db.sql("update ouf_sem.discovery_request set budget_deadline=now()-interval '1 second' where request_id=?")
         .param(id).update();
     assertThat(restart.get().executeOne()).isZero();
+    // Even an early scheduler wakeup cannot renew the window before Retry-After.
+    db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
+    assertThat(restart.get().executeOne()).isZero();
+    assertThat(db.sql("select recovery_attempt_limit from ouf_sem.discovery_request where request_id=?")
+        .param(id).query(Integer.class).single()).isOne();
     first.verifySearches(1);
     second.verifySearches(1);
     // Advance the database clocks past both Retry-After and the probe interval.
     db.sql("update ouf_sem.discovery_dependency set retry_not_before=now() where scope_subject=?").param(actor).update();
-    db.sql("update ouf_sem.discovery_incident set last_seen_at=now()-interval '4 hours' where scope_subject=?")
+    db.sql("update ouf_sem.discovery_incident set last_seen_at=now()-interval '4 hours',catalog_probe_after=now() where scope_subject=?")
         .param(actor).update();
     db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
     var resumed=restart.get();
     assertThat(resumed.executeOne()).isEqualTo(cancel?0:1);
+    if(cancel){
+      first.verifySearches(1);
+      second.verifySearches(1);
+    }
     var status=new DiscoveryJobService(db,resumed,configured,json).status(id,actor);
+    assertThat(db.sql("select recovery_attempt_limit from ouf_sem.discovery_request where request_id=?")
+        .param(id).query(Integer.class).single()).isEqualTo(cancel?1:2);
+    assertThat(db.sql("""
+        select count(*) from ouf_sem.discovery_attempt a join ouf_sem.discovery_incident i
+          on i.scope_subject=a.scope_subject and i.provider_id=a.provider_id and i.state='RESOLVED'
+        where a.request_id=? and a.outcome='SUCCESS' and a.started_at>=i.resolved_at
+        """).param(id).query(Long.class).single()).isEqualTo(cancel?0L:1L);
     assertThat(status).containsEntry("state",cancel?"CANCELLED":"SUCCEEDED")
         .containsEntry("attemptCount",cancel?1:2).containsEntry("candidateCount",cancel?0L:1L);
     assertThat(db.sql("select count(*) from ouf_sem.discovery_attempt where request_id=?")
@@ -1756,5 +1780,181 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     else assertThat(status).containsEntry("state","SUCCEEDED").containsEntry("sourceProviderIds",List.of("second"));
     assertThat(db.sql("select count(*) from ouf_sem.discovery_incident where scope_subject=?")
         .param(actor).query(Long.class).single()).isZero();
+  }
+
+
+  @Test void automaticContinuationMergesEvidenceButLeavesAdoptablePublicationStable(){
+    String extra=TEST_NAMESPACE+"extra";
+    var a=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
+    var b=new LiveCatalogFetchFixture("second",2,"LOW",2,VALID,extra);
+    a.describe(VALID,"<"+VALID+"> a <urn:first> .");
+    b.failFirstSearch(ProviderFailurePolicy.http(503,"600",Clock.systemUTC()));
+    b.describe(VALID,"<"+VALID+"> a <urn:second> .");
+    b.describe(extra,"<"+extra+"> a <urn:second> .");
+    List<SemanticDiscoveryProvider> providers=List.of(a.provider,b.provider);
+    var original=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
+    var id=queueProperty(original);
+    assertThat(original.executeOne()).isOne();
+    var worker=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
+    var jobs=new DiscoveryJobService(db,worker,providers,json);
+    var first=jobs.candidatesWithState(id,actor);
+    assertThat(first).containsEntry("state","SUCCEEDED").containsEntry("completedCandidateCount",1)
+        .containsEntry("missingProviderIds",List.of("second"));
+    var page=jobs.candidatePage(id,actor,5,true,null);
+    var next=page.continuationRequestId();
+    assertThat(next).isNotNull().isEqualTo(first.get("continuationRequestId"));
+    assertThat(first.get("adoptableCandidateIds")).isEqualTo(List.of(page.candidates().getFirst().get("candidateId")));
+    assertThat(jobs.status(next,actor)).containsEntry("state","PENDING").containsEntry("recoveryState","RETRY_WAIT");
+    assertThat(db.sql("""
+        select provider_policy->'catalogStates'='{"first":"ANSWERED","second":"WAITING"}'::jsonb
+          and next_attempt_at>now()+interval '590 seconds'
+        from ouf_sem.discovery_request where request_id=?
+        """).param(next).query(Boolean.class).single()).isTrue();
+    assertThat(worker.executeOne()).isZero();
+    db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(next).update();
+    db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now(),retry_not_before=now() where scope_subject=?")
+        .param(actor).update();
+    assertThat(worker.executeOne()).isOne();
+    var terms=worker.candidates(next);
+    assertThat(terms).extracting(c->c.get("canonical_uri")).containsExactly(VALID,extra);
+    assertThat(json.valueToTree(terms.getFirst().get("provenance")).findValuesAsText("providerId"))
+        .containsExactly("first","second");
+    assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED").containsEntry("completedCandidateCount",2)
+        .doesNotContainKeys("catalogWaits","continuationRequestId");
+    assertThat(jobs.status(id,actor)).containsEntry("completedCandidateCount",1).containsEntry("candidateCount",1L);
+    assertThat(terms.getFirst().get("expires_at")).isEqualTo(worker.candidates(id).getFirst().get("expires_at"));
+    a.verifySearches(1);
+    b.verifySearches(2);
+  }
+
+  @Test void crashWithReservedSiblingResumesOnlyUnsentReadAndFencesLateReturn() throws Exception {
+    var a=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
+    var b=new LiveCatalogFetchFixture("second",2,"LOW",TEST_NAMESPACE+"sibling");
+    a.describe(VALID,"<"+VALID+"> a <urn:first> .");
+    b.describe(TEST_NAMESPACE+"sibling","<"+TEST_NAMESPACE+"sibling> a <urn:second> .");
+    var held=spy(b.provider);
+    var releaseWorker=new CountDownLatch(1);
+    doAnswer(call->{
+      assertThat(releaseWorker.await(30,TimeUnit.SECONDS)).isTrue();
+      throw new BoundedGatewayClient.ProviderFailure("PROVIDER_INTERRUPTED");
+    }).when(held).searchWithNamespaceFilter(any(),any());
+    var original=new DiscoveryService(db,List.of(a.provider,held),parser,json,publicationTx,release,capacity);
+    var id=queueProperty(original);
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      var late=pool.submit(original::executeOne);
+      try{
+        long deadline=System.nanoTime()+Duration.ofSeconds(15).toNanos();
+        while(original.candidates(id).isEmpty() && System.nanoTime()<deadline)Thread.sleep(25);
+        assertThat(db.sql("""
+            select a.code='RESERVED' and r.provider_policy->'catalogStates'='{"first":"ANSWERED","second":"NEVER_SENT"}'::jsonb
+            from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+            where request_id=? and provider_id='second'
+            """).param(id).query(Boolean.class).single()).isTrue();
+        b.verifySearches(0);
+        db.sql("update ouf_sem.discovery_request set lease_until=now()-interval '1 second' where request_id=?")
+            .param(id).update();
+        db.sql("update ouf_sem.discovery_dependency set busy_until=now()-interval '1 second' where active_request=?")
+            .param(id).update();
+        var resumed=new DiscoveryService(db,List.of(a.provider,b.provider),parser,json,publicationTx,release,capacity);
+        assertThat(resumed.executeOne()).isOne();
+        assertThat(resumed.candidates(id)).hasSize(2);
+      }finally{releaseWorker.countDown();}
+      late.get(10,TimeUnit.SECONDS);
+    }
+    a.verifySearches(1);
+    b.verifySearches(1);
+    assertThat(db.sql("select count(*) from ouf_sem.audit_event where event_id=? and event_type='DISCOVERY_COMPLETED'")
+        .param(id).query(Long.class).single()).isOne();
+  }
+
+  @Test void invalidSparqlTextCannotAbortAnIndependentCatalog(){
+    var rows=json.createArrayNode();
+    for(String field:List.of("label","resource","matchedComment","xml:lang")){
+      var row=rows.addObject();
+      row.putObject("resource").put("value",VALID);
+      row.putObject("label").put("value","latitudine");
+      row.withObject("/"+("xml:lang".equals(field)?"label":field))
+          .put("xml:lang".equals(field)?field:"value","latitudine\0");
+    }
+    var a=new LiveCatalogFetchFixture(1,rows);
+    var b=new LiveCatalogFetchFixture("second",2,"HIGH",VALID);
+    b.describe(VALID,"<"+VALID+"> a <urn:second> .");
+    List<SemanticDiscoveryProvider> providers=List.of(a.provider,b.provider);
+    var worker=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
+    var id=queueProperty(worker);
+    b.beforeFirstSearch(()->{
+      long end=System.nanoTime()+Duration.ofSeconds(10).toNanos();
+      while(System.nanoTime()<end){
+        if(db.sql("select provider_policy#>>'{catalogStates,first}'='ANSWERED' from ouf_sem.discovery_request where request_id=?")
+            .param(id).query(Boolean.class).single())return;
+        java.util.concurrent.locks.LockSupport.parkNanos(25_000_000L);
+      }
+      fail("The invalid bindings prevented the first checkpoint");
+    });
+    assertThat(worker.executeOne()).isOne();
+    assertThat(worker.candidates(id)).singleElement().satisfies(c->assertThat(c).containsEntry("provider_id","second"));
+    assertThat(db.sql("select rdf_invalid_count from ouf_sem.discovery_request where request_id=?")
+        .param(id).query(Integer.class).single()).isEqualTo(4);
+    a.verifySearches(1);
+    b.verifySearches(1);
+  }
+
+  @Test void failedAvailabilityChecksBackOffAcrossRestartsWithoutRenewingTheSearch(){
+    var once=new DiscoveryRecoveryPolicy(Duration.ofHours(1),1,recovery.backoffSteps(),recovery.backoffCap(),
+        0,recovery.workerLease(),recovery.slotRetry());
+    var a=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
+    var b=new LiveCatalogFetchFixture("second",2,"LOW",VALID);
+    a.rejectSearch("PROVIDER_HTTP_503");
+    b.rejectSearch("PROVIDER_HTTP_503");
+    java.util.function.Supplier<DiscoveryService> restart=()->new DiscoveryService(db,List.of(a.provider,b.provider),
+        parser,json,publicationTx,release,capacity,DiscoverySourcePolicy.MIRROR_THEN_LIVE,once);
+    var first=restart.get();
+    var id=queueProperty(first);
+    assertThat(first.executeOne()).isOne();
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now()+interval '3 hours' where scope_subject=? and provider_id='second'")
+        .param(actor).update();
+    for(int seconds:List.of(5,15,60,300,900,900)){
+      assertThat(db.sql("""
+          select abs(extract(epoch from (catalog_probe_after-last_seen_at))-?)<2
+          from ouf_sem.discovery_incident where scope_subject=? and provider_id='first' and state='OPEN'
+          """).param(seconds).param(actor).query(Boolean.class).single()).isTrue();
+      db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
+      db.sql("update ouf_sem.discovery_incident set catalog_probe_after=now() where scope_subject=? and provider_id='first'")
+          .param(actor).update();
+      assertThat(restart.get().executeOne()).isZero();
+      assertThat(db.sql("select recovery_attempt_limit=1 and attempt_count=1 and recovery_state='RETRY_WAIT' from ouf_sem.discovery_request where request_id=?")
+          .param(id).query(Boolean.class).single()).isTrue();
+    }
+    a.verifySearches(7);
+    b.verifySearches(1);
+  }
+
+
+  @Test void catalogOwnedByAnotherRequestIsQueriedAfterRelease(){
+    var a=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
+    var b=new LiveCatalogFetchFixture("second",2,"LOW",TEST_NAMESPACE+"extra");
+    a.describe(VALID,"<"+VALID+"> a <urn:first> .");
+    b.describe(TEST_NAMESPACE+"extra","<"+TEST_NAMESPACE+"extra> a <urn:second> .");
+    List<SemanticDiscoveryProvider> providers=List.of(a.provider,b.provider);
+    var worker=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
+    var jobs=new DiscoveryJobService(db,worker,providers,json);
+    var holder=queueProperty(worker);
+    DiscoveryFixtures.reserveWithoutSending(db,publicationTx,worker,holder,recovery,"second");
+    var id=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    var first=jobs.status(id,actor);
+    assertThat(first).containsEntry("candidateCount",1L).containsEntry("missingProviderIds",List.of("second"));
+    var next=(UUID)first.get("continuationRequestId");
+    assertThat(json.valueToTree(first.get("catalogStates")).path("second").asText()).isEqualTo("NEVER_SENT");
+    b.verifySearches(0);
+    db.sql("""
+        update ouf_sem.discovery_request set state='CANCELLED',recovery_state='CANCELLED',lease_until=null,
+          worker_generation=worker_generation+1 where request_id=?
+        """).param(holder).update();
+    db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(next).update();
+    assertThat(worker.executeOne()).isOne();
+    assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED").containsEntry("candidateCount",2L);
+    a.verifySearches(1);
+    b.verifySearches(1);
   }
 }

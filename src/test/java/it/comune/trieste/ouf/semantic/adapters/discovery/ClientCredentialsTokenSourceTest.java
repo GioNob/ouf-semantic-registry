@@ -55,10 +55,10 @@ class ClientCredentialsTokenSourceTest {
     assertThat(authorization).isEqualTo("Bearer fixture.token");assertThat(tokenCalls).hasValue(1);assertThat(gatewayCalls).hasValue(2);
     assertThat(form).contains("grant_type=client_credentials","client_id=custom-client","client_secret=test-secret","scope=gateway.invoke");
   }
-  @Test void onlyDurableDeliveryOptsInToTransientIssuerClassification() {
+  @Test void allAcquisitionsClassifyTransientIssuerResponses() {
     status=503;
     var tokens=source();
-    assertThatThrownBy(tokens::get).hasMessage("GATEWAY_TOKEN_REJECTED");
+    assertThatThrownBy(tokens::get).hasMessage("PROVIDER_HTTP_503");
     assertThatThrownBy(()->tokens.get(System.nanoTime()+Duration.ofSeconds(2).toNanos(),true))
         .hasMessage("PROVIDER_HTTP_503");
     status=403;

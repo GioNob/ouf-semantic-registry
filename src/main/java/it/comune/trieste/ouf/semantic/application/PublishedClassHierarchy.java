@@ -13,16 +13,21 @@ final class PublishedClassHierarchy {
   private static final String CLASSES = """
       where a.artifact_type='CLASS' and r.lifecycle_status='ACTIVE' and
       """ + SemanticReadService.CURRENT_PUBLISHED;
-  private record Version(List<UUID> classes, TableOntology mirror) {}
   private static final String MANIFEST = "https://w3id.org/ouf/semantic/provenance#manifestSha256";
-  private record Parents(String child, Set<String> parents, String source) {}
+  private record Parents(String child, Set<String> parents, String source) {
+    long weight() {
+      long size=1L+child.length()+source.length();
+      for(String parent:parents)size+=1L+parent.length();
+      return size;
+    }
+  }
 
   private final JdbcClient db;
   private final ObjectMapper json;
   private final PublishedRdfSnapshot rdf = new PublishedRdfSnapshot();
   // Retain direct edges only. Neither paths nor large releases occupy the cache.
   private static final int MAX_WEIGHT = 100_000;
-  private final LinkedHashMap<Version,Graph> recent = new LinkedHashMap<>(4, .75f, true);
+  private final LinkedHashMap<UUID,Parents> recent = new LinkedHashMap<>(4, .75f, true);
   private long weight;
 
   PublishedClassHierarchy(JdbcClient db, ObjectMapper json) {
@@ -31,38 +36,51 @@ final class PublishedClassHierarchy {
   }
 
   Graph current(TableOntology mirror) {
-    // Lifecycle can remove an active class without creating a publication set.
-    // The exact active revision IDs identify the class graph in both cases.
-    var versions = db.sql("select r.revision_id " + SemanticReadService.SEARCH_JOINS + CLASSES
-        + " order by r.revision_id").query(UUID.class).list();
-    var version = new Version(List.copyOf(versions), mirror);
-    synchronized (recent) {
-      var cached = recent.get(version);
-      if (cached != null) return cached;
-    }
+    return new Graph(mirror);
+  }
 
-    // The caller uses the same database snapshot for the version, class edges and results.
-    var published = versions.isEmpty() ? List.<Parents>of() : db.sql("""
+  // Check lifecycle and publication in the caller's snapshot. Only the direct
+  // edges of immutable revisions can be reused across snapshots.
+  private Map<String,Parents> load(List<String> children) {
+    var ids=db.sql("select r.revision_id " + SemanticReadService.SEARCH_JOINS + CLASSES
+        + " and a.semantic_id in (:children)").param("children",children).query(UUID.class).list();
+    var result=new HashMap<String,Parents>();
+    var missing=new ArrayList<UUID>();
+    synchronized(recent){
+      for(var id:ids){
+        var cached=recent.get(id);
+        if(cached==null)missing.add(id);
+        else result.put(cached.child(),cached);
+      }
+    }
+    if(!missing.isEmpty()){
+      db.sql("""
         select a.semantic_id, r.definition_json definition,r.revision_id,o.provider_id,s.ontology_rdf,
           s.ontology_sha256,coalesce(s.adoption_source->>'sourceLocation',o.source_url) source_url
         """ + PublishedReferences.FIELDS + " " + SemanticReadService.SEARCH_JOINS + PublishedReferences.JOIN + """
         left join ouf_sem.immutable_semantic_snapshot s on s.snapshot_id=rdf.snapshot_id
         left join ouf_sem.external_semantic_origin o on o.origin_id=s.origin_id and o.artifact_id=a.artifact_id
-        """ + CLASSES)
-        .query(this::parents).list();
-    var graph = build(mirror, published, versions.size());
-    if (graph.weight() > MAX_WEIGHT) return graph;
-    synchronized (recent) {
-      var cached = recent.putIfAbsent(version, graph);
-      if (cached != null) return cached;
-      weight += graph.weight();
-      while (recent.size() > 4 || weight > MAX_WEIGHT)
-        weight -= recent.pollFirstEntry().getValue().weight();
+        """ + CLASSES + " and r.revision_id in (:ids)")
+          .param("ids",missing).query((org.springframework.jdbc.core.RowCallbackHandler)row->{
+            var edges=parents(row);
+            result.put(edges.child(),edges);
+            remember(row.getObject("revision_id",UUID.class),edges);
+          });
     }
-    return graph;
+    return result;
   }
 
-  private Parents parents(ResultSet row, int position) throws SQLException {
+  private void remember(UUID id,Parents edges) {
+    long size=edges.weight();
+    if(size>MAX_WEIGHT)return;
+    synchronized(recent){
+      if(recent.putIfAbsent(id,edges)!=null)return;
+      weight+=size;
+      while(weight>MAX_WEIGHT)weight-=recent.pollFirstEntry().getValue().weight();
+    }
+  }
+
+  private Parents parents(ResultSet row) throws SQLException {
     var child = row.getString("semantic_id");
     var source = source(row);
     var hash = row.getString("rdf_hash");
@@ -101,41 +119,64 @@ final class PublishedClassHierarchy {
     return "revision:" + row.getString("revision_id");
   }
 
-  private static Graph build(TableOntology mirror, List<Parents> published, int revisions) {
-    var sources = new HashMap<String,Map<String,Set<String>>>();
-    if (mirror != null) sources.put(mirror.classRelease(),new HashMap<>(mirror.classParents()));
-    for (var term : published) {
-      var graph = sources.computeIfAbsent(term.source(), ignored -> new HashMap<>());
-      graph.merge(term.child(),term.parents(),(left,right) -> {
-        var union = new HashSet<>(left);
-        union.addAll(right);
-        return union;
-      });
-    }
-    long weight = revisions;
-    for (var edges : sources.values())
-      for (var parents : edges.values()) weight += 1L + parents.size();
-    return new Graph(List.copyOf(sources.values()),weight);
-  }
+  final class Graph {
+    private final TableOntology mirror;
+    Graph(TableOntology mirror){this.mirror=mirror;}
 
-  record Graph(List<Map<String,Set<String>>> sources, long weight) {
     Map<String,Integer> get(String child) {
-      var distances = new HashMap<String,Integer>();
-      for (var edges : sources) {
-        if (!edges.containsKey(child)) continue;
-        var seen = new HashMap<String,Integer>();
-        var pending = new ArrayDeque<String>();
+      var first=load(List.of(child)).get(child);
+      var sources=new HashSet<String>();
+      if(first!=null)sources.add(first.source());
+      if(mirror!=null && mirror.hasClass(child))sources.add(mirror.classRelease());
+      var distances=new HashMap<String,Integer>();
+      // Each walk belongs to a single release, even at shared IRIs.
+      for(var source:sources){
+        boolean local=mirror!=null && source.equals(mirror.classRelease());
+        var seen=new HashMap<String,Integer>();
+        var pending=new ArrayDeque<String>();
         pending.add(child);
         seen.put(child,0);
-        while (!pending.isEmpty()) {
-          var current = pending.removeFirst();
-          int distance = seen.get(current);
-          distances.merge(current,distance,Math::min);
-          for (String parent : edges.getOrDefault(current, Set.of()))
-            if (seen.putIfAbsent(parent,distance+1) == null) pending.addLast(parent);
+        while(!pending.isEmpty()){
+          var batch=lookAhead(pending,seen,local);
+          var published=batch.contains(child) ? Map.<String,Parents>of() : load(List.copyOf(batch));
+          while(!pending.isEmpty() && batch.contains(pending.getFirst())){
+            var current=pending.removeFirst();
+            int distance=seen.get(current);
+            distances.merge(current,distance,Math::min);
+            var entry=current.equals(child)?first:published.get(current);
+            if(entry!=null && source.equals(entry.source()))
+              enqueue(entry.parents(),distance,seen,pending);
+            if(local)enqueue(mirror.classParents(current),distance,seen,pending);
+          }
         }
       }
       return Map.copyOf(distances);
+    }
+
+    // A long mirror path is already indexed locally. Batch its publication
+    // checks without changing the order of the breadth-first traversal.
+    private Set<String> lookAhead(Deque<String> pending,Map<String,Integer> seen,boolean local){
+      if(seen.size()==1)return Set.of(pending.getFirst());
+      var batch=new LinkedHashSet<String>();
+      for(String id:pending){
+        batch.add(id);
+        if(batch.size()==64)return batch;
+      }
+      if(local){
+        var queue=new ArrayDeque<>(batch);
+        while(!queue.isEmpty()){
+          for(var parent:mirror.classParents(queue.removeFirst())){
+            if(!seen.containsKey(parent) && batch.add(parent))queue.addLast(parent);
+            if(batch.size()==64)return batch;
+          }
+        }
+      }
+      return batch;
+    }
+
+    private void enqueue(Set<String> parents,int distance,Map<String,Integer> seen,Deque<String> pending){
+      for(String parent:parents)
+        if(seen.putIfAbsent(parent,distance+1)==null)pending.addLast(parent);
     }
   }
 }

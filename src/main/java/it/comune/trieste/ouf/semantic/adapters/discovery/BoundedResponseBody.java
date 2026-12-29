@@ -19,13 +19,16 @@ public final class BoundedResponseBody implements HttpResponse.BodySubscriber<by
     return handler(limit, status -> false);
   }
   static HttpResponse.BodyHandler<byte[]> handler(int limit,java.util.function.IntPredicate errorDocument) {
-    if(limit<1)throw new IllegalArgumentException("positive response bound required");
+    return handler(limit,errorDocument,limit);
+  }
+  static HttpResponse.BodyHandler<byte[]> handler(int limit,java.util.function.IntPredicate errorDocument,int errorLimit) {
+    if(limit<1 || errorLimit<1)throw new IllegalArgumentException("positive response bound required");
     return info->{
       int status=info.statusCode();
       // A rejected exchange is already classified. Never wait for its entity.
       if(status==200 || status==204)return new BoundedResponseBody(limit);
       if(status/100==4 && !ProviderFailurePolicy.transientStatus(status) && errorDocument.test(status))
-        return new BoundedResponseBody(Math.min(4096,limit));
+        return new BoundedResponseBody(errorLimit);
       return new HttpResponse.BodySubscriber<byte[]>() {
         public CompletionStage<byte[]> getBody(){return CompletableFuture.completedFuture(new byte[0]);}
         public void onSubscribe(Flow.Subscription subscription){subscription.cancel();}

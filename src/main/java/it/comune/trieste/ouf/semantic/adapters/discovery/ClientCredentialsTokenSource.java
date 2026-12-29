@@ -51,33 +51,33 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
   String get(long deadline) {
     return get(deadline, false);
   }
-  // Only callers with a persisted delivery budget opt in to transient issuer classifications.
-  String get(long deadline, boolean classifyIssuerFailures) {
-    return get(deadline, classifyIssuerFailures, "");
+  // HTTP status and Retry-After always apply. Transport policies remain route-specific.
+  String get(long deadline, boolean classifyTransportFailures) {
+    return get(deadline, classifyTransportFailures, "");
   }
 
-  String get(long deadline, boolean classifyIssuerFailures, String selector) {
-    return get(deadline, classifyIssuerFailures, selector, classifyIssuerFailures);
+  String get(long deadline, boolean classifyTransportFailures, String selector) {
+    return get(deadline, classifyTransportFailures, selector, classifyTransportFailures);
   }
 
-  String get(long deadline, boolean classifyIssuerFailures, String selector, boolean durable) {
-    return get(deadline,classifyIssuerFailures,selector,durable,false);
+  String get(long deadline, boolean classifyTransportFailures, String selector, boolean durable) {
+    return get(deadline,classifyTransportFailures,selector,durable,false);
   }
 
-  String get(long deadline, boolean classifyIssuerFailures, String selector, boolean durable, boolean verification) {
-    return get(deadline,classifyIssuerFailures,selector,durable,verification,false);
+  String get(long deadline, boolean classifyTransportFailures, String selector, boolean durable, boolean verification) {
+    return get(deadline,classifyTransportFailures,selector,durable,verification,false);
   }
 
-  String get(long deadline, boolean classifyIssuerFailures, String selector, boolean durable, boolean verification,
+  String get(long deadline, boolean classifyTransportFailures, String selector, boolean durable, boolean verification,
       boolean joint) {
-    return get(deadline,classifyIssuerFailures,selector,durable,verification,joint,false);
+    return get(deadline,classifyTransportFailures,selector,durable,verification,joint,false);
   }
 
   String discoveryToken(long deadline) {
     return get(deadline,true,"",true,false,false,true);
   }
 
-  private String get(long deadline,boolean classifyIssuerFailures,String selector,boolean durable,
+  private String get(long deadline,boolean classifyTransportFailures,String selector,boolean durable,
       boolean verification,boolean joint,boolean discovery) {
     try {
       if(!refreshLock.tryLock(BoundedGatewayClient.remaining(deadline).toNanos(),java.util.concurrent.TimeUnit.NANOSECONDS))
@@ -87,7 +87,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     }
     try {
       if (!selector.equals(cachedSelector)) clear();
-      var token = refresh(deadline, classifyIssuerFailures, durable, verification, joint, discovery);
+      var token = refresh(deadline, classifyTransportFailures, durable, verification, joint, discovery);
       cachedSelector = selector;
       return token;
     } finally { refreshLock.unlock(); }
@@ -97,7 +97,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     refreshLock.lock();
     try { clear(); } finally { refreshLock.unlock(); }
   }
-  private String refresh(long deadline,boolean classifyIssuerFailures,boolean durable,boolean verification,boolean joint,boolean discovery){
+  private String refresh(long deadline,boolean classifyTransportFailures,boolean durable,boolean verification,boolean joint,boolean discovery){
     validate();
     try {
       // Custody changes and local rotation must also invalidate a cached token.
@@ -128,12 +128,10 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
         throw failure;
       }
       if(response.statusCode()!=200){
-        if(classifyIssuerFailures){
-          var decision=joint ? ProviderFailurePolicy.joint(response.statusCode(),response.headers())
-              : verification ? ProviderFailurePolicy.verification(response.statusCode(),response.headers())
-              : ProviderFailurePolicy.http(response.statusCode(),response.headers().firstValue("Retry-After").orElse(null),clock);
-          if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)throw new ProviderFailure(decision);
-        }
+        var decision=joint ? ProviderFailurePolicy.joint(response.statusCode(),response.headers())
+            : verification ? ProviderFailurePolicy.verification(response.statusCode(),response.headers())
+            : ProviderFailurePolicy.http(response.statusCode(),response.headers().firstValue("Retry-After").orElse(null),clock);
+        if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)throw new ProviderFailure(decision);
         throw new ProviderFailure("GATEWAY_TOKEN_REJECTED");
       }
       if(!response.headers().firstValue("content-type").orElse("").split(";",2)[0].trim()
@@ -156,7 +154,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     catch(InterruptedException e){clear();Thread.currentThread().interrupt();throw new ProviderFailure("PROVIDER_INTERRUPTED",e);}
     catch(Exception e){
       clear();
-      if(classifyIssuerFailures){
+      if(classifyTransportFailures){
         var decision=discovery?ProviderFailurePolicy.exception(e):ProviderFailurePolicy.nonDiscoveryException(e);
         if((discovery && decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED) ||
             "PROVIDER_CERTIFICATE_REVOKED".equals(decision.code()))throw new ProviderFailure(decision);

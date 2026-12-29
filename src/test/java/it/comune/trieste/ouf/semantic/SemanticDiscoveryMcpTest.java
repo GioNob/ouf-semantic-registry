@@ -495,4 +495,21 @@ class SemanticDiscoveryMcpTest {
     assertThatThrownBy(()->v.verify(good,prefix+"request",cap,new byte[]{1})).isInstanceOf(SecurityException.class);
     assertThatThrownBy(()->new SemanticDiscoveryDelegation(json,"","","","").verify(good,prefix+"request",cap,raw)).isInstanceOf(SecurityException.class);
   }
+
+
+  @Test void successfulPageKeepsAdoptionAndLinksTheOutstandingSearch() throws Exception {
+    var jobs=mock(DiscoveryJobService.class);
+    var id=UUID.randomUUID();
+    var next=UUID.randomUUID();
+    var candidate=UUID.randomUUID();
+    when(jobs.candidatePage(eq(id),anyString(),eq(4),eq(false),isNull())).thenReturn(
+        new CandidatePage(1,1,Instant.now().plusSeconds(60),DiscoveryJobService.State.SUCCEEDED,
+            DiscoveryJobService.RecoveryState.ACTIVE,5,List.of(Map.of("candidate_id",candidate)),
+            List.of("first"),null,List.of("second"),next));
+    var page=candidatesPage(jobs,json,Map.of("requestId",id,"limit",4,"includeState",true));
+    assertThat(page.path("continuationRequestId").asText()).isEqualTo(next.toString());
+    assertThat(page.path("missingProviderIds")).containsExactly(json.valueToTree("second"));
+    assertThat(page.path("allowedActions")).containsExactly(json.valueToTree("ADOPT_CANDIDATE"));
+    assertThat(page.path("adoptableCandidateIds")).containsExactly(json.valueToTree(candidate));
+  }
 }

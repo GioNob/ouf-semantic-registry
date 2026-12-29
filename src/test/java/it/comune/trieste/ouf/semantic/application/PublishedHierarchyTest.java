@@ -147,11 +147,6 @@ class PublishedHierarchyTest {
   @Test void publishedHierarchyJoinsNativeAndImportedEdgesAndReusesTheVersion(@TempDir Path temp) throws Exception {
     var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"),TREE),true);
     var db = mock(JdbcClient.class, RETURNS_DEEP_STUBS);
-    var versions = db.sql(startsWith("select r.revision_id")).query(UUID.class);
-    var local = UUID.randomUUID();
-    var imported = UUID.randomUUID();
-    when(versions.list()).thenReturn(List.of(local,imported),List.of(local,imported),List.of(local));
-
     String leaf = "urn:test:Leaf", parent = "urn:test:Imported";
     var nativeRow = mock(ResultSet.class);
     when(nativeRow.getString("semantic_id")).thenReturn(leaf);
@@ -164,22 +159,14 @@ class PublishedHierarchyTest {
     when(rdfRow.getString("rdf_media")).thenReturn("text/turtle");
     when(rdfRow.getBytes("rdf_bytes")).thenReturn(bytes);
 
-    var definitions = db.sql(startsWith("select a.semantic_id, r.definition_json definition"));
-    var loads = new java.util.concurrent.atomic.AtomicInteger();
-    doAnswer(call -> {
-      RowMapper<?> mapper = call.getArgument(0);
-      var first = mapper.mapRow(nativeRow,0);
-      var query = mock(JdbcClient.MappedQuerySpec.class);
-      var rows = loads.getAndIncrement() == 0 ? List.of(first,mapper.mapRow(rdfRow,1)) : List.of(first);
-      when(query.list()).thenReturn(rows);
-      return query;
-    }).when(definitions).query(any(RowMapper.class));
-
+    var rows=new HashMap<>(Map.of(leaf,nativeRow,parent,rdfRow));
+    var loads=indexed(db,rows);
     var hierarchy = new PublishedClassHierarchy(db,JSON);
     var first = hierarchy.current(table);
     assertThat(first.get(leaf)).containsEntry(NS+"Child",2).doesNotContainKeys(NS+"Root",NS+"Absent");
-    assertThat(hierarchy.current(table)).isSameAs(first);
-    assertThat(hierarchy.current(table).get(leaf)).doesNotContainKey(NS+"Root");
+    assertThat(hierarchy.current(table).get(leaf)).containsEntry(NS+"Child",2);
+    rows.remove(parent);
+    assertThat(hierarchy.current(table).get(leaf)).doesNotContainKeys(NS+"Child",NS+"Root");
     assertThat(loads.get()).isEqualTo(2);
   }
 
@@ -190,7 +177,6 @@ class PublishedHierarchyTest {
         .replace("x:Parent a owl:Class ; rdfs:subClassOf x:Root", "x:Parent a owl:Class ; rdfs:subClassOf x:DifferentRoot"));
     var old = new TableOntology(previous).csvCandidate(NS+"Child","CLASS");
     var db = mock(JdbcClient.class, RETURNS_DEEP_STUBS);
-    when(db.sql(startsWith("select r.revision_id")).query(UUID.class).list()).thenReturn(List.of(UUID.randomUUID()));
     var row = mock(ResultSet.class);
     when(row.getString("semantic_id")).thenReturn(NS+"Child");
     when(row.getString("rdf_hash")).thenReturn(SemanticReadService.definitionSha256(new String(old.content(),StandardCharsets.UTF_8)));
@@ -201,14 +187,7 @@ class PublishedHierarchyTest {
     when(row.getBytes("ontology_rdf")).thenReturn(old.ontologyProvenance());
     when(row.getString("ontology_sha256")).thenReturn(
         SemanticReadService.definitionSha256(new String(old.ontologyProvenance(),StandardCharsets.UTF_8)));
-    var candidates = db.sql(startsWith("select a.semantic_id, r.definition_json definition"));
-    doAnswer(call -> {
-      var query = mock(JdbcClient.MappedQuerySpec.class);
-      var edge = call.getArgument(0,RowMapper.class).mapRow(row,0);
-      when(query.list()).thenReturn(List.of(edge));
-      return query;
-    }).when(candidates).query(any(RowMapper.class));
-
+    indexed(db,Map.of(NS+"Child",row));
     var hierarchy = new PublishedClassHierarchy(db,JSON);
     assertThat(hierarchy.current(new TableOntology(previous)).get(NS+"Child"))
         .containsEntry(NS+"Root",2);
@@ -294,11 +273,68 @@ class PublishedHierarchyTest {
       chain.put("c"+i,parents);
     }
     var table = mock(TableOntology.class);
-    when(table.classParents()).thenReturn(chain);
+    when(table.hasClass("c0")).thenReturn(true);
+    when(table.classParents(anyString())).thenAnswer(call->chain.get(call.getArgument(0)));
     when(table.classRelease()).thenReturn("test");
     var db = mock(JdbcClient.class, RETURNS_DEEP_STUBS);
     when(db.sql(anyString()).query(UUID.class).list()).thenReturn(List.of());
     var paths = new PublishedClassHierarchy(db,JSON).current(table);
     assertThat(paths.get("c0")).hasSize(10_000).containsEntry("c9999",9_999);
+    verify(db,atMost(160)).sql(contains("a.semantic_id in (:children)"));
+  }
+
+
+  @Test void stableLargeCatalogDoesNotReloadAllRevisionsOrDefinitions() throws Exception {
+    var db=mock(JdbcClient.class,RETURNS_DEEP_STUBS);
+    var rows=new HashMap<String,ResultSet>();
+    var row=mock(ResultSet.class);
+    when(row.getString("semantic_id")).thenReturn("urn:test:requested");
+    when(row.getString("definition")).thenReturn("{}");
+    rows.put("urn:test:requested",row);
+    for(int i=0;i<50_000;i++)rows.put("urn:test:"+i,null);
+    var loads=indexed(db,rows);
+    var hierarchy=new PublishedClassHierarchy(db,JSON);
+    for(int i=0;i<2;i++)assertThat(hierarchy.current(null).get("urn:test:requested"))
+        .containsOnly(entry("urn:test:requested",0));
+    assertThat(loads.get()).isOne();
+    verify(db,never()).sql(argThat(sql->sql!=null && sql.contains("artifact_type='CLASS'")
+        && !sql.contains("a.semantic_id in") && !sql.contains("r.revision_id in")));
+  }
+
+  private static java.util.concurrent.atomic.AtomicInteger indexed(JdbcClient db,Map<String,ResultSet> catalog) {
+    var rows=new HashMap<UUID,ResultSet>();
+    var loads=new java.util.concurrent.atomic.AtomicInteger();
+    var versions=mock(JdbcClient.StatementSpec.class);
+    var definitions=mock(JdbcClient.StatementSpec.class);
+    when(db.sql(contains("a.semantic_id in (:children)"))).thenReturn(versions);
+    when(db.sql(contains("r.revision_id in (:ids)"))).thenReturn(definitions);
+    when(versions.param(eq("children"),anyList())).thenAnswer(call->{
+      var children=call.<List<String>>getArgument(1);
+      assertThat(children).hasSizeLessThanOrEqualTo(64);
+      var ids=new ArrayList<UUID>();
+      for(String child:children)if(catalog.containsKey(child)){
+        var id=UUID.nameUUIDFromBytes(child.getBytes(StandardCharsets.UTF_8));
+        var row=Objects.requireNonNull(catalog.get(child));
+        when(row.getObject("revision_id",UUID.class)).thenReturn(id);
+        rows.put(id,row);
+        ids.add(id);
+      }
+      var query=mock(JdbcClient.StatementSpec.class,RETURNS_DEEP_STUBS);
+      when(query.query(UUID.class).list()).thenReturn(ids);
+      return query;
+    });
+    when(definitions.param(eq("ids"),anyList())).thenAnswer(call->{
+      var ids=call.<List<UUID>>getArgument(1);
+      var query=mock(JdbcClient.StatementSpec.class);
+      doAnswer(read->{
+        for(var id:ids){
+          loads.incrementAndGet();
+          read.getArgument(0,RowCallbackHandler.class).processRow(rows.get(id));
+        }
+        return null;
+      }).when(query).query(any(RowCallbackHandler.class));
+      return query;
+    });
+    return loads;
   }
 }

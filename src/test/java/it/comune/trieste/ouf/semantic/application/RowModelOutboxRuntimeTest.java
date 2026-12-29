@@ -261,4 +261,17 @@ class RowModelOutboxRuntimeTest {
     verify(gateway).catalogChanged(any());
     assertThat(queue.pending()).isZero();
   }
+
+
+  @Test void largeRevocationSurvivesRestartPastNextDelivery(){
+    var calls=new java.util.concurrent.atomic.AtomicInteger();
+    var recipient=it.comune.trieste.ouf.semantic.adapters.discovery.RowModelGatewayClientTest.revokedRecipient(calls);
+    restart(1).deliver(recipient,release(2).revision());
+    restart(90000).deliver(recipient,release(2).revision());
+    assertThat(calls).hasValue(1);
+    assertThat(state()).isEqualTo("BLOCKED/1");
+    assertThat(db.queryForObject("""
+        select last_error from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2
+        """,String.class,tenant)).isEqualTo("HELD_REVOKED");
+  }
 }

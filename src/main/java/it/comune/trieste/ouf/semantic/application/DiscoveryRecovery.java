@@ -222,18 +222,49 @@ final class DiscoveryRecovery {
 
   // Hash the JSONB representation on both sides, independent of Java map order.
   private static final String STEP_DIGEST="""
-      encode(sha256(convert_to(jsonb_build_array(provider_policy->'completedSteps',
-        provider_policy->'remainingProviders')::text,'UTF8')),'hex')
+      encode(sha256(convert_to((jsonb_build_array(provider_policy->'completedSteps',
+        provider_policy->'remainingProviders') || case when jsonb_exists(provider_policy,'catalogStates')
+          then jsonb_build_array(provider_policy->'catalogStates',provider_policy->'continuedFrom',
+            provider_policy->'inheritedSteps') else '[]'::jsonb end)::text,'UTF8')),'hex')
       """;
 
   void checkpoint(Job job,String payload){
     db.sql("update ouf_sem.discovery_request set provider_policy=provider_policy || cast(? as jsonb) where request_id=?")
         .param(payload).param(job.id()).update();
+    // A sibling may have committed dispatch since the coordinator read the plan.
+    db.sql("""
+        update ouf_sem.discovery_request r set provider_policy=jsonb_set(provider_policy,'{catalogStates}',
+          (provider_policy->'catalogStates') || (select jsonb_object_agg(a.provider_id,'SENT'::text)
+            from ouf_sem.discovery_attempt a where a.request_id=r.request_id and a.completed_at is null and a.code is null))
+        where request_id=? and jsonb_exists(provider_policy,'catalogStates')
+          and exists(select from ouf_sem.discovery_attempt a
+            where a.request_id=r.request_id and a.completed_at is null and a.code is null)
+        """).param(job.id()).update();
+    seal(db,job.id());
+  }
+
+  private static void seal(JdbcClient db,UUID id){
     db.sql("""
         update ouf_sem.discovery_request set provider_policy=provider_policy || jsonb_build_object('stepDigest',%s)
         where request_id=? and jsonb_exists(provider_policy,'completedSteps')
-        """.formatted(STEP_DIGEST)).param(job.id()).update();
+        """.formatted(STEP_DIGEST)).param(id).update();
   }
+
+  // An exhausted waiting window may be renewed only for a remaining
+  // dependency with fresh availability evidence, or one never attempted.
+  private static final String RENEWABLE="""
+      (not (r.provider_policy @> '{"catalogRoundWait":true}'::jsonb)
+        or (r.attempt_count<r.recovery_attempt_limit and r.budget_deadline>clock_timestamp())
+        or exists (
+          select from jsonb_array_elements_text(case when jsonb_typeof(r.provider_policy->'remainingProviders')='array'
+              then r.provider_policy->'remainingProviders' else '[]'::jsonb end) p(id)
+          left join ouf_sem.discovery_dependency d on d.scope_subject=r.created_by_subject and d.provider_id=p.id
+          where (d.state='HEALTHY' or d.incident_id is null and d.active_request is null
+              and (d.provider_id is null or d.state='RETRY_WAIT'))
+            and coalesce(greatest(d.retry_not_before,d.next_attempt_at)<=clock_timestamp(),true)
+            and not exists(select from ouf_sem.discovery_provider_owner o
+              where o.scope_subject=r.created_by_subject and o.provider_id=p.id and o.request_id<>r.request_id)))
+      """;
 
   Job next(String[] required,boolean fallback){
     var rows=db.sql("""
@@ -244,6 +275,7 @@ final class DiscoveryRecovery {
         from ouf_sem.discovery_request r
         where r.recovery_state in ('ACTIVE','RETRY_WAIT') and r.next_attempt_at<=clock_timestamp()
           and (r.state='PENDING' or (r.state='RUNNING' and r.lease_until<=clock_timestamp()))
+          and (r.state='RUNNING' or %s)
           and (:independent or r.state='RUNNING' or exists(select from ouf_sem.discovery_dependency own where own.active_request=r.request_id)
             or not exists (
               select from ouf_sem.discovery_dependency d
@@ -266,7 +298,7 @@ final class DiscoveryRecovery {
                         and a.generation=d.generation and a.request_generation=d.request_generation
                         and a.completed_at is null and a.outcome is null)))))
         order by r.created_at,r.request_id for update of r skip locked limit 1
-        """.formatted(STEP_DIGEST)).param("providers",required).param("fallback",fallback)
+        """.formatted(STEP_DIGEST,RENEWABLE)).param("providers",required).param("fallback",fallback)
         .param("independent",required.length>(fallback?2:1))
         .param("mirror",it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.ID).query().listOfRows();
     if(rows.isEmpty())return null;
@@ -304,6 +336,12 @@ final class DiscoveryRecovery {
     return new HashSet<>(db.sql("""
         select provider_id from ouf_sem.discovery_attempt where scope_subject=:actor and request_id=:id
         union select provider_id from ouf_sem.discovery_provider_owner where scope_subject=:actor and request_id=:id
+        union select saved.key from ouf_sem.discovery_request child
+          join ouf_sem.discovery_request parent on parent.request_id=cast(child.provider_policy->>'continuedFrom' as uuid)
+          cross join lateral jsonb_each_text(parent.provider_policy->'catalogStates') saved
+          where child.request_id=:id and parent.created_by_subject=:actor and parent.state='SUCCEEDED'
+            and parent.provider_policy->>'continuationRequestId'=child.request_id::text
+            and saved.value in ('ANSWERED','REJECTED')
         """).param("actor",job.actor()).param("id",job.id()).query(String.class).list());
   }
 
@@ -343,7 +381,8 @@ final class DiscoveryRecovery {
         with tick as (select clock_timestamp() as started, r.provider_policy @> '{"catalogRoundWait":true}'::jsonb
             and r.state='PENDING' and (r.budget_deadline<=clock_timestamp()
               or r.attempt_count>=r.recovery_attempt_limit) as renew
-          from ouf_sem.discovery_request r where r.request_id=:id)
+          from ouf_sem.discovery_request r where r.request_id=:id and r.next_attempt_at<=clock_timestamp()
+            and (r.state='RUNNING' or %s))
         update ouf_sem.discovery_request set state='RUNNING',recovery_state='ACTIVE',
           worker_generation=worker_generation+1, last_error_code=null,
           provider_policy=case when :continuing then provider_policy || '{"roundStarted":true}'::jsonb
@@ -357,9 +396,15 @@ final class DiscoveryRecovery {
         where request_id=:id and (renew or budget_deadline is null or budget_deadline>clock_timestamp())
           and (renew or :continuing or attempt_count<coalesce(recovery_attempt_limit,:limit))
         returning discovery_request.*
-        """).param("continuing",continuing).param("budget",policy.budget().getSeconds())
+        """.formatted(RENEWABLE)).param("continuing",continuing).param("budget",policy.budget().getSeconds())
         .param("lease",policy.workerLease().getSeconds()).param("limit",policy.maxAttempts())
         .param("id",previous.id()).query().listOfRows();
+    // Another request may have reserved the previously healthy dependency
+    // while this transaction was waiting for the actor fence.
+    if(rows.isEmpty() && "PENDING".equals(previous.row().get("state"))
+        && "RETRY_WAIT".equals(previous.row().get("recovery_state"))
+        && db.sql("select provider_policy @> '{\"catalogRoundWait\":true}'::jsonb from ouf_sem.discovery_request where request_id=?")
+            .param(previous.id()).query(Boolean.class).single())throw new JobDiscoveryTraffic.Stale();
     return rows.isEmpty()?null:new Job(rows.getFirst());
   }
 
@@ -392,7 +437,8 @@ final class DiscoveryRecovery {
   }
 
   static final String PROBE_AT="""
-      greatest(d.next_attempt_at,d.retry_not_before,i.last_seen_at+make_interval(secs=>:cap))
+      greatest(d.next_attempt_at,d.retry_not_before,
+        coalesce(i.catalog_probe_after,i.last_seen_at+make_interval(secs=>:cap)))
       """;
 
   // Same transaction as finish_owner_dependency, while the dependency is still locked.
@@ -403,6 +449,17 @@ final class DiscoveryRecovery {
           and a.request_id=? and a.provider_id=? and a.generation=? and a.request_generation=?
         """).param(route==null?null:route.name()).param(lease.job().id()).param(lease.provider())
         .param(lease.token()).param(lease.job().generation()).update();
+    db.sql("""
+        update ouf_sem.discovery_incident i set catalog_probe_step=greatest(1,r.attempt_count),
+          catalog_probe_after=clock_timestamp()+make_interval(
+            secs=>ouf_sem.discovery_backoff(r.attempt_count,:steps,:cap,:jitter))
+        from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+        where r.request_id=:job and jsonb_exists(r.provider_policy,'catalogStates')
+          and a.provider_id=:provider and a.generation=:token and a.request_generation=r.worker_generation
+          and i.incident_id=a.incident_id and i.state='OPEN' and a.outcome='TRANSIENT'
+        """).param("job",lease.job().id()).param("provider",lease.provider()).param("token",lease.token())
+        .param("steps",policy.backoffSeconds()).param("cap",policy.backoffCap().getSeconds())
+        .param("jitter",policy.jitter()).update();
   }
 
   record Probe(UUID incident,long generation,Route route,String provider) {}
@@ -457,6 +514,12 @@ final class DiscoveryRecovery {
                 else d.state='RETRY_WAIT' and d.attempts<d.recovery_attempt_limit
                   and d.budget_deadline>clock_timestamp() end)
             and d.active_request is null and d.busy_until is null and i.state='OPEN'
+            and (i.catalog_probe_step is null or exists (
+              select from ouf_sem.discovery_request waiting
+              where waiting.created_by_subject=d.scope_subject and waiting.state in ('PENDING','RUNNING')
+                and waiting.recovery_state in ('ACTIVE','RETRY_WAIT')
+                and jsonb_exists(coalesce(waiting.provider_policy->'remainingProviders',
+                    waiting.provider_policy->'admittedProviderIds'),d.provider_id)))
             and %s and %s<=clock_timestamp()
           order by i.last_seen_at,d.dependency_id limit 1 for update of d skip locked
         ), reserved as (
@@ -506,9 +569,15 @@ final class DiscoveryRecovery {
     if(changed==1 && db.sql("""
         update ouf_sem.discovery_incident i set last_seen_at=clock_timestamp(),code=coalesce(:code,code),
           state=case when :ok then 'RESOLVED' else 'OPEN' end,
-          resolved_at=case when :ok then clock_timestamp() end
+          resolved_at=case when :ok then clock_timestamp() end,
+          catalog_probe_step=case when :retry and catalog_probe_step is not null
+            then least(catalog_probe_step+1,:maxStep) end,
+          catalog_probe_after=case when :retry and catalog_probe_step is not null
+            then clock_timestamp()+make_interval(secs=>ouf_sem.discovery_backoff(catalog_probe_step+1,:steps,:cap,:jitter)) end
         where incident_id=:id and state='OPEN' and %s and failed_route is not distinct from cast(:route as text)
         """.formatted(PROBE_CAUSE)).param("route",probe.route()==null?null:probe.route().name())
+        .param("retry",retry).param("steps",policy.backoffSeconds()).param("maxStep",policy.backoffSteps().size())
+        .param("cap",policy.backoffCap().getSeconds()).param("jitter",policy.jitter())
         .param("ok",healthy).param("code",code).param("id",probe.incident()).update()!=1)
       throw new JobDiscoveryTraffic.Stale();
   }
@@ -716,6 +785,13 @@ final class DiscoveryRecovery {
         update ouf_sem.discovery_attempt set code=null where request_id=? and provider_id=? and generation=?
           and request_generation=? and completed_at is null and code='RESUMING'
         """).param(job.id()).param(lease.provider()).param(lease.token()).param(job.generation()).update();
+    if(db.sql("""
+        update ouf_sem.discovery_request set provider_policy=jsonb_set(provider_policy,
+          array['catalogStates',cast(:provider as text)],'"SENT"'::jsonb)
+        where request_id=:id and worker_generation=:worker
+          and provider_policy->'catalogStates'->>cast(:provider as text) in ('NEVER_SENT','WAITING')
+        """).param("provider",lease.provider()).param("id",job.id()).param("worker",job.generation()).update()==1)
+      seal(db,job.id());
     if(chargeJob)db.sql("""
         update ouf_sem.discovery_request set attempt_count=attempt_count+1,
           provider_policy=provider_policy || '{"roundStarted":true}'::jsonb
@@ -739,6 +815,33 @@ final class DiscoveryRecovery {
     // Close it as deferred, keeping that charge and the durable slot evidence.
     closeOpen(job,List.of(new Open(lease.provider(),lease.token(),own.state(),true)),SLOT_BUSY);
     release(job);
+  }
+
+  void continueRound(Job job,OffsetDateTime next,int inherited){
+    var continuation=UUID.randomUUID();
+    // Copy the same read intent and budget under the current owner fence.
+    // Only new answers can create another publication (at most one per catalog).
+    if(db.sql("""
+        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,preferred_languages,
+          created_by_subject,provider_policy,state,recovery_state,attempt_count,recovery_attempt_limit,
+          budget_started_at,budget_deadline,last_error_code,next_attempt_at)
+        select :continuation,requested_artifact_type,intent,preferred_languages,created_by_subject,
+          (provider_policy-'roundStarted'-'selfcheck') || jsonb_build_object('catalogRoundWait',true,
+            'continuedFrom',request_id,'inheritedSteps',cast(:inherited as integer)),
+          'PENDING','RETRY_WAIT',attempt_count,recovery_attempt_limit,budget_started_at,budget_deadline,:code,
+          greatest(cast(:next as timestamptz),clock_timestamp()
+            +make_interval(secs=>ouf_sem.discovery_backoff(attempt_count,:steps,:cap,:jitter)))
+        from ouf_sem.discovery_request where request_id=:job and worker_generation=:worker
+          and state='RUNNING' and lease_until>clock_timestamp() and budget_deadline>clock_timestamp()
+        """).param("continuation",continuation).param("inherited",inherited)
+        .param("next",next).param("code",PAUSED).param("steps",policy.backoffSeconds())
+        .param("cap",policy.backoffCap().getSeconds()).param("jitter",policy.jitter())
+        .param("job",job.id()).param("worker",job.generation()).update()!=1)throw new JobDiscoveryTraffic.Stale();
+    seal(db,continuation);
+    db.sql("""
+        update ouf_sem.discovery_request set provider_policy=provider_policy ||
+          jsonb_build_object('continuationRequestId',cast(:continuation as uuid)) where request_id=:id
+        """).param("continuation",continuation).param("id",job.id()).update();
   }
 
   void pauseRound(Job job,OffsetDateTime next){

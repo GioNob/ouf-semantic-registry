@@ -222,10 +222,8 @@ public class TableOntology {
 
   public String classRelease() { return mirror.tableRelease(); }
 
-  public Map<String,Set<String>> classParents() {
-    var parents = new HashMap<String,Set<String>>();
-    entries("CLASS").forEach((iri, entry) -> parents.put(iri,entry.parents()));
-    return Map.copyOf(parents);
+  public Set<String> classParents(String child) {
+    return hasClass(child) ? mirror.tableIndex().classEntry(child).parents() : Set.of();
   }
 
   // Keep the conservative graph separate from subclass proofs and build it only on first use.
