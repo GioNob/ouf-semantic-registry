@@ -14,7 +14,7 @@ final class StartupCheck {
   private volatile Result result = new Result(State.WAITING, false, 0);
   private volatile Instant due = Instant.MIN;
   private Instant earlyAllowed = Instant.MIN;
-  private Instant retryAfter = Instant.MIN;
+  private volatile Instant retryAfter = Instant.MIN;
   private final AtomicBoolean requested = new AtomicBoolean();
 
   record Result(State state, boolean started, int failures) {}
@@ -30,7 +30,8 @@ final class StartupCheck {
   void requestRefresh() { requested.set(true); }
 
   void dispatch() {
-    if (!requested.get() && clock.instant().isBefore(due)) return;
+    var now = clock.instant();
+    if (now.isBefore(retryAfter) || !requested.get() && now.isBefore(due)) return;
     if (busy.compareAndSet(false, true)) Thread.startVirtualThread(this::sample);
   }
 
@@ -66,7 +67,7 @@ final class StartupCheck {
     var previous = result;
     int seconds = switch (previous.failures()) { case 0 -> 5; case 1 -> 15; default -> 60; };
     due = now.plusSeconds(seconds).plusMillis(ThreadLocalRandom.current().nextLong(seconds * 200L + 1));
-    retryAfter = hint.isAfter(now.plusSeconds(300)) ? now.plusSeconds(300) : hint;
+    retryAfter = hint;
     result = new Result(state, previous.started(), Math.min(2, previous.failures() + 1));
   }
 

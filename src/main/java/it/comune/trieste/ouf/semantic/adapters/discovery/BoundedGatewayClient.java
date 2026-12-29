@@ -93,26 +93,15 @@ public class BoundedGatewayClient {
     requireSameOrigin(base,uri);
     var outstanding=new AtomicReference<>(req.headers().firstValue(EXCHANGE_ID).orElseThrow());
     var limited=new AtomicReference<Origin>();
-    var rejected=new AtomicReference<ProviderFailurePolicy.Decision>();
-    var boundedBody=BoundedResponseBody.handler(maxBytes);
+    var boundedBody=BoundedResponseBody.handler(maxBytes,
+        status->status==422 && route==Route.search && catalog!=null);
     var reservation=traffic.acquire();
     var outcome=DiscoveryTraffic.Outcome.UNCERTAIN;
     Duration retryAfter=null;
     try{
       var res=dispatchOnce(req,headers->{
         String exchangeId=outstanding.getAndSet(null);
-        // A slow error body cannot mask an explicitly transient status or its cooldown.
-        if(headers.statusCode()!=200){
-          var failure=ProviderFailurePolicy.http(headers.statusCode(),
-              headers.headers().firstValue("Retry-After").orElse(null),java.time.Clock.systemUTC());
-          if(headers.statusCode()==429 && exchangeId!=null)limited.set(origin(req,exchangeId,headers));
-          if(headers.statusCode()==422 && route==Route.search && catalog!=null)
-            return BoundedResponseBody.handler(Math.min(maxBytes,4096)).apply(headers);
-          if(headers.statusCode()>=400){
-            rejected.set(failure);
-            throw new ProviderFailure(failure);
-          }
-        }
+        if(headers.statusCode()==429 && exchangeId!=null)limited.set(origin(req,exchangeId,headers));
         return boundedBody.apply(headers);
       },()->traffic.sent(route,resource),reservation);
       outcome=DiscoveryTraffic.Outcome.KNOWN_ERROR;
@@ -126,14 +115,14 @@ public class BoundedGatewayClient {
       outcome=DiscoveryTraffic.Outcome.SUCCESS;
       return new Response(res.body(),type);
     }catch(Exception e){
-      var decision=rejected.get()!=null?rejected.get():ProviderFailurePolicy.exception(e);
-      boolean lost=rejected.get()==null && ProviderFailurePolicy.issuerNetworkFailure(e);
+      var decision=ProviderFailurePolicy.exception(e);
+      boolean lost=ProviderFailurePolicy.issuerNetworkFailure(e);
       if (lost) decision=ProviderFailurePolicy.code("PROVIDER_UNAVAILABLE");
       if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)retryAfter=decision.retryAfter();
-      if(rejected.get()!=null || decision.code().equals("PROVIDER_UNAVAILABLE") && !lost)
+      if(decision.code().equals("PROVIDER_UNAVAILABLE") && !lost)
         outcome=DiscoveryTraffic.Outcome.KNOWN_ERROR;
       if(decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED)Thread.currentThread().interrupt();
-      if(rejected.get()==null && e instanceof RuntimeException runtime)throw runtime;
+      if(e instanceof RuntimeException runtime)throw runtime;
       throw new ProviderFailure(decision,e);
     }finally{
       outstanding.set(null);

@@ -5,15 +5,12 @@ import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import static it.comune.trieste.ouf.semantic.application.RowModelProfile.include;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Violation;
 import java.math.BigDecimal;
 import java.util.*;
 
 final class RowModelV2Checks {
   static final String LIST_IDENTIFIER = "http://purl.org/dc/terms/identifier";
-  // Only the frozen v2 "liste" basis may use the old placeholder.
-  private static final String LEGACY_LIST_BASIS = "sha256:0b714b49db8d60e99f0d06e871b0e038d2d18ce7c604651ffdc7451ce0bb6535";
   private static final Set<String> LIMITS = Set.of("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf");
 
   static BigDecimal exact(JsonNode token) {
@@ -79,16 +76,12 @@ final class RowModelV2Checks {
     proposal(deps.contains(input) && profile.arrays.get(field).equals(profile.arrays.get(input)), INPUT_DEPENDENCY);
   }
 
-  void leaves(JsonNode model) {
+  void leaves() {
     profile.leaves.forEach(this::leaf);
-    // Keep dependency and attestation errors for the historical negative examples.
-    for (var leaf : profile.leaves.values()) {
-      if (!include(leaf) || !"LIST".equals(leaf.at("/nativeList/kind").textValue())
-          || LIST_IDENTIFIER.equals(leaf.at("/target/propertyIri").textValue())) continue;
-      ObjectNode basis = model.deepCopy();
-      basis.remove("result");
-      proposal(LEGACY_LIST_BASIS.equals(hash(basis)), LIST_TARGET);
-    }
+    // Verify structure, dependencies and attestations before the target.
+    for (var leaf : profile.leaves.values())
+      if (include(leaf) && "LIST".equals(leaf.at("/nativeList/kind").textValue()))
+        proposal(LIST_IDENTIFIER.equals(leaf.at("/target/propertyIri").textValue()), LIST_TARGET);
     // Known here, before a reservation: a repeated request then gets the same answer.
     if (!profile.schema) profile.groups.values().forEach(this::conditions);
   }
@@ -105,9 +98,7 @@ final class RowModelV2Checks {
         proposal(deps.contains(input) && profile.arrays.get(field).equals(profile.arrays.get(input)), LIST_DEPENDENCY);
         proposal("LIST".equals(profile.leaves.get(input).at("/nativeList/kind").asText()), LIST_DEPENDENCY);
       } else {
-        String term = leaf.at("/target/propertyIri").asText();
-        proposal(deps.isEmpty() && !profile.schema && (LIST_IDENTIFIER.equals(term)
-            || "urn:ns:dcterms:identifier".equals(term)), LIST_TARGET);
+        proposal(deps.isEmpty() && !profile.schema, LIST_TARGET);
         if (list.has("scope")) {
           require(strings(leaf.get("evidenceRefs")).stream().anyMatch(id -> profile.kind(id).equals("ATTESTED")),
               "LIST_ATTESTATION");

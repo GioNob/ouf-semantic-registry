@@ -601,4 +601,17 @@ class RowClassRecallTest {
     return entry.term().labels().stream().map(DiscoveryLexicalRanking.Label::text)
         .filter(s -> s.length() >= 4 && s.length() <= 80 && !ItalianDiscoveryText.tokens(s).isEmpty()).sorted().findFirst();
   }
+
+  @Test void namespaceAloneIsNotEvidenceForABooleanColumn(@TempDir Path temp) throws Exception {
+    var table = new TableOntology(RowModelMirror.load(temp.resolve("mirror"), PREFIX + """
+        @prefix s: <https://w3id.org/italia/onto/School/> .
+        s:Plesso a owl:Class ; rdfs:label "Plesso"@it .
+        :Plesso a owl:Class ; rdfs:label "Plesso"@it .
+        """));
+    var input = request("sede_legale");
+    var summary = new ProfileSummary(2L, List.of(new Column(0, "sede_legale", DataType.BOOLEAN, 2L)));
+    var query = new RowClassesRequest(input.analysisId(), input.profile(), input.catalogHash(), summary, List.of());
+    assertThat(table.rowClasses(query).candidates()).isEmpty();
+    assertThat(table.rowClasses(request("Plesso")).candidates()).hasSize(2);
+  }
 }

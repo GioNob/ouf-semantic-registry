@@ -161,12 +161,14 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
     var descriptions=new ArrayList<Fetched>();
     boolean dataColumn=LiveCatalogHLazy.dataColumn(q);
     var evidence=new OntologyProvenance(Math.min(cfg.maxResponseBytes(),65536),cfg::admitsOntology,traffic);
-    var seen=new HashSet<String>();
+    record Identity(String uri,String type){}
+    var seen=new HashSet<Identity>();
     var excludedNamespaces=new LinkedHashMap<String,Integer>();
     int attempted=0,namespaceExcluded=0,denied=0,invalid=0,bound=0;
+    boolean truncated=false;
     for(var match:matches){
       String uri=match.uri();
-      if(!seen.add(uri))continue;
+      if(!seen.add(new Identity(uri,match.artifactType()==null?q.artifactType():match.artifactType())))continue;
       if(!hLazy.admits(uri,dataColumn)){
         namespaceExcluded++;
         String namespace=diagnosticNamespace(uri);
@@ -174,7 +176,10 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
         traffic.excluded();
         continue;
       }
-      if(descriptions.size()>=cfg.maxCandidates() || attempted>=cfg.maxCandidates()*MAX_ATTEMPT_FACTOR)continue;
+      if(descriptions.size()>=cfg.maxCandidates() || attempted>=cfg.maxCandidates()*MAX_ATTEMPT_FACTOR){
+        truncated=true;
+        continue;
+      }
       attempted++;
       try {
         var body=fetch(uri,q.deadline(),traffic);
@@ -206,6 +211,13 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
       diagnostics=new SearchDiagnostics(FETCH_DENIED,
           "Il recupero RDF è stato negato per uno o più termini pertinenti.",calls.sent(),
           diagnostics==null?List.of():diagnostics.lowConfidence());
+    }
+    if(truncated){
+      String note="Ricerca troncata al limite dei candidati o dei recuperi RDF.";
+      diagnostics=diagnostics==null || diagnostics.code()==null
+          ?new SearchDiagnostics("RDF_SELECTION_TRUNCATED",note,calls.sent(),
+              diagnostics==null?List.of():diagnostics.lowConfidence())
+          :new SearchDiagnostics(diagnostics.code(),diagnostics.explanation()+" "+note,calls.sent(),diagnostics.lowConfidence());
     }
     return new FilteredResult(new SearchResult(candidates,denied,invalid,bound,diagnostics),
         namespaceExcluded+evidence.namespaceExcluded(),excludedNamespaces);

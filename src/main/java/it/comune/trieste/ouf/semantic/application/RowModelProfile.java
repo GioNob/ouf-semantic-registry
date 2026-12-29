@@ -81,7 +81,7 @@ final class RowModelProfile {
     leaves.forEach(this::leaf);
     if (v2) {
       columns.values().forEach(RowModelV2Checks::scalar);
-      new RowModelV2Checks(this).leaves(model);
+      new RowModelV2Checks(this).leaves();
     }
     if (plan.has("change")) {
       var change = plan.get("change");

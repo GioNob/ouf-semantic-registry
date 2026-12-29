@@ -888,6 +888,11 @@ class RowModelV2Test {
       assertThat(canonical(assessment.at("/candidate/codelist"))).isEqualTo(canonical(basis.at("/plan/leaves/1/codelist")));
       assertThat(assessment.at("/candidate/valueMap")).isEqualTo(basis.at("/plan/valueMaps/0"));
     }
+    if (name.endsWith("/liste")) {
+      assertThatIllegalArgumentException().isThrownBy(this::assess).withMessage("LIST_TARGET");
+      verify(owner, never()).attest(any());
+      return;
+    }
     var response = assess();
     assertThat(response.size()).isEqualTo(3);
     assertThat(response.has("next")).isFalse();
@@ -1121,6 +1126,7 @@ class RowModelV2Test {
 
   @Test void aHeldRowWithoutItsListDoesNotBlockTheOthers() throws Exception {
     prepare("casi-riferimento/liste");
+    useListIdentifier();
     var profile = new RowModelProfile(basis, Map.of());
     profile.values.put("sigla", Arrays.asList("M0", null));
     profile.values.put("lista", Arrays.asList("A", null));
@@ -2188,7 +2194,9 @@ class RowModelV2Test {
 
   @Test void policyRevocationBetweenPagesStopsBeforeAttestation() throws Exception {
     prepare("casi-riferimento/liste");
-    assertThatThrownBy(() -> remote.assess(command(), tenant, id -> {
+    useListIdentifier();
+    var request = command();
+    assertThatThrownBy(() -> dynamic(dynamicPins(request), true).assess(request, tenant, id -> {
       if (pages > 0) throw new SecurityException();
     })).isInstanceOf(SecurityException.class);
     assertThat(pages).isOne();
@@ -2533,6 +2541,7 @@ class RowModelV2Test {
 
   private void lostReceipt(String name, boolean enabled, boolean resumed, boolean revoked) throws Exception {
     prepare("casi-riferimento/" + name);
+    if ("liste".equals(name)) useListIdentifier();
     var request = command();
     var pins = dynamicPins(request);
     var pending = new java.util.concurrent.atomic.AtomicReference<RowModelCsvStore.Delivery>();
@@ -2555,7 +2564,8 @@ class RowModelV2Test {
     }).when(owner).attest(any());
     var first = dynamic(pins, enabled);
     assertThatThrownBy(() -> first.assess(request, tenant, id -> {})).isInstanceOf(RowModelGateway.Unavailable.class);
-    RowModelParity.compare("v2", name, vector("casi-riferimento/" + name), sent.at("/model/result"));
+    if ("liste".equals(name)) assertThat(sent.at("/model/result/status").asText()).isEqualTo("PASS");
+    else RowModelParity.compare("v2", name, vector("casi-riferimento/" + name), sent.at("/model/result"));
     var saved = pending.get();
     verify(csv).pause(saved.claim(), delay);
     var restart = dynamic(pins, resumed);
@@ -3134,5 +3144,20 @@ class RowModelV2Test {
     when(reads.releaseTerms(set, List.of(row.semanticId()))).thenReturn(rows);
     when(catalog.snapshot()).thenReturn(release, mock(RowModelCatalog.Release.class));
     assertThatThrownBy(() -> remote.terms(bytes(request), id -> {}, reads)).isInstanceOf(RowModelRemote.Stale.class);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void listTargetDoesNotDependOnUnrelatedText(boolean changed) throws Exception {
+    prepare("casi-riferimento/liste");
+    if (changed) ((ObjectNode) basis.at("/plan")).put("grain", "Una riga per modulo.");
+    assertThatIllegalArgumentException().isThrownBy(() -> new RowModelProfile(basis, Map.of()))
+        .withMessage("LIST_TARGET");
+  }
+
+  private void useListIdentifier() {
+    ((ObjectNode) basis.at("/plan/roots")).put("dataset", "http://www.w3.org/ns/dcat#Dataset");
+    ((ObjectNode) basis.at("/plan/leaves/1/target")).put("propertyIri", RowModelV2Checks.LIST_IDENTIFIER);
+    expected.set("binding", JSON.valueToTree(RowModelAssessmentService.binding(basis)));
   }
 }

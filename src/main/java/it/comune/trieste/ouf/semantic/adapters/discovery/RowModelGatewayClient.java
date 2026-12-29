@@ -203,8 +203,10 @@ public final class RowModelGatewayClient implements RowModelGateway {
       if (body == null) builder.GET();
       else builder.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofByteArray(body));
       check.run();
-      var response = BoundedResponseBody.send(http, builder.build(), joint || tokens == evidence || tokens == pin
-          ? RowModelRemote.LIMIT : 65536);
+      var response = tokens == invalidate
+          ? BoundedResponseBody.send(http, builder.build(), BoundedResponseBody.handler(65536, status -> true))
+          : BoundedResponseBody.send(http, builder.build(), joint || tokens == evidence || tokens == pin
+              ? RowModelRemote.LIMIT : 65536);
       if (v2) requireCertificate(response);
       if (response.statusCode() == 401) tokens.discard();
       if (joint) {
@@ -212,7 +214,8 @@ public final class RowModelGatewayClient implements RowModelGateway {
       }
       if (verification) return acceptPin(response);
       // Only an explicit owner decision on this notice can hold it. A bare 403 is service admission.
-      if (tokens == invalidate && response.statusCode() >= 400 && response.statusCode() < 500) {
+      if (tokens == invalidate && response.statusCode() >= 400 && response.statusCode() < 500
+          && !ProviderFailurePolicy.transientStatus(response.statusCode())) {
         try {
           var error = json.readTree(response.body());
           if (error != null && error.path("code").isTextual())

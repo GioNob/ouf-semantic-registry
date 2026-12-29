@@ -299,11 +299,11 @@ public class TableOntology {
   }
 
   public RowClasses rowClasses(RowClassesRequest request) {
-    return rank(request, false, historicalRowClasses(request).candidates());
+    return rank(request, false);
   }
 
   public RowClasses historicalRowClasses(RowClassesRequest request) {
-    return rank(request, true, List.of());
+    return rank(request, true);
   }
 
   private Map<String, RowClassMatcher.Match> classMatches(String text, boolean historical) {
@@ -320,14 +320,19 @@ public class TableOntology {
     }
   }
 
-  private RowClasses rank(RowClassesRequest request, boolean historical, List<RowClass> previous) {
+  private RowClasses rank(RowClassesRequest request, boolean historical) {
     generation();
     var corpus = mirror.tableIndex().corpus("CLASS");
     if (corpus == null) return new RowClasses(List.of(), null);
     var columns = request.profileSummary().columns().stream().sorted(Comparator.comparing(Column::ordinal)).toList();
     var labels = new Observations();
+    var wholeNames = new HashMap<String,Integer>();
     for (var column : columns) {
       if (historical && column.nonNullCount() == 0) continue;
+      // A whole-column match may compete for a place even when a spelling variant
+      // is too weak to support a recommendation. Namespace and sector play no role.
+      if (!historical && column.nonNullCount() > 0)
+        names.historical(column.name()).keySet().forEach(iri -> wholeNames.merge(iri,1,Integer::sum));
       classMatches(column.name(), historical).forEach((iri, match) -> {
         String code = historical || match == EXACT ? "COLUMN_CLASS_LABEL" : "COLUMN_CLASS_LABEL_CONTAINED";
         labels.add(iri, historical || match != WEAK, observation(code, column));
@@ -409,8 +414,13 @@ public class TableOntology {
     var selected = new LinkedHashMap<String, RowClass>();
     for (var hit : byHint)
       selected.put(hit.entry().uri(), new RowClass(hit.entry().uri(), definition(hit.entry()), List.of(), List.of()));
-    for (var prior : previous)
-      if (selected.size() < 5 || selected.containsKey(prior.classRef())) selected.put(prior.classRef(), prior);
+    ranked.stream().filter(hit -> wholeNames.containsKey(hit.entry().uri()))
+        .sorted(Comparator.comparingInt((Ranked hit) -> wholeNames.get(hit.entry().uri())).reversed()
+            .thenComparing(hit -> hit.entry().uri()))
+        .limit(5).forEach(hit -> {
+          if (selected.size() < 5) selected.putIfAbsent(hit.entry().uri(),
+              new RowClass(hit.entry().uri(), definition(hit.entry()), List.of(), List.of()));
+        });
     for (var hit : ranked) {
       String iri = hit.entry().uri();
       if (selected.size() == 5 && !selected.containsKey(iri)) continue;

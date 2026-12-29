@@ -150,7 +150,9 @@ final class IamKeys implements JwtDecoder {
           var hints = response.headers().allValues("Retry-After");
           var hint = hints.size() == 1 ? hints.getFirst() : null;
           var seconds = ProviderFailurePolicy.http(429, hint, clock).retrySeconds();
-          var until = clock.instant().plusSeconds(Math.min(300, seconds));
+          var now = clock.instant();
+          var until = seconds >= Instant.MAX.getEpochSecond() - now.getEpochSecond()
+              ? Instant.MAX : now.plusSeconds(seconds);
           if (ProviderFailurePolicy.http(response.statusCode(), null, clock).kind()
               == ProviderFailurePolicy.Kind.TRANSIENT) throw new StartupCheck.Waiting(until);
           throw new StartupCheck.Invalid(until);

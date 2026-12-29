@@ -65,16 +65,31 @@ class DiscoveryLocalCatalogTest {
     var second=mock(Live.class);
     when(first.providerId()).thenReturn("first");
     when(second.providerId()).thenReturn("second");
+    assertThat(DiscoverySourcePolicy.MIRROR_THEN_LIVE.select(List.of(second,first,mirror)))
+        .containsExactly(mirror,second,first);
+    when(second.order()).thenReturn(2);
     var sources=new ArrayList<>(DiscoverySourcePolicy.MIRROR_THEN_LIVE.select(List.of(second,first,mirror)));
     assertThat(sources.removeFirst()).isSameAs(mirror);
     DiscoverySourcePolicy.afterResult(sources,mirror,false);
     var wait=new DiscoveryRecovery.Denial("RETRY_WAIT","PROVIDER_TIMEOUT",OffsetDateTime.now().plusHours(2));
     assertThat(DiscoverySourcePolicy.available(sources,id->id.equals("first")?wait:null)).isSameAs(second);
     assertThat(DiscoverySourcePolicy.available(sources,id->null)).isSameAs(first);
-    DiscoverySourcePolicy.afterResult(sources,first,true);
-    assertThat(sources).isEmpty();
-    sources.add(first);
+    DiscoverySourcePolicy.afterResult(sources,sources.removeFirst(),true);
+    assertThat(sources).containsExactly(second);
     DiscoverySourcePolicy.afterResult(sources,mirror,true);
     assertThat(sources).isEmpty();
+  }
+
+  @Test void identityIncludesTheTypeAndArrivalDoesNotChooseThePrimary(){
+    var first=Map.<String,Object>of("provider","a","name","A","trust","LOW","source","urn:s1","hash","h1",
+        "uri","urn:x","type","CLASS");
+    var second=Map.<String,Object>of("provider","b","name","B","trust","HIGH","source","urn:s2","hash","h2",
+        "uri","urn:x","type","CLASS");
+    var other=new HashMap<>(second);
+    other.put("type","PROPERTY");
+    var result=DiscoveryService.mergeCandidates(List.of(second,other,first),List.of("a","b"));
+    assertThat(result).hasSize(2);
+    assertThat(result.getFirst()).containsEntry("provider","a").containsEntry("otherDeclarations",List.of(second));
+    assertThat(result.getLast()).containsEntry("type","PROPERTY");
   }
 }

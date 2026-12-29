@@ -279,4 +279,26 @@ class PublishedHierarchyTest {
       assertThat(result.state()).isEqualTo(State.AMBIGUOUS);
     });
   }
+
+  @Test void onlyRequestedClassIsTraversedEvenOnTenThousandNodes() {
+    var visits = new java.util.concurrent.atomic.AtomicInteger();
+    Map<String,Set<String>> chain = new HashMap<>();
+    for (int i=0; i<10_000; i++) {
+      var parents = new HashSet<String>() {
+        @Override public Iterator<String> iterator() {
+          if (visits.incrementAndGet() > 40_000) fail("Repeated traversal of the graph");
+          return super.iterator();
+        }
+      };
+      if (i<9_999) parents.add("c"+(i+1));
+      chain.put("c"+i,parents);
+    }
+    var table = mock(TableOntology.class);
+    when(table.classParents()).thenReturn(chain);
+    when(table.classRelease()).thenReturn("test");
+    var db = mock(JdbcClient.class, RETURNS_DEEP_STUBS);
+    when(db.sql(anyString()).query(UUID.class).list()).thenReturn(List.of());
+    var paths = new PublishedClassHierarchy(db,JSON).current(table);
+    assertThat(paths.get("c0")).hasSize(10_000).containsEntry("c9999",9_999);
+  }
 }

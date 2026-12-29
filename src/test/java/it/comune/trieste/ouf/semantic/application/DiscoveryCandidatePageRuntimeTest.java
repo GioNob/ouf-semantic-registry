@@ -185,9 +185,9 @@ class DiscoveryCandidatePageRuntimeTest {
     var query=db.sql("explain (analyze,buffers,format json) "+DiscoveryService.candidatePageSql(true,after!=null))
         .param("request",request).param("fetch",LIMIT+1);
     if(after!=null) {
-      var key=db.sql("select (-score) as rank,canonical_uri from ouf_sem.discovery_candidate where candidate_id=:id")
+      var key=db.sql("select catalog_priority,(-score) as rank,canonical_uri from ouf_sem.discovery_candidate where candidate_id=:id")
           .param("id",after).query().singleRow();
-      query.param("rank",key.get("rank")).param("uri",key.get("canonical_uri")).param("candidate",after);
+      query.param("priority",key.get("catalog_priority")).param("rank",key.get("rank")).param("uri",key.get("canonical_uri")).param("candidate",after);
     }
     String measured=query.query(String.class).single();
     reporter.publishEntry(after==null?"first page":"last page",measured);

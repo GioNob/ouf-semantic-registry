@@ -128,6 +128,7 @@ public class SemanticDiscoveryMcpApi {
     response.put("requestId",id);
     response.put("state",page.state());
     response.put("candidateCount",page.candidateCount());
+    if(!page.missingProviderIds().isEmpty())response.put("missingProviderIds",page.missingProviderIds());
     if(page.reasonCode()!=null)response.put("reasonCode",page.reasonCode());
     if(!page.sourceProviderIds().isEmpty())response.put("sourceProviderIds",page.sourceProviderIds());
     response.put("candidates",items);
@@ -152,6 +153,10 @@ public class SemanticDiscoveryMcpApi {
       var candidate=(UUID)item.get(options.compact()?"candidateId":"candidate_id");
       boolean available=options.compact()?"AVAILABLE".equals(item.get("state")):item.remove("adopted_artifact_id")==null;
       items.add(item);
+      if(page.state()!=DiscoveryJobService.State.SUCCEEDED){
+        available=false;
+        if(options.compact())item.put("state","PENDING");
+      }
       if(options.includeState() && available)adoptable.add(candidate);
       more=i+1<rows.size();
       completePage(response,options,adoptable,more?CURSOR_SPACE:null);
@@ -178,7 +183,7 @@ public class SemanticDiscoveryMcpApi {
       List<UUID> adoptable,String cursor) {
     if(cursor==null)response.remove("nextCursor");
     else response.put("nextCursor",cursor);
-    if(options.includeState())response.put("allowedActions",List.of(adoptable.isEmpty()?"NONE":"ADOPT_CANDIDATE"));
+    if(options.includeState() && response.get("state")==DiscoveryJobService.State.SUCCEEDED)response.put("allowedActions",List.of(adoptable.isEmpty()?"NONE":"ADOPT_CANDIDATE"));
   }
 
   private byte[] serialized(Object value) {

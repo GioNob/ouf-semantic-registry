@@ -1589,4 +1589,172 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
         .param(id).query().listOfRows()).singleElement().satisfies(row -> assertThat(row)
             .containsEntry("canonical_uri", NAMESPACE + "City").containsEntry("provider_id", "first"));
   }
+
+  @Test void priorityAndBothDeclarationsSurviveDifferentArrivalOrder() throws Exception {
+    var extra=TEST_NAMESPACE+"a";
+    var first=new LiveCatalogFetchFixture("first",1,"LOW",VALID);
+    var second=new LiveCatalogFetchFixture("second",2,"HIGH",2,VALID,extra);
+    var releaseFirst=new CountDownLatch(1);
+    first.beforeFirstSearch(()->{
+      try { assertThat(releaseFirst.await(15,TimeUnit.SECONDS)).isTrue(); }
+      catch(InterruptedException stopped){throw new AssertionError(stopped);}
+    });
+    first.describe(VALID,"<"+VALID+"> a <urn:first> .");
+    second.describe(VALID,"<"+VALID+"> a <urn:second> .");
+    second.describe(extra,"<"+extra+"> a <urn:second> .");
+    List<SemanticDiscoveryProvider> configured=List.of(second.provider,first.provider);
+    var worker=new DiscoveryService(db,configured,parser,json,publicationTx,release,capacity);
+    var jobs=new DiscoveryJobService(db,worker,configured,json);
+    var id=queueProperty(worker);
+    try(var pool=Executors.newVirtualThreadPerTaskExecutor()){
+      var running=pool.submit(worker::executeOne);
+      try {
+        long end=System.nanoTime()+Duration.ofSeconds(10).toNanos();
+        while(worker.candidates(id).isEmpty() && System.nanoTime()<end) Thread.sleep(25);
+        var page=jobs.candidatePage(id,actor,5,true,null);
+        assertThat(page.candidates()).hasSize(2).allSatisfy(c->assertThat(c).containsEntry("state","PENDING"));
+        assertThat(jobs.status(id,actor).get("allowedActions").toString()).contains("LIST_CANDIDATES","POLL_DISCOVERY");
+        var provisional=(UUID)page.candidates().getFirst().get("candidateId");
+        assertThatThrownBy(()->worker.adopt(id,provisional,VALID,NAMESPACE,"lat","owner","authority",actor))
+            .isInstanceOf(java.util.NoSuchElementException.class);
+        assertThat(page.missingProviderIds()).containsExactly("first");
+        assertThat(jobs.status(id,actor).get("catalogWaits").toString()).contains("first");
+      } finally {releaseFirst.countDown();}
+      assertThat(running.get(10,TimeUnit.SECONDS)).isOne();
+    }
+    first.verifySearches(1);
+    second.verifySearches(1);
+    var rows=worker.candidates(id);
+    assertThat(rows).extracting(r->r.get("canonical_uri")).containsExactly(VALID,extra);
+    assertThat(rows.getFirst()).containsEntry("provider_id","first").containsEntry("provider_trust","LOW");
+    var declarations=json.valueToTree(rows.getFirst().get("provenance"));
+    assertThat(declarations.findValuesAsText("providerId")).containsExactly("first","second");
+    assertThat(declarations.findValuesAsText("providerTrust")).containsExactly("LOW","HIGH");
+    assertThat(declarations.findValuesAsText("rdfSha256")).hasSize(2).doesNotHaveDuplicates();
+    assertThat(jobs.status(id,actor)).containsEntry("state","SUCCEEDED").containsEntry("candidateCount",2L)
+        .containsEntry("sourceProviderIds",List.of("first","second")).doesNotContainKey("catalogWaits");
+    var page=jobs.candidatePage(id,actor,1,true,null);
+    assertThat(page.candidates().getFirst()).containsEntry("canonicalUri",VALID);
+    var cursor=new DiscoveryService.CandidatePosition(page.evidenceVersion(),
+        (UUID)page.candidates().getFirst().get("candidateId"),page.evidenceExpiresAt());
+    assertThat(jobs.candidatePage(id,actor,1,false,cursor).candidates()).singleElement()
+        .satisfies(row->assertThat(row).containsEntry("canonical_uri",extra));
+  }
+
+  @Test void twoOutagesCloseEachRoundAndRespectRetryAfterAcrossRestart(){
+    java.util.function.Supplier<List<LiveCatalogFetchFixture>> sources=()->List.of(
+        new LiveCatalogFetchFixture("first",1,"HIGH",VALID),
+        new LiveCatalogFetchFixture("second",2,"LOW",VALID));
+    UUID id=null;
+    for(int round=1;round<=3;round++){
+      var fixtures=sources.get();
+      for(var f:fixtures){
+        if(round<3)f.failFirstSearch(ProviderFailurePolicy.http(503,round==1?"600":null,Clock.systemUTC()));
+        f.describe(VALID,"<"+VALID+"> a <urn:property> .");
+      }
+      var configured=fixtures.stream().<SemanticDiscoveryProvider>map(f->f.provider).toList();
+      var worker=new DiscoveryService(db,configured,parser,json,publicationTx,release,capacity);
+      if(id==null)id=queueProperty(worker);
+      assertThat(worker.executeOne()).isOne();
+      var status=new DiscoveryJobService(db,worker,configured,json).status(id,actor);
+      assertThat(status).containsEntry("attemptCount",round);
+      if(round<3){
+        assertThat(status).containsEntry("recoveryState","RETRY_WAIT");
+        assertThat(db.sql("""
+            select not (provider_policy @> '{"roundStarted":true}'::jsonb)
+              and r.next_attempt_at>=max(a.started_at)+make_interval(secs=>?)
+            from ouf_sem.discovery_request r join ouf_sem.discovery_attempt a using(request_id)
+            where r.request_id=? group by r.request_id
+            """).param(round==1?600:15).param(id).query(Boolean.class).single()).isTrue();
+        assertThat(worker.executeOne()).isZero();
+        db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now(),retry_not_before=now() where scope_subject=?")
+            .param(actor).update();
+        db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
+      }else assertThat(status).containsEntry("state","SUCCEEDED").containsEntry("candidateCount",1L);
+      fixtures.forEach(f->f.verifySearches(1));
+    }
+  }
+
+  @ParameterizedTest @ValueSource(ints={6,7})
+  void deniedFetchesDoNotConsumeCandidateSlots(int count){
+    var configured=new java.util.ArrayList<SemanticDiscoveryProvider>();
+    for(int i=1;i<=count;i++){
+      var terms=new java.util.ArrayList<String>();
+      for(int n=0;n<(i==count?16:48);n++)terms.add(TEST_NAMESPACE+"a"+n);
+      if(i==count)terms.add(VALID);
+      var f=new LiveCatalogFetchFixture("catalog"+i,i,"HIGH",16,terms.toArray(String[]::new));
+      for(String term:terms){
+        if(term.equals(VALID))f.describe(term,"<"+term+"> a <urn:property> .");
+        else f.reject(term,"PROVIDER_HTTP_404");
+      }
+      configured.add(f.provider);
+    }
+    var worker=new DiscoveryService(db,configured,parser,json,publicationTx,release,capacity);
+    var id=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    assertThat(worker.candidates(id)).singleElement().satisfies(row->assertThat(row).containsEntry("canonical_uri",VALID));
+    assertThat(db.sql("select fetch_denied_count from ouf_sem.discovery_request where request_id=? and state='SUCCEEDED'")
+        .param(id).query(Integer.class).single()).isEqualTo((count-1)*48+16);
+  }
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void longCatalogWaitSurvivesRestartUnlessCancelled(boolean cancel){
+    var first=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
+    var second=new LiveCatalogFetchFixture("second",2,"LOW",VALID);
+    for(var f:List.of(first,second)){
+      f.failFirstSearch(ProviderFailurePolicy.http(503,"10800",Clock.systemUTC()));
+      f.describe(VALID,"<"+VALID+"> a <urn:property> .");
+    }
+    List<SemanticDiscoveryProvider> configured=List.of(first.provider,second.provider);
+    var once=new DiscoveryRecoveryPolicy(Duration.ofHours(1),1,recovery.backoffSteps(),recovery.backoffCap(),
+        0,recovery.workerLease(),recovery.slotRetry());
+    java.util.function.Supplier<DiscoveryService> restart=()->new DiscoveryService(db,configured,parser,json,
+        publicationTx,release,capacity,DiscoverySourcePolicy.MIRROR_THEN_LIVE,once);
+    var worker=restart.get();
+    var id=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    assertThat(db.sql("""
+        select state='PENDING' and recovery_state='RETRY_WAIT' and next_attempt_at>budget_deadline
+          and attempt_count=1 and not (provider_policy @> '{"roundStarted":true}'::jsonb)
+        from ouf_sem.discovery_request where request_id=?
+        """).param(id).query(Boolean.class).single()).isTrue();
+    if(cancel)db.sql("update ouf_sem.discovery_request set state='CANCELLED',recovery_state='CANCELLED' where request_id=?")
+        .param(id).update();
+    db.sql("update ouf_sem.discovery_request set budget_deadline=now()-interval '1 second' where request_id=?")
+        .param(id).update();
+    assertThat(restart.get().executeOne()).isZero();
+    first.verifySearches(1);
+    second.verifySearches(1);
+    // Advance the database clocks past both Retry-After and the probe interval.
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now() where scope_subject=?").param(actor).update();
+    db.sql("update ouf_sem.discovery_incident set last_seen_at=now()-interval '4 hours' where scope_subject=?")
+        .param(actor).update();
+    db.sql("update ouf_sem.discovery_request set next_attempt_at=now() where request_id=?").param(id).update();
+    var resumed=restart.get();
+    assertThat(resumed.executeOne()).isEqualTo(cancel?0:1);
+    var status=new DiscoveryJobService(db,resumed,configured,json).status(id,actor);
+    assertThat(status).containsEntry("state",cancel?"CANCELLED":"SUCCEEDED")
+        .containsEntry("attemptCount",cancel?1:2).containsEntry("candidateCount",cancel?0L:1L);
+    assertThat(db.sql("select count(*) from ouf_sem.discovery_attempt where request_id=?")
+        .param(id).query(Long.class).single()).isEqualTo(cancel?2L:3L);
+  }
+
+
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void rejectedIntentNeverOpensACatalogIncident(boolean bothReject){
+    var first=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
+    var second=new LiveCatalogFetchFixture("second",2,"LOW",VALID);
+    first.failFirstSearch(ProviderFailurePolicy.code("INTENT_INVALID"));
+    if(bothReject)second.failFirstSearch(ProviderFailurePolicy.code("INTENT_INVALID"));
+    else second.describe(VALID,"<"+VALID+"> a <urn:property> .");
+    List<SemanticDiscoveryProvider> configured=List.of(first.provider,second.provider);
+    var worker=new DiscoveryService(db,configured,parser,json,publicationTx,release,capacity);
+    var id=queueProperty(worker);
+    assertThat(worker.executeOne()).isOne();
+    var status=new DiscoveryJobService(db,worker,configured,json).status(id,actor);
+    if(bothReject)assertThat(status).containsEntry("state","FAILED").containsEntry("errorCode","INTENT_INVALID");
+    else assertThat(status).containsEntry("state","SUCCEEDED").containsEntry("sourceProviderIds",List.of("second"));
+    assertThat(db.sql("select count(*) from ouf_sem.discovery_incident where scope_subject=?")
+        .param(actor).query(Long.class).single()).isZero();
+  }
 }

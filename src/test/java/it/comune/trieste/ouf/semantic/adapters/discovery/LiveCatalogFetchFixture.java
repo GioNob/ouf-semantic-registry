@@ -38,6 +38,9 @@ final class LiveCatalogFetchFixture {
   LiveCatalogFetchFixture(String id,int order,String trust,String... uris){
     this(1,bindings(uris),id,order,trust);
   }
+  LiveCatalogFetchFixture(String id,int order,String trust,int maxCandidates,String... uris){
+    this(maxCandidates,bindings(uris),id,order,trust);
+  }
   private LiveCatalogFetchFixture(int maxCandidates,ArrayNode rows,String id,int order,String trust){
     var json=new ObjectMapper();
     var cfg=new LiveCatalogProperties(id,"Catalogo "+id,trust,order,"sparql-v1",base,"/search","/fetch",

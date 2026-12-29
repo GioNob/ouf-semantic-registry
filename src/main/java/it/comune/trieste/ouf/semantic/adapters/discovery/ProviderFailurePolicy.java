@@ -38,7 +38,7 @@ public final class ProviderFailurePolicy {
 
   // D-174 applies to both legs of a verification PIN, including token renewal.
   static Decision verification(int status, java.net.http.HttpHeaders headers) {
-    if (status != 408 && status != 425 && status != 429 && (status < 500 || status >= 600))
+    if (!transientStatus(status))
       return blocked("PROVIDER_HTTP_" + status);
     var hints = headers.allValues("Retry-After");
     Duration delay = Duration.ZERO;
@@ -50,8 +50,7 @@ public final class ProviderFailurePolicy {
   }
 
   static Decision joint(int status, java.net.http.HttpHeaders headers) {
-    if (status!=401 && status!=403 && status!=404 && status!=408 && status!=425 && status!=429
-        && (status<500 || status>=600)) return blocked("PROVIDER_HTTP_"+status);
+    if (status!=401 && status!=403 && status!=404 && !transientStatus(status)) return blocked("PROVIDER_HTTP_"+status);
     var hints = headers.allValues("Retry-After");
     // Parse both HTTP dates and delta seconds with the shared HTTP parser.
     Duration wait = hints.size()==1 ? http(429,hints.getFirst(),Clock.systemUTC()).retryAfter() : Duration.ZERO;
@@ -59,9 +58,13 @@ public final class ProviderFailurePolicy {
     return new Decision(Kind.TRANSIENT,"PROVIDER_HTTP_"+status,wait);
   }
 
+  static boolean transientStatus(int status) {
+    return status==408 || status==425 || status==429 || status>=500 && status<=599;
+  }
+
   public static Decision http(int status, String retryAfter, Clock clock) {
     if(status<100 || status>599)return blocked("PROVIDER_UNKNOWN");
-    boolean transientStatus=status==408 || status==425 || status==429 || status>=500;
+    boolean transientStatus=transientStatus(status);
     Duration delay=Duration.ZERO;
     if(transientStatus && retryAfter!=null) {
       try {

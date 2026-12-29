@@ -186,7 +186,7 @@ public class DiscoveryJobService {
           (r.provider_policy->'catalogWaits')::text as catalog_waits,
           (r.provider_policy->'searchDiagnostics')::text as search_diagnostics,
           (select count(*) from ouf_sem.discovery_candidate c
-           where c.request_id=r.request_id and c.expires_at>transaction_timestamp()) as candidate_count,
+           where c.request_id=r.request_id and r.state in ('RUNNING','SUCCEEDED') and c.expires_at>transaction_timestamp()) as candidate_count,
           ceil(extract(epoch from (case when isfinite(r.next_attempt_at) then r.next_attempt_at
             else coalesce(r.budget_deadline,transaction_timestamp()) end)-transaction_timestamp()))::bigint as seconds_until_retry
         from ouf_sem.discovery_request r
@@ -213,7 +213,7 @@ public class DiscoveryJobService {
         json.readTree(waits).fields().forEachRemaining(item->messages.put(item.getKey(),
             "RETRY_WAIT".equals(item.getValue().asText())
               ?"Catalogo in attesa. La ricerca riprende automaticamente se serve ancora."
-              :"Catalogo sospeso. Serve l'intervento di un operatore."));
+              :"Catalogo non disponibile."));
         if(!messages.isEmpty())out.put("catalogWaits",messages);
       }catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID");}
     }
@@ -254,7 +254,8 @@ public class DiscoveryJobService {
       case SUCCEEDED -> ((Number)row.get("candidate_count")).longValue()>0 ? LIST_CANDIDATES : NONE;
       case FAILED, CANCELLED -> NONE;
     };
-    out.put("allowedActions",List.of(action));
+    boolean preview=state==State.RUNNING && ((Number)row.get("candidate_count")).longValue()>0;
+    out.put("allowedActions",preview?List.of(action,LIST_CANDIDATES):List.of(action));
     if(action==POLL_DISCOVERY)
       out.put("pollAfterSeconds",Math.max(MIN_POLL_SECONDS,((Number)row.get("seconds_until_retry")).longValue()));
     return out;

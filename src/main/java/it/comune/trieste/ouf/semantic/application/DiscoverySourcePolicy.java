@@ -12,7 +12,7 @@ public enum DiscoverySourcePolicy {
     return configured.stream().filter(p->this!=MIRROR_ONLY || mirror(p))
         .sorted(Comparator.comparingInt((SemanticDiscoveryProvider p)->mirror(p)?0:1)
             .thenComparingInt(SemanticDiscoveryProvider::order)
-            .thenComparing(SemanticDiscoveryProvider::providerId)).toList();
+            .thenComparing(p->p instanceof SemanticDiscoveryProvider.GatewayCatalog?"":p.providerId())).toList();
   }
 
   static SemanticDiscoveryProvider available(List<SemanticDiscoveryProvider> remaining,
@@ -32,7 +32,7 @@ public enum DiscoverySourcePolicy {
   }
 
   static void afterResult(List<SemanticDiscoveryProvider> remaining,SemanticDiscoveryProvider source,boolean adequate){
-    if(adequate && (mirror(source) || source instanceof SemanticDiscoveryProvider.GatewayCatalog))
+    if(adequate && mirror(source))
       remaining.removeIf(p->p instanceof SemanticDiscoveryProvider.GatewayCatalog);
   }
 

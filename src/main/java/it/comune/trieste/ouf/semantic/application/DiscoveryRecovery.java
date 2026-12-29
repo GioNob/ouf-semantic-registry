@@ -79,7 +79,8 @@ final class DiscoveryRecovery {
         select r.* from ouf_sem.discovery_request r
         where (r.state in ('PENDING','RUNNING') and r.recovery_state in ('ACTIVE','RETRY_WAIT')
           and (r.state='PENDING' or r.lease_until<=clock_timestamp())
-          and r.budget_deadline<=clock_timestamp())
+          and r.budget_deadline<=clock_timestamp()
+          and not (r.state='PENDING' and r.provider_policy @> '{"catalogRoundWait":true}'::jsonb))
         or ((r.state in ('CANCELLED','FAILED','SUCCEEDED') or r.recovery_state='PAUSED_EXHAUSTED')
           and (exists(select from %s) or exists(select from ouf_sem.discovery_provider_owner o
             where o.request_id=r.request_id and o.scope_subject=r.created_by_subject and %s)))
@@ -336,18 +337,25 @@ final class DiscoveryRecovery {
   }
 
   Job claim(Job previous,boolean continuing){
+    // Only the explicit end of a read-only catalog round can cross a waiting
+    // window. The dependency still needs its own admission or a successful probe.
     var rows=db.sql("""
-        with tick as (select clock_timestamp() as started)
+        with tick as (select clock_timestamp() as started, r.provider_policy @> '{"catalogRoundWait":true}'::jsonb
+            and r.state='PENDING' and (r.budget_deadline<=clock_timestamp()
+              or r.attempt_count>=r.recovery_attempt_limit) as renew
+          from ouf_sem.discovery_request r where r.request_id=:id)
         update ouf_sem.discovery_request set state='RUNNING',recovery_state='ACTIVE',
           worker_generation=worker_generation+1, last_error_code=null,
           provider_policy=case when :continuing then provider_policy || '{"roundStarted":true}'::jsonb
-            else provider_policy-'roundStarted' end,
-          budget_started_at=coalesce(budget_started_at,started),
-          recovery_attempt_limit=coalesce(recovery_attempt_limit,:limit),
-          budget_deadline=coalesce(budget_deadline,started+make_interval(secs=>:budget)),
-          lease_until=least(budget_deadline,started+make_interval(secs=>least(:lease,:budget))) from tick
-        where request_id=:id and (budget_deadline is null or budget_deadline>clock_timestamp())
-          and (:continuing or attempt_count<coalesce(recovery_attempt_limit,:limit))
+            else provider_policy-'roundStarted'-'catalogRoundWait' end,
+          budget_started_at=case when renew then started else coalesce(budget_started_at,started) end,
+          recovery_attempt_limit=case when renew then attempt_count+:limit else coalesce(recovery_attempt_limit,:limit) end,
+          budget_deadline=case when renew or budget_deadline is null then started+make_interval(secs=>:budget)
+            else budget_deadline end,
+          lease_until=least(case when not renew then budget_deadline end,
+            started+make_interval(secs=>least(:lease,:budget))) from tick
+        where request_id=:id and (renew or budget_deadline is null or budget_deadline>clock_timestamp())
+          and (renew or :continuing or attempt_count<coalesce(recovery_attempt_limit,:limit))
         returning discovery_request.*
         """).param("continuing",continuing).param("budget",policy.budget().getSeconds())
         .param("lease",policy.workerLease().getSeconds()).param("limit",policy.maxAttempts())
@@ -724,17 +732,34 @@ final class DiscoveryRecovery {
   void deferSlot(Lease lease){
     Job job=lease.job();
     var open=verified(job);
-    if(open==null || open.size()!=1 || open.getFirst().token()!=lease.token()
-        || !open.getFirst().provider().equals(lease.provider()))throw new JobDiscoveryTraffic.Stale();
+    if(open==null)throw new JobDiscoveryTraffic.Stale();
+    var own=open.stream().filter(a->a.token()==lease.token() && a.provider().equals(lease.provider()))
+        .findFirst().orElseThrow(JobDiscoveryTraffic.Stale::new);
     // A later GET may wait after the first exchange was already charged.
     // Close it as deferred, keeping that charge and the durable slot evidence.
-    closeOpen(job,List.of(new Open(lease.provider(),lease.token(),open.getFirst().state(),true)),SLOT_BUSY);
+    closeOpen(job,List.of(new Open(lease.provider(),lease.token(),own.state(),true)),SLOT_BUSY);
     release(job);
   }
 
-  void waitForSlots(Job job){waitFor(job,SLOT_BUSY,null);}
+  void pauseRound(Job job,OffsetDateTime next){
+    if(db.sql("""
+        update ouf_sem.discovery_request set state='PENDING',recovery_state='RETRY_WAIT',lease_until=null,
+          provider_policy=(provider_policy-'roundStarted') || '{"catalogRoundWait":true}'::jsonb,
+          last_error_code=:code,next_attempt_at=greatest(cast(:next as timestamptz),clock_timestamp()
+            +make_interval(secs=>ouf_sem.discovery_backoff(attempt_count,:steps,:cap,:jitter)))
+        where request_id=:job and worker_generation=:worker and state='RUNNING' and lease_until>clock_timestamp()
+        """).param("next",next).param("code",PAUSED).param("steps",policy.backoffSeconds())
+        .param("cap",policy.backoffCap().getSeconds()).param("jitter",policy.jitter())
+        .param("job",job.id()).param("worker",job.generation()).update()!=1)throw new JobDiscoveryTraffic.Stale();
+    release(job);
+  }
 
   void rejectIntent(Lease lease){
+    releaseRejected(lease);
+    stop(lease.job(),"INTENT_INVALID");
+  }
+
+  void releaseRejected(Lease lease){
     var job=lease.job();
     // The rejection is evidence about the query only. Leave any unrelated
     // incident open and do not charge its budget for this request.
@@ -752,7 +777,7 @@ final class DiscoveryRecovery {
         where request_id=? and request_generation=? and provider_id=? and generation=?
         """).param(job.id()).param(job.generation()).param(lease.provider()).param(lease.token()).update()!=1)
       throw new JobDiscoveryTraffic.Stale();
-    stop(job,"INTENT_INVALID");
+    release(job);
   }
 
   void slotTimeout(Lease lease){

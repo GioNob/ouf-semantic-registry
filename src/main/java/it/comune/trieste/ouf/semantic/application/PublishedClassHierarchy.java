@@ -20,14 +20,17 @@ final class PublishedClassHierarchy {
   private final JdbcClient db;
   private final ObjectMapper json;
   private final PublishedRdfSnapshot rdf = new PublishedRdfSnapshot();
-  private final LinkedHashMap<Version,Map<String,Map<String,Integer>>> recent = new LinkedHashMap<>(4, .75f, true);
+  // Retain direct edges only. Neither paths nor large releases occupy the cache.
+  private static final int MAX_WEIGHT = 100_000;
+  private final LinkedHashMap<Version,Graph> recent = new LinkedHashMap<>(4, .75f, true);
+  private long weight;
 
   PublishedClassHierarchy(JdbcClient db, ObjectMapper json) {
     this.db = db;
     this.json = json;
   }
 
-  Map<String,Map<String,Integer>> current(TableOntology mirror) {
+  Graph current(TableOntology mirror) {
     // Lifecycle can remove an active class without creating a publication set.
     // The exact active revision IDs identify the class graph in both cases.
     var versions = db.sql("select r.revision_id " + SemanticReadService.SEARCH_JOINS + CLASSES
@@ -47,11 +50,16 @@ final class PublishedClassHierarchy {
         left join ouf_sem.external_semantic_origin o on o.origin_id=s.origin_id and o.artifact_id=a.artifact_id
         """ + CLASSES)
         .query(this::parents).list();
+    var graph = build(mirror, published, versions.size());
+    if (graph.weight() > MAX_WEIGHT) return graph;
     synchronized (recent) {
-      var cached = recent.computeIfAbsent(version, ignored -> closeOver(mirror, published));
-      if (recent.size() > 4) recent.pollFirstEntry();
-      return cached;
+      var cached = recent.putIfAbsent(version, graph);
+      if (cached != null) return cached;
+      weight += graph.weight();
+      while (recent.size() > 4 || weight > MAX_WEIGHT)
+        weight -= recent.pollFirstEntry().getValue().weight();
     }
+    return graph;
   }
 
   private Parents parents(ResultSet row, int position) throws SQLException {
@@ -93,7 +101,7 @@ final class PublishedClassHierarchy {
     return "revision:" + row.getString("revision_id");
   }
 
-  private static Map<String,Map<String,Integer>> closeOver(TableOntology mirror, List<Parents> published) {
+  private static Graph build(TableOntology mirror, List<Parents> published, int revisions) {
     var sources = new HashMap<String,Map<String,Set<String>>>();
     if (mirror != null) sources.put(mirror.classRelease(),new HashMap<>(mirror.classParents()));
     for (var term : published) {
@@ -104,26 +112,30 @@ final class PublishedClassHierarchy {
         return union;
       });
     }
-    var paths = new HashMap<String,Map<String,Integer>>();
-    sources.values().forEach(edges -> closeSource(edges, paths));
-    paths.replaceAll((child, ancestors) -> Map.copyOf(ancestors));
-    return Map.copyOf(paths);
+    long weight = revisions;
+    for (var edges : sources.values())
+      for (var parents : edges.values()) weight += 1L + parents.size();
+    return new Graph(List.copyOf(sources.values()),weight);
   }
 
-  private static void closeSource(Map<String,Set<String>> edges, Map<String,Map<String,Integer>> paths) {
-    for (String child : edges.keySet()) {
-      var ancestors = new HashMap<String,Integer>();
-      var pending = new ArrayDeque<String>();
-      pending.add(child);
-      ancestors.put(child,0);
-      while (!pending.isEmpty()) {
-        var current = pending.removeFirst();
-        int nextDistance = ancestors.get(current)+1;
-        for (String parent : edges.getOrDefault(current, Set.of()))
-          if (ancestors.putIfAbsent(parent,nextDistance) == null) pending.addLast(parent);
+  record Graph(List<Map<String,Set<String>>> sources, long weight) {
+    Map<String,Integer> get(String child) {
+      var distances = new HashMap<String,Integer>();
+      for (var edges : sources) {
+        if (!edges.containsKey(child)) continue;
+        var seen = new HashMap<String,Integer>();
+        var pending = new ArrayDeque<String>();
+        pending.add(child);
+        seen.put(child,0);
+        while (!pending.isEmpty()) {
+          var current = pending.removeFirst();
+          int distance = seen.get(current);
+          distances.merge(current,distance,Math::min);
+          for (String parent : edges.getOrDefault(current, Set.of()))
+            if (seen.putIfAbsent(parent,distance+1) == null) pending.addLast(parent);
+        }
       }
-      var combined = paths.computeIfAbsent(child, ignored -> new HashMap<>());
-      ancestors.forEach((ancestor,distance) -> combined.merge(ancestor,distance,Math::min));
+      return Map.copyOf(distances);
     }
   }
 }

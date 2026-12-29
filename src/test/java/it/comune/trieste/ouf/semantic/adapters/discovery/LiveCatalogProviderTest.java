@@ -230,7 +230,9 @@ class LiveCatalogProviderTest {
     three.verifyFetches(TEST_NAMESPACE+"a",1);
     var bounded=new LiveCatalogFetchFixture(1,TEST_NAMESPACE+"a",TEST_NAMESPACE+"b",TEST_NAMESPACE+"c",TEST_NAMESPACE+"d");
     for(String uri:List.of(TEST_NAMESPACE+"a",TEST_NAMESPACE+"b",TEST_NAMESPACE+"c",TEST_NAMESPACE+"d"))bounded.reject(uri,"PROVIDER_HTTP_400");
-    assertThat(bounded.provider.searchWithExclusions(property).fetchDenied()).isEqualTo(3);
+    var limited=bounded.provider.searchWithExclusions(property);
+    assertThat(limited.fetchDenied()).isEqualTo(3);
+    assertThat(limited.diagnostics().explanation()).contains("troncata");
     bounded.verifyFetches(TEST_NAMESPACE+"d",0);
   }
 
@@ -409,5 +411,45 @@ class LiveCatalogProviderTest {
     gateway.verifyFetches(weak,0);
     var emptyGateway=new LiveCatalogFetchFixture(4,new ObjectMapper().createArrayNode());
     assertThat(emptyGateway.provider.searchWithExclusions(query).diagnostics().code()).isEqualTo("NO_CREDIBLE_CANDIDATE");
+  }
+
+  @Test void sixCatalogsReturnOneCandidateAlongside256Denials(){
+    int denied=0;
+    var candidates=new java.util.ArrayList<Candidate>();
+    for(int i=1;i<=6;i++){
+      var terms=new java.util.ArrayList<String>();
+      for(int n=0;n<(i==6?16:48);n++)terms.add(TEST_NAMESPACE+"a"+n);
+      if(i==6)terms.add(VALID);
+      var f=new LiveCatalogFetchFixture("catalog"+i,i,"HIGH",16,terms.toArray(String[]::new));
+      for(String term:terms){
+        if(term.equals(VALID))f.describe(term,"<"+term+"> a <urn:property> .");
+        else f.reject(term,"PROVIDER_HTTP_404");
+      }
+      var result=f.provider.searchWithExclusions(property);
+      denied+=result.fetchDenied();
+      candidates.addAll(result.candidates());
+      f.verifySearches(1);
+    }
+    assertThat(denied).isEqualTo(256);
+    assertThat(candidates).extracting(Candidate::canonicalUri).containsExactly(VALID);
+  }
+
+
+  @Test void globalTextKeepsClassAndPropertyWithTheSameUri(){
+    var cfg=CatalogFixture.config(URI.create("https://gateway.invalid"),"/search","/fetch",
+        Duration.ofSeconds(1),Duration.ofSeconds(2),8192,2,List.of(TEST_NAMESPACE));
+    var ranking=new LiveCatalogHLazy(cfg,new LiveCatalogSparql(cfg),Clock.systemUTC());
+    var calls=mock(LiveCatalogHLazy.Queries.class);
+    var rows=new ObjectMapper().createArrayNode();
+    for(var type:List.of("Class","DatatypeProperty")){
+      var row=rows.addObject();
+      row.putObject("resource").put("value",TEST_NAMESPACE+"latitudine");
+      row.putObject("t").put("value",LiveCatalogSparql.OWL+type);
+      row.putObject("p").put("value",LiveCatalogSparql.RDFS+"label");
+      row.putObject("label").put("value","latitudine");
+    }
+    when(calls.fullText(any())).thenReturn(rows);
+    assertThat(ranking.search(property,calls).matches()).extracting(LiveCatalogRanking.Match::artifactType)
+        .containsExactlyInAnyOrder("CLASS","PROPERTY");
   }
 }

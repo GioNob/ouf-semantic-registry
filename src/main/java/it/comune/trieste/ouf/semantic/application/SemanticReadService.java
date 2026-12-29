@@ -233,7 +233,12 @@ public class SemanticReadService {
       sql+=" order by score desc,a.semantic_id,r.revision_no desc";
       var query = db.sql(sql).params(params);
       var rows = searchSnapshot.execute(ignored -> {
-        var hierarchy = filtered ? classHierarchy.current(refs.ontology()) : Map.<String,Map<String,Integer>>of();
+        var hierarchy = new java.util.HashMap<String,Map<String,Integer>>();
+        if (filtered) {
+          var graph = classHierarchy.current(refs.ontology());
+          if (domain != null) hierarchy.put(domain,graph.get(domain));
+          if (range != null) hierarchy.computeIfAbsent(range,graph::get);
+        }
         return refs.search(query,q.strip(),domain,range,limit,hierarchy);
       });
       // Check the admitted release outside the database snapshot used for matching.

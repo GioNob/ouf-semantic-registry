@@ -38,9 +38,6 @@ final class ItalianDiscoveryText {
         .filter(word->!word.isEmpty()).toList();
   }
 
-  // Sources: discovery spike strategies.py (#79, directional R3 recall), OntoPiA labels
-  // and local names (schools-index-v1.ttl). "Codice postale" is the common
-  // Italian wording for CAP, matched to the Italian and English mirror labels.
   // Keep directional query expansions out of equivalence matching and vice versa.
   private record Forms(String word, List<String> recall, List<String> equivalent) {}
   private static Forms both(String word, String... variants) {
@@ -54,7 +51,7 @@ final class ItalianDiscoveryText {
   }
   private static final List<Forms> FORMS = List.of(
       new Forms("cap", List.of("codice avviamento postale","post code"),
-          List.of("codice postale","codice di avviamento postale","post code","postal code","postcode","zip code")),
+          List.of("codice di avviamento postale","post code","postal code","postcode","zip code")),
       both("pec","posta elettronica certificata","certified email","email certificata"),
       new Forms("email", List.of("posta elettronica","email address"),
           List.of("posta elettronica","email address","indirizzo email","mail")),
@@ -84,9 +81,22 @@ final class ItalianDiscoveryText {
   static final List<Alias> LITERAL_ALIASES=aliases(false);
 
   private static List<Alias> aliases(boolean stemmed){
-    return FORMS.stream().filter(entry -> !entry.equivalent().isEmpty())
+    var full = FORMS.stream().filter(entry -> !entry.equivalent().isEmpty())
         .flatMap(entry->java.util.stream.Stream.concat(java.util.stream.Stream.of(entry.word()),entry.equivalent().stream())
-            .map(phrase->new Alias(contentWords(phrase,stemmed),entry.word())))
+            .map(phrase->new Alias(contentWords(phrase,stemmed),entry.word()))).toList();
+    // A three-word expansion of an acronym also admits the shortened phrase
+    // when the two outer words identify a unique concept.
+    var shortened = new HashMap<List<String>,Set<String>>();
+    for (var alias : full) {
+      var words=alias.words();
+      if(words.size()!=3 || alias.concept().length()!=3)continue;
+      var initials=words.stream().map(word->word.substring(0,1)).collect(java.util.stream.Collectors.joining());
+      if(initials.equals(alias.concept()))
+        shortened.computeIfAbsent(List.of(words.getFirst(),words.getLast()),ignored->new HashSet<>()).add(initials);
+    }
+    return java.util.stream.Stream.concat(full.stream(),shortened.entrySet().stream()
+        .filter(e->e.getValue().size()==1 && full.stream().noneMatch(a->a.words().equals(e.getKey())))
+        .map(e->new Alias(e.getKey(),e.getValue().iterator().next())))
         .sorted(Comparator.comparingInt((Alias alias)->alias.words().size()).reversed().thenComparing(Alias::concept))
         .toList();
   }

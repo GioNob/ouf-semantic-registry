@@ -147,24 +147,26 @@ class IamKeysTest {
     assertThat(reads).isEqualTo(6);
   }
 
-  @Test void retryAfterAlsoBindsEarlyRequestsAndCapsAtFiveMinutes() throws Exception {
+  @Test void retryAfterAlsoBindsEarlyRequestsUntilIssuerDeadline() throws Exception {
     var response = mock(HttpResponse.class);
-    when(response.statusCode()).thenReturn(404);
-    when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("99999999999999999999")),(k,v)->true));
+    when(response.statusCode()).thenReturn(503);
+    when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("3600")),(k,v)->true));
     var transport = new IamKeys.Transport(clock,mock(HttpClient.class),JSON);
     try (var http = mockStatic(it.comune.trieste.ouf.semantic.adapters.discovery.BoundedResponseBody.class)) {
       http.when(() -> it.comune.trieste.ouf.semantic.adapters.discovery.BoundedResponseBody.send(any(),any(),anyInt()))
           .thenReturn(response);
       iam = new IamKeys(ISSUER,"aud",clock,transport);
       advance(0);
-      assertThat(iam.check.state()).isEqualTo(StartupCheck.State.INVALID);
-      iam.check.requestRefresh();
-      when(response.statusCode()).thenReturn(599);
-      when(response.headers()).thenReturn(HttpHeaders.of(Map.of("Retry-After",List.of("?")),(k,v)->true));
-      advance(299);
-      assertThat(iam.check.state()).isEqualTo(StartupCheck.State.INVALID);
-      advance(1);
       assertThat(iam.check.state()).isEqualTo(StartupCheck.State.WAITING);
+      iam.check.requestRefresh();
+      when(response.statusCode()).thenReturn(404);
+      when(response.headers()).thenReturn(HttpHeaders.of(Map.of(),(k,v)->true));
+      advance(301);
+      assertThat(iam.check.state()).isEqualTo(StartupCheck.State.WAITING);
+      advance(3298);
+      assertThat(iam.check.state()).isEqualTo(StartupCheck.State.WAITING);
+      advance(1);
+      assertThat(iam.check.state()).isEqualTo(StartupCheck.State.INVALID);
     }
   }
 }

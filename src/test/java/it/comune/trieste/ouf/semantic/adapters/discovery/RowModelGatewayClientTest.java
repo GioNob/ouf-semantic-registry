@@ -111,7 +111,9 @@ class RowModelGatewayClientTest {
   }
 
   private static Throwable oversizedResponse() {
-    var body = BoundedResponseBody.handler(32768).apply(null);
+    var info = mock(HttpResponse.ResponseInfo.class);
+    when(info.statusCode()).thenReturn(200);
+    var body = BoundedResponseBody.handler(32768).apply(info);
     var subscription = mock(java.util.concurrent.Flow.Subscription.class);
     body.onSubscribe(subscription);
     var json = "{\"token_type\":\"Bearer\",\"access_token\":\"" + "a".repeat(33000) + "\"}";
@@ -317,11 +319,14 @@ class RowModelGatewayClientTest {
     var script = new java.util.ArrayDeque<java.util.concurrent.Callable<HttpResponse<byte[]>>>();
     var called = new java.util.ArrayList<String>();
     try (var http = mockStatic(BoundedResponseBody.class)) {
-      http.when(() -> BoundedResponseBody.send(any(), any(), anyInt())).thenAnswer(call -> {
+      org.mockito.stubbing.Answer<Object> answerScript = call -> {
         var request = call.getArgument(1, java.net.http.HttpRequest.class);
         called.add(request.uri().getPath().replaceAll(".*/", ""));
         return script.remove().call();
-      });
+      };
+      http.when(() -> BoundedResponseBody.send(any(), any(), anyInt())).thenAnswer(answerScript);
+      http.when(() -> BoundedResponseBody.send(any(), any(), org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<byte[]>>any()))
+          .thenAnswer(answerScript);
       var gateway = new RowModelGatewayClient(settings, new com.fasterxml.jackson.databind.ObjectMapper(), true);
       script.add(() -> token.apply(" ouf.other.read"));
       assertThatThrownBy(() -> gateway.catalogChanged(body))
@@ -353,4 +358,78 @@ class RowModelGatewayClientTest {
     }
   }
 
+  @Test void errorHeadersWinEvenIfBodyIsOversizedOrNeverArrives() {
+    var info = mock(HttpResponse.ResponseInfo.class);
+    when(info.statusCode()).thenReturn(503);
+    var body = BoundedResponseBody.handler(4).apply(info);
+    var subscription = mock(java.util.concurrent.Flow.Subscription.class);
+    body.onSubscribe(subscription);
+    assertThat(body.getBody().toCompletableFuture()).isCompleted();
+    verify(subscription).cancel();
+    verify(subscription, never()).request(anyLong());
+    HttpResponse<byte[]> response = mock(HttpResponse.class);
+    when(response.statusCode()).thenReturn(503);
+    when(response.headers()).thenReturn(java.net.http.HttpHeaders.of(
+        java.util.Map.of("Retry-After", java.util.List.of("600")), (k,v) -> true));
+    assertThatThrownBy(() -> RowModelGatewayClient.accept(response,true,true))
+        .isInstanceOfSatisfying(RowModelGateway.Unavailable.class, failure ->
+            assertThat(failure.retryAfter).isEqualTo(java.time.Duration.ofSeconds(600)));
+    when(info.statusCode()).thenReturn(200);
+    var valid = BoundedResponseBody.handler(4).apply(info);
+    valid.onSubscribe(mock(java.util.concurrent.Flow.Subscription.class));
+    valid.onNext(java.util.List.of(java.nio.ByteBuffer.wrap(new byte[4])));
+    valid.onComplete();
+    assertThat(valid.getBody().toCompletableFuture().join()).hasSize(4);
+  }
+
+  @Test void issuerIgnoresOversized503AndThenAcceptsValid200(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+      throws Exception {
+    var file = java.nio.file.Files.writeString(dir.resolve("fixture"), "synthetic");
+    if (java.nio.file.Files.getFileStore(file).supportsFileAttributeView("posix"))
+      java.nio.file.Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+    var cfg = new GatewayOAuthProperties(true, java.net.URI.create("https://issuer.invalid/token"),
+        "fixture",file,"assess",java.time.Duration.ofSeconds(5),java.time.Duration.ofSeconds(10),32768);
+    var clock = mock(java.time.Clock.class);
+    when(clock.instant()).thenReturn(java.time.Instant.EPOCH);
+    var source = new ClientCredentialsTokenSource(cfg,new com.fasterxml.jackson.databind.ObjectMapper(),clock,false);
+    var client = mock(java.net.http.HttpClient.class);
+    org.springframework.test.util.ReflectionTestUtils.setField(source,"http",client);
+    var round = new java.util.concurrent.atomic.AtomicInteger();
+    doAnswer(call -> {
+      int n=round.incrementAndGet();
+      var info = mock(HttpResponse.ResponseInfo.class);
+      int status=n==1?503:200;
+      var headers=java.net.http.HttpHeaders.of(n==1
+          ? java.util.Map.of("Retry-After",java.util.List.of("600"),"Content-Length",java.util.List.of("32769"))
+          : java.util.Map.of("Content-Type",java.util.List.of("application/json")), (k,v)->true);
+      when(info.statusCode()).thenReturn(status);
+      when(info.headers()).thenReturn(headers);
+      HttpResponse.BodyHandler<byte[]> handler=call.getArgument(1);
+      var sub=handler.apply(info);
+      var subscription=mock(java.util.concurrent.Flow.Subscription.class);
+      sub.onSubscribe(subscription);
+      if(n==1)verify(subscription).cancel();
+      else {
+        byte[] bytes=n==2 ? """
+            {"token_type":"Bearer","access_token":"synthetic","expires_in":60,"scope":"assess"}
+            """.getBytes(java.nio.charset.StandardCharsets.UTF_8) : new byte[32769];
+        sub.onNext(java.util.List.of(java.nio.ByteBuffer.wrap(bytes)));
+        sub.onComplete();
+      }
+      return sub.getBody().thenApply(bytes->{
+        HttpResponse<byte[]> response=mock(HttpResponse.class);
+        when(response.statusCode()).thenReturn(status);
+        when(response.headers()).thenReturn(headers);
+        when(response.body()).thenReturn(bytes);
+        return response;
+      }).toCompletableFuture();
+    }).when(client).sendAsync(any(),any());
+    java.util.function.Supplier<String> request=()->source.discoveryToken(System.nanoTime()+5_000_000_000L);
+    assertThatThrownBy(request::get).hasMessage("PROVIDER_HTTP_503")
+        .satisfies(e->assertThat(ProviderFailurePolicy.exception(e).retrySeconds()).isEqualTo(600));
+    when(clock.instant()).thenReturn(java.time.Instant.EPOCH.plusSeconds(600));
+    assertThat(request.get()).isEqualTo("synthetic");
+    source.discard();
+    assertThatThrownBy(request::get).hasMessage("GATEWAY_TOKEN_INVALID");
+  }
 }

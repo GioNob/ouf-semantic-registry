@@ -16,7 +16,7 @@ final class LiveCatalogHLazy {
   private static final String CLASS=OWL+"Class", OBJECT=OWL+"ObjectProperty", DATATYPE=OWL+"DatatypeProperty";
   private static final int MAX_PROFILE_ROWS=2000, MAX_CACHED_PROFILES=32;
   private static final Comparator<Scored> ORDER=Comparator.comparingDouble(Scored::raw).reversed()
-      .thenComparing(item->item.term().uri());
+      .thenComparing(item->item.term().uri()).thenComparing(item->item.term().type());
   private final LiveCatalogProperties config;
   private final LiveCatalogProperties.HLazy settings;
   private final LiveCatalogProperties.Scoring weights;
@@ -40,7 +40,10 @@ final class LiveCatalogHLazy {
   }
   static final class QueryLimit extends RuntimeException {}
   record Result(List<LiveCatalogRanking.Match> matches,SearchDiagnostics diagnostics){}
-  private record Term(String uri,String type,List<String> labels,String comment,int hop,String range){}
+  private record Key(String uri,String type){}
+  private record Term(String uri,String type,List<String> labels,String comment,int hop,String range){
+    Key key(){return new Key(uri,type);}
+  }
   private record Profile(Map<String,Term> properties,Map<String,Term> classes){
     static final Profile EMPTY=new Profile(Map.of(),Map.of());
   }
@@ -56,7 +59,7 @@ final class LiveCatalogHLazy {
     var queryGroups=ItalianDiscoveryText.groups(query.intent(),config.maxSearchWords());
     boolean dataColumn=dataColumn(query);
     var context=query.context();
-    var pool=new HashMap<String,Term>();
+    var pool=new HashMap<Key,Term>();
     boolean profileKnown=false;
     boolean limited=false;
     boolean classUnresolved=false;
@@ -65,8 +68,8 @@ final class LiveCatalogHLazy {
       classUnresolved=context.rowClass()!=null && rowClass==null;
       var profile=rowClass==null?Profile.EMPTY:profile(rowClass,dataColumn,calls);
       profileKnown=rowClass!=null;
-      profile.properties().values().stream().filter(term->supports(query,term.type())).forEach(term->pool.put(term.uri(),term));
-      profile.classes().values().stream().filter(term->supports(query,term.type())).forEach(term->pool.put(term.uri(),term));
+      profile.properties().values().stream().filter(term->supports(query,term.type())).forEach(term->pool.put(term.key(),term));
+      profile.classes().values().stream().filter(term->supports(query,term.type())).forEach(term->pool.put(term.key(),term));
       var local=rank(query,groups,pool,profileKnown);
       if(!queryGroups.isEmpty() && (local.isEmpty() || !adequate(local.getFirst())
           || local.getFirst().raw()<settings.localThreshold())){
@@ -192,32 +195,30 @@ final class LiveCatalogHLazy {
     return result;
   }
 
-  private Map<String,Term> readText(JsonNode rows,boolean dataColumn){
+  private Map<Key,Term> readText(JsonNode rows,boolean dataColumn){
     if(rows.size()>400)throw invalid();
     class TextTerm {
-      final String type;
       final Set<String> labels=new TreeSet<>(),comments=new TreeSet<>(),ranges=new TreeSet<>();
-      TextTerm(String type){this.type=type;}
     }
-    var terms=new LinkedHashMap<String,TextTerm>();
+    var terms=new LinkedHashMap<Key,TextTerm>();
     for(var row:rows){
       String uri=required(row,"resource");
       if(!admits(uri,dataColumn))continue;
       String type=required(row,"t"), predicate=required(row,"p"), literal=required(row,"label");
-      var term=terms.computeIfAbsent(uri,key->new TextTerm(type));
+      var term=terms.computeIfAbsent(new Key(uri,type),key->new TextTerm());
       if((RDFS+"label").equals(predicate) || (SKOS+"prefLabel").equals(predicate))term.labels.add(literal);
       else if((RDFS+"comment").equals(predicate) || (SKOS+"definition").equals(predicate))term.comments.add(literal);
       else throw invalid();
       String range=value(row,"rng");
       if(!range.isEmpty())term.ranges.add(range);
     }
-    var result=new LinkedHashMap<String,Term>();
-    terms.forEach((uri,term)->result.put(uri,new Term(uri,term.type,List.copyOf(term.labels),String.join(" ",term.comments),0,
+    var result=new LinkedHashMap<Key,Term>();
+    terms.forEach((key,term)->result.put(key,new Term(key.uri(),key.type(),List.copyOf(term.labels),String.join(" ",term.comments),0,
         term.ranges.contains(OWL+"Thing")?OWL+"Thing":term.ranges.isEmpty()?"":term.ranges.iterator().next())));
     return result;
   }
 
-  private List<Scored> rank(Query query,List<ItalianDiscoveryText.Group> groups,Map<String,Term> pool,
+  private List<Scored> rank(Query query,List<ItalianDiscoveryText.Group> groups,Map<Key,Term> pool,
       boolean profileKnown){
     var result=new ArrayList<Scored>();
     for(var term:pool.values()){
