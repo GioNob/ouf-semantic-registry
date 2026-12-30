@@ -7,6 +7,7 @@ import static it.comune.trieste.ouf.semantic.application.RowModelProfile.include
 import com.fasterxml.jackson.databind.JsonNode;
 import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex.Violation;
 import java.math.BigDecimal;
+import java.text.Normalizer;
 import java.util.*;
 
 final class RowModelV2Checks {
@@ -215,15 +216,22 @@ final class RowModelV2Checks {
     return result;
   }
 
-  // keyPart returns comparable scalars, including decimals with trailing zeros stripped.
-  private record Part(String reader, Object value) implements Comparable<Part> {
+  // ouf.csv-key.v1: the same value of the same type is the same key, whichever reader produced it.
+  // The kind keeps text "7" apart from the number 7. Whole and decimal numbers share one form.
+  private record Part(String kind, Object value) implements Comparable<Part> {
+    static Part of(Object value) {
+      return switch (value) {
+        case String text -> new Part("TEXT", Normalizer.normalize(text, Normalizer.Form.NFC));
+        case java.math.BigInteger whole -> new Part("NUMBER", new BigDecimal(whole).stripTrailingZeros());
+        case BigDecimal number -> new Part("NUMBER", number.stripTrailingZeros());
+        default -> new Part(value.getClass().getSimpleName(), value);
+      };
+    }
+
     @SuppressWarnings("unchecked")
     public int compareTo(Part other) {
-      int tag = reader.compareTo(other.reader);
-      if (tag != 0) return tag;
-      int type = value.getClass().getName().compareTo(other.value.getClass().getName());
-      if (type != 0) return type;
-      return ((Comparable<Object>) value).compareTo(other.value);
+      int tag = kind.compareTo(other.kind);
+      return tag != 0 ? tag : ((Comparable<Object>) value).compareTo(other.value);
     }
   }
 
@@ -348,9 +356,9 @@ final class RowModelV2Checks {
       var value = leaf.has("valueMapRef") ? RowModelValues.trim(cell) : RowModelValues.keyPart(cell, reader);
       // Conversion still checks the row. A failed reading cannot identify an object by its spelling.
       if (value == null) return;
-      identity.add(new Part(reader, value));
+      identity.add(Part.of(value));
     }
-    // References still select a group and check the reader tags against that group separately.
+    // References still select a group and check its readers separately.
     population.keys.putIfAbsent(group, key);
     var tuple = new Tuple(identity);
     var first = population.identities.putIfAbsent(tuple, new Origin(row, group));
@@ -404,7 +412,7 @@ final class RowModelV2Checks {
     for (String field : key) {
       var value = converted.get(field)[row];
       if (value == null) return null;
-      parts.add(new Part(profile.leaves.get(field).get("reader").asText(), value));
+      parts.add(Part.of(value));
     }
     return new Tuple(parts);
   }
@@ -422,7 +430,7 @@ final class RowModelV2Checks {
     if (target != null) {
       var names = profile.groupKeys.get(target);
       if (!converted.keySet().containsAll(names)) return;
-      // UDP tags each component with the reader, even for equal lexical results.
+      // Onboarding opens a reference only between columns with the same reader.
       for (int i = 0; i < key.size(); i++)
         if (!profile.leaves.get(key.get(i)).get("reader").equals(profile.leaves.get(names.get(i)).get("reader")))
           throw new Violation("RECORD_REFERENCE_UNRESOLVED", target);

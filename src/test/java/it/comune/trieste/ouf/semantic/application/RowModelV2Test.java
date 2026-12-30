@@ -1403,8 +1403,9 @@ class RowModelV2Test {
     other.putArray("key").add(stepField());
     var groups = List.of("1", "2");
     heldRows(population(groups, List.of("x", "M0")), 2);
+    // UDP stores both as text, so the reader alone never makes two objects.
     ((ObjectNode) basis.at("/plan/leaves/2")).put("reader", "TEXT_NFC_TRIM_V1");
-    heldRows(population(groups, List.of("x", "M0")), 0);
+    heldRows(population(groups, List.of("x", "M0")), 2);
   }
 
   @Test void removingAComponentAlsoRemovesItsReaderTag() throws Exception {

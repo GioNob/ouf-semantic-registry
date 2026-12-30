@@ -22,14 +22,14 @@ class RowModelCsvKeyTest {
   @Test void identicalContract() throws Exception {
     var sha = MessageDigest.getInstance("SHA-256");
     assertThat(HexFormat.of().formatHex(sha.digest(Files.readAllBytes(ROOT.resolve("vectors.json")))))
-        .isEqualTo("09ed3833812eba5d187cfb9bd7b4fe8e8263321e2a59a1732540c8d527b8e8cc");
+        .isEqualTo("f76a0d923ab4c401f174d0511732a0878a55acd9ea479436b7047490d0799efd");
     assertThat(HexFormat.of().formatHex(sha.digest(Files.readAllBytes(ROOT.resolve("CONTRATTO.md")))))
         .isEqualTo("e017b275a59fc014f8d7cf89209dacfd6dd3a0f9c5b889ef3cf84894fbee561e");
   }
 
   static Stream<Arguments> vectors() throws Exception {
     var doc = read(Files.readAllBytes(ROOT.resolve("vectors.json")));
-    assertThat(doc.required("cases").size()).isEqualTo(53);
+    assertThat(doc.required("cases").size()).isEqualTo(54);
     return StreamSupport.stream(doc.get("cases").spliterator(), false).map(c -> Arguments.of(
         c.required("id").asText(), doc.path("plans").required(c.required("plan").asText()),
         doc.at("/conventions/header"), c));

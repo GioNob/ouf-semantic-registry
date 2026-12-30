@@ -130,7 +130,7 @@ public class CodelistExchangeTest {
 
   @Test void ownerManifestAndPackagedSchema() throws Exception {
     var manifest = ROOT.resolve("manifest.json");
-    assertEquals("sha256:da4d8704c46e654e672a374adfec8951e4d3a9564f8d7960ab66325b33681a03",sha(manifest));
+    assertEquals("sha256:1f8b1d0ca0c9384190e4e715f1d2481539ac3b1e533a80b1351d2665722cd5db",sha(manifest));
     for (var entry : read(Files.readAllBytes(manifest)).get("files").properties())
       assertEquals(entry.getValue().asText(),sha(ROOT.resolve(entry.getKey())));
     assertEquals(read(Files.readAllBytes(ROOT.resolve("routes.json"))).get("profileManifest").asText(),
