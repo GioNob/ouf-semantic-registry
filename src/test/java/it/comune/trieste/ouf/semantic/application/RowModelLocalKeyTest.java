@@ -91,6 +91,8 @@ class RowModelLocalKeyTest {
   private static RowModelCsvStore reading() {
     var store = mock(RowModelCsvStore.class);
     doCallRealMethod().when(store).attempt(any(), any());
+    // The real window of an attempt needs the real clock of the store.
+    org.springframework.test.util.ReflectionTestUtils.setField(store, "clock", java.time.Clock.systemUTC());
     when(store.admit(any(), any(), anyString(), any())).thenAnswer(call ->
         new RowModelCsvStore.Progress(RowModelCsvStore.Phase.READING,
             new RowModelCsvStore.Claim(call.getArgument(1, RowModelCsvStore.Review.class).scope(),

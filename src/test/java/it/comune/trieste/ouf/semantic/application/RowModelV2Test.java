@@ -687,6 +687,8 @@ class RowModelV2Test {
         hash(basis.get("source")), List.of(V2, "ouf.mapping-bundle.v1", "ouf.lot-outcome.v1"), List.of(policy), List.of(shared), List.of());
     remote = new RowModelRemote(catalog, owner, new RowModelNegotiation(true, List.of(source)), store, csv);
     doCallRealMethod().when(csv).attempt(any(), any());
+    // The real window of an attempt needs the real clock of the store.
+    org.springframework.test.util.ReflectionTestUtils.setField(csv, "clock", java.time.Clock.systemUTC());
     when(csv.open(any(), any())).thenReturn(new RowModelCsvStore.Claim("scope", "pin", UUID.randomUUID(), 1,
         java.time.Instant.MAX, new RowModelCsvStore.Cursor(0, 0, 0)));
     when(store.save(eq(tenant), any())).thenAnswer(call -> {
