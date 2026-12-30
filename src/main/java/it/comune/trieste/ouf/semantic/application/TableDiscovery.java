@@ -97,7 +97,16 @@ public final class TableDiscovery {
     }
   }
 
-  public record AssessRequest(String analysisId, Long expectedRevision, CandidateRef candidate, Target target) {
+  public record PreviousProof(UUID assessRef, String bindingHash) {
+    public PreviousProof { require(assessRef != null); hash(bindingHash); }
+  }
+
+  public record AssessRequest(String analysisId, Long expectedRevision, CandidateRef candidate, Target target,
+                              @JsonInclude(JsonInclude.Include.NON_NULL) PreviousProof previousProof) {
+    public AssessRequest(String analysisId, Long expectedRevision, CandidateRef candidate, Target target) {
+      this(analysisId, expectedRevision, candidate, target, null);
+    }
+
     public AssessRequest {
       text(analysisId);
       require(expectedRevision != null && expectedRevision >= 0 && candidate != null && target != null);
@@ -169,11 +178,28 @@ public final class TableDiscovery {
       this(candidates, recommendedRef, null);
     }
   }
+  public record ProofBasis(UUID publicationSetId, String catalogHash, UUID revisionId, String profileHash,
+                           String transformHash, String pathHash, String vocabularyHash) {}
+  public record Reuse(PreviousProof previousProof, ProofBasis origin, ProofBasis destination,
+                      boolean reusable, String reason) {}
+
+  @JsonInclude(JsonInclude.Include.NON_NULL)
   public record Assessment(Verdict verdict, UUID assessRef, String bindingHash,
                            @JsonFormat(shape = JsonFormat.Shape.STRING) Instant expiresAt,
                            List<Evidence> evidence, List<String> gaps, List<String> reasonCodes,
                            @JsonInclude(JsonInclude.Include.NON_NULL) List<AssessedTerm> terms,
-                           @com.fasterxml.jackson.annotation.JsonUnwrapped Availability availability) {
+                           @com.fasterxml.jackson.annotation.JsonUnwrapped Availability availability,
+                           Reuse reuse) {
+    public Assessment(Verdict verdict, UUID assessRef, String bindingHash, Instant expiresAt,
+        List<Evidence> evidence, List<String> gaps, List<String> reasonCodes, List<AssessedTerm> terms,
+        Availability availability) {
+      this(verdict, assessRef, bindingHash, expiresAt, evidence, gaps, reasonCodes, terms, availability, null);
+    }
+
+    static Assessment reassess(Reuse reuse) {
+      return new Assessment(null, null, null, null, null, null, null, null, null, reuse);
+    }
+
     public Assessment(Verdict verdict, UUID assessRef, String bindingHash, Instant expiresAt,
         List<Evidence> evidence, List<String> gaps, List<String> reasonCodes) {
       this(verdict, assessRef, bindingHash, expiresAt, evidence, gaps, reasonCodes, null, null);

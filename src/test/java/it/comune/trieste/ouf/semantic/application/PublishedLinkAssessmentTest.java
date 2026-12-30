@@ -22,6 +22,118 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 /** Offline service regression. The PostgreSQL test also reopens the earlier FIT receipts. */
 class PublishedLinkAssessmentTest {
   private static final String NS = "https://w3id.org/italia/onto/Orbite/";
+  @Test void previousProofIsOptionalAndBounded() throws Exception {
+    var request = new AssessRequest("a".repeat(64), 1L, new CandidateRef(null, null, UUID.randomUUID()),
+        new Target(0, "row", List.of(NS+"focale"), new Transform("IDENTITY", 1, JSON.createObjectNode())));
+    var wire = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(request);
+    assertThat(wire.has("previousProof")).isFalse();
+    var prior = wire.putObject("previousProof").put("assessRef", UUID.randomUUID().toString())
+        .put("bindingHash", "b".repeat(64));
+    assertThat(JSON.valueToTree(JSON.treeToValue(wire, AssessRequest.class)).get("previousProof")).isEqualTo(prior);
+    prior.put("bindingHash", "b".repeat(65));
+    assertThatThrownBy(() -> JSON.treeToValue(wire, AssessRequest.class))
+        .hasRootCauseMessage("SEM_DISCOVERY_ARGUMENTS_INVALID");
+  }
+
+  private static final PreviousProof PREVIOUS = new PreviousProof(UUID.randomUUID(), "a".repeat(64));
+
+  private static ProofBasis proof(UUID set, UUID revision, String vocabularies) {
+    return new ProofBasis(set, hash(JSON.valueToTree(set)), revision, "profile", "transform", "path", vocabularies);
+  }
+
+  @Test void identicalPublicationRepeatAndRollbackKeepTheDirection() {
+    var revision = UUID.randomUUID();
+    var first = proof(UUID.randomUUID(), revision, "codes");
+    var second = proof(UUID.randomUUID(), revision, "codes");
+    assertThat(RowModelCatalog.Release.attest(PREVIOUS, first, first, null).reusable()).isTrue();
+    var forward = RowModelCatalog.Release.attest(PREVIOUS, first, second, null);
+    assertThat(forward.reusable()).isTrue();
+    assertThat(RowModelCatalog.Release.attest(PREVIOUS, first, second, null)).isEqualTo(forward);
+    var back = RowModelCatalog.Release.attest(PREVIOUS, second, first, null);
+    assertThat(back.reusable()).isTrue();
+    assertThat(back.origin()).isEqualTo(forward.destination());
+    assertThat(back.destination()).isEqualTo(forward.origin());
+    assertThat(RowModelCatalog.Release.attest(PREVIOUS, first, second, "EXPIRED").reusable()).isFalse();
+  }
+
+  @Test void onlyTheChangedPropertyRequiresReassessment() {
+    var a = UUID.randomUUID();
+    var b = UUID.randomUUID();
+    var kept = UUID.randomUUID();
+    assertThat(RowModelCatalog.Release.attest(PREVIOUS, proof(a, kept, "v"), proof(b, kept, "v"), null)
+        .reusable()).isTrue();
+    var changed = RowModelCatalog.Release.attest(PREVIOUS, proof(a, UUID.randomUUID(), "v"),
+        proof(b, UUID.randomUUID(), "v"), null);
+    assertThat(changed.reason()).isEqualTo("REVISION_CHANGED");
+    assertThat(changed.reusable()).isFalse();
+    assertThat(JSON.valueToTree(Assessment.reassess(changed)).size()).isOne();
+    assertThat(RowModelCatalog.Release.attest(PREVIOUS, proof(a, kept, "v"),
+        new ProofBasis(b,"catalog",kept,"other","transform","path","v"),null).reason()).isEqualTo("PROFILE_CHANGED");
+    assertThat(RowModelCatalog.Release.attest(PREVIOUS, proof(a, kept, "v"),
+        new ProofBasis(b,"catalog",kept,"profile","other","path","v"),null).reason()).isEqualTo("TRANSFORM_CHANGED");
+  }
+
+  @Test void vocabularyEditionIsComparedEvenWithTheSamePropertyRevision() {
+    var a = new RowModelCatalog.View(new RowModelCatalog.Catalog("1", UUID.randomUUID(), "a"), "mirror");
+    var b = new RowModelCatalog.View(new RowModelCatalog.Catalog("2", UUID.randomUUID(), "b"), "mirror");
+    var term = mock(TableOntology.Term.class);
+    when(term.iri()).thenReturn(NS+"property");
+    when(term.vocabularies()).thenReturn(TableOntology.Vocabularies.ANY);
+    var revision = UUID.randomUUID();
+    java.util.function.BiFunction<RowModelCatalog.View,String,String> digest = (view, edition) -> {
+      var vocabulary = new RowModelNegotiation.Vocabulary(view.catalog().hash(), view.generation(), term.iri(),
+          NS+"range", NS+"scheme", edition, revision, null, null, null, null, null, null);
+      return RowModelCatalog.Release.vocabularyHash(view,
+          new RowModelNegotiation(true, List.of(), false, true, List.of(vocabulary)), null, term);
+    };
+    var before = digest.apply(a,"2025");
+    assertThat(digest.apply(b,"2025")).isEqualTo(before);
+    var assessment = RowModelCatalog.Release.attest(PREVIOUS, proof(a.catalog().publicationSetId(), revision, before),
+        proof(b.catalog().publicationSetId(), revision, digest.apply(b,"2026")), null);
+    assertThat(assessment.reason()).isEqualTo("VOCABULARY_CHANGED");
+    assertThat(assessment.reusable()).isFalse();
+  }
+
+  @Test void localConceptChangeInvalidatesTheSameEdition() {
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("1", UUID.randomUUID(), "a"), "mirror");
+    var index = mock(RowModelIndex.class);
+    var values = mock(CodelistValues.class);
+    var term = mock(TableOntology.Term.class);
+    var property = NS+"property";
+    var scheme = NS+"scheme";
+    when(term.iri()).thenReturn(property);
+    when(term.objectProperty()).thenReturn(true);
+    when(term.vocabularies()).thenReturn(TableOntology.Vocabularies.ANY);
+    when(index.schemes(property)).thenReturn(List.of(new RowModelIndex.Scheme(NS+"range", scheme, "label")));
+    when(index.enumeration(property)).thenReturn(true);
+    when(index.revision(scheme)).thenReturn(UUID.randomUUID());
+    when(index.edition(property, NS+"range", scheme, "")).thenReturn("2026");
+    when(index.vocabularyValues(property)).thenReturn(values);
+    java.util.function.Function<String,CodelistIndexStore.Direct> direct = code -> CodelistIndexStore.direct(scheme,
+        List.of(new CodelistValues.Member(NS+"concept", List.of(NS+"range"), List.of(code),
+            List.of(), List.of(), List.of(), List.of())));
+    when(values.scheme(scheme)).thenReturn(direct.apply("A"), direct.apply("B"));
+    var before = RowModelCatalog.Release.vocabularyHash(view, null, index, term);
+    assertThat(RowModelCatalog.Release.vocabularyHash(view, null, index, term)).isNotEqualTo(before);
+  }
+
+  @Test void reuseLimitCountsUtf8BytesWithoutTruncatingTheProof() throws Exception {
+    var service = new DiscoveryAssessmentService(db, JSON, null, null, null);
+    var basis = proof(UUID.randomUUID(), UUID.randomUUID(), "v");
+    var reuse = RowModelCatalog.Release.attest(PREVIOUS, basis, basis, null);
+    java.util.function.Function<String,Assessment> answer = text -> new Assessment(Verdict.FIT, PREVIOUS.assessRef(),
+        PREVIOUS.bindingHash(), null, List.of(new Evidence("TEST", 0, Map.of("value", text))), List.of(),
+        List.of(), List.of(), null, reuse);
+    var padding = "x".repeat(MAX_REUSE_BYTES - JSON.writeValueAsBytes(answer.apply("")).length - 2);
+    var exact = answer.apply(padding+"\u00e8");
+    assertThat(JSON.writeValueAsBytes(exact)).hasSize(MAX_REUSE_BYTES);
+    assertThat(service.bounded(exact)).isSameAs(exact);
+    var over = service.bounded(answer.apply(padding+"\u00e8!"));
+    assertThat(over.reuse().reason()).isEqualTo("SIZE_LIMIT");
+    assertThat(over.reuse().reusable()).isFalse();
+    assertThat(over.assessRef()).isNull();
+  }
+
   private final JdbcClient db = mock(JdbcClient.class);
 
   private JdbcClient.StatementSpec statement(String fragment) {
@@ -98,6 +210,20 @@ class PublishedLinkAssessmentTest {
     var context = new AssessContext(profile,"a".repeat(64),NS+"Occultazione",hash(fields).substring(7),column,null,null);
     var request = new AssessRequest("a".repeat(64),1L,new CandidateRef(UUID.randomUUID(),UUID.randomUUID(),null),
         new Target(0,"row",List.of(NS+"osservataCon",NS+"focale"),new Transform("IDENTITY",1,JSON.createObjectNode())));
+    var follow = new AssessRequest(request.analysisId(), 1L, request.candidate(), request.target(), PREVIOUS);
+    var saved = rows("select binding::text, binding_hash, expires_at");
+    var origin = proof(set, revision, "v");
+    var old = new Binding("rules", "scope", ontology.generation(), authority, request, context, candidate,
+        null, "digest", new AssessmentRules.Result(Verdict.FIT,List.of(),List.of(),List.of()),
+        now.plusSeconds(60).toString(), "pin", new CsvBinding(new CsvTerm(term.iri(),"PROPERTY","COLUMN",null),
+            null, origin));
+    when(saved.optional()).thenThrow(new org.springframework.dao.QueryTimeoutException("timeout"))
+        .thenReturn(Optional.of(new Receipt(old, PREVIOUS.assessRef(), PREVIOUS.bindingHash(), now.plusSeconds(60))));
+    assertThatThrownBy(() -> service.assess(actor,authority,() -> authority,follow,context))
+        .isInstanceOf(RowModelCatalog.Temporary.class);
+    var resumed = service.assess(actor,authority,() -> authority,follow,context);
+    assertThat(resumed.reuse().reason()).isEqualTo("REVISION_CHANGED");
+    verify(insert,never()).update();
     var result = service.assess(actor,authority,() -> authority,request,context);
     assertThat(result.verdict()).isEqualTo(Verdict.INSUFFICIENT_EVIDENCE);
     assertThat(result.reasonCodes()).containsExactly("PUBLISHED_LINK_MISMATCH");

@@ -1,6 +1,7 @@
 package it.comune.trieste.ouf.semantic.application;
 
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
+import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
@@ -69,6 +70,51 @@ public final class RowModelCatalog {
         return List.of();
       }
     }
+    // Catalog and generation select configuration. Only the selected definitions are
+    // compared across publications, including schemes beyond the displayed suggestions.
+    static String vocabularyHash(View view, RowModelNegotiation config, RowModelIndex index,
+        TableOntology.Term term) {
+      var facts = JSON.createObjectNode().put("negotiated", index != null)
+          .put("valid", term.vocabularies().valid());
+      facts.set("constraints", JSON.valueToTree(new java.util.TreeSet<>(term.vocabularies().schemes())));
+      var configured = new java.util.ArrayList<String>();
+      if (config != null) for (var v : config.applicable(view, term.iri())) {
+        if (!term.vocabularies().allows(v.schemeIri())) continue;
+        var definition = JSON.<ObjectNode>valueToTree(v);
+        definition.remove(List.of("catalogHash", "generation"));
+        configured.add(hash(definition));
+      }
+      facts.set("configured", JSON.valueToTree(configured.stream().sorted().toList()));
+      var schemes = facts.putArray("schemes");
+      if (index != null && term.objectProperty()) {
+        for (var scheme : index.schemes(term.iri())) {
+          if (!term.vocabularies().allows(scheme.schemeIri())) continue;
+          var row = schemes.addObject();
+          row.set("scheme", JSON.valueToTree(scheme));
+          row.set("revision", JSON.valueToTree(index.revision(scheme.schemeIri())));
+          row.put("edition", index.edition(term.iri(), scheme.rangeIri(), scheme.schemeIri(), ""));
+          // The mirror generation covers mirror values. Local concepts can change independently.
+          if (index.enumeration(term.iri()))
+            row.put("indexHash", index.vocabularyValues(term.iri()).scheme(scheme.schemeIri()).hash());
+        }
+      }
+      return hash(facts);
+    }
+
+    static Reuse attest(PreviousProof previous, ProofBasis origin, ProofBasis destination, String refusal) {
+      String reason = refusal;
+      if (reason == null) {
+        if (origin == null) reason = "BASIS_UNAVAILABLE";
+        else if (origin.revisionId() == null || !origin.revisionId().equals(destination.revisionId()))
+          reason = "REVISION_CHANGED";
+        else if (!origin.profileHash().equals(destination.profileHash())) reason = "PROFILE_CHANGED";
+        else if (!origin.transformHash().equals(destination.transformHash())) reason = "TRANSFORM_CHANGED";
+        else if (!origin.vocabularyHash().equals(destination.vocabularyHash())) reason = "VOCABULARY_CHANGED";
+        else if (!origin.pathHash().equals(destination.pathHash())) reason = "PATH_CHANGED";
+      }
+      return new Reuse(previous, origin, destination, reason == null, reason == null ? "UNCHANGED" : reason);
+    }
+
     Revision revision() { return new Revision(pins.epoch(), view); }
   }
   public static class Unavailable extends RuntimeException {}

@@ -29,6 +29,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 @Service
 public class DiscoveryAssessmentService {
+  static final int MAX_REUSE_BYTES = 64 * 1024;
   private static final Duration TTL = Duration.ofMinutes(15);
   private static final List<String> INACTIVE = List.of("PUBLISHED_TERM_NOT_ACTIVE");
   private static final String STALE = "SEM_ASSESS_BINDING_STALE";
@@ -71,7 +72,9 @@ public class DiscoveryAssessmentService {
                  String pinHash,
                  @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
                  CsvBinding csv) {}
-  record CsvBinding(CsvTerm term, Publication publication) {}
+  record CsvBinding(CsvTerm term, Publication publication,
+                    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                    ProofBasis basis) {}
   record Receipt(Binding binding, UUID ref, String hash, Instant expiresAt) {}
   record CandidateRow(CandidateEvidence evidence, Instant expiresAt) {}
 
@@ -124,6 +127,18 @@ public class DiscoveryAssessmentService {
 
   public Assessment assess(PrincipalContext principal, AuthorityGeneration generation, Supplier<AuthorityGeneration> active,
       AssessRequest request, AssessContext context) {
+    try {
+      return assessCurrent(principal, generation, active, request, context);
+    } catch (RuntimeException failure) {
+      // The delegated worker resumes the same question. A lost commit reconciles through reserve().
+      if (request.previousProof() != null && RowModelFailure.transientDatabase(failure))
+        throw new RowModelCatalog.Temporary();
+      throw failure;
+    }
+  }
+
+  private Assessment assessCurrent(PrincipalContext principal, AuthorityGeneration generation,
+      Supplier<AuthorityGeneration> active, AssessRequest request, AssessContext context) {
     requireEnabled();
     if (!request.target().ordinal().equals(context.targetProfile().ordinal()) ||
         !request.target().subjectRef().equals(context.targetProfile().subjectRef()))
@@ -156,6 +171,31 @@ public class DiscoveryAssessmentService {
     String mirrorGeneration = ontology.generation();
     Instant now = now();
     Instant expiresAt = now.plus(TTL);
+    var previous = request.previousProof();
+    Receipt prior = null;
+    if (previous != null) {
+      if (selected == null || !pins.live()) throw new SecurityException();
+      prior = receipt(previous.assessRef(), request.analysisId(), scope);
+      if (!previous.bindingHash().equals(prior.hash()) || prior.binding().result().verdict() != Verdict.FIT
+          || prior.binding().csv() == null || !"COLUMN".equals(prior.binding().csv().term().role())) throw stale();
+      // The selector must never become part of the persisted question or its idempotency key.
+      request = new AssessRequest(request.analysisId(), request.expectedRevision(), request.candidate(), request.target());
+      fenceRelease(principal.tenantId(), selected);
+      if (!generation.equals(active.get())) throw stale();
+      var revision = memberRevision(request.target().path().getLast(), selected.view().catalog().publicationSetId());
+      var origin = prior.binding().csv().basis();
+      var destination = basis(selected.view(), request, context, revision.orElse(null), null, null);
+      String reason = null;
+      if (origin == null) reason = "BASIS_UNAVAILABLE";
+      else if (!prior.expiresAt().isAfter(now)) reason = "EXPIRED";
+      else if (revision.isEmpty() || !revision.get().equals(origin.revisionId())
+          || request.candidate().termRef() != null && !request.candidate().termRef().equals(revision.get()))
+        reason = "REVISION_CHANGED";
+      else if (!origin.profileHash().equals(destination.profileHash())) reason = "PROFILE_CHANGED";
+      else if (!origin.transformHash().equals(destination.transformHash())) reason = "TRANSFORM_CHANGED";
+      if (reason != null) return Assessment.reassess(RowModelCatalog.Release.attest(previous, origin, destination, reason));
+      if (prior.expiresAt().isBefore(expiresAt)) expiresAt = prior.expiresAt();
+    }
     var ref = request.candidate();
     Term term;
     CandidateEvidence discovered = null;
@@ -189,7 +229,13 @@ public class DiscoveryAssessmentService {
         } catch (NoSuchElementException notActive) { inactive = true; }
       }
     } else {
-      published = publication(ref.termRef(), selected != null, selected == null ? null : selected.view().catalog().publicationSetId());
+      try {
+        published = publication(ref.termRef(), selected != null, selected == null ? null : selected.view().catalog().publicationSetId());
+      } catch (NoSuchElementException inactiveTerm) {
+        if (prior == null) throw inactiveTerm;
+        return Assessment.reassess(RowModelCatalog.Release.attest(previous, prior.binding().csv().basis(),
+            basis(selected.view(), request, context, ref.termRef(), null, null), "PUBLISHED_TERM_NOT_ACTIVE"));
+      }
       if (selected == null && !inCatalog(published, context)) throw new NoSuchElementException("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
       term = ontology.effective(publishedTerm(published));
     }
@@ -217,8 +263,11 @@ public class DiscoveryAssessmentService {
     var binding = new Binding(rules, scope, mirrorGeneration, generation, request, context,
         discovered, published, evidenceHash, result, expiresAt.toString(), selected == null ? null : selected.pinHash(), null);
     if (selected != null) {
-      fenceRelease(principal.tenantId(), selected);
-      if (!terms.isEmpty()) return prepareTerms(binding, terms, selected, active);
+      if (prior == null) fenceRelease(principal.tenantId(), selected);
+      if (!terms.isEmpty()) return prepareTerms(binding, terms, selected, active, term, prior);
+      if (prior != null) return Assessment.reassess(RowModelCatalog.Release.attest(previous,
+          prior.binding().csv().basis(), basis(selected.view(), request, context,
+              published == null ? null : published.revisionId(), null, null), "FIT_NOT_CONFIRMED"));
       var receipt = reconcile(binding, generation, active);
       if (!pins.live()) return receipt;
       var set = selected.view().catalog().publicationSetId();
@@ -278,16 +327,54 @@ public class DiscoveryAssessmentService {
         member.revisionId(), member.publicationSetId());
   }
 
+  private static ProofBasis basis(RowModelCatalog.View view, AssessRequest request, AssessContext context,
+      UUID revision, String path, String vocabularies) {
+    var profile = List.of(context.profile(), context.targetProfile(), context.targetContextDigest());
+    return new ProofBasis(view.catalog().publicationSetId(), view.catalog().hash(), revision,
+        RowModelJson.hash(RowModelJson.JSON.valueToTree(profile)),
+        RowModelJson.hash(RowModelJson.JSON.valueToTree(request.target().transform())), path, vocabularies);
+  }
+
+  private static String refusal(Binding old, Binding current, Instant now) {
+    if (!Instant.parse(old.expiresAt()).isAfter(now)) return "EXPIRED";
+    if (!old.authority().equals(current.authority())) return "AUTHORITY_CHANGED";
+    if (!old.request().expectedRevision().equals(current.request().expectedRevision())
+        || !old.request().candidate().equals(current.request().candidate())
+        || !Objects.equals(old.context().groupDigest(), current.context().groupDigest())) return "QUESTION_CHANGED";
+    if (!Objects.equals(old.discovered(), current.discovered())) return "CANDIDATE_CHANGED";
+    if (!old.mirrorGeneration().equals(current.mirrorGeneration())) return "MIRROR_CHANGED";
+    if (!old.rules().equals(current.rules())) return "RULES_CHANGED";
+    return null;
+  }
+
   // Every member is authorized by the same column proof, not by an arbitrary caller-supplied IRI.
   private Assessment prepareTerms(Binding proof, List<CsvTerm> terms, RowModelPins.Selection selection,
-      Supplier<AuthorityGeneration> active) {
+      Supplier<AuthorityGeneration> active, Term terminalTerm, Receipt prior) {
     var set = selection.view().catalog().publicationSetId();
     var target = proof.request().target().path().getLast();
     var members = new ArrayList<AssessedTerm>();
     Assessment terminal = null;
     PublicationRef published = null;
+    var resolved = new LinkedHashMap<CsvTerm,Publication>();
+    Publication column = null;
+    var path = RowModelJson.JSON.createArrayNode().add(proof.context().rowClassRef());
+    path.add(RowModelJson.JSON.valueToTree(proof.request().target().path()));
+    // A derived declaration may change without replacing the terminal revision.
+    for (var iri : proof.request().target().path()) {
+      var step = target.equals(iri) ? terminalTerm : selection.ontology().property(iri);
+      path.add(RowModelJson.JSON.valueToTree(step == null ? null : selection.ontology().proof(step)));
+    }
     for (var term : terms) {
       var member = member(term.iri(), set);
+      resolved.put(term, member);
+      if (target.equals(term.iri())) column = member;
+      var step = path.addObject();
+      step.set("term", RowModelJson.JSON.valueToTree(term));
+      if (member != null) {
+        var facts = RowModelJson.JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(member);
+        facts.remove("publicationSetId");
+        step.set("member", facts);
+      }
       if (target.equals(term.iri()) && proof.published() != null && !proof.published().equals(member)) throw stale();
       if (member != null) {
         if (!term.type().equals(member.artifactType()) &&
@@ -297,9 +384,22 @@ public class DiscoveryAssessmentService {
             !proof.discovered().contentHash().equals(member.rdfHash()))
           throw new GovernanceService.Conflict(STALE, "PUBLISHED_DEFINITION_DIFFERS");
       }
+    }
+    var basis = basis(selection.view(), proof.request(), proof.context(), column == null ? null : column.revisionId(),
+        RowModelJson.hash(path), RowModelCatalog.Release.vocabularyHash(selection.view(), negotiation,
+            selection.codelists(), terminalTerm));
+    Reuse reuse = null;
+    if (prior != null) {
+      reuse = RowModelCatalog.Release.attest(new PreviousProof(prior.ref(), prior.hash()), prior.binding().csv().basis(),
+          basis, refusal(prior.binding(), proof, now()));
+      if (!reuse.reusable()) return Assessment.reassess(reuse);
+      fenceAtCommit(proof.authority(), active, prior.expiresAt());
+    }
+    for (var term : terms) {
+      var member = resolved.get(term);
       var binding = new Binding(proof.rules(), proof.scope(), proof.mirrorGeneration(), proof.authority(),
           proof.request(), proof.context(), proof.discovered(), proof.published(), proof.candidateEvidenceHash(),
-          proof.result(), proof.expiresAt(), proof.pinHash(), new CsvBinding(term, member));
+          proof.result(), proof.expiresAt(), proof.pinHash(), new CsvBinding(term, member, basis));
       var receipt = reconcile(binding, proof.authority(), active);
       var ref = reference(member);
       members.add(new AssessedTerm(term.iri(), member == null ? term.type() : member.artifactType(), term.role(),
@@ -310,8 +410,17 @@ public class DiscoveryAssessmentService {
       }
     }
     if (terminal == null) throw stale();
-    return new Assessment(terminal.verdict(), terminal.assessRef(), terminal.bindingHash(), terminal.expiresAt(),
-        terminal.evidence(), terminal.gaps(), terminal.reasonCodes(), List.copyOf(members), new Availability(published));
+    var answer = new Assessment(terminal.verdict(), terminal.assessRef(), terminal.bindingHash(), terminal.expiresAt(),
+        terminal.evidence(), terminal.gaps(), terminal.reasonCodes(), List.copyOf(members), new Availability(published), reuse);
+    return bounded(answer);
+  }
+
+  Assessment bounded(Assessment answer) {
+    var reuse = answer.reuse();
+    if (reuse != null && encode(answer).getBytes(StandardCharsets.UTF_8).length > MAX_REUSE_BYTES)
+      return Assessment.reassess(RowModelCatalog.Release.attest(reuse.previousProof(), reuse.origin(),
+          reuse.destination(), "SIZE_LIMIT"));
+    return answer;
   }
 
   private Assessment reconcile(Binding binding, AuthorityGeneration generation, Supplier<AuthorityGeneration> active) {
@@ -342,7 +451,10 @@ public class DiscoveryAssessmentService {
       identity.add(binding.pinHash());
       // Never collide with an earlier receipt that proved the mirror definition instead.
       if (binding.discovered() != null && binding.published() != null) identity.add(binding.published().revisionId());
-      if (binding.csv() != null) identity.add(binding.csv().term().iri());
+      if (binding.csv() != null) {
+        identity.add(binding.csv().term().iri());
+        identity.add(binding.csv().basis());
+      }
       // The pin survives a deprecation and a change of rules, but the outcome does not. Other keys
       // stay as they were: their saved receipts remain valid.
       if (INACTIVE.equals(result.reasons())) identity.addAll(INACTIVE);
@@ -441,16 +553,21 @@ public class DiscoveryAssessmentService {
     }
   }
 
-  Receipt requireFit(UUID ref, String analysisId, String scope, CurrentContext current,
-      String tenant, RowModelPins.Selection selected,
-      AuthorityGeneration generation, Supplier<AuthorityGeneration> active) {
-    var receipt = db.sql("""
+  private Receipt receipt(UUID ref, String analysisId, String scope) {
+    return db.sql("""
         select binding::text, binding_hash, expires_at
-        from ouf_sem.discovery_assessment where assess_ref=:ref and scope_ref=:scope and analysis_id=:analysis
+        from ouf_sem.discovery_assessment where binding_hash=encode(public.digest(convert_to(binding::text,'UTF8'),'sha256'),'hex')
+          and assess_ref=:ref and scope_ref=:scope and analysis_id=:analysis
         """).param("ref", ref).param("scope", scope).param("analysis", analysisId)
         .query((rs, n) -> new Receipt(decode(rs.getString(1)), ref, rs.getString(2),
             rs.getObject(3, OffsetDateTime.class).toInstant())).optional()
         .orElseThrow(() -> new NoSuchElementException("SEM_ASSESS_RECEIPT_NOT_FOUND"));
+  }
+
+  Receipt requireFit(UUID ref, String analysisId, String scope, CurrentContext current,
+      String tenant, RowModelPins.Selection selected,
+      AuthorityGeneration generation, Supplier<AuthorityGeneration> active) {
+    var receipt = receipt(ref, analysisId, scope);
     var binding = receipt.binding();
     var context = binding.context();
     checkLive(binding.authority(), active, receipt.expiresAt());

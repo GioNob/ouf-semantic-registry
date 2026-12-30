@@ -277,6 +277,44 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
   }
 
   @Test @org.springframework.transaction.annotation.Transactional
+  void reuseFollowsPublishedColumnAcrossSetsAndReconcilesTheDestination() throws Exception {
+    var ns = NS.replace("/Orbite/", "/Riuso/");
+    classes(ns);
+    var first = publish(term(ns, "PROPERTY", "focale", Map.of("domainRefs", List.of(ns+"Strumento"),
+        "datatype", "http://www.w3.org/2001/XMLSchema#decimal")));
+    var column = new Column(ns, first);
+    var ref = new CandidateRef(null, null, revision(column.iri));
+    var fit = column.assess(ref);
+    assertThat(fit.verdict()).isEqualTo(Verdict.FIT);
+    var request = new AssessRequest(ANALYSIS, 1L, ref, new Target(0, "row", List.of(column.iri),
+        new Transform("IDENTITY", 1, JSON.createObjectNode())), new PreviousProof(fit.assessRef(), fit.bindingHash()));
+    var same = discovery.assess(HUMAN, AUTH, () -> AUTH, request, column.context);
+    assertThat(same.reuse().reusable()).isTrue();
+    assertThat(same.assessRef()).isEqualTo(fit.assessRef());
+    var second = publishClass("Satellite");
+    var digest = "c".repeat(64);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("v2", second, "sha256:"+digest),
+        column.ontology.generation());
+    var pins = mock(RowModelPins.class);
+    when(pins.live()).thenReturn(true);
+    when(pins.current(TENANT)).thenReturn(view);
+    when(pins.discovery(TENANT, column.profile, digest)).thenReturn(
+        new RowModelPins.Selection(view, column.ontology, "sha256:"+"7".repeat(64)));
+    discovery.configure(tx.getTransactionManager(), Optional.of(pins));
+    var context = new AssessContext(column.profile, digest, column.context.rowClassRef(),
+        column.context.targetContextDigest(), column.context.targetProfile(), null, null);
+    var moved = discovery.assess(HUMAN, AUTH, () -> AUTH, request, context);
+    assertThat(moved.reuse().reusable()).isTrue();
+    assertThat(moved.reuse().origin().publicationSetId()).isEqualTo(first);
+    assertThat(moved.reuse().destination().publicationSetId()).isEqualTo(second);
+    assertThat(moved.assessRef()).isNotEqualTo(fit.assessRef());
+    assertThat(discovery.assess(HUMAN, AUTH, () -> AUTH, request, context)).isEqualTo(moved);
+    assertThatThrownBy(() -> discovery.assess(HUMAN, AUTH, () -> AUTH, new AssessRequest(ANALYSIS, 1L,
+        ref, request.target(), new PreviousProof(fit.assessRef(), "0".repeat(64))), context))
+        .hasMessage("SEM_ASSESS_BINDING_STALE");
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
   void mirrorCandidateAlreadyPublishedNativelyIsProvenByThePublishedDefinition() throws Exception {
     var ns = NS.replace("/Orbite/", "/Nativo/");
     classes(ns);
