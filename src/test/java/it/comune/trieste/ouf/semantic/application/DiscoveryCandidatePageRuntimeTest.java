@@ -48,7 +48,14 @@ class DiscoveryCandidatePageRuntimeTest {
         assertThat(predecessor).hasSize(TOTAL);
         assertThat(flyway.target("25").load().migrate().migrationsExecuted).isOne();
         assertThat(legacyEvidence(db,request)).containsExactlyInAnyOrderElementsOf(predecessor);
-        assertThat(flyway.target("56").load().migrate().targetSchemaVersion).isEqualTo("56");
+        assertThat(flyway.target("55").load().migrate().targetSchemaVersion).isEqualTo("55");
+        var upgrade=flyway.target("56").load();
+        assertThat(upgrade.migrate().migrationsExecuted).isOne();
+        assertThat(flyway.target("56").load().migrate().migrationsExecuted).isZero();
+        assertThat(db.sql("""
+            select count(*) from ouf_sem.discovery_candidate where request_id=?
+              and catalog_priority=0 and provider_name is null and provenance is null and other_declarations is null
+            """).param(request).query(Integer.class).single()).isEqualTo(TOTAL);
         var service=new DiscoveryService(db,List.of(),new SafeRdfParser(),JSON,write);
         db.sql("analyze ouf_sem.discovery_candidate").update();
 

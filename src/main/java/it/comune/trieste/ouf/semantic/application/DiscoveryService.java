@@ -48,6 +48,7 @@ public class DiscoveryService {
   private final ProviderCapacityProfile capacity;
   private final TransactionTemplate transactions;
   private final DiscoverySourcePolicy sourcePolicy;
+  private final String catalogIssue;
   private final DiscoveryRecoveryPolicy recovery;
   private final JdbcClient db;private final List<SemanticDiscoveryProvider> providers;private final SafeRdfParser parser;private final ObjectMapper json;
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
@@ -89,7 +90,8 @@ public class DiscoveryService {
       @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean publish,
       @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publicationPolicy){
     this(db,java.util.stream.Stream.concat(providers.stream(),inventory.entries().stream()).toList(),
-        parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,publish,publicationPolicy,v32ProviderId);
+        parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,publish,publicationPolicy,v32ProviderId,
+        inventory.reason());
   }
   public List<SemanticDiscoveryProvider> providers(){return sourcePolicy.select(providers);}
 
@@ -102,6 +104,13 @@ public class DiscoveryService {
       TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
       DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery,String frameId,boolean publish,String publicationPolicy,
       String v32ProviderId){
+    this(db,providers,parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,publish,publicationPolicy,
+        v32ProviderId,LiveCatalogRegistry.ABSENT);
+  }
+  private DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
+      TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
+      DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery,String frameId,boolean publish,String publicationPolicy,
+      String v32ProviderId,String inventoryIssue){
     this.v32ProviderId=v32ProviderId;
     this.ontopiaPublication=publish && "D-180".equals(publicationPolicy);
     this.capacity=capacity;
@@ -112,6 +121,8 @@ public class DiscoveryService {
     this.db=db;this.providers=List.copyOf(providers);this.parser=parser;this.json=json;
     this.machine=new DiscoveryRecovery(db,recovery,workerVersion);
     this.transactions=transactions;this.sourcePolicy=sourcePolicy;
+    catalogIssue=sourcePolicy==DiscoverySourcePolicy.MIRROR_THEN_LIVE && enabledProviders(providers).stream()
+        .noneMatch(SemanticDiscoveryProvider.GatewayCatalog.class::isInstance)?inventoryIssue:null;
     // A missing snapshot has an explicit checkpoint identity and permits fallback.
     mirrorRejected=providers.stream().anyMatch(p->p instanceof OntopiaMirrorProvider mirror
         && mirror.enabled() && mirror.checkpointIdentity()==null);
@@ -141,6 +152,7 @@ public class DiscoveryService {
   }
 
   public String frameReadinessFailure(){return frame.readinessFailure();}
+  public String catalogIssue(){return catalogIssue;}
 
   record ActiveRecovery(String digest,long generation,DiscoveryRecoveryPolicy policy) {}
 
@@ -172,6 +184,7 @@ public class DiscoveryService {
 
   UUID enqueue(String type,String intent,List<String> languages,String actor,
       SemanticDiscoveryProvider.Context context,List<DiscoveryLocalCatalog.Hit> hits){
+    if(DiscoveryJobService.SELFCHECK_SUBJECT.equals(actor))throw new IllegalArgumentException("SEM_RESERVED_SUBJECT");
     var policy=requestPolicy(context,hits);
     UUID id=UUID.randomUUID();
     db.sql("""
@@ -198,16 +211,29 @@ public class DiscoveryService {
   }
 
   Map<String,Object> requestPolicy(SemanticDiscoveryProvider.Context context,List<DiscoveryLocalCatalog.Hit> hits){
+    return requestPolicy(context,hits,false);
+  }
+
+  Map<String,Object> selfcheckPolicy(SemanticDiscoveryProvider.Context context){
+    if(!SemanticDiscoveryProvider.Context.EMPTY.equals(context))throw new IllegalArgumentException("SEM_RESERVED_SUBJECT");
+    return requestPolicy(context,List.of(),true);
+  }
+
+  private Map<String,Object> requestPolicy(SemanticDiscoveryProvider.Context context,List<DiscoveryLocalCatalog.Hit> hits,
+      boolean selfcheck){
     if (catalogUpdating()) throw new RowModelCatalog.Updating();
-    var enabled=hits.isEmpty()?enabledProviders(providers).stream().filter(p->p.eligible(context)).toList()
-        :List.<SemanticDiscoveryProvider>of();
+    var configured=hits.isEmpty()?enabledProviders(providers):List.<SemanticDiscoveryProvider>of();
+    var enabled=selfcheck?DiscoverySourcePolicy.selfcheck(configured):configured.stream().filter(p->p.eligible(context)).toList();
 
     var policy=new LinkedHashMap<String,Object>();
     if(!hits.isEmpty())policy.put("localMatches",hits);
-    else if(enabled.stream().noneMatch(p->p instanceof SemanticDiscoveryProvider.GatewayCatalog)
-        && (!context.meaningTerms().isEmpty() || !context.classTerms().isEmpty()
-            || enabledProviders(providers).stream().anyMatch(p->p instanceof SemanticDiscoveryProvider.GatewayCatalog)))
-      policy.put("localOnlyReason",context.verifiedTerms()?"LIVE_TERMS_OR_CATALOG_UNAVAILABLE":"TERMS_ORIGIN_UNVERIFIED");
+    else if(!selfcheck && enabled.stream().noneMatch(SemanticDiscoveryProvider.GatewayCatalog.class::isInstance)){
+      boolean supplied=!context.meaningTerms().isEmpty() || !context.classTerms().isEmpty();
+      if(supplied && !context.verifiedTerms())policy.put("localOnlyReason","TERMS_ORIGIN_UNVERIFIED");
+      else if(catalogIssue!=null)policy.put("localOnlyReason",catalogIssue);
+      else if(supplied || configured.stream().anyMatch(SemanticDiscoveryProvider.GatewayCatalog.class::isInstance))
+        policy.put("localOnlyReason",context.verifiedTerms()?"LIVE_TERMS_OR_CATALOG_UNAVAILABLE":"TERMS_ORIGIN_UNVERIFIED");
+    }
     // V33 fences every INSERT, including jobs completed in this transaction.
     policy.put("frameDigest",frame.digest());
     policy.put("frameGeneration",requireActiveFrame());
@@ -458,6 +484,8 @@ public class DiscoveryService {
     if(!Boolean.TRUE.equals(job.row().get("checkpoint_valid")))throw new IllegalStateException(INVALID);
     var selected=new LinkedHashMap<String,SemanticDiscoveryProvider>();
     var context=discoveryContext(job.row().get("provider_policy"));
+    boolean selfcheck=DiscoveryJobService.SELFCHECK_SUBJECT.equals(job.actor());
+    if(selfcheck)enabled=DiscoverySourcePolicy.selfcheck(enabled);
     for(var p:enabled)if(p.eligible(context) && selected.put(p.providerId(),p)!=null)
       throw new IllegalStateException("SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID");
     Object policy=job.row().get("provider_policy");
@@ -472,6 +500,8 @@ public class DiscoveryService {
     List<String> residual;
     try{
       var root=json.readTree(policy.toString());
+      if(selfcheck!=root.has("selfcheck") || selfcheck && (!root.path("selfcheck").isObject()
+          || root.has("discoveryContext")))throw new IllegalStateException(INVALID);
       var inventory=List.copyOf(selected.keySet());
       if(!root.path("frameDigest").asText().equals(frame.digest())
           || root.path("frameGeneration").asLong(-1)!=generation
@@ -545,9 +575,10 @@ public class DiscoveryService {
     return plan;
   }
 
-  private Run claim(List<SemanticDiscoveryProvider> enabled,long generation){
+  private Run claim(List<SemanticDiscoveryProvider> enabled,long generation,boolean mirrorOnly){
     String[] required=enabled.stream().map(SemanticDiscoveryProvider::providerId).toArray(String[]::new);
-    Job previous=machine.next(required,sourcePolicy.hasResidualRoute(enabled));
+    boolean fallback=sourcePolicy.hasResidualRoute(enabled);
+    Job previous=mirrorOnly?machine.next(required,fallback,true):machine.next(required,fallback);
     if(previous==null)return null;
     var open=machine.verified(previous);
     if(open==null){
@@ -557,6 +588,7 @@ public class DiscoveryService {
     Plan plan;
     try{
       plan=plan(previous,enabled,generation);
+      if(mirrorOnly && !DiscoverySourcePolicy.mirror(plan.remaining().getFirst()))throw new IllegalStateException(INVALID);
     }catch(IllegalStateException invalid){
       machine.closeOpen(previous,open,invalid.getMessage());
       machine.stop(previous,invalid.getMessage());
@@ -670,11 +702,21 @@ public class DiscoveryService {
 
   @Transactional(propagation=org.springframework.transaction.annotation.Propagation.NEVER)
   public int executeOne(){
+    return executeOne(false);
+  }
+
+  @Transactional(propagation=org.springframework.transaction.annotation.Propagation.NEVER)
+  public int executeMirrorOne(){
+    return executeOne(true);
+  }
+
+  private int executeOne(boolean mirrorOnly){
     if(Thread.currentThread().isInterrupted())return 0;
     var execution=UUID.randomUUID();
     try{
       var initial=transactions.execute(tx->{
         var gate=frame.start();
+        if(mirrorOnly)return gate;
         frame.retireExecutions();
         if(gate.local() && gate.state()==DiscoveryFrame.State.ACTIVE){
           if(!mirrorRejected)machine.resolveMirrorRejections();
@@ -685,29 +727,33 @@ public class DiscoveryService {
         if(gate.runnable())db.sql("select ouf_sem.reconcile_discovery_slots()").query().singleRow();
         return gate;
       });
+      if(mirrorOnly && (!initial.runnable() || initial.state()!=DiscoveryFrame.State.ACTIVE))return 0;
       if(!initial.runnable()){
         if(initial.state()!=DiscoveryFrame.State.DRAINED)
           transactions.executeWithoutResult(tx->frame.progress(machine,initial.generation()));
         return 0;
       }
-      transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.retireOne();});
-      transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.expireOne();});
+      if(!mirrorOnly){
+        transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.retireOne();});
+        transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.expireOne();});
+      }
       if (catalogUpdating()) {
         if (initial.state()==DiscoveryFrame.State.DRAINING)
           transactions.executeWithoutResult(tx->frame.progress(machine,initial.generation()));
         return 0;
       }
       // Suspended catalogs need a health check even with a non-empty queue.
-      if(initial.state()==DiscoveryFrame.State.ACTIVE)probeDue(initial.generation(),true);
+      if(!mirrorOnly && initial.state()==DiscoveryFrame.State.ACTIVE)probeDue(initial.generation(),true);
       if(Thread.currentThread().isInterrupted())return 0;
       Run run=transactions.execute(tx->{
         var gate=frame.enter();
         if(!gate.runnable())return null;
-        Run claimed=claim(enabledProviders(providers),gate.generation());
+        Run claimed=claim(enabledProviders(providers),gate.generation(),mirrorOnly);
         if(claimed!=null && claimed.lease()!=null)frame.register(execution,claimed.lease().job(),gate.generation());
         return claimed;
       });
       if(run==null){
+        if(mirrorOnly)return 0;
         if(initial.state()==DiscoveryFrame.State.ACTIVE){
           transactions.executeWithoutResult(tx->{if(frame.enter().runnable())machine.reconcileDeferred();});
           probeDue(initial.generation(),false);
@@ -717,7 +763,7 @@ public class DiscoveryService {
         return 0;
       }
       if(run.lease()!=null){
-        try{execute(run);}
+        try{execute(run,mirrorOnly);}
         finally{
           // An interrupted thread may otherwise be refused a pooled JDBC connection.
           boolean interrupted=Thread.interrupted();
@@ -731,7 +777,7 @@ public class DiscoveryService {
     return 1;
   }
 
-  private void execute(Run run){
+  private void execute(Run run,boolean mirrorOnly){
     Plan plan=run.plan();
     Lease current=run.lease();
     while(current!=null){
@@ -794,8 +840,9 @@ public class DiscoveryService {
         completeReading(lease,provider,traffic,reading);
         if(checkpoint!=null)machine.checkpoint(job,checkpoint);
         if(last)publish(job,plan.completed());
+        else if(mirrorOnly)machine.yieldToCatalogs(job);
       });
-      if(last)return;
+      if(last || mirrorOnly)return;
       current=advance(job,plan);
     }
   }

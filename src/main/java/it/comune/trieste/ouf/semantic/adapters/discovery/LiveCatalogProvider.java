@@ -34,6 +34,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
   }
 
   @Override public void probe(Instant deadline,DiscoveryTraffic.Route route,DiscoveryTraffic traffic){
+    deadline=boundedDeadline(deadline);
     var required=requiredRoutes(route);
     if(required.contains(DiscoveryTraffic.Route.search))probeSearch(deadline,traffic);
     if(required.contains(DiscoveryTraffic.Route.fetch)){
@@ -131,7 +132,8 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
     Query q=MeaningTerms.external(local,cfg.maxSearchWords());
     if(q==null)return new FilteredResult(new SearchResult(List.of(),0,0,0,new SearchDiagnostics(
         "MEANING_TERMS_REQUIRED","Per la ricerca dal vivo servono da una a tre parole di significato.",0,List.of())),0);
-    var calls=new QueryCalls(q.deadline(),traffic);
+    var deadline=boundedDeadline(q.deadline());
+    var calls=new QueryCalls(deadline,traffic);
     List<LiveCatalogRanking.Match> matches;
     SearchDiagnostics diagnostics=null;
     if(q.context().rowClass()!=null){
@@ -183,7 +185,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
       }
       attempted++;
       try {
-        var body=fetch(uri,q.deadline(),traffic);
+        var body=fetch(uri,deadline,traffic);
         descriptions.add(new Fetched(match,body,evidence.inspectOutgoing(uri,body)));
         traffic.useful(uri);
       } catch(SafeRdfParser.UnsafeRdf rejected){
@@ -197,7 +199,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
     }
     var candidates=new ArrayList<Candidate>();
     // Reserve time for local parsing and the final publication fence.
-    var cutoff=q.deadline().minusSeconds(1);
+    var cutoff=deadline.minusSeconds(1);
     for(var entry:descriptions){
       var match=entry.match();
       var body=entry.body();
@@ -334,6 +336,11 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
         timeout(deadline),cfg.maxResponseBytes(),RDF,traffic,resource);
     traffic.succeeded(DiscoveryTraffic.Route.fetch);
     return response;
+  }
+  // All queries and RDF reads for one catalog share its allowance.
+  private Instant boundedDeadline(Instant lease){
+    var limit=clock.instant().plus(cfg.requestTimeout());
+    return limit.isBefore(lease)?limit:lease;
   }
   private Duration timeout(Instant deadline){
     if(Thread.currentThread().isInterrupted())throw new BoundedGatewayClient.ProviderFailure("PROVIDER_INTERRUPTED");

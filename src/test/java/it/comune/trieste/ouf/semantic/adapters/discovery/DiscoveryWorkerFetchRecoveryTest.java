@@ -60,6 +60,41 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
   @Autowired DiscoveryRecoveryPolicy recovery;
   @TempDir Path mirrorFixture;
 
+  @Test void checkpointBetweenMirrorAndLiveSurvivesRestartAndConfigurationChange() throws Exception {
+    var directory=mirrorFixture.resolve("snapshot");
+    OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);
+    var mirror=OntopiaMirrorProviderTest.provider(directory,OntopiaMirrorProviderTest.manifestPin(directory),NAMESPACE);
+    var catalog=new LiveCatalogFetchFixture(1,VALID);
+    catalog.describe(VALID,"<"+VALID+"> a <urn:property> .");
+    List<SemanticDiscoveryProvider> configured=List.of(catalog.provider,mirror);
+    var worker=new DiscoveryService(db,configured,parser,json,publicationTx,release,capacity);
+    var jobs=new DiscoveryJobService(db,worker,configured,json);
+    var residual=queueProperty(worker);
+    var local=queueAddress(worker);
+    assertThat(worker.executeMirrorOne()).isOne();
+    assertThat(jobs.status(residual,actor)).containsEntry("state","PENDING").containsEntry("attemptCount",0);
+    assertThat(worker.executeMirrorOne()).isOne();
+    assertThat(jobs.status(local,actor)).containsEntry("sourceProviderIds",List.of(OntopiaMirrorProvider.ID));
+    assertThat(worker.executeMirrorOne()).isZero();
+    catalog.verifySearches(0);
+    var restarted=new DiscoveryService(db,configured,parser,json,publicationTx,release,capacity);
+    assertThat(restarted.executeOne()).isOne();
+    assertThat(jobs.status(residual,actor)).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",1);
+    assertThat(db.sql("select count(*) from ouf_sem.discovery_attempt where request_id=? and provider_id=?")
+        .param(residual).param(OntopiaMirrorProvider.ID).query(Integer.class).single()).isOne();
+    catalog.verifySearches(1);
+    var successor=new DiscoveryService(db,List.of(mirror),parser,json,publicationTx,release,capacity);
+    handoff(restarted,successor);
+    successor.initializeFrame();
+    assertThat(successor.executeOne()).isZero();
+    var next=queueAddress(successor);
+    assertThat(successor.executeOne()).isOne();
+    assertThat(jobs.status(next,actor)).containsEntry("sourceProviderIds",List.of(OntopiaMirrorProvider.ID))
+        .containsEntry("localOnlyReason","LIVE_CATALOG_NOT_CONFIGURED");
+    assertThat(jobs.status(residual,actor)).containsEntry("state","SUCCEEDED");
+    catalog.verifySearches(1);
+  }
+
   @Test void saturatedCatalogReleasesItsReservationBeforeTheSecondSearch(){
     var first=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
     var second=new LiveCatalogFetchFixture("second",2,"LOW",VALID);
@@ -172,7 +207,8 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     var jobs=new DiscoveryJobService(db,worker,configured,json);
     UUID residual=queueProperty(worker);
     assertThat(worker.executeOne()).isOne();
-    assertThat(jobs.status(residual,actor)).containsEntry("recoveryState","RETRY_WAIT");
+    assertThat(jobs.status(residual,actor)).containsEntry("recoveryState","RETRY_WAIT")
+        .containsEntry("errorCode","SEM_DISCOVERY_DEPENDENCY_PAUSED").containsKey("catalogWaits");
     var incident=jobs.providerStatus("first",true,actor).get("incident_id");
     assertThat(incident).isNotNull();
     assertThat(db.sql("""

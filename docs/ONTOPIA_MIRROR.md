@@ -52,9 +52,9 @@ Il commit di riferimento contiene due copie storiche dello stesso allineamento P
 | `OUF_ONTOPIA_PROVENANCE_BASE_URL` | vuoto | Prefisso HTTPS opzionale a cui il provider aggiunge commit e percorso del TTL. |
 | `OUF_ONTOPIA_NAMESPACE_PREFIXES` | entrambi i namespace OntoPiA | Prefissi consentiti, separati da virgole. Sono ammesse restrizioni più specifiche dei due namespace. |
 | `OUF_ONTOPIA_MAX_CANDIDATES` | `10` | Limite dei risultati fra 1 e 64. |
-| `OUF_SEM_DISCOVERY_SOURCE_POLICY` | `MIRROR_THEN_NATIONAL` | Politica di selezione. |
+| `OUF_SEM_DISCOVERY_SOURCE_POLICY` | `MIRROR_THEN_LIVE` | Politica di selezione. |
 
-Con `MIRROR_THEN_NATIONAL` il worker consulta la release locale prima di ammettere il provider nazionale. `NATIONAL_THEN_MIRROR` resta un alias accettato per le installazioni esistenti e ora segue lo stesso ordine. `MIRROR_ONLY` e `NATIONAL_ONLY` selezionano una sorgente sola.
+Con `MIRROR_THEN_LIVE` il worker consulta la release locale prima di interrogare i [cataloghi facoltativi](DISCOVERY_RECOVERY.md#ricerca-locale-e-cataloghi-facoltativi). Con `MIRROR_ONLY` usa solo il mirror.
 
 Il mirror verifica e carica lo snapshot all'avvio. Per aggiornarlo, conserva la directory precedente e configura la nuova coppia percorso e pin. Una release assente produce `ONTOPIA_SNAPSHOT_UNAVAILABLE`. Un manifesto o un artefatto presente ma non valido blocca la ricerca con `ONTOPIA_SNAPSHOT_REJECTED`. Dopo un'astensione o un'assenza, il worker salva il punto di ripresa e libera il lease locale prima di ammettere il Gateway. Il ripiego riprende nel budget originale. Una variazione della release o della configurazione lessicale durante la pausa blocca la ripresa automatica.
 

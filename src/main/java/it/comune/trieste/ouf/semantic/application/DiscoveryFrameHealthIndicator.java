@@ -21,8 +21,11 @@ final class DiscoveryFrameHealthIndicator implements HealthIndicator {
     var status=frameHealth();
     if(selfcheck==null)return status;
     var check=selfcheck.result();
-    return Health.status(status.getStatus()).withDetails(status.getDetails())
-        .withDetail("selfcheck",check.state()).withDetail("selfcheckCause",check.cause()).build();
+    var result=Health.status(status.getStatus()).withDetails(status.getDetails())
+        .withDetail("selfcheck",check.state()).withDetail("selfcheckCause",check.cause());
+    var issue=discovery.catalogIssue();
+    if(issue!=null)result.withDetail("liveCatalogs",issue);
+    return result.build();
   }
 
   private Health frameHealth(){

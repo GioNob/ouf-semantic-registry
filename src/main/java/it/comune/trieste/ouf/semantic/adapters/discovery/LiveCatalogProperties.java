@@ -24,6 +24,7 @@ public record LiveCatalogProperties(
         || authority==null || !List.of("HIGH","MEDIUM","LOW").contains(authority)
         || order<1 || order>65535 || !"sparql-v1".equals(profile) || hLazy==null
         || gatewayBaseUrl==null || gatewayBaseUrl.getHost()==null || gatewayBaseUrl.getRawUserInfo()!=null
+        || gatewayBaseUrl.getPort()==0 || gatewayBaseUrl.getPort()>65535 || gatewayBaseUrl.getRawAuthority().endsWith(":")
         || gatewayBaseUrl.getRawQuery()!=null || gatewayBaseUrl.getRawFragment()!=null
         || !List.of("","/").contains(gatewayBaseUrl.getPath())
         || !route(searchPath) || !route(fetchPath) || searchPath.equals(fetchPath)

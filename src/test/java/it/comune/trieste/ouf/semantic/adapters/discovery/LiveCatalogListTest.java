@@ -14,8 +14,39 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 class LiveCatalogListTest {
+  @Test void mixedPolicyDistinguishesMissingAndInvalidInventory(){
+    var app=new ApplicationContextRunner().withUserConfiguration(LiveCatalogRegistry.class)
+        .withBean(ObjectMapper.class,ObjectMapper::new)
+        .withPropertyValues("ouf.semantic.providers.source-policy=MIRROR_THEN_LIVE");
+    app.withPropertyValues("ouf.semantic.providers.catalogs=")
+        .run(ctx->assertThat(ctx.getBean(LiveCatalogRegistry.Inventory.class).reason())
+            .isEqualTo("LIVE_CATALOG_NOT_CONFIGURED"));
+    app.withPropertyValues("ouf.semantic.providers.catalogs[0].order=bad")
+        .run(ctx->assertThat(ctx.getBean(LiveCatalogRegistry.Inventory.class).reason())
+            .isEqualTo("LIVE_CATALOG_CONFIGURATION_INVALID"));
+  }
+
   private final ApplicationContextRunner context=new ApplicationContextRunner()
       .withUserConfiguration(LiveCatalogPropertiesTest.Binding.class);
+
+  @Test void searchAndFetchShareOneDeadline(){
+    var clock=mock(Clock.class);
+    var start=Instant.now();
+    when(clock.instant()).thenReturn(start);
+    var gateway=mock(BoundedGatewayClient.class);
+    var cfg=CatalogFixture.config(java.net.URI.create("https://gateway.invalid"),"/search","/fetch",
+        Duration.ofSeconds(1),Duration.ofSeconds(2),8192,1,List.of(LiveCatalogFetchFixture.TEST_NAMESPACE));
+    var catalog=new LiveCatalogProvider(cfg,gateway,new ObjectMapper(),clock);
+    when(gateway.postForm(any(),any(),anyString(),any(),anyInt(),anySet(),any())).thenAnswer(call->{
+      when(clock.instant()).thenReturn(start.plusSeconds(2));
+      var result="{\"results\":{\"bindings\":[{\"resource\":{\"value\":\""+cfg.probeResource()
+          +"\"},\"label\":{\"value\":\"latitudine\"}}]}}";
+      return new BoundedGatewayClient.Response(result.getBytes(),"application/sparql-results+json");
+    });
+    assertThatThrownBy(()->catalog.search(CatalogFixture.query("PROPERTY",cfg.probeTerm(),List.of("it"))))
+        .hasMessage("PROVIDER_TIMEOUT");
+    verify(gateway,never()).get(any(),any(),any(),anyInt(),anySet(),any(),anyString());
+  }
 
   @Test void pairwiseCatalogRequiresFixedVerifiedMetadata(){
     context.withUserConfiguration(LiveCatalogRegistry.class)
@@ -68,6 +99,7 @@ class LiveCatalogListTest {
           .hasMessage("GATEWAY_CREDENTIAL_FILE_INVALID");
     });
     for(String invalid:List.of("catalogs[0].order=bad","live.origin-attestation.public-key=bad",
+        "live.gateway-auth.enabled=false","live.gateway-auth.scope=","catalogs[0].gateway-base-url=https://gateway.invalid:99999",
         "live.gateway-auth.request-timeout=bad"))
       app.withPropertyValues("ouf.semantic.providers."+invalid)
           .run(ctx->assertThat(ctx.getBean(LiveCatalogRegistry.Inventory.class).entries()).isEmpty());

@@ -26,6 +26,21 @@ disabilita i cataloghi dal vivo. La verifica del file delle credenziali avviene
 prima dell'invio anche con token in cache. Restano validi i vincoli di cambio
 del frame quando cambia la configurazione.
 
+Con `MIRROR_THEN_LIVE`, `GET /api/semantic/v1/discovery-requests/providers`
+e i dettagli della salute del frame segnalano in `liveCatalogs` l'assenza di
+cataloghi (`LIVE_CATALOG_NOT_CONFIGURED`) o una configurazione non valida
+(`LIVE_CATALOG_CONFIGURATION_INVALID`). Entrambi i casi generano un avviso
+all'avvio e lasciano disponibile la ricerca locale nel frame attivo.
+Con `MIRROR_ONLY` questi campi aggiuntivi sono assenti.
+
+Il worker riserva un turno alla copia locale. Se occorre proseguire, salva il
+passo del mirror e lascia la richiesta in coda con la stessa identità. Un solo
+ciclo in background per replica gestisce le sonde e le ricerche esterne.
+Per ciascun catalogo `request-timeout` limita complessivamente interrogazioni,
+autenticazione, attesa di capacità e letture RDF della ricerca o della sonda,
+entro la scadenza del worker. Le attese transitorie restano in `catalogWaits`.
+Un risultato parziale può avere una `continuationRequestId` per la ripresa.
+
 Solo la ricevuta firmata del Gateway, legata al corpo e alla capability di
 discovery, può attestare `termsOrigin = MCP_ONBOARDING_METADATA_V1`.
 È un'estensione del contratto da attivare a monte. Onboarding deve distinguere
@@ -39,8 +54,10 @@ espansioni, è un controllo aggiuntivo.
 
 Senza attestazione, inclusa l'API nativa, restano disponibili i pubblicati
 e la copia locale. Lo stato riporta `localOnlyReason` con
-`TERMS_ORIGIN_UNVERIFIED` oppure `LIVE_TERMS_OR_CATALOG_UNAVAILABLE` se la
-verifica locale fallisce o manca un catalogo utilizzabile. Un riscontro
+`TERMS_ORIGIN_UNVERIFIED` per termini privi di attestazione. In modalità
+mista, in assenza di termini non verificati, gli errori di inventario usano
+gli stessi codici di `liveCatalogs`. Resta `LIVE_TERMS_OR_CATALOG_UNAVAILABLE`
+quando i termini attestati non superano i filtri dei cataloghi. Un riscontro
 pubblicato è indicato da `localMatches`. Il limite complessivo è 48 unità UTF-16
 sommando le due liste, senza separatori aggiunti. Il 422 `INTENT_INVALID`
 termina la singola ricerca.
@@ -365,6 +382,11 @@ due secondi prontezza, disponibilità della banca e frame locale attivo. Registr
 `DiscoveryJobService.request` una ricerca con lingue `["it","en"]`, senza contesto,
 solo su `ONTOPIA_MIRROR`. Solo il normale `DiscoveryWorker` la esegue. A worker spento
 la richiesta resta pendente. La prova riguarda lo snapshot locale e non attesta la rete.
+Anche in modalità mista la richiesta riservata ammette esclusivamente il mirror.
+La verifica richiede un tentativo locale riuscito nella generazione del worker,
+un candidato con contenuto verificato e un audit che indichi solo la copia locale.
+Tentativi o candidati esterni e traffico di rete associati allo stesso `request_id`
+invalidano la prova. Le altre richieste restano indipendenti.
 
 **Contratto `ouf.discovery-selfcheck.v1` per il lettore 773.** Nella banca di destinazione
 leggere il frame attivo e verificare la corrispondenza di `generation` e
@@ -376,8 +398,9 @@ Il manifesto è quello verificato dal mirror. In `provider_policy.selfcheck` son
 registrati `tenant`, `digest` e `attempt` intero da 1. Verificare
 `created_by_subject = 'ouf-discovery-selfcheck'` e `idempotency_key_hash` uguale allo
 SHA-256 della stringa UTF-8 `selfcheck:v1:<digest>:<attempt>`, con numero decimale.
-Per `request_fingerprint` l'array è `[kind,intent,["it","en"],[]]`, per
-`provider_policy.requestFingerprint.sha256` versione 2 è `[kind,intent,["it","en"]]`.
+Per le nuove richieste di autocontrollo `request_fingerprint` coincide con
+`provider_policy.requestFingerprint.sha256` versione 2, calcolato su
+`[kind,intent,["it","en"]]`.
 
 Vettore di confronto con generazione 7, frame di 64 lettere `a`, manifesto di 64
 lettere `b`, `CLASS`, `Indirizzo`, `https://w3id.org/italia/onto/CLV/Address`.

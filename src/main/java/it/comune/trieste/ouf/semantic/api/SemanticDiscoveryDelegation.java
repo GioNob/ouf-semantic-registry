@@ -80,7 +80,7 @@ public class SemanticDiscoveryDelegation {
       long now=Instant.now().getEpochSecond();
       if(r.v()!=1||!"semantic-discovery-owner".equals(r.purpose())||!"POST".equals(r.method())
           ||!path.equals(r.path())||!capability.equals(r.capability())||r.iat()>now||r.exp()<=now
-          ||r.exp()<=r.iat()||r.exp()-r.iat()>30||!issuer.equals(r.issuer())||!audience.equals(r.audience())
+          ||r.iat()<now-30||r.exp()<=r.iat()||r.exp()-r.iat()>30||!issuer.equals(r.issuer())||!audience.equals(r.audience())
           ||!workload.equals(r.workload())||!HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body)).equals(r.bodyHash())
           ||!text(r.subject(),256)||!text(r.tenant(),256)||!text(r.acr(),256)||!text(r.scope(),8192))throw new SecurityException();
       var roles=new TreeSet<String>();

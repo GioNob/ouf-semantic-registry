@@ -899,7 +899,7 @@ components:
         state: {type: string, enum: [PENDING, RUNNING, SUCCEEDED, FAILED, CANCELLED]}
         localOnlyReason:
           type: string
-          enum: [TERMS_ORIGIN_UNVERIFIED, LIVE_TERMS_OR_CATALOG_UNAVAILABLE]
+          enum: [TERMS_ORIGIN_UNVERIFIED, LIVE_TERMS_OR_CATALOG_UNAVAILABLE, LIVE_CATALOG_NOT_CONFIGURED, LIVE_CATALOG_CONFIGURATION_INVALID]
         continuationRequestId:
           type: string
           format: uuid

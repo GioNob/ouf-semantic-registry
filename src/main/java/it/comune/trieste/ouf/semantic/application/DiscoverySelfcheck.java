@@ -54,7 +54,7 @@ final class DiscoverySelfcheck {
     iri=setting(env,"iri");
     tenant=setting(env,"tenant");
     if(List.of(kind,intent,iri,tenant).stream().allMatch(String::isEmpty))result=OFF;
-    else if(!"MIRROR_ONLY".equals(env.getProperty("ouf.semantic.providers.source-policy"))
+    else if(!DiscoverySourcePolicy.supportsSelfcheck(env.getProperty("ouf.semantic.providers.source-policy"))
         || !mirror.enabled() || !DiscoveryJobService.TYPES.contains(kind)
         || !tenant.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,255}") || !validIri(iri)
         || intent.isBlank() || !intent.equals(intent.strip()) || intent.length()>2000
@@ -124,13 +124,23 @@ final class DiscoverySelfcheck {
             and r.idempotency_key_hash=encode(sha256(convert_to(
               'selfcheck:v1:' || :digest || ':' || (r.provider_policy->'selfcheck'->>'attempt'),'UTF8')),'hex')
             and r.requested_artifact_type=:kind and r.intent=:intent and r.preferred_languages=array['it','en']
-            and r.provider_policy->'admittedProviderIds'='["ONTOPIA_MIRROR"]'::jsonb as matches,
+            and r.provider_policy->'admittedProviderIds'='["ONTOPIA_MIRROR"]'::jsonb
+            and not jsonb_exists(r.provider_policy,'discoveryContext') as matches,
           r.state='SUCCEEDED' and r.worker_generation>0 and exists(
             select from ouf_sem.discovery_candidate c where c.request_id=r.request_id
               and c.provider_id='ONTOPIA_MIRROR' and c.artifact_type=:kind and c.canonical_uri=:iri
               and octet_length(c.content_bytes)>0 and c.content_hash=encode(sha256(c.content_bytes),'hex'))
+          and not exists(select from ouf_sem.discovery_candidate c where c.request_id=r.request_id
+            and c.provider_id<>'ONTOPIA_MIRROR')
+          and exists(select from ouf_sem.discovery_attempt a where a.request_id=r.request_id
+            and a.scope_subject=r.created_by_subject and a.provider_id='ONTOPIA_MIRROR'
+            and a.request_generation=r.worker_generation and a.outcome='SUCCESS' and a.completed_at is not null)
+          and not exists(select from ouf_sem.discovery_attempt a where a.request_id=r.request_id
+            and a.provider_id<>'ONTOPIA_MIRROR')
+          and not exists(select from ouf_sem.discovery_job_traffic t where t.request_id=r.request_id)
           and exists(select from ouf_sem.audit_event e where e.event_id=r.request_id
             and e.event_type='DISCOVERY_COMPLETED' and e.resource_type='DISCOVERY_REQUEST'
+            and e.detail_json->'sourceProviderIds'='["ONTOPIA_MIRROR"]'::jsonb
             and e.resource_id=r.request_id::text and e.subject_ref=r.created_by_subject) as proof,
           extract(epoch from clock_timestamp()-coalesce(r.completed_at,least(r.next_attempt_at,r.budget_deadline),r.created_at)) as age
         from ouf_sem.discovery_request r where r.created_by_subject=:actor

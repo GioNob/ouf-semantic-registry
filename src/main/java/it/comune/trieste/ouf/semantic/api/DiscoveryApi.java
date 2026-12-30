@@ -28,12 +28,14 @@ public class DiscoveryApi {
   @SemanticCapability("ouf.semantic.propose") @PostMapping("/{requestId}/candidates/{candidateId}:adopt") Map<String,Object> adopt(@PathVariable UUID requestId,@PathVariable UUID candidateId,@RequestBody Adoption r,HttpServletRequest request){UUID artifact=service.adopt(requestId,candidateId,r.semanticId(),r.namespace(),r.localName(),r.ownerRef(),r.authorityRef(),actors.actor(request).subject());return Map.of("artifactId",artifact,"status","DRAFT");}
   @SemanticCapability("ouf.semantic.discovery") @GetMapping("/providers") Map<String,Object> providers(HttpServletRequest request){
     String actor=actors.actor(request).subject();
-    return Map.of("providers",providers.stream()
+    var entries=providers.stream()
         .map(p->{
           var state=jobs.providerStatus(p.providerId(),p.enabled(),actor);
           state.put("name",p.displayName());
           state.put("order",p.order());
           return state;
-        }).toList());
+        }).toList();
+    var issue=service.catalogIssue();
+    return issue==null?Map.of("providers",entries):Map.of("providers",entries,"liveCatalogs",issue);
   }
 }

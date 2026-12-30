@@ -252,6 +252,10 @@ final class DiscoveryRecovery {
   }
 
   Job next(String[] required,boolean fallback){
+    return next(required,fallback,false);
+  }
+
+  Job next(String[] required,boolean fallback,boolean mirrorOnly){
     var rows=db.sql("""
         select r.*,r.attempt_count>=coalesce(r.recovery_attempt_limit,:limit) as slow,
           r.provider_policy @> '{"roundStarted":true}'::jsonb as started_round,
@@ -260,10 +264,16 @@ final class DiscoveryRecovery {
             else not jsonb_exists(r.provider_policy,'stepDigest') end as checkpoint_valid
         from ouf_sem.discovery_request r
         where r.recovery_state in ('ACTIVE','RETRY_WAIT','PAUSED_EXHAUSTED') and r.next_attempt_at<=clock_timestamp()
+          and (not :mirrorOnly or coalesce(r.provider_policy->'remainingProviders',
+            r.provider_policy->'admittedProviderIds')->>0=:mirror)
           and (r.state='PENDING' or (r.state='RUNNING' and r.lease_until<=clock_timestamp()))
           and (r.recovery_state<>'PAUSED_EXHAUSTED' or not exists(
             select from ouf_sem.discovery_dependency attached where attached.active_request=r.request_id))
-          and (:independent or r.state='RUNNING' or exists(select from ouf_sem.discovery_dependency own where own.active_request=r.request_id)
+          and (:independent or r.state='RUNNING'
+            -- After the local checkpoint, record a sibling's existing cooldown
+            -- through admission once, without dispatching or spending a retry.
+            or r.recovery_state='ACTIVE' and jsonb_exists(r.provider_policy,'mirrorResidual')
+            or exists(select from ouf_sem.discovery_dependency own where own.active_request=r.request_id)
             or not exists (
               select from ouf_sem.discovery_dependency d
               left join ouf_sem.discovery_request live on live.request_id=d.active_request
@@ -286,12 +296,22 @@ final class DiscoveryRecovery {
                         and a.completed_at is null and a.outcome is null)))))
         order by r.created_at,r.request_id for update of r skip locked limit 1
         """.formatted(STEP_DIGEST)).param("limit",policy.maxAttempts()).param("providers",required).param("fallback",fallback)
-        .param("independent",required.length>(fallback?2:1))
+        .param("independent",required.length>(fallback?2:1)).param("mirrorOnly",mirrorOnly)
         .param("mirror",it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.ID).query().listOfRows();
     if(rows.isEmpty())return null;
     Job job=new Job(rows.getFirst());
     lockScope(job);
     return job;
+  }
+
+  // The checkpoint and the completed mirror attempt commit with this yield.
+  // Keep the budget, generation, idempotency key and all provider gates intact.
+  void yieldToCatalogs(Job job){
+    if(db.sql("""
+        update ouf_sem.discovery_request set state='PENDING',lease_until=null
+        where request_id=? and worker_generation=? and state='RUNNING' and recovery_state='ACTIVE'
+          and lease_until>clock_timestamp() and budget_deadline>clock_timestamp()
+        """).param(job.id()).param(job.generation()).update()!=1)throw new JobDiscoveryTraffic.Stale();
   }
 
   private List<Open> matching(Job job,boolean retiring){

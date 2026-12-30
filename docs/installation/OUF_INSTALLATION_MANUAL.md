@@ -573,13 +573,14 @@ e le proprietà del percorso, del manifesto e dei namespace sono registrati nel
 [manuale del mirror](../ONTOPIA_MIRROR.md).
 
 Il default di `ouf.semantic.providers.source-policy` (`OUF_SEM_DISCOVERY_SOURCE_POLICY`)
-diventa `MIRROR_THEN_NATIONAL`. L'alias storico `NATIONAL_THEN_MIRROR` è ancora accettato.
+è `MIRROR_THEN_LIVE`. Per usare esclusivamente la copia locale impostare `MIRROR_ONLY`.
 `Arguments.description` conserva fino a 500 caratteri come evidenza secondaria. Il
 checkpoint locale usa `provider_policy.mirrorResidual` nel JSONB esistente.
 
 **Prova interna del worker D-213** (`ouf.discovery-selfcheck.v1`). In una nuova banca
-PostgreSQL separata usare `MIRROR_ONLY`, mirror abilitato con manifesto verificato e worker
-pianificato. Non importare dati dalle banche precedenti. Configurare lo stesso vettore su
+PostgreSQL separata usare `MIRROR_ONLY` o `MIRROR_THEN_LIVE`, mirror abilitato con
+manifesto verificato e worker pianificato. La prova ammette solo il mirror anche con
+cataloghi configurati. Non importare dati dalle banche precedenti. Configurare lo stesso vettore su
 tutte le istanze del frame. Non occorrono grant, token, file di segnale o rotte aggiuntive.
 
 | Proprietà sotto `ouf.semantic.discovery.selfcheck` | Variabile | Origine |

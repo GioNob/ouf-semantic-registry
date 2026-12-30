@@ -64,7 +64,8 @@ public class DiscoveryJobService {
     db.sql("select pg_advisory_xact_lock(hashtextextended(?,0))").param(actor+":"+keyHash).query().singleRow();
     var previous=existing(actor,keyHash);
     if(!previous.isEmpty())return replay(previous.getFirst(),request,actor);
-    var policy=discovery.requestPolicy(context,selfcheck!=null?List.of():localHits(type,intent,context));
+    var policy=selfcheck==null?discovery.requestPolicy(context,localHits(type,intent,context))
+        :discovery.selfcheckPolicy(context);
     if(selfcheck!=null)policy.put("selfcheck",selfcheck);
     var fingerprint=fingerprintV2(request);
     policy.put("requestFingerprint",fingerprint);
@@ -245,9 +246,13 @@ public class DiscoveryJobService {
         case "PROVIDER_TLS_UNPROVEN","PROVIDER_UNAVAILABLE" -> "RETRY_WAIT".equals(row.get("recovery_state"))
             ?"SEM_DISCOVERY_DEPENDENCY_PAUSED":"SEM_DISCOVERY_PROVIDER_FAILED";
         case "PROVIDER_HTTP_400","PROVIDER_REQUEST_REJECTED","LIVE_CATALOG_SPARQL_RESULT_INVALID",
-             "GATEWAY_AUTH_CONFIGURATION_INVALID" -> "SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED";
+             "GATEWAY_AUTH_CONFIGURATION_INVALID","GATEWAY_AUTH_REQUIRED","GATEWAY_CREDENTIAL_FILE_INVALID"
+             -> "SEM_DISCOVERY_PROVIDER_CONFIGURATION_REQUIRED";
         case "PROVIDER_HTTP_429","PROVIDER_HTTP_429_RETRY_AFTER_INVALID" -> "SEM_DISCOVERY_RATE_LIMITED";
-        default -> "SEM_DISCOVERY_PROVIDER_FAILED";
+        default -> "RETRY_WAIT".equals(row.get("recovery_state")) && out.get("catalogWaits") instanceof Map<?,?> waits
+            && discovery.providers().stream().anyMatch(p->p instanceof SemanticDiscoveryProvider.GatewayCatalog
+                && waits.containsKey(p.providerId()))
+            ?"SEM_DISCOVERY_DEPENDENCY_PAUSED":"SEM_DISCOVERY_PROVIDER_FAILED";
       };
       out.put("errorCode",publicCode);
       if("RETRY_WAIT".equals(row.get("recovery_state")))

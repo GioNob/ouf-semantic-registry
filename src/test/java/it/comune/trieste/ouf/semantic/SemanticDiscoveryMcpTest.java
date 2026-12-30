@@ -293,6 +293,26 @@ public class SemanticDiscoveryMcpTest {
     assertThatThrownBy(()->api.status(shortId,badId)).isInstanceOf(IllegalArgumentException.class);
     verifyNoInteractions(jobs);
   }
+  @Test void signedOriginCannotOutliveDelegation() throws Exception {
+    var jobs=mock(DiscoveryJobService.class);
+    var api=new SemanticDiscoveryMcpApi(verifier(),jobs,json);
+    String cap="ouf.semantic.discovery";
+    var raw=body(cap,"COMMAND",Map.of("requestedArtifactType","CLASS","intent","locale",
+        "preferredLanguages",List.of(),"idempotencyKey","discovery-test-0001","meaningTerms",List.of("teatro")));
+    var proof=receipt(raw,cap,prefix+"request");
+    proof.put("termsOrigin","MCP_ONBOARDING_METADATA_V1");
+    long now=java.time.Instant.now().getEpochSecond();
+    for(long issued:List.of(now-31,Long.MIN_VALUE)){
+      proof.put("iat",issued);
+      proof.put("exp",issued==Long.MIN_VALUE?now+20:now-1);
+      var signed=request(raw,cap,"request",Set.of(cap));
+      signed.removeHeader("X-OUF-Semantic-Discovery-Receipt");
+      signed.addHeader("X-OUF-Semantic-Discovery-Receipt",sign(proof,"ouf-semantic-discovery-owner-v1."));
+      assertThatThrownBy(()->api.create(raw,signed)).hasMessage("SEM_DISCOVERY_RECEIPT_INVALID");
+    }
+    verifyNoInteractions(jobs);
+  }
+
   @Test void originMustBeBoundToTheVerifiedReceipt() throws Exception {
     var jobs=mock(DiscoveryJobService.class);
     var api=new SemanticDiscoveryMcpApi(verifier(),jobs,json);

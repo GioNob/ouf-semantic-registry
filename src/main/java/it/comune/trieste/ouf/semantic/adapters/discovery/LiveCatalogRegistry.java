@@ -13,6 +13,7 @@ import org.springframework.context.annotation.Configuration;
 
 @Configuration(proxyBeanMethods = false)
 public class LiveCatalogRegistry {
+  private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(LiveCatalogRegistry.class);
   @ConfigurationProperties("ouf.semantic.providers")
   public record Settings(List<LiveCatalogProperties> catalogs){
     public Settings {
@@ -30,23 +31,39 @@ public class LiveCatalogRegistry {
     }
   }
 
-  public record Inventory(List<LiveCatalogProvider> entries){}
+  public static final String ABSENT="LIVE_CATALOG_NOT_CONFIGURED";
+  public static final String INVALID="LIVE_CATALOG_CONFIGURATION_INVALID";
+
+  public record Inventory(List<LiveCatalogProvider> entries,String reason){
+    public Inventory(List<LiveCatalogProvider> entries){this(entries,entries.isEmpty()?ABSENT:null);}
+    public Inventory {
+      entries=List.copyOf(entries);
+      if(entries.isEmpty()?!(ABSENT.equals(reason)||INVALID.equals(reason)):reason!=null)
+        throw new IllegalArgumentException("Invalid inventory state");
+    }
+  }
 
   @Bean
   Inventory inventory(Environment environment,ObjectMapper json,
       ObjectProvider<Clock> clocks,ObjectProvider<SslBundles> bundles) {
     // Bind inside the optional boundary. Never log binding errors or credential paths.
+    boolean mixed=!"MIRROR_ONLY".equals(environment.getProperty("ouf.semantic.providers.source-policy"));
     try{
       var binder=Binder.get(environment);
       var settings=binder.bindOrCreate("ouf.semantic.providers",Settings.class);
-      if(settings.catalogs().isEmpty())return new Inventory(List.of());
+      if(settings.catalogs().isEmpty()){
+        if(mixed)log.warn(ABSENT);
+        return new Inventory(List.of());
+      }
       var auth=binder.bindOrCreate("ouf.semantic.providers.live.gateway-auth",GatewayOAuthProperties.class);
+      // Check the contract only. File custody and transport belong to each send.
+      if(mixed)ClientCredentialsTokenSource.validate(auth,false);
       String prefix="ouf.semantic.providers.live.origin-attestation.";
       return configure(settings,auth,json,clocks,bundles,environment.getProperty(prefix+"public-key",""),
           environment.getProperty(prefix+"installation-id",""),environment.getProperty(prefix+"clock-skew-seconds",Integer.class,0));
     }catch(RuntimeException invalid){
-      org.slf4j.LoggerFactory.getLogger(LiveCatalogRegistry.class).warn("LIVE_CATALOG_CONFIGURATION_UNAVAILABLE");
-      return new Inventory(List.of());
+      log.warn(mixed?INVALID:"LIVE_CATALOG_CONFIGURATION_UNAVAILABLE");
+      return new Inventory(List.of(),INVALID);
     }
   }
 

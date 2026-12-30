@@ -60,7 +60,6 @@ abstract class SelfcheckInstallation extends IsolatedDiscoveryContext {
     p.add("ouf.semantic.providers.ontopia-mirror.enabled",()->true);
     p.add("ouf.semantic.providers.ontopia-mirror.snapshot-directory",dir::toString);
     p.add("ouf.semantic.providers.ontopia-mirror.manifest-sha256",RowModelMirror.settings(dir)::manifestSha256);
-    p.add("ouf.semantic.providers.source-policy",()->"MIRROR_ONLY");
     p.add("ouf.semantic.discovery.selfcheck.kind",()->"CLASS");
     p.add("ouf.semantic.discovery.selfcheck.intent",()->"Indirizzo");
     p.add("ouf.semantic.discovery.selfcheck.iri",()->IRI);
@@ -78,7 +77,42 @@ abstract class SelfcheckInstallation extends IsolatedDiscoveryContext {
   }
 }
 
-@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=true","ouf.semantic.discovery-worker.fixed-delay=200ms"})
+@SpringBootTest(properties={"ouf.semantic.providers.source-policy=MIRROR_THEN_LIVE",
+    "spring.config.import=classpath:pairwise-catalog.yml","ouf.semantic.discovery-worker.enabled=false"})
+class DiscoveryMixedSelfcheckRuntimeTest extends SelfcheckInstallation {
+  @Test void onlyTrafficForThisRequestCountsAgainstTheProof(@Autowired DiscoveryService service) {
+    assertThat(context.getBean(it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogRegistry.Inventory.class)
+        .entries()).hasSize(1);
+    await().atMost(Duration.ofSeconds(20)).untilAsserted(()->assertThat(count()).isOne());
+    assertThat(service.executeMirrorOne()).isOne();
+    var id=db.sql("""
+        select request_id from ouf_sem.discovery_request where created_by_subject=?
+          and provider_policy->'admittedProviderIds'='["ONTOPIA_MIRROR"]'::jsonb
+          and not jsonb_exists(provider_policy,'discoveryContext')
+        """).param(ACTOR).query(UUID.class).single();
+    assertThat(jobs.status(id,ACTOR)).containsEntry("state","SUCCEEDED")
+        .containsEntry("sourceProviderIds",java.util.List.of("ONTOPIA_MIRROR"))
+        .doesNotContainKeys("catalogWaits","localOnlyReason","continuationRequestId");
+    var check=replica(service);
+    check.poll();
+    assertThat(check.result().state()).isEqualTo("PASSED");
+    var other=service.request("CLASS","locale",java.util.List.of("it"),"other",
+        new it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context(
+            null,java.util.List.of(),null,java.util.List.of("locale"),java.util.List.of(),true));
+    assertThat(db.sql("select jsonb_array_length(provider_policy->'admittedProviderIds') from ouf_sem.discovery_request where request_id=?")
+        .param(other).query(Integer.class).single()).isEqualTo(2);
+    String sent="insert into ouf_sem.discovery_traffic_count values(?,'searchSent','','',1)";
+    db.sql(sent).param(other).update();
+    check.poll();
+    assertThat(check.result().state()).isEqualTo("PASSED");
+    db.sql(sent).param(id).update();
+    check.poll();
+    assertThat(check.result().state()).isNotEqualTo("PASSED");
+  }
+}
+
+@SpringBootTest(properties={"ouf.semantic.providers.source-policy=MIRROR_ONLY",
+    "ouf.semantic.discovery-worker.enabled=true","ouf.semantic.discovery-worker.fixed-delay=200ms"})
 class DiscoverySelfcheckRuntimeTest extends SelfcheckInstallation {
   @Test void scheduledWorkerPublishesProofAndReplacesDamagedEvidence() {
     await().atMost(Duration.ofSeconds(30)).untilAsserted(()->state("PASSED"));
@@ -131,7 +165,7 @@ class DiscoverySelfcheckRuntimeTest extends SelfcheckInstallation {
   }
 }
 
-@SpringBootTest(properties="ouf.semantic.discovery-worker.enabled=false")
+@SpringBootTest(properties={"ouf.semantic.providers.source-policy=MIRROR_ONLY","ouf.semantic.discovery-worker.enabled=false"})
 class DiscoverySelfcheckStoppedRuntimeTest extends SelfcheckInstallation {
   @Test void ordinaryPollerIsIndispensableAndSlowWaitKeepsItsIdentity() throws Exception {
     await().atMost(Duration.ofSeconds(20)).untilAsserted(()->assertThat(count()).isOne());

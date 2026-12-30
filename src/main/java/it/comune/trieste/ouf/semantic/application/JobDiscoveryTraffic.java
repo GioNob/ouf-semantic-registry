@@ -50,6 +50,11 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
   ProviderFailurePolicy.Decision optionalFailure(){return optionalFailure;}
 
   @Override public Reservation acquire() {
+    return acquire(Duration.ofSeconds(profile.slotWaitMaxSeconds()));
+  }
+
+  @Override public Reservation acquire(Duration allowance) {
+    long deadline=System.nanoTime()+allowance.toNanos();
     UUID id=UUID.randomUUID();
     boolean first=true;
     while (true) {
@@ -72,11 +77,16 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
         default -> throw new IllegalStateException("DISCOVERY_ADMISSION_INVALID");
       }
       // The autocommit poll is over. Sleep with no database resource checked out.
+      long left=TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime());
+      if(left<1){
+        db.sql("delete from ouf_sem.discovery_slot_waiter where id=?").param(id).update();
+        throw new SlotWaitExpired();
+      }
       long remaining=((Number)poll.get("remaining_ms")).longValue()
           -TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-beforePoll);
       long jitter=ThreadLocalRandom.current().nextLong(50,61);
       try {
-        Thread.sleep(Math.max(0,Math.min(jitter,remaining)));
+        Thread.sleep(Math.max(0,Math.min(left,Math.min(jitter,remaining))));
       } catch (InterruptedException interrupted) {
         db.sql("delete from ouf_sem.discovery_slot_waiter where id=?").param(id).update();
         Thread.currentThread().interrupt();
@@ -88,6 +98,10 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
   private final class Slot implements Reservation {
     private final UUID id;
     Slot(UUID id){this.id=id;}
+
+    @Override public void releaseUnused(){
+      if(!transition("RESERVED","KNOWN_ERROR"))throw new Stale();
+    }
 
     @Override public <T> T dispatch(Duration timeout, Function<Duration,T> start) {
       // Write ahead. Even a crash in sendAsync must leave a charged attempt.

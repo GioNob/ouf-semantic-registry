@@ -184,6 +184,9 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
   }
 
   private void validate() {
+    validate(cfg,loopbackFixture);
+  }
+  static void validate(GatewayOAuthProperties cfg,boolean loopbackFixture) {
     if(cfg==null || !cfg.enabled())throw new ProviderFailure("GATEWAY_AUTH_REQUIRED");
     URI u=cfg.tokenEndpoint();
     boolean fixture=u!=null && loopbackFixture && "http".equalsIgnoreCase(u.getScheme())
@@ -193,7 +196,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
         || u.getPath()==null || u.getPath().isEmpty() || u.getPath().equals("/")
         || cfg.clientId()==null || cfg.clientId().isBlank() || cfg.clientId().length()>256
         || cfg.clientId().chars().anyMatch(Character::isISOControl)
-        || cfg.clientSecretFile()==null || cfg.scope()==null
+        || cfg.clientSecretFile()==null || cfg.clientSecretFile().toString().isBlank() || cfg.scope()==null
         || !cfg.scope().matches("[A-Za-z0-9._:-]+( [A-Za-z0-9._:-]+)*")
         || cfg.requestTimeout()==null || cfg.requestTimeout().isNegative() || cfg.requestTimeout().isZero()
         || cfg.requestTimeout().compareTo(Duration.ofSeconds(30))>0

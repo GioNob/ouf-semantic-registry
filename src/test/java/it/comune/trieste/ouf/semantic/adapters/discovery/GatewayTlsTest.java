@@ -12,12 +12,56 @@ import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
 import javax.net.ssl.SSLContext;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.ssl.*;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
 class GatewayTlsTest {
+  @Test void expiredBundlePausesOnlyTheCatalogUntilReplacement() throws Exception {
+    var expired=mock(SslBundle.class);
+    when(expired.createSslContext()).thenThrow(new IllegalStateException(new java.security.cert.CertificateExpiredException()));
+    bundles.registerBundle("ingresso",expired);
+    var gateway=new BoundedGatewayClient(Duration.ofSeconds(2));
+    gateway.configureTls(bundles);
+    try(var transport=mockStatic(BoundedResponseBody.class)){
+      var reply=response();
+      transport.when(()->BoundedResponseBody.send(any(),any(),any(),any(),any())).thenReturn(reply);
+      var failure=assertThrows(BoundedGatewayClient.ProviderFailure.class,()->
+          gateway.postForm(BASE,BASE,"query=test",Duration.ofSeconds(2),100,Set.of("application/json")));
+      assertEquals("PROVIDER_TLS_UNPROVEN",failure.decision().code());
+      assertEquals(ProviderFailurePolicy.Kind.TRANSIENT,failure.decision().kind());
+      transport.verifyNoInteractions();
+      bundles.updateBundle("ingresso",bundle());
+      assertSame(reply.body(),gateway.postForm(BASE,BASE,"query=test",Duration.ofSeconds(2),
+          100,Set.of("application/json")).body());
+      bundles.updateBundle("ingresso",expired);
+      assertThrows(BoundedGatewayClient.ProviderFailure.class,()->
+          gateway.postForm(BASE,BASE,"query=test",Duration.ofSeconds(2),100,Set.of("application/json")));
+    }
+  }
+
+  @Test void timeSpentWaitingForCapacityCannotBeSpentAgain() throws Exception {
+    var gateway=new BoundedGatewayClient(Duration.ofSeconds(2));
+    var slot=mock(it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Reservation.class);
+    var traffic=new it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic(){
+      @Override public Reservation acquire(){
+        try{Thread.sleep(60);}catch(InterruptedException interrupted){throw new AssertionError(interrupted);}
+        return slot;
+      }
+    };
+    try(var transport=mockStatic(BoundedResponseBody.class)){
+      var reply=response();
+      transport.when(()->BoundedResponseBody.send(any(),any(),any(),any(),any())).thenReturn(reply);
+      var failure=assertThrows(BoundedGatewayClient.ProviderFailure.class,()->
+          gateway.postForm(BASE,BASE,"query=test",Duration.ofMillis(30),100,Set.of("application/json"),traffic));
+      assertEquals("PROVIDER_TIMEOUT",failure.decision().code());
+      transport.verify(()->BoundedResponseBody.send(any(),any(),any(),any(),any()),never());
+      verify(slot).releaseUnused();
+    }
+  }
+
   private static final URI BASE = URI.create("https://gateway.invalid/");
   private final DefaultSslBundleRegistry bundles = new DefaultSslBundleRegistry();
 

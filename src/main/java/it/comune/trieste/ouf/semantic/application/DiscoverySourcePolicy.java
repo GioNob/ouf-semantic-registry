@@ -8,6 +8,18 @@ import java.util.List;
 public enum DiscoverySourcePolicy {
   MIRROR_THEN_LIVE, MIRROR_ONLY;
 
+  static boolean supportsSelfcheck(String policy){
+    return MIRROR_ONLY.name().equals(policy) || MIRROR_THEN_LIVE.name().equals(policy);
+  }
+
+  // Admission and checkpoint replay must use the same restriction, even if a
+  // catalog would accept an empty context or another adapter shares the ID.
+  static List<SemanticDiscoveryProvider> selfcheck(List<SemanticDiscoveryProvider> enabled){
+    var local=enabled.stream().filter(OntopiaMirrorProvider.class::isInstance).filter(DiscoverySourcePolicy::mirror).toList();
+    if(local.size()!=1)throw new IllegalStateException("SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID");
+    return local;
+  }
+
   public List<SemanticDiscoveryProvider> select(List<SemanticDiscoveryProvider> configured) {
     return configured.stream().filter(p->this!=MIRROR_ONLY || mirror(p))
         .sorted(Comparator.comparingInt((SemanticDiscoveryProvider p)->mirror(p)?0:1)

@@ -42,6 +42,15 @@ record ProbeDiscoveryTraffic(JdbcClient db,TransactionTemplate transactions,Prov
     });
     if(!acquired)throw new Deferred();
     return new Reservation(){
+      @Override public void releaseUnused(){
+        if(db.sql("""
+            update ouf_sem.discovery_provider_slot set outcome='KNOWN_ERROR'
+            where reservation=? and request_id=? and dependency_generation=? and outcome='RESERVED'
+              and expires_at>clock_timestamp()
+            """).param(id).param(probe.incident()).param(probe.generation()).update()!=1)
+          throw new JobDiscoveryTraffic.Stale();
+      }
+
       @Override public <T> T dispatch(Duration timeout,Function<Duration,T> start){
         // Only enqueue under the fence. A crash leaves at most the original bounded cell.
         return transactions.execute(tx->{
