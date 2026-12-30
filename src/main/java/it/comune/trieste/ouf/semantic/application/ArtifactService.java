@@ -14,6 +14,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class ArtifactService {
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  private ReferenceRevisions references;
   private final JdbcClient db; private final ObjectMapper json; private final SemanticReadService reads;
   private final ReviewBatchLocks batchLocks;
   private final OntopiaMirrorProvider mirror;
@@ -44,14 +46,21 @@ public class ArtifactService {
     TermGovernanceRules.requireUnreserved(mirror,c.semanticId());
     UUID a=UUID.randomUUID(),r=UUID.randomUUID();
     boolean valueMap="VALUE_MAP".equals(c.artifactType());
-    var definition=checked(c.artifactType(),c.definition());
+    boolean reference=references!=null && ReferenceRevisions.requested(c.artifactType(),c.definition());
+    var definition=reference ? c.definition() : checked(c.artifactType(),c.definition());
     try {
       int revisionNo=1;
-      if (valueMap || "DATATYPE".equals(c.artifactType())) {
+      if (reference || valueMap || "DATATYPE".equals(c.artifactType())) {
         String invalidId=valueMap?"SEMANTIC_VALUE_MAP_INVALID":"DT-IRI";
         try {
-          if (!new java.net.URI(c.semanticId()).isAbsolute()) throw new IllegalArgumentException(invalidId);
-        } catch (java.net.URISyntaxException invalid) { throw new IllegalArgumentException(invalidId); }
+          if (!new java.net.URI(c.semanticId()).isAbsolute()) {
+            if (reference) throw ReferenceDefinitionV1.arguments();
+            throw new IllegalArgumentException(invalidId);
+          }
+        } catch (java.net.URISyntaxException invalid) {
+          if (reference) throw ReferenceDefinitionV1.arguments();
+          throw new IllegalArgumentException(invalidId);
+        }
         if (c.semanticVersion()==null || !c.semanticVersion().matches("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\\+[A-Za-z0-9.-]+)?"))
           throw new IllegalArgumentException("SEMANTIC_VERSION_INVALID");
         var existing=db.sql("""
@@ -69,22 +78,35 @@ public class ArtifactService {
               select max(revision_no)+1 next_no, bool_or(published_at is null or semantic_version=:v) blocked
               from ouf_sem.artifact_revision where artifact_id=:a
               """).param("v",c.semanticVersion()).param("a",a).query().singleRow();
-          if (!Boolean.FALSE.equals(revisions.get("blocked"))) throw new Conflict(valueMap?"SEMANTIC_VERSION_CONFLICT":"DT-VERSION");
+          if (!Boolean.FALSE.equals(revisions.get("blocked"))) {
+            if (reference) throw ReferenceRevisions.conflict();
+            throw new Conflict(valueMap?"SEMANTIC_VERSION_CONFLICT":"DT-VERSION");
+          }
           revisionNo=((Number)revisions.get("next_no")).intValue();
         }
       }
+      var projected=reference ? ReferenceDefinitionV1.materialize(definition,a,revisionNo,r) : null;
       if (revisionNo==1) db.sql("insert into ouf_sem.semantic_artifact(artifact_id,semantic_id,artifact_type,namespace,local_name,owner_ref,authority_ref,origin_kind) values(:a,:s,:t,:n,:l,:o,:u,'OUF')")
         .param("a",a).param("s",c.semanticId()).param("t",c.artifactType()).param("n",c.namespace()).param("l",c.localName()).param("o",c.ownerRef()).param("u",c.authorityRef()).update();
       db.sql("insert into ouf_sem.artifact_revision(revision_id,artifact_id,revision_no,lifecycle_status,semantic_version,label_json,definition_json,created_by_subject) values(:r,:a,:no,'DRAFT',:v,cast(:l as jsonb),cast(:d as jsonb),:x)")
         .param("no",revisionNo)
         .param("r",r).param("a",a).param("v",c.semanticVersion()).param("l",j(c.labels()))
-        .param("d",valueMap?valueMapJson(c.definition()):j(definition)).param("x",actor).update();
+        .param("d",valueMap?valueMapJson(c.definition()):j(reference?projected.definition():definition)).param("x",actor).update();
+      if (reference) references.pin(r,projected);
       audit(revisionNo==1?"SEMANTIC_ARTIFACT_CREATED":"SEMANTIC_REVISION_CREATED",actor,actorType,"ARTIFACT",a.toString(),correlation,Map.of("revisionId",r,"semanticId",c.semanticId()));
     } catch(DuplicateKeyException e){throw new Conflict("SEMANTIC_ID_CONFLICT");}
     catch(DataAccessException e){throw valueMap?valueMapError(e):e;}
     return Map.of("artifactId",a,"revisionId",r,"semanticId",c.semanticId(),"status","DRAFT","etag","\"0\"");
   }
-  public Map<String,Object> get(UUID id){return db.sql("select a.artifact_id,a.semantic_id,a.artifact_type,r.revision_id,r.lifecycle_status status,r.row_version from ouf_sem.semantic_artifact a join lateral (select * from ouf_sem.artifact_revision r where r.artifact_id=a.artifact_id order by r.revision_no desc limit 1) r on true where a.artifact_id=:id").param("id",id).query().singleRow();}
+  public boolean referencesEnabled() { return references!=null; }
+  public Map<String,Object> historical(UUID id,String version,String hash) {
+    if (references==null || version==null && hash==null) throw ReferenceDefinitionV1.arguments();
+    return references.historical(id,version,hash);
+  }
+  public Map<String,Object> get(UUID id){var row=db.sql("select a.artifact_id,a.semantic_id,a.artifact_type,r.revision_id,r.lifecycle_status status,r.row_version from ouf_sem.semantic_artifact a join lateral (select * from ouf_sem.artifact_revision r where r.artifact_id=a.artifact_id order by r.revision_no desc limit 1) r on true where a.artifact_id=:id").param("id",id).query().singleRow();
+    if (references!=null) references.detail(row);
+    return row;
+  }
   public List<Map<String,Object>> search(String q,String status,int limit){return search(q,status,limit,null,null,null,null);}
   public List<Map<String,Object>> search(String q,String status,int limit,String type,String namespace,String domain,String range){return reads.search(q,status,limit,type,namespace,domain,range);}
   @Transactional public Map<String,Object> patch(UUID id,String etag,PatchRevision p,String actor,String actorType,String correlation){
@@ -97,20 +119,38 @@ public class ArtifactService {
           where r.revision_id=:id
         """).param("id",id).query(String.class).optional().orElse("");
     boolean valueMap="VALUE_MAP".equals(kind);
-    var definition=checked(kind,p.definition());
+    var draft=references!=null && "RELATIONSHIP".equals(kind) ? references.draft(id) : null;
+    if (references!=null && ReferenceRevisions.requested(kind,p.definition()) && draft==null)
+      throw ReferenceRevisions.conflict();
+    var projected=draft!=null && p.definition()!=null
+        ? ReferenceDefinitionV1.materialize(p.definition(),draft.artifact(),draft.version(),id) : null;
+    var definition=draft==null ? checked(kind,p.definition()) : null;
     try{
       if(p.semanticVersion()!=null){
+        if (draft!=null && db.sql("""
+            select exists(select from ouf_sem.artifact_revision
+              where artifact_id=:a and published_at is not null and semantic_version=:v)
+            """).param("a",draft.artifact()).param("v",p.semanticVersion()).query(Boolean.class).single())
+          throw ReferenceRevisions.conflict();
         if(!p.semanticVersion().matches("[0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\\+[A-Za-z0-9.-]+)?"))throw new IllegalArgumentException("SEMANTIC_VERSION_INVALID");
         int changed=db.sql("update ouf_sem.artifact_revision set semantic_version=:version where revision_id=:id and lifecycle_status='DRAFT' and row_version=:expected")
           .param("version",p.semanticVersion()).param("id",id).param("expected",expected).update();
-        if(changed!=1)throw new Conflict("VERSION_CONFLICT");
+        if(changed!=1) {
+          if (draft!=null) throw ReferenceRevisions.conflict();
+          throw new Conflict("VERSION_CONFLICT");
+        }
       }
       Long v=db.sql("select ouf_sem.edit_draft(:id,:v,cast(:l as jsonb),cast(:d as jsonb))")
-          .param("id",id).param("v",expected).param("l",valueMap&&p.labels()==null?null:j(p.labels()))
-          .param("d",valueMap?(p.definition()==null?null:valueMapJson(p.definition())):j(definition)).query(Long.class).single();
+          .param("id",id).param("v",expected).param("l",(valueMap || draft!=null)&&p.labels()==null?null:j(p.labels()))
+          .param("d",draft!=null ? (projected==null ? null : j(projected.definition())) :
+              valueMap?(p.definition()==null?null:valueMapJson(p.definition())):j(definition)).query(Long.class).single();
+      if (projected!=null) references.pin(id,projected);
       audit("SEMANTIC_DRAFT_EDITED",actor,actorType,"REVISION",id.toString(),correlation,Map.of("rowVersion",v));return Map.of("revisionId",id,"etag","\""+v+"\"");
     }catch(DataAccessException e){
-      if(e.getMessage()!=null&&e.getMessage().contains("VERSION_CONFLICT"))throw new Conflict("VERSION_CONFLICT");
+      if(e.getMessage()!=null&&e.getMessage().contains("VERSION_CONFLICT")) {
+        if (draft!=null) throw ReferenceRevisions.conflict();
+        throw new Conflict("VERSION_CONFLICT");
+      }
       throw valueMap?valueMapError(e):e;
     }
   }

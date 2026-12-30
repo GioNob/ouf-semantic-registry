@@ -109,7 +109,7 @@ public final class RowModelApi implements RowModelDatabaseErrors {
     return live(runtime);
   }
 
-  private static AuthorizationPolicy.PolicyBundle live(LocalAuthorization runtime) {
+  static AuthorizationPolicy.PolicyBundle live(LocalAuthorization runtime) {
     try {
       return runtime.currentSnapshot().bundle();
     } catch (SecurityException stale) { // Nobody denied anything: the bundle is late.
@@ -118,7 +118,7 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   }
 
   // Gateway binds the workload to its client certificate. This peer is the TLS hop to Semantic.
-  private static void requirePeer(HttpServletRequest request) {
+  static void requirePeer(HttpServletRequest request) {
     if (!request.isSecure() || !(request.getAttribute("jakarta.servlet.request.X509Certificate")
         instanceof java.security.cert.X509Certificate[] chain) || chain.length == 0 || chain[0] == null)
       throw new SecurityException();
@@ -178,7 +178,7 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   }
 
   // A DENY is the explicit refusal of a person. Everything else is a permission that is not there yet, or any more.
-  private static void requireGrant(AuthorizationPolicy.PolicyBundle bundle, PrincipalContext actor,
+  static void requireGrant(AuthorizationPolicy.PolicyBundle bundle, PrincipalContext actor,
       ResourceContext resource, String capability) {
     String operation = bundle.capabilities().stream().filter(c -> capability.equals(c.capabilityId()))
         .findFirst().orElseThrow(RowModelRemote.NotPermitted::new).operation();

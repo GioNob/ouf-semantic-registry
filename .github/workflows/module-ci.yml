@@ -103,6 +103,8 @@ jobs:
         run: |
           bash scripts/install-authorization-sdk.sh
           timeout --signal=TERM --kill-after=30s 20m mvn -B -ntp clean verify
+      - name: Require E1 tests including PostgreSQL without skips
+        run: python3 scripts/check-reference-tests.py ReferenceDefinitionTest ReferenceDefinitionApiTest ReferenceDefinitionRuntimeTest
       - name: Assert test identity adapter is absent from production artifact
         run: |
           jar tf target/semantic-registry-*.jar > target/production-jar-entries.txt

@@ -16,6 +16,14 @@ import org.springframework.web.bind.annotation.*;
 public class ProblemHandler {
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ProblemHandler.class);
 
+  @ExceptionHandler(it.comune.trieste.ouf.semantic.application.ReferenceDefinitionV1.Invalid.class)
+  ResponseEntity<ProblemDetail> reference(it.comune.trieste.ouf.semantic.application.ReferenceDefinitionV1.Invalid e,
+      HttpServletRequest request) {
+    var result=problem(HttpStatus.valueOf(e.status()),e.getMessage(),request);
+    result.getBody().setDetail(e.reason);
+    return result;
+  }
+
   @ExceptionHandler(CredentialFailure.class)
   ResponseEntity<ProblemDetail> rowCredentials(CredentialFailure failure, HttpServletRequest request) {
     log.warn("{}", failure.getMessage());

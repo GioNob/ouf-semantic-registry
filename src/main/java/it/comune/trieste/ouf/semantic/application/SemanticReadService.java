@@ -200,6 +200,7 @@ public class SemanticReadService {
     boolean propertySearch = active && (type == null || AssessmentRules.propertyType(type));
     if (active && filtered && !propertySearch) return List.of();
     var refs = propertySearch ? new PublishedReferences(live && filtered ? catalog : null,discovery,null,json) : null;
+    if (refs!=null && references!=null) refs.includeReferenceDefinitions();
     String lexical = """
         ((not :iriQuery and (a.semantic_id %% :q or a.local_name %% :q)) or
          strpos(lower(a.semantic_id),lower(:q))>0 or
@@ -344,6 +345,8 @@ public class SemanticReadService {
     return boundedResult(rows.getFirst());
   }
 
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  private ReferenceRevisions references;
   public Map<String,Object> resolve(String semanticId,UUID revision,UUID publicationSet) {
     bounded(semanticId,"semanticId",2048,true);
     if(publicationSet==null)throw new IllegalArgumentException("SEM_REFERENCE_INVALID");
@@ -368,6 +371,7 @@ public class SemanticReadService {
         throw new IllegalStateException("SEM_READ_JSON_INVALID",impossible);
       }
     }
+    if (references!=null) references.detail(row);
     revision=(UUID)row.get("revision_id");
     var dependencies=db.sql("""
         select dependency_type,dependency_role,target_semantic_id,target_revision_id

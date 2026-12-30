@@ -21,6 +21,8 @@ final class PublishedReferences {
   // adoptions, including anonymous assertions absent from definition_json.
   static final String JOIN = " left join ouf_sem.revision_rdf_snapshot rdf on rdf.revision_id=r.revision_id ";
   static final String FIELDS = ",rdf.media_type rdf_media,rdf.content_hash rdf_hash,rdf.content_bytes rdf_bytes";
+  private boolean references;
+  void includeReferenceDefinitions() { references=true; }
   private final RowModelCatalog catalog;
   private final RowModelCatalog.Release release;
   private final TableOntology ontology;
@@ -69,7 +71,17 @@ final class PublishedReferences {
       if (hash != null) {
         model = snapshots.verifiedModel(row.getBytes("rdf_bytes"), row.getString("rdf_media"), hash);
       } else {
-        try { model = codec.nativeView(iri, type, null, null, json.readTree(row.getString("definition"))); }
+        try {
+          var definition=json.readTree(row.getString("definition"));
+          if (references && "RELATIONSHIP".equals(type)
+              && ReferenceDefinitionV1.CONTRACT.equals(definition.path("contract").textValue())
+              && revision.toString().equals(definition.path("revisionId").textValue())) {
+            var view=(com.fasterxml.jackson.databind.node.ObjectNode)definition;
+            view.putArray("domainRefs").add(definition.path("domain"));
+            view.putArray("rangeRefs").add(definition.path("range"));
+          }
+          model = codec.nativeView(iri,type,null,null,definition);
+        }
         catch (JsonProcessingException invalid) { throw new IllegalStateException("SEM_READ_JSON_INVALID"); }
       }
       try { term = TableOntology.assertedTerm(model, iri, type, source); }

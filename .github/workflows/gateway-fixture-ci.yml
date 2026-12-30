@@ -4,10 +4,22 @@ on:
   push:
     paths:
       - pairwise/gateway-fixture/**
+      - src/**/ReferenceDefinition*.java
+      - src/**/ReferenceProfile.java
+      - src/**/ReferenceRevisions.java
+      - src/**/ReferenceBodyAdvice.java
+      - src/test/resources/e-definition.json
+      - scripts/check-reference-tests.py
       - .github/workflows/gateway-fixture-ci.yml
   pull_request:
     paths:
       - pairwise/gateway-fixture/**
+      - src/**/ReferenceDefinition*.java
+      - src/**/ReferenceProfile.java
+      - src/**/ReferenceRevisions.java
+      - src/**/ReferenceBodyAdvice.java
+      - src/test/resources/e-definition.json
+      - scripts/check-reference-tests.py
       - .github/workflows/gateway-fixture-ci.yml
   workflow_dispatch:
 
@@ -15,6 +27,22 @@ permissions:
   contents: read
 
 jobs:
+  reference-wire:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Verify the Semantic E1 wire fixture and machine boundary
+        run: |
+          bash scripts/install-authorization-sdk.sh
+          mvn -B -ntp -Dtest=ReferenceDefinitionTest,ReferenceDefinitionApiTest test
+          python3 scripts/check-reference-tests.py ReferenceDefinitionTest ReferenceDefinitionApiTest
+
   fixture-java21:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

@@ -40,6 +40,8 @@ class TermGovernanceRules {
     }
   }
 
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  private ReferenceRevisions references;
   private final JdbcClient db;
   private final ObjectMapper json;
   private final OntopiaMirrorProvider mirror;
@@ -127,6 +129,7 @@ class TermGovernanceRules {
           r.lifecycle_status='DRAFT' and not :publishing)
         order by r.revision_id for update of r
         """).param("revisions", revisions).param("publishing", publishing).query().listOfRows();
+    if (references!=null) references.verify(revisions);
     for (var target : targets) {
       var issue = check(target);
       if (issue != null) return issue;
