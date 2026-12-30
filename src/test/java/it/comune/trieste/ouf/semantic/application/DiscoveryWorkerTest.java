@@ -47,6 +47,21 @@ class DiscoveryWorkerTest {
     }
   }
 
+  @Test void interruptedBatchLogsOnlyExceptionClass(CapturedOutput output) {
+    var service=mock(DiscoveryService.class);
+    var catalog=mock(LiveCatalogProvider.class);
+    when(catalog.enabled()).thenReturn(true);
+    when(service.providers()).thenReturn(List.of(catalog));
+    when(service.executeOne()).thenThrow(new IllegalStateException("private detail"));
+    var worker=new DiscoveryWorker(service);
+    try{
+      worker.poll();
+      org.awaitility.Awaitility.await().untilAsserted(()->assertThat(output.getAll())
+          .contains("SEM_DISCOVERY_BATCH_INTERRUPTED errorClass=java.lang.IllegalStateException"));
+      assertThat(output.getAll()).doesNotContain("private detail");
+    }finally{worker.stop();}
+  }
+
   @Test void logsOncePerDenialAndPropagatesOtherConflicts(CapturedOutput output) {
     var service=mock(DiscoveryService.class);
     var denied=new ArtifactService.Conflict(DiscoveryFrame.DENIED);

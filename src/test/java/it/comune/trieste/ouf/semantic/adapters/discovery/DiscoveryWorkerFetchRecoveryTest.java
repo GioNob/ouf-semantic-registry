@@ -1596,7 +1596,8 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     String rdf = "<" + uri + "> a <http://www.w3.org/2002/07/owl#Class> .";
     when(transport.get(eq(BASE), eq(fetch), eq(timeout), eq(8192), anySet(),any(),anyString()))
         .thenReturn(new BoundedGatewayClient.Response(rdf.getBytes(UTF_8), "text/turtle"));
-    return new LiveCatalogProvider(cfg, transport, json, Clock.systemUTC());
+    // Both mocked calls take zero time against the shared catalog deadline.
+    return new LiveCatalogProvider(cfg, transport, json, Clock.fixed(Instant.now(), ZoneOffset.UTC));
   }
 
   @Test void documentedInventoryShowsOnlyOperationalColumns() throws Exception {

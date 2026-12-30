@@ -52,7 +52,9 @@ public class DiscoveryWorker {
     try{
       background.execute(()->{
         try{batch();}
-        catch(RuntimeException failure){log.error("SEM_DISCOVERY_BATCH_INTERRUPTED");}
+        catch(RuntimeException failure){
+          log.error("SEM_DISCOVERY_BATCH_INTERRUPTED errorClass={}",failure.getClass().getName());
+        }
       });
     }catch(java.util.concurrent.RejectedExecutionException stopped){running.set(false);}
   }
