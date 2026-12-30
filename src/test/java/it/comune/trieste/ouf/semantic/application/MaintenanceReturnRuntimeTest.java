@@ -43,7 +43,7 @@ class MaintenanceReturnRuntimeTest {
   private final String adoptionKey = key(), reviewContext = "a".repeat(64);
   private final Instant start = Instant.parse("2026-12-01T10:00:00Z");
   private SecretKey custody;
-  private UUID adopted, original, batch, vocabulary, pending, event;
+  private UUID adopted, original, batch, vocabulary, entry, pending, event;
   private CandidateRef candidate;
   private ReviewBatchGovernance.Decision decision;
   private Map<String,Object> outcome;
@@ -145,7 +145,8 @@ class MaintenanceReturnRuntimeTest {
         store.index(LIST,release.view().generation(),third).manifest().required("indexHash").asText()).toList();
     var proofs = new RowModelProofs(db);
     var evidence = JSON.createObjectNode().put("scheme",LIST).put("indexHash",hashes.getFirst());
-    var csv = new RowModelCsvStore(db,tx,custody,Clock.fixed(start.plusSeconds(60L*phase),ZoneOffset.UTC));
+    var restart = start.plusSeconds((long) OwnerDeadline.CALLBACK_LEASE_SECONDS * phase);
+    var csv = new RowModelCsvStore(db,tx,custody,Clock.fixed(restart,ZoneOffset.UTC));
     var claim = csv.open("practice",CsvReaderRecovery.PREFIX+"intent");
     if (phase==0) {
       initial = release.revision();
@@ -215,7 +216,7 @@ class MaintenanceReturnRuntimeTest {
     } else {
       assertThat(release.revision()).isEqualTo(updated);
       assertThat(ths.decide(batch,decision,"reviewer","HUMAN","fixture","fixture")).isEqualTo(outcome);
-      assertThat(app.getBean(SemanticReadService.class).publishedTerms(List.of(vocabulary)).missing()).isEmpty();
+      assertThat(app.getBean(SemanticReadService.class).publishedTerms(List.of(vocabulary,entry)).missing()).isEmpty();
       assertThat(db.queryForObject("select count(*) from ouf_sem.ontopia_release",Integer.class)).isOne();
       if (migrate) assertThat(db.queryForObject("select maintenance_note from ouf_sem.discovery_request where request_id=?",
           String.class,pending)).isEqualTo("patch");
@@ -232,11 +233,14 @@ class MaintenanceReturnRuntimeTest {
 
   private ReviewBatchGovernance.Decision submit(ProposalCommandService commands, ReviewBatchGovernance ths) {
     var choices = new ArrayList<ReviewBatchGovernance.Choice>();
-    for (String kind : List.of("VOCABULARY","CLASS")) {
-      String ns = "https://example.test/municipal/";
-      var draft = new CreateArtifact(ns+kind,kind,ns,kind,"owner","authority","1.0.0",Map.of("it","Termine"),Map.of());
+    String ns = "https://example.test/municipal/";
+    // A new municipal vocabulary needs its own entries in the same approval.
+    for (String kind : List.of("VOCABULARY","CONCEPT","CLASS")) {
+      Map<String,Object> definition = "CONCEPT".equals(kind) ? Map.of("vocabularyRef",ns+"VOCABULARY") : Map.of();
+      var draft = new CreateArtifact(ns+kind,kind,ns,kind,"owner","authority","1.0.0",Map.of("it","Termine"),definition);
       var revision = id(commands.create(TENANT,AUTHOR,"HUMAN",key(),draft,"fixture").get("revisionId"));
       if ("VOCABULARY".equals(kind)) vocabulary = revision;
+      if ("CONCEPT".equals(kind)) entry = revision;
       var add = new Review(null,null,null,"ADD",reviewContext,null,validate(commands,revision,0));
       batch = id(commands.reviewBatch(TENANT,AUTHOR,"HUMAN",key(),add,"fixture").get("reviewBatchId"));
     }

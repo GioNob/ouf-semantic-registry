@@ -67,7 +67,10 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
   }
   DiscoveryService worker(){return worker(new BoundedGatewayClient(cfg.connectTimeout()));}
   UUID queue(DiscoveryService worker){
-    UUID id=worker.request("CLASS","fixture",List.of(),actor,CatalogFixture.terms("fixture"));
+    return queue(worker,actor);
+  }
+  UUID queue(DiscoveryService worker,String subject){
+    UUID id=worker.request("CLASS","fixture",List.of(),subject,CatalogFixture.terms("fixture"));
     db.sql("update ouf_sem.discovery_request set created_at=timestamp '1800-01-01' where request_id=?").param(id).update();
     return id;
   }
@@ -143,7 +146,8 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
     var context=CatalogFixture.context("fixture",new Context("School",List.of()));
     var first=service.request("PROPERTY","fixture",List.of(),reader,context);
     db.sql("update ouf_sem.discovery_request set created_at=timestamp '1799-01-01' where request_id=?").param(first).update();
-    var next=queue(service);
+    // Provider health and admission are scoped to the subject of the search.
+    var next=queue(service,reader);
     assertThat(service.executeOne()).isOne();
     var jobs=new DiscoveryJobService(db,service,service.providers(),json);
     var result=jobs.status(first,reader);
@@ -163,9 +167,10 @@ class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.Discove
     }
     assertThat(later.has("nextCursor")).isFalse();
     assertThat(later.at("/candidates/0/candidateId")).isNotEqualTo(page.at("/candidates/0/candidateId"));
-    assertThat(jobs.providerStatus("first",true,actor)).containsEntry("state","HEALTHY").containsEntry("incident_id",null);
+    assertThat(jobs.providerStatus("first",true,reader)).containsEntry("state","HEALTHY").containsEntry("incident_id",null);
+    assertThat(jobs.providerStatus("first",true,actor)).containsEntry("recoveryState","NOT_OBSERVED");
     assertThat(service.executeOne()).isOne();
-    assertThat(jobs.status(next,actor)).containsEntry("state","SUCCEEDED");
+    assertThat(jobs.status(next,reader)).containsEntry("state","SUCCEEDED");
     counts(first,2,2,0,2,0);
     counts(next,1,0,0,0,0);
   }

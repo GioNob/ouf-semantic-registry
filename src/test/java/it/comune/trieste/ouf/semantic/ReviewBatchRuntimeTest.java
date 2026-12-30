@@ -251,6 +251,28 @@ class ReviewBatchRuntimeTest {
     }
   }
 
+  @Test void vocabularyRevisionKeepsPublishedEntriesWithoutResubmittingThem() {
+    var ns="https://example.org/"+key()+"/";
+    var ctx=context();
+    var original=typed("VOCABULARY",ns,"Palette","1.0.0",Map.of());
+    var first=add(ctx,original);
+    var entry=typed("CONCEPT",ns,"Blue","1.0.0",Map.of("vocabularyRef",ns+"Palette"));
+    assertThat(add(ctx,entry)).isEqualTo(first);
+    submit(ctx,first);
+    decide(first,decision(first,"APPROVED"));
+
+    var revision=replacementDraft(original);
+    var next=add(ctx,validate(revision,0));
+    submit(ctx,next);
+    assertThat(rows(ths.card(next))).hasSize(1);
+    var result=decide(next,decision(next,"APPROVED"));
+    assertThat(json.valueToTree(result).at("/counts/published").asInt()).isOne();
+    assertThat(db.sql("""
+        select revision_id from ouf_sem.semantic_publication_member where publication_set_id=:set and semantic_id in (:ids)
+        """).param("set",result.get("publicationSetId")).param("ids",List.of(ns+"Palette",ns+"Blue"))
+        .query(UUID.class).list()).containsExactlyInAnyOrder(revision,entry.revisionId());
+  }
+
   @Test void vocabularyAloneCannotBeApprovedAsABatch() {
     var root="urn:terms:"+key()+":";
     var command=new CreateArtifact(root+"Elenco","VOCABULARY",root,"Elenco","owner","authority","1.0.0",
@@ -617,9 +639,7 @@ class ReviewBatchRuntimeTest {
     }
     assertThat(actual).isEqualTo(expected);
   }
-  @Test void replacingAnActiveRevisionKeepsEveryOtherActiveArtifact() {
-    var original=draft();var first=context();UUID initial=add(first,original);submit(first,initial);
-    decide(initial,decision(initial,"APPROVED"));
+  private UUID replacementDraft(Item original) {
     var replacement=db.sql("""
         insert into ouf_sem.artifact_revision(revision_id,revision_no,artifact_id,lifecycle_status,semantic_version,created_by_subject,label_json)
         select gen_random_uuid(),2,artifact_id,'DRAFT','2.0.0',created_by_subject,label_json from ouf_sem.artifact_revision
@@ -627,6 +647,12 @@ class ReviewBatchRuntimeTest {
         """).param("r",original.revisionId()).query(UUID.class).single();
     db.sql("select ouf_sem.compute_impact(:old,:new,:a)").param("old",original.revisionId()).param("new",replacement)
         .param("a",actor).query().singleRow();
+    return replacement;
+  }
+  @Test void replacingAnActiveRevisionKeepsEveryOtherActiveArtifact() {
+    var original=draft();var first=context();UUID initial=add(first,original);submit(first,initial);
+    decide(initial,decision(initial,"APPROVED"));
+    var replacement=replacementDraft(original);
     String ctx=context();var batch=add(ctx,validate(replacement,0));add(ctx,draft());submit(ctx,batch);
     assertThat(json.valueToTree(ths.card(batch)).at("/items/0/replacesActiveRevision/revisionNo").asInt()).isOne();
     var result=decide(batch,decision(batch,"APPROVED"));
@@ -1189,13 +1215,7 @@ class ReviewBatchRuntimeTest {
     UUID expired=add(ctx,historical);add(ctx,busy);add(ctx,available);shortSubmit(expired,"1 millisecond");
     waitForExpiry(expired);
     var initial=add(other,historical);submit(other,initial);decide(initial,decision(initial,"APPROVED"));
-    UUID replacement=db.sql("""
-        insert into ouf_sem.artifact_revision(revision_id,revision_no,artifact_id,lifecycle_status,semantic_version,created_by_subject,label_json)
-        select gen_random_uuid(),2,artifact_id,'DRAFT','2.0.0',created_by_subject,label_json from ouf_sem.artifact_revision
-        where revision_id=:r returning revision_id
-        """).param("r",historical.revisionId()).query(UUID.class).single();
-    db.sql("select ouf_sem.compute_impact(:old,:new,:a)").param("old",historical.revisionId()).param("new",replacement)
-        .param("a",actor).query().singleRow();
+    var replacement=replacementDraft(historical);
     var incoming=add(other,validate(replacement,0));add(other,busy);submit(other,incoming);
     var approval=decision(incoming,"APPROVED");
     var decisionLocked=new CountDownLatch(1);var successorReady=new CountDownLatch(1);var published=new CountDownLatch(1);

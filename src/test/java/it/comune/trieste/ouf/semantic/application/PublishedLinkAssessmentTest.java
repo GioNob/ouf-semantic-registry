@@ -14,6 +14,7 @@ import java.time.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -79,14 +80,13 @@ class PublishedLinkAssessmentTest {
     when(statement("select encode").query(String.class)).thenReturn(digest);
     var insert = statement("insert into ouf_sem.discovery_assessment");
     var row = mock(java.sql.ResultSet.class);
+    // Only an exact binding reuses the primary receipt without reserving a derived answer.
+    when(row.next()).thenReturn(true);
+    when(row.getBoolean("exact")).thenReturn(true);
     when(row.getObject(1,UUID.class)).thenReturn(UUID.randomUUID());
     when(row.getObject(3,OffsetDateTime.class)).thenReturn(now.plusSeconds(600).atOffset(ZoneOffset.UTC));
-    when(statement("select assess_ref,binding_hash").query(any(RowMapper.class))).thenAnswer(call -> {
-      var result = mock(JdbcClient.MappedQuerySpec.class);
-      var receipt = call.getArgument(0,RowMapper.class).mapRow(row,0);
-      when(result.optional()).thenReturn(Optional.of(receipt));
-      return result;
-    });
+    when(statement("select assess_ref,binding_hash").query(any(ResultSetExtractor.class)))
+        .thenAnswer(call -> call.getArgument(0,ResultSetExtractor.class).extractData(row));
 
     var actor = new PrincipalContext("mapper","tenant",PrincipalContext.ActorType.HUMAN,
         "gateway","1","issuer","audience",Set.of("ouf.semantic.discovery"));
@@ -129,7 +129,11 @@ class PublishedLinkAssessmentTest {
     var superseded=statement("select assess_ref from ouf_sem.discovery_assessment");
     doReturn(pending).when(superseded).query(UUID.class);
     var checked=service.assess(actor,authority,()->authority,typed,reducedContext);
+    assertThat(checked.verdict()).isEqualTo(Verdict.INSUFFICIENT_EVIDENCE);
     assertThat(checked.reasonCodes()).containsExactly("PUBLISHED_LINK_MISMATCH");
+    assertThat(checked.terms()).isEmpty();
+    verify(insert,times(2)).param("verdict","INSUFFICIENT_EVIDENCE");
+    verify(insert,never()).param("verdict","FIT");
     args.put("proofHash","sha256:"+"e".repeat(64));
     assertThatThrownBy(()->service.assess(actor,authority,()->authority,typed,reducedContext))
         .hasMessage(CsvReaderProofs.CONTEXT);

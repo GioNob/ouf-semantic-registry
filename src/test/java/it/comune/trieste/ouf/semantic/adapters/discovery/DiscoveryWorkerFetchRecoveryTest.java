@@ -950,7 +950,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
         .param(actor).param("first").update();
   }
 
-  @ParameterizedTest @ValueSource(strings={"changed","removed","corrupt","nationalOnly"})
+  @ParameterizedTest @ValueSource(strings={"changed","removed","corrupt","mirrorOnly"})
   void absentSnapshotCheckpointAcrossPolicyChanges(String change) throws Exception {
     var mirror=OntopiaMirrorProviderTest.provider(mirrorFixture.resolve("missing"),"0".repeat(64),NAMESPACE);
     var gateway=new LiveCatalogFetchFixture(1,VALID);
@@ -960,15 +960,9 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     UUID request=queueProperty(worker);
     assertThat(worker.executeOne()).isOne();
     var jobs=new DiscoveryJobService(db,worker,List.of(mirror,gateway.provider),json);
-    assertThat(jobs.status(request,actor)).containsEntry("recoveryState","RETRY_WAIT");
+    var waiting=jobs.status(request,actor);
+    assertThat(waiting).containsEntry("state","PENDING").containsEntry("recoveryState","RETRY_WAIT");
     retryDue(request);
-    if(change.equals("nationalOnly")){
-      var national=new DiscoveryService(db,List.of(mirror,gateway.provider),parser,json,publicationTx,release,
-          DiscoverySourcePolicy.MIRROR_THEN_LIVE);
-      denied(national,request);
-      gateway.verifySearches(1);
-      return;
-    }
     var changed=OntopiaMirrorProviderTest.provider(mirrorFixture.resolve("missing"),"1".repeat(64),NAMESPACE);
     if(change.equals("corrupt"))
       db.sql("update ouf_sem.discovery_request set provider_policy=provider_policy || '{\"mirrorResidual\":null}'::jsonb where request_id=?")
@@ -978,10 +972,20 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
       case "removed" -> List.of(mirror);
       default -> List.of(mirror,gateway.provider);
     };
-    var restarted=new DiscoveryService(db,configured,parser,json,publicationTx);
+    // A changed source policy must drain first, but a compatible build can resume the same 503 checkpoint.
+    var policy=change.equals("mirrorOnly")?DiscoverySourcePolicy.MIRROR_ONLY:DiscoverySourcePolicy.MIRROR_THEN_LIVE;
+    var restarted=new DiscoveryService(db,configured,parser,json,publicationTx,release,policy);
     if(!change.equals("corrupt")){
       denied(restarted,request);
       gateway.verifySearches(1);
+      var compatible=new DiscoveryService(db,List.of(mirror,gateway.provider),parser,json,publicationTx,release);
+      assertThat(compatible.executeOne()).isOne();
+      assertThat(jobs.status(request,actor)).containsEntry("state","SUCCEEDED").containsEntry("attemptCount",2)
+          .containsEntry("budgetDeadline",waiting.get("budgetDeadline")).containsEntry("sourceProviderIds",List.of("first"));
+      assertThat(jobs.candidates(request,actor)).singleElement().satisfies(candidate ->
+          assertThat(candidate).containsEntry("provider_id","first").containsEntry("canonical_uri",VALID));
+      gateway.verifySearches(2);
+      gateway.verifyFetches(VALID,1);
       return;
     }
     assertThat(restarted.executeOne()).isOne();
