@@ -82,7 +82,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     assertThat(jobs.status(id,actor)).containsEntry("state","SUCCEEDED")
         .containsEntry("sourceProviderIds",List.of(OntopiaMirrorProvider.ID,"first"));
     assertThat(restarted.candidates(id)).extracting(c->c.get("canonical_uri"))
-        .containsExactlyInAnyOrder("https://w3id.org/italia/onto/Fixture/value",VALID);
+        .containsExactly(VALID); // The mirror is a consulted source, never an external candidate.
     catalog.verifySearches(1);
   }
 

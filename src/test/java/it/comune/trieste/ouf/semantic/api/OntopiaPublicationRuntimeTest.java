@@ -80,7 +80,8 @@ class OntopiaPublicationRuntimeTest extends SignedProposalFixture {
   private RequestPostProcessor grant(String capability,String scope,String operation)throws Exception{
     var now=Instant.now();
     var descriptor=new CapabilityDescriptor(capability,operation,scope,Set.of(PrincipalContext.ActorType.HUMAN));
-    var grant=new Grant("grant",capability,"tenant-a",subject,null,null,now.minusSeconds(60),now.plusSeconds(600));
+    var grant=new Grant("grant",capability,"tenant-a",subject,null,null,now.minusSeconds(60),now.plusSeconds(600),
+        ADOPT.equals(capability)?adoptionScope():null);
     var runtime=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
     var descriptors=new ArrayList<>(List.of(descriptor));
     var grants=new ArrayList<>(List.of(grant));

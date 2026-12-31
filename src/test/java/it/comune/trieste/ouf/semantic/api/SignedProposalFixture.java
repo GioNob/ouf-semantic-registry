@@ -20,6 +20,10 @@ abstract class SignedProposalFixture extends it.comune.trieste.ouf.semantic.Isol
   static final byte[] KEY="ab".repeat(32).getBytes(StandardCharsets.US_ASCII);
   static final String ADOPT="ouf.semantic.discovery.adopt";
   static final String DISCOVERY_SCOPE="ouf.semantic.discovery";
+  static AuthorizationPolicy.GrantConstraints adoptionScope() {
+    return new AuthorizationPolicy.GrantConstraints("ALLOW",null,"semantic.proposalcommand",null,
+        Map.of("module","SEMANTIC"),Set.of(),Set.of(),null,Set.of(),null);
+  }
   static final Set<String> CAPS=Set.of("ouf.semantic.proposal.read","ouf.semantic.propose","ouf.semantic.review.prepare","ouf.semantic.approval.request");
   @Autowired MockMvc http;
   @Autowired ObjectMapper json;

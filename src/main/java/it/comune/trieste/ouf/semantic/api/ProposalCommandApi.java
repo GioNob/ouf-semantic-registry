@@ -71,14 +71,23 @@ public class ProposalCommandApi {
       @RequestHeader("Idempotency-Key") String key,HttpServletRequest request){
     if(!(request.getAttribute(SemanticProposalReceiptFilter.VERIFIED) instanceof SemanticProposalReceiptVerifier.Verified verified))
       throw new it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden("SEM_PROPOSAL_RECEIPT_INVALID");
-    var principal=OwnerAuthorization.bind(request).principal();
+    var owner=ServletAuthorization.resolve(request);
+    var principal=owner.principal();
+    if(!principal.equals(verified.principal().context()))
+      throw new Forbidden("SEM_PROPOSAL_RECEIPT_INVALID");
+    requireAdoption(request,owner,verified.analysisId());
     if(body.assessRef()!=null) {
-      if(!principal.equals(verified.principal().context()))
-        throw new it.comune.trieste.ouf.semantic.application.GovernanceService.Forbidden("SEM_PROPOSAL_RECEIPT_INVALID");
       return service.adoptAssessed(principal,key,body.analysisId(),body.assessRef(),verified.tableContext(),
           TableDiscoveryDelegation.pinned(request),()->TableDiscoveryDelegation.active(request));
     }
     return service.adopt(principal,key,body.requestId(),body.candidateId());
+  }
+  private static void requireAdoption(HttpServletRequest request,ServletAuthorization.Context owner,String analysisId) {
+    try {
+      TableDiscoveryDelegation.requireAnalysisAdoption(request,owner,analysisId);
+    } catch(SecurityException denied) {
+      throw new Forbidden("SEM_CAPABILITY_REQUIRED:ouf.semantic.discovery.adopt");
+    }
   }
   public record Validate(@NotNull UUID revisionId,@NotNull @Min(0) Long expectedRowVersion){}
   @com.fasterxml.jackson.annotation.JsonTypeInfo(use=com.fasterxml.jackson.annotation.JsonTypeInfo.Id.NAME,
@@ -234,16 +243,12 @@ public class ProposalCommandApi {
       return batches.read(tenant,actor.subject(),body.reviewContextRef(),body.reviewBatchId(),offset,body.expectedVersion());
     }
     var receipt=service.receiptIdentity(tenant,actor.subject(),body.commandKey());
-    if(receipt.assessRef()!=null) {
+    if("ADOPT".equals(receipt.operation()) || receipt.assessRef()!=null) {
       var owner=ServletAuthorization.resolve(request);
-      String analysisId=service.receiptAnalysis(owner.principal(),receipt.assessRef());
-      try {
-        TableDiscoveryDelegation.requireAnalysisAdoption(request,owner,analysisId);
-      } catch(SecurityException denied) {
-        throw new Forbidden("SEM_CAPABILITY_REQUIRED:ouf.semantic.discovery.adopt");
-      }
+      String analysisId=receipt.assessRef()==null?null:service.receiptAnalysis(owner.principal(),receipt.assessRef());
+      requireAdoption(request,owner,analysisId);
     } else {
-      actors.require(actor,switch(receipt.operation()){case "ADOPT"->"ouf.semantic.discovery.adopt";case "VALIDATE"->"ouf.semantic.review.prepare";case "REVIEW"->"ouf.semantic.approval.request";default->"ouf.semantic.propose";});
+      actors.require(actor,switch(receipt.operation()){case "VALIDATE"->"ouf.semantic.review.prepare";case "REVIEW"->"ouf.semantic.approval.request";default->"ouf.semantic.propose";});
     }
     if(receipt.reviewBatchId()!=null)
       return batches.read(tenant,actor.subject(),null,receipt.reviewBatchId(),0,body.expectedVersion());

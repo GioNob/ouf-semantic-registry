@@ -163,7 +163,7 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     String readCap="ouf.semantic.proposal.read";
     var read=new CapabilityDescriptor(readCap,"READ",readCap,human);
     var grant=new Grant("grant",ADOPT,"tenant-a","agent",null,null,
-        now.minusSeconds(60),now.plusSeconds(600));
+        now.minusSeconds(60),now.plusSeconds(600),adoptionScope());
     var readGrant=new Grant("read",readCap,"tenant-a","agent",null,null,grant.validFrom(),grant.validUntil());
     var runtime=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
     TestAuthorization.install(runtime,new PolicyBundle("fixture",1,now,List.of(descriptor,read),List.of(grant,readGrant)));
@@ -209,9 +209,15 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     byte[] changed=envelope(ADOPT,"COMMAND",key,extra);
     http.perform(post(path).header("X-OUF-Semantic-Proposal-Receipt",proof(path,ADOPT,key,changed))
         .contentType(MediaType.APPLICATION_JSON).content(changed)).andExpect(status().isForbidden());
-    TestAuthorization.install(runtime,new PolicyBundle("fixture",2,now,List.of(descriptor,read),List.of(readGrant)));
+    var generic=new Grant("generic",ADOPT,"tenant-a","agent",null,null,grant.validFrom(),grant.validUntil());
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",2,now,List.of(descriptor,read),List.of(readGrant,generic)));
+    http.perform(post(path).header("X-OUF-Semantic-Proposal-Receipt",proof(path,ADOPT,tableKey,tableRaw))
+        .contentType(MediaType.APPLICATION_JSON).content(tableRaw)).andExpect(status().isForbidden())
+        .andExpect(jsonPath("$.code").value("SEM_CAPABILITY_REQUIRED:"+ADOPT));
     http.perform(signed).andExpect(status().isForbidden());
     http.perform(lookup).andExpect(status().isForbidden());
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",3,now,List.of(descriptor,read),List.of(readGrant,grant)));
+    http.perform(lookup).andExpect(status().isOk()).andExpect(jsonPath("$.result.revisionId").value(receipt.required("revisionId").asText()));
   }
   @Test void unsignedBodyAndTamperedReceiptCannotEstablishIdentity()throws Exception{
     String path="/api/semantic/v1/proposal-commands/create";byte[] raw=envelope("ouf.semantic.propose","COMMAND","intent-1",Map.of("commandKey","intent-1"));
@@ -262,6 +268,11 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     TestAuthorization.install(runtime,new PolicyBundle("fixture",2,now,descriptors,List.of(readGrant,genericAdoption)));
     http.perform(lookup).andExpect(status().isForbidden()).andExpect(jsonPath("$.result").doesNotExist());
     TestAuthorization.install(runtime,new PolicyBundle("fixture",3,now,descriptors,List.of(readGrant,genericAdoption,analysisAdoption,revocation)));
+    http.perform(lookup).andExpect(status().isForbidden()).andExpect(jsonPath("$.result").doesNotExist());
+    var role=new Grant("role",ADOPT,"tenant-a","agent",null,null,readGrant.validFrom(),readGrant.validUntil(),adoptionScope());
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",4,now,descriptors,List.of(readGrant,role)));
+    http.perform(lookup).andExpect(status().isOk()).andExpect(jsonPath("$.result.assessRef").value(assessRef.toString()));
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",5,now,descriptors,List.of(readGrant,role,revocation)));
     http.perform(lookup).andExpect(status().isForbidden()).andExpect(jsonPath("$.result").doesNotExist());
   }
 }
