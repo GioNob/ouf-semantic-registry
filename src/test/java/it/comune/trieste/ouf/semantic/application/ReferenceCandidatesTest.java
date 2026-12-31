@@ -72,12 +72,50 @@ class ReferenceCandidatesTest {
     } finally { model.close(); }
   }
 
-  @Test void rejectGenericNamesWrongDomainsFabricatedLinksAndMissingInverse() {
+  @Test void manualMappingsFollowAutomaticEvidenceAndRequireCompatibleTypes() {
+    var request=fixture("request");
+    request.withArray("properties").add(NS+"alternative").add(NS+"other");
+    var c=catalog(request,"Codice armadio");
+    c.add(PublishedReferences.fact("PROPERTY",NS+"alternative",label("Numero"),literal("camera"),null,"ouf",null));
+    c.add(PublishedReferences.fact("PROPERTY",NS+"other",label("Numero"),
+        literal("camera").put("datatype",XSD.integer.getURI()),null,"ouf",null));
+    relation(c,"suppliedBy",relationship("camera","cabinet"));
+    var active=ReferenceDefinitionV1.check(fixture("definition"));
+    c.add(PublishedReferences.fact("RELATIONSHIP",NS+"definition",label("Relazione"),
+        active.definition(),null,"ouf",active));
+    var rows=c.page("scope").path("items");
+    assertEquals(List.of("QUALIFIED_LABEL","HUMAN_MAPPING"),rows.findValuesAsText("evidence"));
+    assertEquals(NS+"alternative",rows.at("/1/from/0").asText());
+    assertEquals("ACTIVE",rows.at("/1/state").asText());
+  }
+
+  @Test void inheritedDefinitionCannotReplaceSpecificProposalInEitherDirection() {
+    for (boolean outbound:List.of(true,false)) {
+      var c=catalog(fixture("request"),"Codice armadio");
+      String domain=outbound?"camera":"cabinet", range=outbound?"cabinet":"camera";
+      c.ancestors(NS+domain,Map.of(NS+"parent",1));
+      var active=ReferenceDefinitionV1.check(fixture("definition").put("domain",NS+"parent").put("range",NS+range));
+      c.add(PublishedReferences.fact("RELATIONSHIP",NS+"definition",label("Relazione"),
+          active.definition(),null,"ouf",active));
+      assertTrue(c.page("scope").path("items").isEmpty());
+      relation(c,"suppliedBy",relationship("parent",range));
+      var rows=c.page("scope").path("items");
+      assertEquals(List.of("PROPOSABLE"),rows.findValuesAsText("state"));
+      assertEquals(NS+domain,rows.at("/0/draft/domain").asText());
+      assertEquals(NS+range,rows.at("/0/draft/range").asText());
+      assertEquals(outbound?"OUTBOUND":"INBOUND",rows.at("/0/direction").asText());
+    }
+  }
+
+  @Test void genericNamesAndUnverifiedLinksGiveOnlyManualEvidence() {
     for (String text:List.of("Codice","Codice armadione","Numero","")) {
       var c=catalog(fixture("path"),text);
       relation(c,"suppliedBy",relationship("camera","cabinet"));
-      assertTrue(c.page("scope").path("items").isEmpty());
+      assertEquals(List.of("HUMAN_MAPPING"),c.page("scope").path("items").findValuesAsText("evidence"));
     }
+  }
+
+  @Test void rejectWrongDomainsAndMissingInverse() {
     var c=catalog(fixture("path"),"Codice armadio");
     var noInverse=relationship("camera","cabinet");
     noInverse.remove("inverseRef");
@@ -160,7 +198,7 @@ class ReferenceCandidatesTest {
       mismatch.add(PublishedReferences.fact("CLASS",NS+"cabinet",JSON.createObjectNode().put("en","Armadio"),
           label(""),null,"ouf",null));
       relation(mismatch,"suppliedBy",relationship("camera","cabinet"));
-      assertTrue(mismatch.page("scope").path("items").isEmpty());
+      assertEquals("HUMAN_MAPPING",mismatch.page("scope").at("/items/0/evidence").asText());
     } finally { model.close(); }
   }
 

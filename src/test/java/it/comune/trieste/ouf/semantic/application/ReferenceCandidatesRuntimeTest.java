@@ -117,6 +117,17 @@ class ReferenceCandidatesRuntimeTest extends IsolatedDiscoveryContext {
     var active=revisions.candidates(query,"scope",(a,r)->true);
     assertEquals(1,active.path("items").size());
     assertEquals(expected.definitionHash(),active.at("/items/0/definitionHash").asText());
+    publish("CLASS","specialized","Classe specifica",Map.of("superClassRefs",List.of(NS+"camera")));
+    UUID property=publish("PROPERTY","alternative","Numero",
+        Map.of("domainRefs",List.of(NS+"specialized"),"datatype",type));
+    var specific=fixture("request").put("recordType",NS+"specialized");
+    specific.putArray("properties").add(NS+"alternative");
+    var search=ReferenceCandidates.parse(specific);
+    var rows=revisions.candidates(search,"scope",(a,r)->true).path("items");
+    assertEquals(List.of("PROPOSABLE"),rows.findValuesAsText("state"));
+    assertEquals("HUMAN_MAPPING",rows.at("/0/evidence").asText());
+    assertEquals(NS+"specialized",rows.at("/0/draft/domain").asText());
+    assertTrue(revisions.candidates(search,"scope",(a,r)->!property.equals(r)).path("items").isEmpty());
     new TransactionTemplate(transactions).executeWithoutResult(status->{
       db.sql("update ouf_sem.semantic_artifact set retired_at=now() where artifact_id=?").param(artifact).update();
       assertFalse(revisions.candidates(query,"scope",(a,r)->true).path("items").findValuesAsText("state").contains("ACTIVE"));

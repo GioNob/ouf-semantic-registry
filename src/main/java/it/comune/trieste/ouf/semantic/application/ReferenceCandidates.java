@@ -16,7 +16,7 @@ public final class ReferenceCandidates {
   public record Link(String property,String relation,String targetType) {}
   public record Query(String recordType,List<String> properties,List<Link> links,String targetType,
                       List<String> key,String cursor) {}
-  enum Evidence { APPROVED_PATH, PROPERTY_IDENTITY, APPROVED_EQUIVALENCE, QUALIFIED_LABEL }
+  enum Evidence { APPROVED_PATH, PROPERTY_IDENTITY, APPROVED_EQUIVALENCE, QUALIFIED_LABEL, HUMAN_MAPPING }
   enum Direction { OUTBOUND, INBOUND }
   enum State { ACTIVE, PROPOSABLE }
   record Fact(String iri, String kind, JsonNode labels, ClassExpressions domain, ClassExpressions range,
@@ -139,7 +139,12 @@ public final class ReferenceCandidates {
       boolean terminal=path && (same || equivalent) && fits(target,source.domain());
       if (!terminal && !fits(query.recordType(),source.domain())) continue;
       if (query.targetType()==null && !terminal) continue;
-      if (!same && !equivalent && !qualified(source,terms.get(target),key)) continue;
+      if (!same && !equivalent && !qualified(source,terms.get(target),key)) {
+        // A caller-supplied link alone cannot promote a type match to an approved path.
+        if (!source.range().named().isEmpty() && !key.range().named().isEmpty())
+          matches.add(new Match(iri,Evidence.HUMAN_MAPPING));
+        continue;
+      }
       matches.add(new Match(iri,path?Evidence.APPROVED_PATH:same?Evidence.PROPERTY_IDENTITY:
           equivalent?Evidence.APPROVED_EQUIVALENCE:Evidence.QUALIFIED_LABEL));
     }
@@ -150,17 +155,18 @@ public final class ReferenceCandidates {
     if (!isClass(target) || !label(fact.labels().path("it").textValue())) return;
     String domain=direction==Direction.OUTBOUND?query.recordType():target;
     String range=direction==Direction.OUTBOUND?target:query.recordType();
-    if (!fits(domain,fact.domain()) || !fits(range,fact.range())) return;
-    var identity=new Relation(fact.iri(),domain,range);
-    if (fact.active()==null && (active.containsKey(identity) || active.values().stream()
-        .flatMap(Collection::stream).anyMatch(a->a.iri().equals(fact.iri())
-            && fits(domain,a.domain()) && fits(range,a.range())))) return;
     var profiles=new ArrayList<String>();
     if (fact.active()!=null) {
-      for (var p:fact.active().definition().get("profiles"))
+      var definition=fact.active().definition();
+      if (!domain.equals(definition.get("domain").textValue()) || !range.equals(definition.get("range").textValue())) return;
+      for (var p:definition.get("profiles"))
         if (p.path("modes").size()==key.size()) profiles.add(p.get("id").textValue());
       if (profiles.isEmpty()) return;
-    } else profiles.add("p1");
+    } else {
+      if (active.containsKey(new Relation(fact.iri(),domain,range))
+          || !fits(domain,fact.domain()) || !fits(range,fact.range())) return;
+      profiles.add("p1");
+    }
     var choices=new ArrayList<List<Match>>();
     for (String part:key) {
       var available=matches(fact,target,part);
