@@ -101,6 +101,15 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
         """,job);
     assertThat(read(restarted.csvProof(body,reader))).isEqualTo(JSON.createObjectNode()
         .put("requestHash",hash(query)).put("complete",true));
+    db.update("update ouf_sem.discovery_request set provider_policy=provider_policy-'publicationSetId' where request_id=?",job);
+    assertThatThrownBy(()->restarted.csvProof(body,reader)).isInstanceOf(RowModelRemote.Stale.class);
+    assertThatThrownBy(()->restarted.csvProof(json.writeValueAsBytes(query.deepCopy().put("classificationGeneration",4)),reader))
+        .isInstanceOf(SecurityException.class);
+    db.update("update ouf_sem.discovery_request set provider_policy=cast(? as jsonb) where request_id=?",policy.toString(),job);
+    var original=pins.current(TENANT);
+    var changed=new RowModelCatalog.View(new RowModelCatalog.Catalog("2",UUID.randomUUID(),"sha256:"+ANALYSIS),"v2");
+    when(pins.current(TENANT)).thenReturn(original,changed,original);
+    assertThatThrownBy(()->restarted.csvProof(body,reader)).isInstanceOf(RowModelRemote.Stale.class);
     for(String patch:List.of("{\"noCandidateReason\":\"SEARCH_INCOMPLETE\"}","{\"truncated\":true}",
         "{\"catalogWaits\":{\"catalog-a\":\"RETRY_WAIT\"}}","{\"remainingProviders\":[\"catalog-a\"]}")){
       db.update("update ouf_sem.discovery_request set provider_policy=cast(? as jsonb)||cast(? as jsonb) where request_id=?",
@@ -203,8 +212,14 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
           new RowModelCatalog.Catalog("v2",UUID.randomUUID(),view.catalog().hash()),view.generation()));
       assertThatThrownBy(()->discovery.csvProof(body,reader)).isInstanceOf(RowModelRemote.Stale.class);
       when(pins.current(TENANT)).thenReturn(view);
+      db.update("update ouf_sem.discovery_assessment set expires_at=clock_timestamp()-interval '1 second' where assess_ref=?",
+          fit.assessRef());
+      assertThatThrownBy(()->discovery.csvProof(body,reader)).isInstanceOf(SecurityException.class);
+      db.update("update ouf_sem.discovery_assessment set expires_at=? where assess_ref=?",
+          fit.expiresAt().atOffset(ZoneOffset.UTC),fit.assessRef());
       db.update("update ouf_sem.discovery_candidate set expires_at=clock_timestamp()-interval '1 second' where candidate_id=?",candidate);
-      assertThatThrownBy(()->discovery.csvProof(body,reader)).isInstanceOf(RowModelRemote.Stale.class);
+      assertThatThrownBy(()->discovery.csvProof(body,reader)).isInstanceOfSatisfying(GovernanceService.Conflict.class,
+          error->assertThat(error.reason()).isEqualTo("ASSESS_RECEIPT_EXPIRED"));
       db.update("update ouf_sem.discovery_candidate set expires_at=clock_timestamp()+interval '1 hour' where candidate_id=?",candidate);
       assertThat(db.queryForObject("select count(*) from ouf_sem.discovery_assessment where binding #>> '{request,candidate,requestId}'=?",
           Integer.class,id.toString())).isEqualTo(2);

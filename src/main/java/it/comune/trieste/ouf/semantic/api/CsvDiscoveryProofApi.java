@@ -4,6 +4,7 @@ import it.comune.trieste.ouf.semantic.application.*;
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.util.Map;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.*;
 import org.springframework.web.bind.annotation.*;
@@ -41,7 +42,16 @@ public final class CsvDiscoveryProofApi implements RowModelDatabaseErrors {
   @ExceptionHandler(RowModelRemote.TooLarge.class)
   ResponseEntity<Void> size(){return ResponseEntity.status(413).build();}
   @ExceptionHandler({RowModelRemote.Stale.class,GovernanceService.Conflict.class,ArtifactService.Conflict.class})
-  ResponseEntity<Void> stale(){return ResponseEntity.status(409).build();}
+  ResponseEntity<?> stale(RuntimeException failure){
+    String code="DISCOVERY_RELEASE_CHANGED";
+    // The commit fence can also detect loss of authority or expiry after the initial read.
+    if(failure instanceof GovernanceService.Conflict conflict){
+      if("ASSESS_AUTHORITY_CHANGED".equals(conflict.reason()))return denied();
+      if("ASSESS_RECEIPT_EXPIRED".equals(conflict.reason()))code="ASSESS_RECEIPT_EXPIRED";
+    }
+    return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON)
+        .body(Map.of("code",code));
+  }
   @ExceptionHandler({CsvDiscoveryProof.Wait.class,RowModelRemote.PolicyUnavailable.class,
       RowModelCatalog.Unavailable.class,RowModelGateway.Unavailable.class})
   ResponseEntity<Void> waiting(RuntimeException failure){

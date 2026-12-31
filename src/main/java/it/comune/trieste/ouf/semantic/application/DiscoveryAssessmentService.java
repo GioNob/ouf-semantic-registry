@@ -179,10 +179,10 @@ public class DiscoveryAssessmentService {
     var query=CsvDiscoveryProof.parse(input,tenant);
     if(pins==null || !pins.live())throw new SecurityException();
     var view=pins.current(tenant);
-    var catalog=view.catalog().hash().substring(7);
+    var catalog=view.catalog();
     var job=transactions.execute(status->query.search(db,sources,catalog));
     if(query.candidate()==null){
-      if(!view.catalog().publicationSetId().equals(query.publicationSetId()) || !view.equals(pins.current(tenant)))
+      if(!view.equals(pins.current(tenant)))
         throw new RowModelRemote.Stale();
       return query.complete();
     }
@@ -199,9 +199,10 @@ public class DiscoveryAssessmentService {
           || !query.publicationSetId().equals(binding.csv().basis().publicationSetId())
           || binding.result().verdict()!=Verdict.FIT || binding.discovered()==null
           || DiscoverySourcePolicy.mirrorId(binding.discovered().provider()))throw new SecurityException();
-      if(!view.catalog().publicationSetId().equals(query.publicationSetId()) || !catalog.equals(context.catalogHash())
-          || !stored.expiresAt().toString().equals(binding.expiresAt()) || !stored.expiresAt().isAfter(now()))
+      if(!stored.expiresAt().toString().equals(binding.expiresAt()))throw new SecurityException();
+      if(!catalog.publicationSetId().equals(query.publicationSetId()) || !catalog.hash().equals("sha256:"+context.catalogHash()))
         throw new RowModelRemote.Stale();
+      if(!stored.expiresAt().isAfter(now()))throw expired();
       // Resolve the authenticated Row Model pin before taking any job or candidate locks.
       var selected=selection(tenant,request,context);
       if(!view.equals(selected.view()) || !selected.pinHash().equals(binding.pinHash()))throw new RowModelRemote.Stale();
@@ -259,8 +260,9 @@ public class DiscoveryAssessmentService {
     boolean inactive = false;
     if (ref.termRef() == null) {
       var row = candidate(ref, scope, reread==null ? CandidateLock.NONE : CandidateLock.SHARE);
-      if(reread!=null && row.expiresAt().isBefore(expiresAt))throw new RowModelRemote.Stale();
-      if (!row.expiresAt().isAfter(now)) throw new GovernanceService.Conflict("CANDIDATE_EXPIRED");
+      if (!row.expiresAt().isAfter(now))
+        throw reread==null ? new GovernanceService.Conflict("CANDIDATE_EXPIRED") : expired();
+      if(reread!=null && row.expiresAt().isBefore(expiresAt))throw new SecurityException();
       if (row.expiresAt().isBefore(expiresAt)) expiresAt = row.expiresAt();
       discovered = row.evidence();
       boolean mirror=OntopiaMirrorProvider.ID.equals(discovered.provider());
@@ -732,8 +734,12 @@ public class DiscoveryAssessmentService {
     });
   }
 
+  private static GovernanceService.Conflict expired() {
+    return new GovernanceService.Conflict(STALE, "ASSESS_RECEIPT_EXPIRED");
+  }
+
   private void checkLive(AuthorityGeneration expected, Supplier<AuthorityGeneration> active, Instant expiresAt) {
-    if (!expiresAt.isAfter(now())) throw new GovernanceService.Conflict(STALE, "ASSESS_RECEIPT_EXPIRED");
+    if (!expiresAt.isAfter(now())) throw expired();
     if (!currentAuthority(expected,active)) throw new GovernanceService.Conflict(STALE, "ASSESS_AUTHORITY_CHANGED");
   }
 

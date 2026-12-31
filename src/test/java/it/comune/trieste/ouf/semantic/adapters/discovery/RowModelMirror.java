@@ -47,6 +47,17 @@ public final class RowModelMirror {
         null, java.util.List.of(OntopiaSnapshot.ONTO, OntopiaSnapshot.CV), 10);
   }
 
+  public static OntopiaMirrorProvider homonym(Path directory) throws IOException {
+    return load(directory,"""
+        @prefix : <https://w3id.org/italia/onto/Fixture/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        <https://w3id.org/italia/onto/Fixture> a owl:Ontology .
+        :other a owl:Class .
+        :value a owl:DatatypeProperty ; rdfs:label "latitudine"@it ; rdfs:domain :other .
+        """);
+  }
+
   public static OntopiaMirrorProvider load(Path directory, String turtle) throws IOException {
     return load(directory, Map.of("Ontologie/Fixture/v1.0/model.ttl", turtle));
   }

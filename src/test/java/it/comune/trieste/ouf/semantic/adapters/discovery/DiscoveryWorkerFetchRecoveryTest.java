@@ -61,6 +61,31 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
   @Autowired DiscoveryRecoveryPolicy recovery;
   @TempDir Path mirrorFixture;
 
+  @Test void exactMirrorHomonymKeepsLiveSearchAcrossRestart() throws Exception {
+    var mirror=RowModelMirror.homonym(mirrorFixture.resolve("homonym"));
+    var catalog=new LiveCatalogFetchFixture(1,VALID);
+    catalog.describe(VALID,"<"+VALID+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> .");
+    List<SemanticDiscoveryProvider> configured=List.of(catalog.provider,mirror);
+    var worker=new DiscoveryService(db,configured,parser,json,publicationTx,release,capacity);
+    var jobs=new DiscoveryJobService(db,worker,configured,json);
+    var origin=new SemanticDiscoveryProvider.MeaningOrigin("MCP_ONBOARDING_METADATA_V2",UUID.randomUUID(),3,
+        "CSV_D235_RESIDUAL_V1","sha256:"+"c".repeat(64),"tenant-a");
+    var context=new SemanticDiscoveryProvider.Context(null,List.of(),null,List.of("latitudine"),List.of(),true,origin);
+    var id=worker.request("PROPERTY","latitudine",List.of("it"),actor,context);
+    db.sql("update ouf_sem.discovery_request set created_at=timestamp '1800-01-01' where request_id=?").param(id).update();
+    assertThat(worker.executeMirrorOne()).isOne();
+    assertThat(jobs.status(id,actor)).containsEntry("state","PENDING");
+    catalog.verifySearches(0);
+    var restarted=new DiscoveryService(db,configured,parser,json,publicationTx,release,capacity);
+    restarted.meaningAuthority((scope,c)->MeaningAuthority.State.CURRENT);
+    assertThat(restarted.executeOne()).isOne();
+    assertThat(jobs.status(id,actor)).containsEntry("state","SUCCEEDED")
+        .containsEntry("sourceProviderIds",List.of(OntopiaMirrorProvider.ID,"first"));
+    assertThat(restarted.candidates(id)).extracting(c->c.get("canonical_uri"))
+        .containsExactlyInAnyOrder("https://w3id.org/italia/onto/Fixture/value",VALID);
+    catalog.verifySearches(1);
+  }
+
   @Test void checkpointBetweenMirrorAndLiveSurvivesRestartAndConfigurationChange() throws Exception {
     var directory=mirrorFixture.resolve("snapshot");
     OntopiaSnapshotBuilder.write(OntopiaMirrorProviderTest.fixture(),directory);

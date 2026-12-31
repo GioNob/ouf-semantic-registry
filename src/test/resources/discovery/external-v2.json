@@ -252,7 +252,7 @@
   "assessmentResponse": {
     "verdict": "FIT",
     "assessRef": "00000000-0000-4000-8000-000000000040",
-    "bindingHash": "4037853c3580db8178c8e47a93e603e9db1cc5b76f8592d55253643615045a83",
+    "bindingHash": "cb094fd5962a6315196e5ceb5c9ec0b54060e14fc1e2e406fb6d33edd6217105",
     "expiresAt": "2026-12-30T10:20:00Z",
     "evidence": [
       {
@@ -325,7 +325,7 @@
           "publicationSetId": "00000000-0000-4000-8000-000000000042"
         },
         "assessRef": "00000000-0000-4000-8000-000000000043",
-        "bindingHash": "96dd5e0a350625bd92b0295326c0c3e43fae08b5b114fe84f13a9188f7c9742d"
+        "bindingHash": "d96238917b5ee35650331ef2426c851338ec0be5b92c2db9746fa0bc688b95cc"
       },
       {
         "semanticId": "https://v.invalid/ns/colore",
@@ -333,7 +333,7 @@
         "role": "COLUMN",
         "published": null,
         "assessRef": "00000000-0000-4000-8000-000000000040",
-        "bindingHash": "4037853c3580db8178c8e47a93e603e9db1cc5b76f8592d55253643615045a83"
+        "bindingHash": "cb094fd5962a6315196e5ceb5c9ec0b54060e14fc1e2e406fb6d33edd6217105"
       }
     ],
     "published": null

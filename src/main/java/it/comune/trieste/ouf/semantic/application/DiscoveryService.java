@@ -120,12 +120,11 @@ public class DiscoveryService {
         && live.providerId().equals(provider) && live.admitsEvidence(name,trust,iri));
   }
 
-  private static boolean eligible(SemanticDiscoveryProvider provider,SemanticDiscoveryProvider.Context context,
-      boolean localSpecific){
-    if(context.origin()==null)return !localSpecific && provider.eligible(context);
+  private static boolean eligible(SemanticDiscoveryProvider provider,SemanticDiscoveryProvider.Context context){
+    if(context.origin()==null)return provider.eligible(context);
     // Always give the mirror priority. Common terms are captured under caller visibility at admission.
     if(DiscoverySourcePolicy.mirror(provider))return provider.eligible(context);
-    return !localSpecific && provider instanceof it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogProvider
+    return provider instanceof it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogProvider
         && provider.eligible(context);
   }
 
@@ -259,13 +258,14 @@ public class DiscoveryService {
       boolean selfcheck){
     if (catalogUpdating()) throw new RowModelCatalog.Updating();
     var configured=enabledProviders(providers);
-    boolean specific=!hits.isEmpty() && DiscoveryLocalCatalog.specific(context);
+    // V2 matches are visible suggestions only. The row class is unknown at admission.
+    boolean localAnswer=context.origin()==null && !hits.isEmpty();
     var enabled=selfcheck?DiscoverySourcePolicy.selfcheck(configured):configured.stream()
-        .filter(p->eligible(p,context,specific)).toList();
+        .filter(p->!localAnswer && eligible(p,context)).toList();
 
     var policy=new LinkedHashMap<String,Object>();
     if(!hits.isEmpty())policy.put("localMatches",hits);
-    if(!specific && !selfcheck && enabled.stream().noneMatch(SemanticDiscoveryProvider.GatewayCatalog.class::isInstance)){
+    if(!localAnswer && !selfcheck && enabled.stream().noneMatch(SemanticDiscoveryProvider.GatewayCatalog.class::isInstance)){
       boolean supplied=!context.meaningTerms().isEmpty() || !context.classTerms().isEmpty();
       if(supplied && !context.verifiedTerms())policy.put("localOnlyReason","TERMS_ORIGIN_UNVERIFIED");
       else if(catalogIssue!=null)policy.put("localOnlyReason",catalogIssue);
@@ -530,9 +530,7 @@ public class DiscoveryService {
     var context=discoveryContext(job.row().get("provider_policy"));
     boolean selfcheck=DiscoveryJobService.SELFCHECK_SUBJECT.equals(job.actor());
     if(selfcheck)enabled=DiscoverySourcePolicy.selfcheck(enabled);
-    boolean specific=context.origin()!=null && read(job.row().get("provider_policy").toString()).containsKey("localMatches")
-        && DiscoveryLocalCatalog.specific(context);
-    for(var p:enabled)if(eligible(p,context,specific) && selected.put(p.providerId(),p)!=null)
+    for(var p:enabled)if(eligible(p,context) && selected.put(p.providerId(),p)!=null)
       throw new IllegalStateException("SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID");
     Object policy=job.row().get("provider_policy");
     var saved=mirrorResidual(policy);

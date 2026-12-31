@@ -451,7 +451,16 @@ paths:
                           rowClassRef: {type: string, format: iri}
         '400': {description: Invalid request}
         '403': {description: Access denied or association invalid}
-        '409': {description: Expired or stale evidence}
+        '409':
+          description: Reassess the same candidate on expiry. A changed or unprovable release requires a new authorized search.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [ASSESS_RECEIPT_EXPIRED, DISCOVERY_RELEASE_CHANGED]}
         '413': {description: Document exceeds the byte limit}
         '503':
           description: Incomplete search or temporary unavailability

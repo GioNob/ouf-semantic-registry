@@ -150,6 +150,42 @@ class PublishedLinkAssessmentTest {
   }
 
   @Test @SuppressWarnings({"rawtypes","unchecked"})
+  void changedReleaseCannotLookLikeAnOutstandingIncompatibility() throws Exception {
+    var f=CsvDiscoveryProofTest.fixture();
+    var input=JSON.writeValueAsBytes(f.get("completeQuery"));
+    var query=CsvDiscoveryProof.parse(input,"t1");
+    var reader=mock(RowModelRemote.Authority.class);
+    when(reader.actor()).thenReturn(new PrincipalContext("reader","t1",PrincipalContext.ActorType.SERVICE,
+        "gateway","1","issuer","audience",Set.of("ouf.semantic.row-model.read")));
+    var pins=mock(RowModelPins.class);
+    when(pins.live()).thenReturn(true);
+    var original=new RowModelCatalog.View(new RowModelCatalog.Catalog("1",query.publicationSetId(),"sha256:"+"a".repeat(64)),"v");
+    var changed=new RowModelCatalog.View(new RowModelCatalog.Catalog("2",UUID.randomUUID(),"sha256:"+"b".repeat(64)),"v2");
+    when(pins.current("t1")).thenReturn(original,changed);
+    var source=mock(javax.sql.DataSource.class);
+    when(source.getConnection()).thenReturn(mock(java.sql.Connection.class));
+    var service=new DiscoveryAssessmentService(db,JSON,new ReviewBatchProperties(true,10,Duration.ofMinutes(15),100),null,null);
+    service.configure(new DataSourceTransactionManager(source),Optional.of(pins));
+    var sources=mock(DiscoveryService.class);
+    service.sources(sources);
+    when(sources.configurationDigest()).thenReturn("frame");
+    when(sources.requireActiveFrame()).thenReturn(7L);
+    var context=JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(ExternalCandidateEvidenceTest.context("colore"));
+    ((com.fasterxml.jackson.databind.node.ObjectNode)context.get("origin")).put("tenantId","t1");
+    var policy=JSON.createObjectNode().put("publicationSetId",query.publicationSetId().toString())
+        .put("frameDigest","frame").put("frameGeneration",7).put("residualHash",hash(context));
+    policy.set("discoveryContext",context);
+    policy.putArray("admittedProviderIds").add("ONTOPIA_MIRROR").add("catalog-a");
+    var audit=JSON.createObjectNode().put("completedCandidateCount",1);
+    audit.set("sourceProviderIds",policy.get("admittedProviderIds"));
+    var job=rows("select j.request_id,j.created_by_subject");
+    when(job.list()).thenReturn(List.of(new CsvDiscoveryProof.Search(UUID.randomUUID(),"scope",
+        "SUCCEEDED","ACTIVE",policy,audit,1,1,0,1,5)));
+    assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOf(RowModelRemote.Stale.class);
+  }
+
+  @Test @SuppressWarnings({"rawtypes","unchecked"})
   void externalFitIsIssuedByTheServiceOnlyAfterCheckingTheRelease() throws Exception {
     var f=ExternalCandidateEvidenceTest.fixture();
     var request=JSON.treeToValue(f.get("assessment"),AssessRequest.class);
@@ -251,7 +287,7 @@ class PublishedLinkAssessmentTest {
     assertThat(fit.evidence()).extracting(Evidence::code).contains("EXTERNAL_RELEASE_VERIFIED");
     var response=JSON.copy().findAndRegisterModules().valueToTree(fit);
     // 1299 includes the authenticated tenant in the durable origin and hence in both receipt hashes.
-    var shared=read(java.nio.file.Files.readAllBytes(Path.of("src/test/resources/discovery/owner-proof-tenant.json")));
+    var shared=CsvDiscoveryProofTest.fixture();
     assertThat(response).isEqualTo(shared.at("/verified/assessment"));
     var query=CsvDiscoveryProofTest.parse((com.fasterxml.jackson.databind.node.ObjectNode)shared.get("query"));
     var display=ExternalCandidateEvidence.display(candidate,rdf.getBytes(java.nio.charset.StandardCharsets.UTF_8),name);
@@ -287,6 +323,8 @@ class PublishedLinkAssessmentTest {
     var input=JSON.writeValueAsBytes(shared.get("query"));
     clearInvocations(insert);
     assertThat(read(service.csvProof(input,reader))).isEqualTo(shared.get("verified"));
+    var previous=JSON.writeValueAsBytes(CsvDiscoveryProofTest.onboarding().get("query"));
+    assertThatThrownBy(()->service.csvProof(previous,reader)).isInstanceOf(SecurityException.class);
     verifyNoInteractions(insert);
     verify(sources,never()).executeOne();
     for(String field:List.of("operationId","classificationGeneration","evidenceHash","requestId","candidateId",
@@ -306,12 +344,16 @@ class PublishedLinkAssessmentTest {
     var originalPin=pins.discovery("t1",profile,context.catalogHash());
     when(pins.discovery("t1",profile,context.catalogHash())).thenReturn(differentPin,originalPin);
     assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOf(RowModelRemote.Stale.class);
-    when(pins.current("t1")).thenReturn(new RowModelCatalog.View(
-        new RowModelCatalog.Catalog("2",UUID.randomUUID(),view.catalog().hash()),view.generation()));
+    var changed=new RowModelCatalog.View(
+        new RowModelCatalog.Catalog("2",UUID.randomUUID(),view.catalog().hash()),view.generation());
+    when(pins.current("t1")).thenReturn(changed,view,changed,view);
     assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOf(RowModelRemote.Stale.class);
-    when(pins.current("t1")).thenReturn(view);
+    when(existing.optional()).thenReturn(Optional.of(rootFit),Optional.of(fit));
+    assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOfSatisfying(GovernanceService.Conflict.class,
+        error->assertThat(error.getMessage()).isEqualTo("SEM_ASSESS_BINDING_STALE"));
     when(rows("select clock_timestamp()").single()).thenReturn(fit.expiresAt(),now);
-    assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOf(RowModelRemote.Stale.class);
+    assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOfSatisfying(GovernanceService.Conflict.class,
+        error->assertThat(error.reason()).isEqualTo("ASSESS_RECEIPT_EXPIRED"));
     var current=new CurrentContext(profile.profileDigest(),context.catalogHash(),row);
     var selected=pins.discovery("t1",profile,context.catalogHash());
     when(rows("select clock_timestamp()").single()).thenReturn(fit.expiresAt(),now);

@@ -6,7 +6,7 @@
       "source": "src/main/java/it/comune/trieste/ouf/semantic/api/CsvDiscoveryProofApi.java",
       "mappings": [
         {
-          "line": 23,
+          "line": 24,
           "declaration": "@PostMapping(value=\"/api/internal/v2/semantic/csv-discovery/proof\",consumes=\"application/json\",produces=\"application/json\")"
         }
       ],

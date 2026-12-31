@@ -96,15 +96,18 @@ class ExternalCandidateEvidenceTest {
     assertThat(real.csvTerms(row,List.of(IRI,IRI),null,term,false)).isEmpty();
   }
 
-  @Test void localAndMirrorRespectResidualPolicy() throws Exception {
+  @Test void localAndMirrorRespectResidualPolicy(@TempDir Path temp) throws Exception {
     var generic=context("numero");
-    var specific=context("colore");
-    assertThat(DiscoveryLocalCatalog.specific(generic)).isFalse();
-    assertThat(DiscoveryLocalCatalog.specific(specific)).isTrue();
+    var specific=context("latitudine");
     var hit=List.<Map<String,Object>>of(Map.of("type","PROPERTY","labels",Map.of("it","Numero")));
     assertThat(DiscoverySourcePolicy.adequate(generic,hit)).isFalse();
     assertThat(DiscoverySourcePolicy.adequate(specific,hit)).isFalse();
-    assertThat(DiscoverySourcePolicy.adequate(specific,List.of(Map.of("type","PROPERTY","labels",Map.of("it","Colore"))))).isTrue();
+    var mirror=RowModelMirror.homonym(temp.resolve("mirror"));
+    var candidate=mirror.search(new Query("PROPERTY","latitudine",List.of("it"),Instant.MAX,specific)).getFirst();
+    assertThat(candidate.labels()).containsValue("latitudine");
+    var homonym=List.<Map<String,Object>>of(Map.of("type",candidate.artifactType(),"labels",candidate.labels()));
+    assertThat(DiscoverySourcePolicy.adequate(specific,homonym)).isFalse();
+    assertThat(DiscoverySourcePolicy.adequate(Context.EMPTY,homonym)).isTrue();
     assertThat(DiscoverySourcePolicy.adequate(Context.EMPTY,hit)).isTrue();
   }
 
@@ -129,7 +132,7 @@ class ExternalCandidateEvidenceTest {
     assertThat(load.get()).isNull();
   }
 
-  @Test void admissionKeepsGenericHitsAndSuppressesOnlySpecificOnes() throws Exception {
+  @Test void admissionKeepsGenericAndSpecificHitsWithoutAssumingFit() throws Exception {
     var live=mock(LiveCatalogProvider.class);
     when(live.providerId()).thenReturn(PROVIDER);
     when(live.enabled()).thenReturn(true);
@@ -141,7 +144,7 @@ class ExternalCandidateEvidenceTest {
     assertThat(service.requestPolicy(context("numero"),hits))
         .containsEntry("localMatches",hits).containsEntry("admittedProviderIds",List.of(PROVIDER));
     assertThat(service.requestPolicy(context("colore"),hits))
-        .containsEntry("localMatches",hits).containsEntry("admittedProviderIds",List.of());
+        .containsEntry("localMatches",hits).containsEntry("admittedProviderIds",List.of(PROVIDER));
   }
 
   @Test void dispatchDoesNotCacheAFormerGrant() throws Exception {
