@@ -47,6 +47,83 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
   private static String key() { return UUID.randomUUID().toString(); }
   private static UUID id(Object value) { return UUID.fromString(value.toString()); }
 
+  @Autowired DiscoveryService worker;
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void externalColumnKeepsCandidateIdentityAndRequiresHumanPublication() throws Exception {
+    var row=NS+"Occultazione";
+    var set=publishClass("Occultazione");
+    var ontology=new TableOntology(RowModelMirror.load(temp.resolve("external"),LiveCatalogTest.TURTLE),true);
+    var view=new RowModelCatalog.View(new RowModelCatalog.Catalog("v1",set,"sha256:"+ANALYSIS),ontology.generation());
+    var pins=mock(RowModelPins.class);
+    var selected=new RowModelPins.Selection(view,ontology,"sha256:"+"9".repeat(64));
+    var profile=new Profile(key(),1,"table:0","b".repeat(64),"d".repeat(64));
+    when(pins.live()).thenReturn(true);
+    when(pins.discovery(TENANT,profile,ANALYSIS)).thenReturn(selected);
+    when(pins.current(TENANT)).thenReturn(view);
+    discovery.configure(tx.getTransactionManager(),Optional.of(pins));
+    var scope=SemanticDiscoveryDelegation.jobSubject(HUMAN,json);
+    var target=new TargetProfile(1,row,DataType.STRING,3L,0L,null);
+    var fields=JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(target);
+    fields.remove("valueClassRef");
+    var context=new AssessContext(profile,ANALYSIS,row,hash(fields).substring(7),target,null,null);
+    var current=new CurrentContext(profile.profileDigest(),ANALYSIS,row);
+    String iri=ExternalCandidateEvidenceTest.IRI, provider=ExternalCandidateEvidenceTest.PROVIDER;
+    var name=ExternalCandidateEvidenceTest.NAME;
+    var rdf=ExternalCandidateEvidenceTest.RDF.replace(ExternalCandidateEvidenceTest.ROW,row);
+    var digest=DiscoveryJobService.hash(rdf);
+    var id=UUID.randomUUID();
+    var candidate=UUID.randomUUID();
+    var policy=Map.of("frameDigest",worker.configurationDigest(),"frameGeneration",worker.requireActiveFrame(),
+        "discoveryContext",ExternalCandidateEvidenceTest.context("colore"),"admittedProviderIds",List.of(provider),
+        "residualHash",hash(JSON.valueToTree(ExternalCandidateEvidenceTest.context("colore"))));
+    db.update("""
+        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject,
+          provider_policy,completed_at) values(?,'PROPERTY','colore','SUCCEEDED',?,cast(? as jsonb),clock_timestamp())
+        """,id,scope,json.writeValueAsString(policy));
+    db.update("""
+        insert into ouf_sem.audit_event(event_id,event_type,subject_ref,resource_type,resource_id,detail_json)
+        values(?,'DISCOVERY_COMPLETED',?,'DISCOVERY_REQUEST',?,cast(? as jsonb))
+        """,id,scope,id.toString(),json.writeValueAsString(Map.of("sourceProviderIds",List.of(provider),"completedCandidateCount",1)));
+    db.update("""
+        insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,provider_name,canonical_uri,source_location,
+          artifact_type,provider_trust,score,normalized_payload,content_bytes,content_hash,media_type,
+          discovery_labels,expires_at,provenance)
+        values(?,?,?,?,?,?,'PROPERTY','HIGH',0.9,'{}',?,?,'text/turtle','{"it":"Colore"}',
+          clock_timestamp()+interval '1 hour',cast(? as jsonb))
+        """,candidate,id,provider,name,iri,iri,rdf.getBytes(java.nio.charset.StandardCharsets.UTF_8),digest,
+        json.writeValueAsString(List.of(Map.of("providerId",provider,"providerName",name,"providerTrust","HIGH",
+            "sourceLocation",iri,"rdfSha256",digest))));
+    var request=new AssessRequest(ANALYSIS,4L,new CandidateRef(id,candidate,null),
+        new Target(1,row,List.of(iri),new Transform("IDENTITY",1,JSON.createObjectNode())));
+    var configured=mock(DiscoveryService.class);
+    when(configured.configurationDigest()).thenReturn(worker.configurationDigest());
+    when(configured.requireActiveFrame()).thenReturn(worker.requireActiveFrame());
+    when(configured.admitsExternal(provider,name,"HIGH",iri)).thenReturn(true);
+    assertThatThrownBy(()->adoption.adopt(id,candidate,scope,ACTOR,TENANT,null))
+        .hasMessage("SEM_ASSESS_FIT_REQUIRED");
+    discovery.sources(configured);
+    try {
+      var fit=discovery.assess(HUMAN,AUTH,()->AUTH,request,context);
+      assertThat(fit.verdict()).isEqualTo(Verdict.FIT);
+      assertThat(fit.evidence()).extracting(Evidence::code).contains("EXTERNAL_RELEASE_VERIFIED");
+      assertThat(fit.terms().getFirst().published().publicationSetId()).isEqualTo(set);
+      assertThat(fit.terms().getLast().published()).isNull();
+      assertThat(fit.terms().getLast().assessRef()).isEqualTo(fit.assessRef());
+      assertThatThrownBy(()->discovery.requireFit(fit.assessRef(),ANALYSIS,"other",current,TENANT,selected,AUTH,()->AUTH))
+          .isInstanceOf(NoSuchElementException.class);
+      var command=key();
+      var draft=commands.adoptAssessed(HUMAN,command,ANALYSIS,fit.assessRef(),current,AUTH,()->AUTH);
+      assertThat(draft).containsEntry("status","DRAFT").containsEntry("origin","DISCOVERY")
+          .containsEntry("candidateId",candidate.toString()).doesNotContainKey("publicationSetId");
+      assertThat(commands.adoptAssessed(HUMAN,command,ANALYSIS,fit.assessRef(),current,AUTH,()->AUTH)).isEqualTo(draft);
+      assertThat(db.queryForObject("select count(*) from ouf_sem.semantic_publication_member where semantic_id=?",Integer.class,iri)).isZero();
+      assertThatThrownBy(()->discovery.requireCurrentPublication(id(draft.get("revisionId")),set))
+          .hasMessage("SEM_ASSESS_BINDING_STALE");
+      assertThatThrownBy(()->discovery.fenceAtCommit(AUTH,()->AUTH,Instant.EPOCH)).hasMessage("SEM_ASSESS_BINDING_STALE");
+    } finally {discovery.sources(worker);}
+  }
+
   private UUID publishClass(String name) {
     var body = new CreateArtifact(NS+name, "CLASS", NS, name, "owner", "authority", "1.0.0",
         Map.of("it", name), Map.of());

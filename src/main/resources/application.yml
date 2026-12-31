@@ -32,6 +32,7 @@ server:
   port: ${PORT:8080}
 ouf:
   semantic:
+    csv-external-discovery-v2-enabled: ${OUF_SEM_CSV_EXTERNAL_DISCOVERY_V2_ENABLED:false}
     column-meaning-enabled: ${OUF_SEM_COLUMN_MEANING_ENABLED:false}
     column-meaning:
       name: https://w3id.org/italia/onto/l0/name

@@ -54,6 +54,41 @@ public class SemanticDiscoveryMcpTest {
     return mapper.readTree(result.getResponse().getContentAsByteArray());
   }
 
+  @Test void onlySignedResidualOriginAndExactWordsAreAccepted() throws Exception {
+    var fixture=json.readTree(Path.of("src/test/resources/discovery/external-v2.json").toFile());
+    var jobs=mock(DiscoveryJobService.class);
+    var off=new SemanticDiscoveryMcpApi(verifier(),jobs,json);
+    var api=new SemanticDiscoveryMcpApi(new SemanticDiscoveryDelegation(json,tmp.resolve("discovery-key").toString(),
+        "fixture-issuer","fixture-audience","workload",
+        Optional.of(mock(it.comune.trieste.ouf.semantic.application.MeaningAuthority.class))),jobs,json);
+    String cap="ouf.semantic.discovery";
+    for(String change:List.of("valid","intent","description","sampleValues","rowClass","forceExternal",
+        "classificationGeneration","operationId","termsOrigin","searchPolicy","evidenceHash")){
+      Map<String,Object> args=json.convertValue(fixture.get("request"),new com.fasterxml.jackson.core.type.TypeReference<>(){});
+      var fields=fixture.get("receipt").deepCopy();
+      if(!change.equals("valid") && !fields.has(change))args.put(change,"unexpected");
+      byte[] raw=body(cap,"COMMAND",args);
+      var signed=request(raw,cap,"request",Set.of(cap));
+      var proof=receipt(raw,cap,prefix+"request");
+      fields.fields().forEachRemaining(e->proof.put(e.getKey(),json.convertValue(e.getValue(),Object.class)));
+      if(fields.has(change))proof.put(change,change.equals("termsOrigin")?"MCP_ONBOARDING_METADATA_V1":"3");
+      signed.removeHeader("X-OUF-Semantic-Discovery-Receipt");
+      signed.addHeader("X-OUF-Semantic-Discovery-Receipt",sign(proof,"ouf-semantic-discovery-owner-v1."));
+      if(change.equals("valid")){
+        assertThatThrownBy(()->off.create(raw,signed)).isInstanceOf(SecurityException.class);
+        verifyNoInteractions(jobs);
+        api.create(raw,signed);
+      }
+      else assertThatThrownBy(()->api.create(raw,signed)).isInstanceOfAny(SecurityException.class,IllegalArgumentException.class);
+    }
+    var context=org.mockito.ArgumentCaptor.forClass(Context.class);
+    verify(jobs).request(eq("PROPERTY"),eq("colore"),eq(List.of("it")),anyString(),anyString(),context.capture());
+    var saved=json.readTree(json.writeValueAsBytes(context.getValue()));
+    assertThat(saved.path("verifiedTerms").asBoolean()).isTrue();
+    var origin=(com.fasterxml.jackson.databind.node.ObjectNode)fixture.get("receipt");
+    assertThat(saved.path("origin")).isEqualTo(origin.put("tenantId","tenant-a"));
+  }
+
   @Test void driverValuesBecomeListsBeforeSerialization() throws Exception {
     var db = mock(org.springframework.jdbc.core.simple.JdbcClient.class, RETURNS_DEEP_STUBS);
     var id = UUID.randomUUID();
@@ -329,6 +364,8 @@ public class SemanticDiscoveryMcpTest {
     var contexts=org.mockito.ArgumentCaptor.forClass(Context.class);
     verify(jobs,times(2)).request(anyString(),anyString(),anyList(),anyString(),anyString(),contexts.capture());
     assertThat(contexts.getAllValues()).extracting(Context::verifiedTerms).containsExactly(false,true);
+    assertThat(json.writeValueAsString(contexts.getValue())).isEqualTo(
+        "{\"rowClass\":null,\"sampleValues\":[],\"meaningTerms\":[\"teatro\"],\"verifiedTerms\":true}");
   }
 
   @Test void signedRequestMaySupplyEitherContextFieldAndEnforcesItsShape() throws Exception {

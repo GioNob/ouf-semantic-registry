@@ -20,6 +20,22 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LiveCatalogProviderTest {
+  @Test void residualProjectionDiscardsTheSignedOrigin() throws Exception {
+    var json=new ObjectMapper();
+    var fixture=json.readTree(getClass().getResourceAsStream("/discovery/external-v2.json"));
+    var origin=json.treeToValue(((ObjectNode)fixture.get("receipt")).put("tenantId","tenant-a"),
+        it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.MeaningOrigin.class);
+    var context=new it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context(
+        null,List.of(),null,List.of("colore"),List.of("oggetto"),true,origin);
+    var external=MeaningTerms.external(new Query("PROPERTY","colore",List.of("it"),Instant.MAX,context),3);
+    assertThat(external.context().origin()).isNull();
+    assertThat(external.context().description()).isNull();
+    assertThat(external.context().sampleValues()).isEmpty();
+    assertThat(json.<com.fasterxml.jackson.databind.JsonNode>valueToTree(Map.of(
+        "meaningTerms",List.of(external.intent()),"classTerms",List.of(external.context().rowClass()),
+        "preferredLanguages",external.preferredLanguages()))).isEqualTo(fixture.get("projection"));
+  }
+
   @Test void oversizedFormRejectsOnlyThisSearchBeforeDispatch(){
     var cfg=spy(CatalogFixture.config(URI.create("https://gateway.invalid"),"/search","/fetch",
         Duration.ofSeconds(1),Duration.ofSeconds(2),8192,1,List.of(TEST_NAMESPACE)));

@@ -26,10 +26,12 @@ public class SemanticDiscoveryMcpApi {
   private final DiscoveryCandidateCursor cursors;
   public SemanticDiscoveryMcpApi(SemanticDiscoveryDelegation receipts,DiscoveryJobService jobs,ObjectMapper json) {
     this.receipts=receipts;this.jobs=jobs;
-    this.json=json.copy().enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    this.json=json.copy().enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+        .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     this.cursors=new DiscoveryCandidateCursor(receipts);
   }
-  private record Input(JsonNode arguments,String actor,PrincipalContext principal,boolean verifiedTerms) {}
+  private record Input(JsonNode arguments,String actor,PrincipalContext principal,boolean verifiedTerms,
+      it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.MeaningOrigin origin) {}
   private Input input(byte[] raw,HttpServletRequest request,String capability,String operation,Set<String> keys) {
     var receipt=receipts.verified(request.getHeader("X-OUF-Semantic-Discovery-Receipt"),request.getRequestURI(),capability,raw);
     var principal=receipt.principal();
@@ -42,7 +44,7 @@ public class SemanticDiscoveryMcpApi {
       for(var fields=a.fieldNames();fields.hasNext();)if(!keys.contains(fields.next()))throw new IllegalArgumentException();
       // Namespace delegated jobs by trusted issuer, tenant and subject, never caller-supplied identity.
       // Native subject-only job history is preserved and cannot alias this bridge's namespace.
-      return new Input(a,SemanticDiscoveryDelegation.jobSubject(principal,json),principal,receipt.verifiedTerms());
+      return new Input(a,SemanticDiscoveryDelegation.jobSubject(principal,json),principal,receipt.verifiedTerms(),receipt.origin());
     }catch(Exception e){
       if(CANDIDATES.equals(capability))authorize(request,capability,principal,null);
       throw invalid();
@@ -56,6 +58,18 @@ public class SemanticDiscoveryMcpApi {
     var languages=new ArrayList<String>();
     for(var language:langs){if(!language.isTextual())throw invalid();languages.add(language.textValue());}
     String type=text(a,"requestedArtifactType"),intent=text(a,"intent"),key=text(a,"idempotencyKey");
+    if(in.origin()!=null){
+      if(!"PROPERTY".equals(type) || !key.matches("batch:[0-9a-f]{64}") || !a.has("meaningTerms")
+          || a.has("rowClass") || a.has("description") || a.has("sampleValues"))throw invalid();
+      var words=terms(a,"meaningTerms");
+      var classes=terms(a,"classTerms");
+      if(words.isEmpty() || java.util.stream.Stream.concat(words.stream(),classes.stream())
+          .anyMatch(w->!java.text.Normalizer.isNormalized(w,java.text.Normalizer.Form.NFC)))throw invalid();
+      var context=new Context(null,List.of(),null,words,classes,true,in.origin());
+      if(!String.join(" ",context.meaningTerms()).equals(a.get("intent").textValue())
+          || !it.comune.trieste.ouf.semantic.adapters.discovery.MeaningTerms.eligible(context,3))throw invalid();
+      return jobs.request(type,intent,languages,in.actor(),key,context);
+    }
     if(!a.has("meaningTerms") && !a.has("classTerms") && !a.has("rowClass") && !a.has("sampleValues") && !a.has("description"))
       return jobs.request(type,intent,languages,in.actor(),key);
     String rowClass=a.has("rowClass")?text(a,"rowClass"):null;

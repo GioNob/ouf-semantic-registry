@@ -109,6 +109,32 @@ public final class RowModelGatewayClient implements RowModelGateway {
     return csvEvidence(body, () -> {});
   }
 
+  private URI meaningUri(){
+    return config.attestUri().resolve("/api/internal/v2/onboarding/row-model/meaning-metadata/current");
+  }
+
+  java.util.List<String> meaningIdentity(){
+    return java.util.List.of(meaningUri().toASCIIString(),config.tenant(),config.tokenEndpoint().toASCIIString(),
+        config.clientId(),config.clientSecretFile().toString(),Boolean.toString(v2));
+  }
+
+  HttpResponse<byte[]> meaningAuthority(String tenant,byte[] body) throws Exception {
+    if(!config.tenant().equals(tenant))throw new Rejected();
+    var uri=meaningUri();
+    BoundedGatewayClient.requireSameOrigin(config.attestUri(),uri);
+    long deadline=tokenDeadline();
+    var token=evidence.meaningToken(deadline,tenant);
+    var request=HttpRequest.newBuilder(uri).timeout(BoundedGatewayClient.remaining(deadline))
+        .header("Accept","application/json").header("Content-Type","application/json")
+        .header("Authorization","Bearer "+token.value()).POST(HttpRequest.BodyPublishers.ofByteArray(body)).build();
+    var response=BoundedResponseBody.send(http,request,1024);
+    int status=response.statusCode();
+    if(status==200)requireCertificate(response);
+    if((status==401 || status==403) && evidence.expired(token))
+      throw new Unavailable(ProviderFailurePolicy.joint(status,response.headers()).retryAfter());
+    return response;
+  }
+
   @Override public byte[] csvEvidence(byte[] body, Runnable check) {
     return exchange(config.attestUri().resolve("csv-evidence"), evidence, body, true, check);
   }

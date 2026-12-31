@@ -9,7 +9,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /** Only the dedicated meaning slots cross the boundary. Never derive them from free text. */
-final class MeaningTerms {
+public final class MeaningTerms {
   static boolean word(String term){
     return term!=null && term.length()>=2 && term.length()<=32 && term.matches("\\p{L}+(?:_\\p{L}+)*");
   }
@@ -25,7 +25,7 @@ final class MeaningTerms {
         .filter(l->"it".equals(l) || "en".equals(l)).limit(5).toList(),local.deadline(),new Context(subject,List.of()));
   }
 
-  static boolean eligible(Context context,int limit){
+  public static boolean eligible(Context context,int limit){
     if(!context.verifiedTerms() || context.meaningTerms().isEmpty())return false;
     int cost=Stream.concat(context.meaningTerms().stream(),context.classTerms().stream())
         .mapToInt(String::length).sum();
@@ -43,6 +43,8 @@ final class MeaningTerms {
 
   private static boolean safe(List<String> terms,Context context,int limit,Set<String> samples){
     if(terms.size()>limit || !terms.stream().allMatch(MeaningTerms::word))return false;
+    if(context.origin()!=null && terms.stream().map(Normalizer2.getNFKCCasefoldInstance()::normalize)
+        .distinct().count()!=terms.size())return false;
     String text=String.join(" ",terms);
     var words=tokens(text).toList();
     if(words.isEmpty() || words.size()>3 || words.stream().anyMatch(w->!word(w) || samples.contains(w)))return false;

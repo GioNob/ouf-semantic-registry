@@ -95,7 +95,7 @@ public class ProposalCommandService {
                 candidate = adoption.capture(exact, scope, receipt.expiresAt());
               }
               result=resolveAdoptionChallenge(adoption.adopt(candidate.requestId(),candidate.candidateId(),scope,
-                  principal.subjectId(),principal.tenantId(),selected == null ? null : selected.ontology().mirror()));
+                  principal.subjectId(),principal.tenantId(),selected == null ? null : selected.ontology().mirror(),receipt));
             } catch (GovernanceService.Conflict conflict) {
               if("CANDIDATE_EXPIRED".equals(conflict.getMessage()))
                 throw new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE");

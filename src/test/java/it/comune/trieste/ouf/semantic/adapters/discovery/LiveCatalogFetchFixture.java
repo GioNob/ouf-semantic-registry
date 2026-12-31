@@ -72,6 +72,18 @@ final class LiveCatalogFetchFixture {
   void verifySearches(int count){
     verify(client,times(count)).postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any());
   }
+  void withReservations(java.util.List<String> sent){
+    when(client.postForm(eq(base),any(),anyString(),any(),anyInt(),anySet(),any()))
+        .thenAnswer(call->dispatch(call.getArgument(6),()->{sent.add("search");return searchResponse;}));
+    when(client.get(eq(base),any(),any(),anyInt(),anySet(),any(),anyString()))
+        .thenAnswer(call->dispatch(call.getArgument(5),()->{sent.add("fetch");throw new AssertionError();}));
+  }
+  private static BoundedGatewayClient.Response dispatch(it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic traffic,
+      java.util.function.Supplier<BoundedGatewayClient.Response> send){
+    var slot=traffic.acquire();
+    try{return slot.dispatch(Duration.ofSeconds(2),timeout->send.get());}
+    finally{slot.finish(it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Outcome.KNOWN_ERROR,null);}
+  }
   void rejectSearch(String code){
     when(client.postForm(eq(base),eq(base.resolve("/search")),anyString(),any(Duration.class),eq(8192),anySet(),any()))
         .thenThrow(new BoundedGatewayClient.ProviderFailure(code));

@@ -39,6 +39,10 @@ public class DiscoveryAssessmentService {
   private final TableOntology ontology;
   private final RdfInterchangeCodec rdf;
 
+  private DiscoveryService sources;
+  @Autowired
+  void sources(DiscoveryService sources){this.sources=sources;}
+
   private RowModelPins pins;
   @Autowired(required = false)
   private RowModelNegotiation negotiation;
@@ -199,6 +203,7 @@ public class DiscoveryAssessmentService {
     var ref = request.candidate();
     Term term;
     CandidateEvidence discovered = null;
+    ExternalCandidateEvidence external = null;
     Publication published = null;
     boolean admitted = true;
     boolean inactive = false;
@@ -207,8 +212,10 @@ public class DiscoveryAssessmentService {
       if (!row.expiresAt().isAfter(now)) throw new GovernanceService.Conflict("CANDIDATE_EXPIRED");
       if (row.expiresAt().isBefore(expiresAt)) expiresAt = row.expiresAt();
       discovered = row.evidence();
-      term = ontology.property(discovered.iri(), discovered.type());
-      admitted = matchesMirror(discovered, term);
+      boolean mirror=OntopiaMirrorProvider.ID.equals(discovered.provider());
+      if(!mirror && selected!=null && pins.live())external=external(ref,scope,discovered,false);
+      term = external==null ? ontology.property(discovered.iri(), discovered.type()) : external.term();
+      admitted = external!=null || matchesMirror(discovered, term);
       if (!admitted) term = new Term(discovered.iri(), discovered.type(), Set.of(), ClassExpressions.NONE,
           ClassExpressions.NONE, new Release(discovered.provider(), discovered.sourceRef(), discovered.contentHash(), discovered.companionHash()));
       else if (selected != null && pins.live()) {
@@ -218,7 +225,11 @@ public class DiscoveryAssessmentService {
         var revision = memberRevision(term.iri(), set);
         try {
           var member = revision.isEmpty() ? null : publication(revision.get(), true, set);
-          if (member != null && member.rdfHash() == null) {
+          if (external!=null && member!=null) {
+            // Never replace an external fact with a native or different publisher's homonym.
+            if(!sameExternalRevision(member,ref,discovered))throw new GovernanceService.Conflict(STALE,"PUBLISHED_DEFINITION_DIFFERS");
+            published=member;
+          } else if (member != null && member.rdfHash() == null) {
             published = member;
             term = publishedTerm(member);
           } else if (member != null && selected.codelists() != null) {
@@ -249,7 +260,7 @@ public class DiscoveryAssessmentService {
     List<CsvTerm> terms = List.of();
     if (selected != null && pins.live() && result.verdict() == Verdict.FIT) {
       terms = ontology.csvTerms(context.rowClassRef(), request.target().path(), context.targetProfile().valueClassRef(),
-          published == null ? null : term, result.conditional());
+          published == null && external == null ? null : term, result.conditional());
       if (terms.isEmpty()) result = new AssessmentRules.Result(Verdict.INSUFFICIENT_EVIDENCE, result.evidence(),
           List.of("CSV_PATH_UNRESOLVED"), List.of("CSV_PATH_UNRESOLVED"));
       else if (!publishedLinksHold(selected, request.target().path())) {
@@ -258,7 +269,8 @@ public class DiscoveryAssessmentService {
             List.of("PUBLISHED_LINK_MISMATCH"), List.of("PUBLISHED_LINK_MISMATCH"));
       }
     }
-    String evidenceHash = hash(encode(ref.termRef() == null ? discovered : published));
+    if(external!=null)result=result.verifiedExternal(discovered.provider(),request.target().ordinal());
+    String evidenceHash = ref.termRef()==null ? evidenceHash(discovered,external) : hash(encode(published));
     if (result.conditional() && !AssessmentRules.COLUMN_VERSION.equals(rules)) rules = AssessmentRules.CODELIST_VERSION;
     var binding = new Binding(rules, scope, mirrorGeneration, generation, request, context,
         discovered, published, evidenceHash, result, expiresAt.toString(), selected == null ? null : selected.pinHash(), null);
@@ -609,7 +621,18 @@ public class DiscoveryAssessmentService {
       if (candidate.termRef() == null) {
         var currentCandidate = candidate(candidate, scope, true);
         if (!currentCandidate.expiresAt().isAfter(now())) throw stale();
-        currentEvidenceHash = hash(encode(currentCandidate.evidence()));
+        var evidence=currentCandidate.evidence();
+        ExternalCandidateEvidence external=null;
+        if(!OntopiaMirrorProvider.ID.equals(evidence.provider())){
+          external=external(candidate,scope,evidence,true);
+          if(external==null || selected==null || binding.csv()==null || !evidence.equals(binding.discovered())
+              || binding.result().evidence().stream().noneMatch(e->"EXTERNAL_RELEASE_VERIFIED".equals(e.code())
+                  && evidence.provider().equals(e.details().get("providerId"))))throw stale();
+          var currentMember=member(evidence.iri(),selected.view().catalog().publicationSetId());
+          if(!Objects.equals(currentMember,binding.published())
+              || currentMember!=null && !sameExternalRevision(currentMember,candidate,evidence))throw stale();
+        }
+        currentEvidenceHash = evidenceHash(evidence,external);
       } else {
         currentEvidenceHash = hash(encode(publication(candidate.termRef(), true,
             selected == null ? null : selected.view().catalog().publicationSetId())));
@@ -666,6 +689,52 @@ public class DiscoveryAssessmentService {
         .query((rs, n) -> new CandidateRow(new CandidateEvidence(rs.getString(1), rs.getString(2), rs.getString(3),
             rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7)), rs.getObject(8, OffsetDateTime.class).toInstant()))
         .optional().orElseThrow(() -> new NoSuchElementException("SEMANTIC_CANDIDATE_NOT_FOUND"));
+  }
+
+  private String evidenceHash(CandidateEvidence evidence,ExternalCandidateEvidence external){
+    return hash(encode(external==null?evidence:List.of(evidence,external.originHash())));
+  }
+
+  private ExternalCandidateEvidence external(CandidateRef ref,String scope,CandidateEvidence candidate,boolean reopening){
+    // A provisional page, an expired or incomplete search, and secondary declarations
+    // are never a source of receipts. Reopening an existing command may see ADOPTED.
+    return db.sql("""
+        select j.provider_policy::text,c.provenance::text,c.provider_name,c.provider_trust,c.content_bytes,c.ontology_rdf
+        from ouf_sem.discovery_request j join ouf_sem.discovery_candidate c using(request_id)
+        join ouf_sem.audit_event e on e.event_id=j.request_id and e.event_type='DISCOVERY_COMPLETED'
+          and e.resource_type='DISCOVERY_REQUEST' and e.resource_id=j.request_id::text and e.subject_ref=j.created_by_subject
+        where j.request_id=:request and c.candidate_id=:candidate and j.created_by_subject=:scope
+          and j.state='SUCCEEDED' and j.recovery_state='ACTIVE' and j.completed_at is not null
+          and (:reopening or c.adopted_artifact_id is null) and c.expires_at>clock_timestamp()
+          and c.gaps='[]'::jsonb and c.provenance is not null
+          and jsonb_exists(e.detail_json->'sourceProviderIds',c.provider_id)
+          and coalesce(j.provider_policy->'catalogWaits','{}'::jsonb)='{}'::jsonb
+          and not jsonb_exists(j.provider_policy,'continuationRequestId')
+          and not jsonb_exists(j.provider_policy,'localOnlyReason')
+          and not jsonb_exists(j.provider_policy,'noCandidateReason')
+        for share of c,j
+        """).param("request",ref.requestId()).param("candidate",ref.candidateId()).param("scope",scope)
+        .param("reopening",reopening).query((rs,n)->ExternalCandidateEvidence.read(sources,candidate,
+            readTree(rs.getString(1)),readTree(rs.getString(2)),rs.getString(3),rs.getString(4),
+            rs.getBytes(5),rs.getBytes(6))).optional().orElse(null);
+  }
+
+  private boolean sameExternalRevision(Publication publication,CandidateRef ref,CandidateEvidence candidate){
+    if(!candidate.contentHash().equals(publication.rdfHash()) || !candidate.type().equals(publication.artifactType()))
+      return false;
+    return db.sql("""
+        select exists(select from ouf_sem.revision_adoption b
+          join ouf_sem.immutable_semantic_snapshot s using(snapshot_id)
+          join ouf_sem.external_semantic_origin o using(origin_id)
+          join ouf_sem.discovery_candidate c on c.provider_id=o.provider_id and c.provider_name=o.provider_name
+            and c.provider_trust=o.provider_trust and c.canonical_uri=o.canonical_uri
+            and c.source_location=coalesce(s.adoption_source->>'sourceLocation',o.source_url)
+            and c.media_type=s.media_type and c.content_hash=s.content_hash and c.content_bytes=s.content_bytes
+            and c.ontology_sha256 is not distinct from s.ontology_sha256
+            and c.ontology_rdf is not distinct from s.ontology_rdf
+          where b.revision_id=:revision and o.artifact_id=:artifact and c.candidate_id=:candidate)
+        """).param("revision",publication.revisionId()).param("artifact",publication.artifactId())
+        .param("candidate",ref.candidateId()).query(Boolean.class).single();
   }
 
   private static boolean matchesMirror(CandidateEvidence candidate, Term term) {

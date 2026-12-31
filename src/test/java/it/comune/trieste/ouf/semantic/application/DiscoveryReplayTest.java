@@ -9,6 +9,30 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 class DiscoveryReplayTest {
+  @Test void residualReplayRoundTripsTheGenerationWithoutFallingBackToLegacy() throws Exception {
+    var db=mock(JdbcClient.class,RETURNS_DEEP_STUBS);
+    var discovery=mock(DiscoveryService.class);
+    var json=new ObjectMapper();
+    var jobs=spy(new DiscoveryJobService(db,discovery,List.of(),json));
+    var id=UUID.randomUUID();
+    var context=ExternalCandidateEvidenceTest.context("colore");
+    var key=ExternalCandidateEvidenceTest.fixture().at("/request/idempotencyKey").asText();
+    var languages=List.of("it");
+    var digest=DiscoveryJobService.hash(json.writeValueAsString(List.of("PROPERTY","colore",languages,context)));
+    var row=Map.<String,Object>of("request_id",id,"requested_artifact_type","PROPERTY","intent","colore",
+        "languages",json.writeValueAsString(languages),"request_fingerprint",digest,
+        "policy",json.writeValueAsString(Map.of("discoveryContext",context,
+            "requestFingerprint",Map.of("version",2,"sha256",digest))));
+    when(db.sql(contains("select request_id,request_fingerprint")).param("actor","actor")
+        .param("key",DiscoveryJobService.hash(key)).query().listOfRows()).thenReturn(List.of(row));
+    doReturn(Map.of("requestId",id)).when(jobs).status(id,"actor");
+    assertThat(jobs.request("PROPERTY","colore",languages,"actor",key,context)).containsEntry("requestId",id);
+    var legacy=new Context(null,List.of(),null,context.meaningTerms(),context.classTerms(),true);
+    assertThatThrownBy(()->jobs.request("PROPERTY","colore",languages,"actor",key,legacy))
+        .hasMessage("SEM_DISCOVERY_IDEMPOTENCY_CONFLICT");
+    verifyNoInteractions(discovery);
+  }
+
   @Test void v32ColumnAndFullSignedIdentitySurviveDrain() throws Exception {
     var db=mock(JdbcClient.class,RETURNS_DEEP_STUBS);
     var discovery=mock(DiscoveryService.class);

@@ -43,6 +43,15 @@ public enum DiscoverySourcePolicy {
     return chosen;
   }
 
+  static boolean adequate(SemanticDiscoveryProvider.Context context,List<java.util.Map<String,Object>> candidates){
+    if(context.origin()==null)return !candidates.isEmpty();
+    if(!DiscoveryLocalCatalog.specific(context))return false;
+    String intent=String.join(" ",context.meaningTerms()).replace('_',' ');
+    return candidates.stream().anyMatch(c->"PROPERTY".equals(c.get("type"))
+        && c.get("labels") instanceof java.util.Map<?,?> labels
+        && labels.values().stream().anyMatch(label->label instanceof String s && intent.equalsIgnoreCase(s)));
+  }
+
   static void afterResult(List<SemanticDiscoveryProvider> remaining,SemanticDiscoveryProvider source,boolean adequate){
     if(adequate && mirror(source))
       remaining.removeIf(p->p instanceof SemanticDiscoveryProvider.GatewayCatalog);
