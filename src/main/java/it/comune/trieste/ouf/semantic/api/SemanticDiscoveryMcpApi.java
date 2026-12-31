@@ -15,7 +15,8 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/api/internal/v1/semantic/discovery")
 public class SemanticDiscoveryMcpApi {
-  private static final int CANDIDATE_PAGE_BYTES=4096; // The remainder of 8 KiB is for the MCP result and navigation.
+  private static final int CANDIDATE_PAGE_BYTES=4096;
+  private static final int SINGLE_CANDIDATE_PAGE_BYTES=16384;
   private static final String CURSOR_SPACE="A".repeat(DiscoveryCandidateCursor.ENCODED_SIZE);
   private static final int DEFAULT_PAGE_LIMIT=16;
   private static final int MAX_PAGE_LIMIT=64;
@@ -175,7 +176,10 @@ public class SemanticDiscoveryMcpApi {
       if(options.includeState() && available)adoptable.add(candidate);
       more=i+1<rows.size();
       completePage(response,options,adoptable,more?CURSOR_SPACE:null);
-      boolean oversized=serialized(response).length>CANDIDATE_PAGE_BYTES;
+      int bytes=serialized(response).length;
+      if(options.compact() && items.size()==1 && bytes>SINGLE_CANDIDATE_PAGE_BYTES)
+        throw new IllegalStateException("SEM_DISCOVERY_PAGE_TOO_LARGE");
+      boolean oversized=bytes>CANDIDATE_PAGE_BYTES;
       if(oversized && items.size()>1) {
         items.removeLast();
         if(options.includeState() && available)adoptable.removeLast();

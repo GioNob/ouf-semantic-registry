@@ -112,7 +112,7 @@ class DiscoveryCandidatePageRuntimeTest {
         assertThat(remaining.candidates()).singleElement().satisfies(row->assertThat(row)
             .containsEntry("candidateId",legacy.getFirst().get("candidate_id"))
             .containsEntry("canonicalUri",uri).containsEntry("term","\u00e9".repeat(80))
-            .containsEntry("label",labelPrefix).containsEntry("truncatedFields",List.of("term","label")));
+            .containsEntry("label",label).containsEntry("truncatedFields",List.of("term")));
         db.sql("delete from ouf_sem.discovery_request where request_id=:request").param("request",afterUpgrade).update();
         assertThat(db.sql("select count(*) from ouf_sem.discovery_candidate_page_head where request_id=:request")
             .param("request",afterUpgrade).query(Long.class).single()).isZero();

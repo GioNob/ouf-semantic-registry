@@ -251,8 +251,9 @@ public final class RowModelOutbox {
       gateway.catalogChanged(canonical(JSON.valueToTree(notice(claim.event))).getBytes(UTF_8));
     } catch (RuntimeException failure) {
       var requested = RowModelFailure.retryAfter(failure);
-      var delay = RowModelFailure.backoff(claim.attempts);
-      if (requested != null && requested.compareTo(delay) > 0) delay = requested;
+      boolean supplied = failure instanceof RowModelGateway.Unavailable response && response.retryAfterSupplied;
+      var delay = requested != null && (supplied || requested.isPositive())
+          ? requested : RowModelFailure.backoff(claim.attempts);
       var next = clock.instant().plus(delay);
       var denial = failure instanceof RowModelGateway.Rejected rejected ? rejected.denial : null;
       String cause = denial != null ? "HELD_" + denial : RowModelFailure.code(failure);

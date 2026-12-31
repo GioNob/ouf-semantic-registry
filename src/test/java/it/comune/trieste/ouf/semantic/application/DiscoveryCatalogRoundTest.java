@@ -104,7 +104,7 @@ class DiscoveryCatalogRoundTest {
     when(machine.claim(job,false)).thenReturn(job);
     when(machine.lock(job)).thenReturn(true);
     when(machine.deadline(any())).thenReturn(due);
-    when(machine.admit(eq(job),anyList(),anyList(),eq(true))).thenAnswer(call->{
+    when(machine.admit(eq(job),anyList(),anyList(),anyBoolean())).thenAnswer(call->{
       String id=call.<List<String>>getArgument(1).getFirst();
       assertThat(admitted.add(id)).as("second admission of %s in the same round",id).isTrue();
       return new Lease(job,id,1);
@@ -222,5 +222,47 @@ class DiscoveryCatalogRoundTest {
     run(List.of(new Catalog("a",0,List.of(good,bad,brokenKey,brokenPublisher,brokenReason)),new Catalog("b",0,List.of())));
     verify(statement).param("invalid",4);
     verify(statement).param("count",1);
+  }
+
+  private it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider mirror(){
+    var mirror=mock(it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaMirrorProvider.class);
+    when(mirror.providerId()).thenReturn("ONTOPIA_MIRROR");
+    when(mirror.displayName()).thenReturn("ONTOPIA_MIRROR");
+    when(mirror.configurationIdentity()).thenReturn("mirror");
+    when(mirror.checkpointIdentity()).thenReturn("a".repeat(64));
+    when(mirror.enabled()).thenReturn(true);
+    when(mirror.eligible(any())).thenReturn(true);
+    return mirror;
+  }
+
+  @Test void mirrorIsConsultedButDoesNotContributeExternalCandidates() throws Exception {
+    var mirror=mirror();
+    var external=live("a");
+    when(mirror.searchWithNamespaceFilter(any(),any())).thenReturn(new NamespaceFilteredDiscoveryProvider.FilteredResult(
+        new SemanticDiscoveryProvider.SearchResult(List.of(term("ONTOPIA_MIRROR","local","HIGH")),0),0));
+    when(external.searchWithNamespaceFilter(any(),any())).thenReturn(new NamespaceFilteredDiscoveryProvider.FilteredResult(
+        new SemanticDiscoveryProvider.SearchResult(List.of(),0),0));
+    run(List.of(mirror,external),false,(scope,c)->MeaningAuthority.State.CURRENT);
+    verify(statement).param("count",0);
+    verify(statement).param(eq("diagnostics"),contains("NO_CREDIBLE_CANDIDATE"));
+    verify(statement).param("sources",json.writeValueAsString(List.of(mirror.providerId(),external.providerId())));
+  }
+  @Test void fullInventoryGroupsExternalDeclarationsWithoutTheLocalHit() throws Exception {
+    var providers=new ArrayList<SemanticDiscoveryProvider>();
+    for(int i=0;i<=16;i++){
+      String id=i==0?"ONTOPIA_MIRROR":"catalog-"+i;
+      NamespaceFilteredDiscoveryProvider provider=i==0?mirror():live(id);
+      var hits=new ArrayList<Candidate>();
+      for(int n=0;n<(i==0?1:16);n++)hits.add(term(id,n==0?"shared":"p"+i+"_"+n,"HIGH"));
+      when(provider.searchWithNamespaceFilter(any(),any())).thenReturn(new NamespaceFilteredDiscoveryProvider.FilteredResult(
+          new SemanticDiscoveryProvider.SearchResult(hits,0),0));
+      providers.add(provider);
+    }
+    run(providers,false,(scope,c)->MeaningAuthority.State.CURRENT);
+    verify(statement).param("count",241);
+    var payload=org.mockito.ArgumentCaptor.forClass(String.class);
+    verify(statement).param(eq("b"),payload.capture());
+    assertThat(payload.getValue()).doesNotContain("ONTOPIA_MIRROR");
+    assertThat(json.readTree(payload.getValue()).at("/0/provenance").size()).isEqualTo(16);
   }
 }

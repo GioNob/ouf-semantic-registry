@@ -59,23 +59,26 @@ public final class ProviderFailurePolicy {
   public static Decision http(int status, String retryAfter, Clock clock) {
     if(status<100 || status>599)return blocked("PROVIDER_UNKNOWN");
     boolean transientStatus=transientStatus(status);
-    Duration delay=Duration.ZERO;
-    if(transientStatus && retryAfter!=null) {
-      try {
-        String value=retryAfter.trim();
-        if(value.isEmpty() || value.length()>128)throw new IllegalArgumentException();
-        if(value.matches("[0-9]+")) {
-          try { delay=Duration.ofSeconds(Long.parseLong(value)); }
-          catch(NumberFormatException beyondRange) { delay=Duration.ofSeconds(Long.MAX_VALUE); }
-        }
-        else delay=Duration.between(clock.instant(),
-            ZonedDateTime.parse(value,DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
-        if(delay.isNegative())delay=Duration.ZERO;
-      }catch(RuntimeException invalid){
-        delay=Duration.ZERO; // A malformed hint cannot turn an outage into a refusal.
-      }
-    }
+    Duration delay=transientStatus?retryHint(retryAfter,clock).orElse(Duration.ZERO):Duration.ZERO;
     return new Decision(transientStatus?Kind.TRANSIENT:Kind.BLOCKED,"PROVIDER_HTTP_"+status,delay);
+  }
+
+  static java.util.Optional<Duration> retryHint(String retryAfter,Clock clock){
+    if(retryAfter==null)return java.util.Optional.empty();
+    try {
+      String value=retryAfter.trim();
+      if(value.isEmpty() || value.length()>128)return java.util.Optional.empty();
+      Duration delay;
+      if(value.matches("[0-9]+")) {
+        try { delay=Duration.ofSeconds(Long.parseLong(value)); }
+        catch(NumberFormatException beyondRange) { delay=Duration.ofSeconds(Long.MAX_VALUE); }
+      }
+      else delay=Duration.between(clock.instant(),
+          ZonedDateTime.parse(value,DateTimeFormatter.RFC_1123_DATE_TIME).toInstant());
+      return java.util.Optional.of(delay.isNegative()?Duration.ZERO:delay);
+    }catch(RuntimeException invalid){
+      return java.util.Optional.empty();
+    }
   }
 
   // Called only around the issuer HTTP send. Credential files and JSON parsing are outside this boundary.

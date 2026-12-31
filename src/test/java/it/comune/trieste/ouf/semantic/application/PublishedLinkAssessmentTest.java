@@ -180,7 +180,7 @@ class PublishedLinkAssessmentTest {
     audit.set("sourceProviderIds",policy.get("admittedProviderIds"));
     var job=rows("select j.request_id,j.created_by_subject");
     when(job.list()).thenReturn(List.of(new CsvDiscoveryProof.Search(UUID.randomUUID(),"scope",
-        "SUCCEEDED","ACTIVE",policy,audit,1,1,0,1,5)));
+        "SUCCEEDED","ACTIVE",policy,audit,1,1,0,1,0,5)));
     assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOf(RowModelRemote.Stale.class);
   }
@@ -309,7 +309,7 @@ class PublishedLinkAssessmentTest {
     var audit=JSON.createObjectNode().put("completedCandidateCount",1);
     audit.putArray("sourceProviderIds").add(provider);
     when(job.list()).thenReturn(List.of(new CsvDiscoveryProof.Search(query.candidate().requestId(),binding.scope(),
-        "SUCCEEDED","ACTIVE",policy,audit,1,1,0,0,5)));
+        "SUCCEEDED","ACTIVE",policy,audit,1,1,0,0,0,5)));
     var analysis=mock(JdbcClient.MappedQuerySpec.class);
     when(statement("select analysis_id from ouf_sem.discovery_assessment").query(String.class)).thenReturn(analysis);
     when(analysis.optional()).thenReturn(Optional.of(request.analysisId()));

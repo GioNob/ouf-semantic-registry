@@ -108,7 +108,7 @@ final class LiveCatalogHLazy {
   }
 
   private static boolean diagnosticUri(String value){
-    if(value.length()>512)return false;
+    if(!LiveCatalogProperties.fitsIri(value))return false;
     try{
       var uri=URI.create(value);
       return uri.getHost()!=null && uri.getRawQuery()==null && uri.getRawUserInfo()==null

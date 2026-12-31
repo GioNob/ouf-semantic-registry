@@ -497,10 +497,13 @@ public class SemanticDiscoveryMcpTest {
     var api=new SemanticDiscoveryMcpApi(verifier(),jobs,json);
     String cap="ouf.semantic.discovery.candidates";
     UUID id=UUID.randomUUID(), before=UUID.randomUUID(), oversized=UUID.randomUUID(), after=UUID.randomUUID();
-    String uri="https://fixture.test/"+"x".repeat(4096);
+    String uri="https://fixture.test/"+"x".repeat(2027);
+    var sources=java.util.stream.IntStream.range(0,16).mapToObj(i->Map.of(
+        "providerId","catalog-"+"x".repeat(22)+"%02d".formatted(i),"providerTrust","MEDIUM")).toList();
     var rows=List.of(
         Map.<String,Object>of("candidateId",before,"state","AVAILABLE"),
-        Map.<String,Object>of("candidateId",oversized,"canonicalUri",uri,"state","AVAILABLE"),
+        Map.<String,Object>of("candidateId",oversized,"canonicalUri",uri,"state","AVAILABLE",
+            "label",new String(Character.toChars(0x20000)).repeat(90),"provenance",sources),
         Map.<String,Object>of("candidateId",after,"state","AVAILABLE"));
     var snapshot=page(3,rows);
     var beforePosition=new CandidatePosition(7,before,snapshot.evidenceExpiresAt());
@@ -520,7 +523,7 @@ public class SemanticDiscoveryMcpTest {
     JsonNode second=json.valueToTree(api.candidates(next,request(next,cap,"candidates",Set.of(cap))));
     assertThat(second.required("candidates")).containsExactly(json.valueToTree(rows.get(1)));
     assertThat(second.required("adoptableCandidateIds")).containsExactly(json.valueToTree(oversized));
-    assertThat(json.writeValueAsBytes(second).length).isGreaterThan(4096);
+    assertThat(json.writeValueAsBytes(second).length).isBetween(4097,16384);
 
     byte[] end=body(cap,"READ",Map.of("requestId",id.toString(),"cursor",second.required("nextCursor").asText()));
     JsonNode third=json.valueToTree(api.candidates(end,request(end,cap,"candidates",Set.of(cap))));
@@ -600,5 +603,16 @@ public class SemanticDiscoveryMcpTest {
     assertThat(page.path("missingProviderIds")).containsExactly(json.valueToTree("second"));
     assertThat(page.path("allowedActions")).containsExactly(json.valueToTree("ADOPT_CANDIDATE"));
     assertThat(page.path("adoptableCandidateIds")).containsExactly(json.valueToTree(candidate));
+  }
+  @Test void compactSinglePageHasAHardCeiling() throws Exception {
+    var jobs=mock(DiscoveryJobService.class);
+    var api=new SemanticDiscoveryMcpApi(verifier(),jobs,json);
+    String cap="ouf.semantic.discovery.candidates";
+    UUID id=UUID.randomUUID();
+    var row=Map.<String,Object>of("candidateId",UUID.randomUUID(),"state","AVAILABLE","canonicalUri","x".repeat(16384));
+    when(jobs.candidatePage(eq(id),anyString(),eq(16),eq(true),isNull())).thenReturn(page(1,List.of(row)));
+    byte[] start=body(cap,"READ",Map.of("requestId",id.toString(),"projection","COMPACT","includeState",true));
+    var req=request(start,cap,"candidates",Set.of(cap));
+    assertThatIllegalStateException().isThrownBy(()->api.candidates(start,req)).withMessage("SEM_DISCOVERY_PAGE_TOO_LARGE");
   }
 }

@@ -451,7 +451,10 @@ public class DiscoveryService {
       }).toList());
     out.put("canonicalUri",uri);
     out.put("term",shortText(term,"term",truncated));
-    out.put("label",shortText(label,"label",truncated));
+    if(label.codePointCount(0,label.length())>ExternalCandidateEvidence.LABEL_LIMIT){
+      out.put("label",label.substring(0,label.offsetByCodePoints(0,ExternalCandidateEvidence.LABEL_LIMIT)));
+      truncated.add("label");
+    }else out.put("label",label);
     out.put("score",row.get("score"));
     out.put("state",row.get("adopted_artifact_id")==null?"AVAILABLE":"ADOPTED");
     if(!truncated.isEmpty())out.put("truncatedFields",truncated);
@@ -836,8 +839,6 @@ public class DiscoveryService {
       var traffic=new JobDiscoveryTraffic(db,transactions,capacity.forProvider(provider),recovery,lease);
       try{
         reading=readProvider(lease,provider,local,traffic);
-        if(reading.step().size()>64 || plan.completed().stream().mapToInt(Step::size).sum()+reading.step().size()>256)
-          throw new IllegalArgumentException("candidate bound");
       }catch(JobDiscoveryTraffic.Stale stale){
         throw stale;
       }catch(MeaningAuthority.Denial denial){
@@ -1186,6 +1187,7 @@ public class DiscoveryService {
     var groups=new LinkedHashMap<Identity,List<Map<String,Object>>>();
     assertions.stream().sorted(Comparator.comparingInt(c->priority.indexOf(c.get("provider")))).forEach(c->
         groups.computeIfAbsent(new Identity((String)c.get("uri"),(String)c.get("type")),k->new ArrayList<>()).add(c));
+    if(groups.size()>256)throw new IllegalArgumentException("candidate bound");
     var candidates=new ArrayList<Map<String,Object>>();
     for(var declarations:groups.values()){
       var primary=new LinkedHashMap<>(declarations.getFirst());
@@ -1199,14 +1201,22 @@ public class DiscoveryService {
     return candidates;
   }
 
-  private List<Map<String,Object>> candidates(List<Step> steps){
+  private List<Map<String,Object>> candidates(Job job,List<Step> steps){
     var priority=sourcePolicy.select(providers).stream().map(SemanticDiscoveryProvider::providerId).toList();
-    return mergeCandidates(steps.stream().flatMap(step->step.candidates().stream()).toList(),priority);
+    boolean external=discoveryContext(job.row().get("provider_policy")).origin()!=null;
+    var assertions=new ArrayList<Map<String,Object>>();
+    int limit=external?LiveCatalogRegistry.MAX_CATALOGS*LiveCatalogRegistry.MAX_RESULTS:priority.size()*64;
+    for(var step:steps){
+      if(external && DiscoverySourcePolicy.mirrorId(step.provider()))continue;
+      if(step.size()>limit-assertions.size())throw new IllegalArgumentException("declaration bound");
+      assertions.addAll(step.candidates());
+    }
+    return mergeCandidates(assertions,priority);
   }
 
   private void preview(Job job,List<Step> steps){
     if(!db.sql("select ouf_sem.finish_discovery_job(?,?,'PREVIEW',null,cast(? as jsonb),null)")
-        .param(job.id()).param(job.generation()).param(write(candidates(steps))).query(Boolean.class).single())
+        .param(job.id()).param(job.generation()).param(write(candidates(job,steps))).query(Boolean.class).single())
       throw new JobDiscoveryTraffic.Stale();
   }
 
@@ -1215,7 +1225,7 @@ public class DiscoveryService {
   }
 
   private void publish(Job job,List<Step> steps){
-    var candidates=candidates(steps);
+    var candidates=candidates(job,steps);
     var priority=sourcePolicy.select(providers).stream().map(SemanticDiscoveryProvider::providerId).toList();
     steps.sort(Comparator.comparingInt(s->priority.indexOf(s.provider())));
     var sources=new ArrayList<String>();
@@ -1232,7 +1242,8 @@ public class DiscoveryService {
       if(!step.unavailable())sources.add(step.provider());
     }
     var diagnostics=new LinkedHashMap<String,Object>();
-    if(discoveryContext(job.row().get("provider_policy")).origin()!=null && steps.stream().anyMatch(step->
+    boolean external=discoveryContext(job.row().get("provider_policy")).origin()!=null;
+    if(external && steps.stream().anyMatch(step->
         step.rejected() || step.diagnostics()!=null &&
         truncated(step.diagnostics().code()))){
       diagnostics.put("noCandidateReason","SEARCH_INCOMPLETE");
@@ -1246,9 +1257,9 @@ public class DiscoveryService {
       if(searchDiagnostics.values().stream().anyMatch(item->"CANDIDATE_FETCH_DENIED".equals(item.code())))
         diagnostics.put("noCandidateReason","CANDIDATE_FETCH_DENIED");
       else if(fetchDenied==0 && invalid==0 && bound==0
-          && searchDiagnostics.values().stream().anyMatch(item->NO_CANDIDATE.equals(item.code()))
+          && (external || searchDiagnostics.values().stream().anyMatch(item->NO_CANDIDATE.equals(item.code())))
           && searchDiagnostics.values().stream().allMatch(item->NO_CANDIDATE.equals(item.code())
-              || OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(item.code())))
+              || "IRI_TOO_LONG".equals(item.code()) || OntopiaMirrorProvider.SNAPSHOT_UNAVAILABLE.equals(item.code())))
         diagnostics.put("noCandidateReason",NO_CANDIDATE);
     }
     if(!publish(job.id(),job.generation(),job.actor(),write(candidates),candidates.size(),invalid,bound,fetchDenied,

@@ -226,6 +226,12 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
               diagnostics==null?List.of():diagnostics.lowConfidence())
           :new SearchDiagnostics(diagnostics.code(),diagnostics.explanation()+" "+note,calls.sent(),diagnostics.lowConfidence());
     }
+    if(calls.oversizedIris>0){
+      String note="IRI_TOO_LONG: "+calls.oversizedIris+" risultati oltre 2048 byte UTF-8.";
+      diagnostics=diagnostics==null || diagnostics.code()==null || DiscoveryLexicalRanking.NO_CANDIDATE.equals(diagnostics.code())
+          ?new SearchDiagnostics("IRI_TOO_LONG",note,calls.sent(),diagnostics==null?List.of():diagnostics.lowConfidence())
+          :new SearchDiagnostics(diagnostics.code(),diagnostics.explanation()+" "+note,calls.sent(),diagnostics.lowConfidence());
+    }
     return new FilteredResult(new SearchResult(candidates,denied,invalid+calls.invalidBindings+evidence.invalidText(),bound,diagnostics),
         namespaceExcluded+evidence.namespaceExcluded(),excludedNamespaces);
   }
@@ -238,7 +244,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
   private final class QueryCalls implements LiveCatalogHLazy.Queries {
     private final Instant deadline;
     private final DiscoveryTraffic traffic;
-    private int sent, invalidBindings;
+    private int sent, invalidBindings, oversizedIris;
 
     QueryCalls(Instant deadline,DiscoveryTraffic traffic){this.deadline=deadline;this.traffic=traffic;}
 
@@ -277,8 +283,13 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
           // Validate the entire binding before ranking, namespace accounting or another GET.
           var accepted=json.createArrayNode();
           for(var row:root.path("results").path("bindings")){
-            if(DiscoveryText.valid(row))accepted.add(row);
-            else invalidBindings++;
+            if(!DiscoveryText.valid(row)){invalidBindings++;continue;}
+            String key=row.has("resource")?"resource":row.has("k")?"k":"p";
+            if(!LiveCatalogProperties.fitsIri(row.path(key).path("value").asText(""))){
+              oversizedIris++;
+              continue;
+            }
+            accepted.add(row);
           }
           return accepted;
         }
@@ -310,7 +321,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
   }
 
   private String diagnosticNamespace(String resource){
-    if(resource.length()>2048)return null;
+    if(!LiveCatalogProperties.fitsIri(resource))return null;
     URI uri;
     try {uri=URI.create(resource);}
     catch(IllegalArgumentException invalid){return null;}

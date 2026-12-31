@@ -60,6 +60,15 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
 
   @Test @org.springframework.transaction.annotation.Transactional
   void proofSurvivesRestartAnd26HoursButNeverCertifiesMissingPagesOrCancelledJobs() throws Exception {
+    absence(false);
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void absenceRequiresRenewingOnlyExpiredNegatives() throws Exception {
+    absence(true);
+  }
+
+  private void absence(boolean withCandidate) throws Exception {
     var query=((com.fasterxml.jackson.databind.node.ObjectNode)CsvDiscoveryProofTest.fixture().get("completeQuery"))
         .put("tenantId",TENANT);
     var set=id(query.get("publicationSetId").asText());
@@ -96,9 +105,14 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     db.update("""
         insert into ouf_sem.audit_event(event_id,event_type,subject_ref,resource_type,resource_id,detail_json)
         select request_id,'DISCOVERY_COMPLETED',created_by_subject,'DISCOVERY_REQUEST',request_id::text,
-          '{"completedCandidateCount":0,"sourceProviderIds":["ONTOPIA_MIRROR","catalog-a"]}'::jsonb
+          jsonb_build_object('completedCandidateCount',cast(? as integer),
+            'sourceProviderIds','["ONTOPIA_MIRROR","catalog-a"]'::jsonb)
         from ouf_sem.discovery_request where request_id=?
-        """,job);
+        """,withCandidate?1:0,job);
+    if(withCandidate){
+      negativeReceipts(job,restarted,body,reader);
+      return;
+    }
     assertThat(read(restarted.csvProof(body,reader))).isEqualTo(JSON.createObjectNode()
         .put("requestHash",hash(query)).put("complete",true));
     db.update("update ouf_sem.discovery_request set provider_policy=provider_policy-'publicationSetId' where request_id=?",job);
@@ -1028,5 +1042,36 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     assertThat(old.phase()).isEqualTo(RowModelCatalog.Phase.BLOCKED);
     assertThat(db.queryForObject("select count(*) from ouf_sem.row_model_catalog_load where tenant_id=?",
         Integer.class, TENANT)).isZero();
+  }
+  private void negativeReceipts(UUID job,DiscoveryAssessmentService restarted,byte[] body,RowModelRemote.Authority reader)
+      throws Exception {
+    var candidate=UUID.randomUUID();
+    var iri=ExternalCandidateEvidenceTest.IRI;
+    var rdf=ExternalCandidateEvidenceTest.RDF;
+    var digest=DiscoveryJobService.hash(rdf);
+    db.update("""
+        insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,provider_name,canonical_uri,source_location,
+          artifact_type,provider_trust,score,normalized_payload,content_bytes,content_hash,media_type,expires_at)
+        values(?,?,'catalog-a','A',?,?,'PROPERTY','HIGH',0.9,'{}',?,?,'text/turtle',clock_timestamp()+interval '1 hour')
+        """,candidate,job,iri,iri,rdf.getBytes(java.nio.charset.StandardCharsets.UTF_8),digest);
+    assertThatThrownBy(()->restarted.csvProof(body,reader)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    String pin="sha256:"+"9".repeat(64);
+    db.update("""
+        insert into ouf_sem.row_model_pin_locator(tenant_id,source_id,profile_hash,profile_id,profile_version,practice_ref,pin_version,pin_hash)
+        values(?,?,?,?,1,?,1,?)
+        """,TENANT,key(),ANALYSIS,UUID.randomUUID(),UUID.randomUUID(),pin);
+    var binding=json.writeValueAsString(Map.of("request",Map.of("candidate",Map.of("requestId",job,"candidateId",candidate)),
+        "pinHash",pin,"context",Map.of("catalogHash",ANALYSIS),
+        "discovered",Map.of("contentHash",digest,"provider","catalog-a","iri",iri)));
+    for(int seconds:List.of(-1,900)){
+      db.update("""
+          insert into ouf_sem.discovery_assessment(assess_ref,scope_ref,analysis_id,verdict,binding,binding_hash,expires_at)
+          select ?,?,?,'INCOMPATIBLE',b,encode(public.digest(convert_to(b::text,'UTF8'),'sha256'),'hex'),
+            clock_timestamp()+?*interval '1 second' from (select cast(? as jsonb) b) input
+          """,UUID.randomUUID(),SemanticDiscoveryDelegation.jobSubject(HUMAN,json),ANALYSIS,seconds,binding);
+      if(seconds<0)assertThatThrownBy(()->restarted.csvProof(body,reader)).isInstanceOfSatisfying(GovernanceService.Conflict.class,
+          e->assertThat(e.reason()).isEqualTo("ASSESS_RECEIPT_EXPIRED"));
+      else assertThat(read(restarted.csvProof(body,reader)).path("complete").asBoolean()).isTrue();
+    }
   }
 }

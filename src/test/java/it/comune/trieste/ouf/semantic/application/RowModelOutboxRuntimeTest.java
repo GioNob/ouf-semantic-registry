@@ -274,4 +274,13 @@ class RowModelOutboxRuntimeTest {
         select last_error from ouf_sem.row_model_catalog_outbox where tenant_id=? and epoch=2
         """,String.class,tenant)).isEqualTo("HELD_REVOKED");
   }
+  @Test void shortProviderDelayWinsAcrossRestart(){
+    doThrow(new RowModelGateway.Unavailable(Duration.ofSeconds(2),"HTTP_503")).doNothing()
+        .when(gateway).catalogChanged(any());
+    restart(0).deliver(gateway,release(2).revision());
+    restart(1).deliver(gateway,release(2).revision());
+    assertThat(state()).isEqualTo("READY/1");
+    restart(2).deliver(gateway,release(2).revision());
+    assertThat(state()).isEqualTo("ACKED/2");
+  }
 }

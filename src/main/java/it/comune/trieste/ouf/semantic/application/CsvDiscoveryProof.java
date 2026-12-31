@@ -42,7 +42,7 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
   }
 
   record Search(UUID id,String scope,String state,String recovery,JsonNode policy,JsonNode audit,
-                long head,long live,long excluded,long unchecked,long retry) {}
+                long head,long live,long excluded,long unchecked,long expired,long retry) {}
 
   // A single statement reads the worker's publication, page head and every surviving candidate.
   // Neither a cursor supplied by MCP nor a new job under another subject can prove completeness.
@@ -50,7 +50,7 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
     var jobs=db.sql("""
         select j.request_id,j.created_by_subject,j.state,j.recovery_state,
           (j.provider_policy-'completedSteps')::text,e.detail_json::text,coalesce(h.candidate_count,0),
-          counts.live,j.rdf_invalid_count+j.rdf_bound_count+j.fetch_denied_count,counts.unchecked,
+          counts.live,j.rdf_invalid_count+j.rdf_bound_count+j.fetch_denied_count,counts.unchecked,counts.expired,
           case when isfinite(j.next_attempt_at) then ceil(extract(epoch from j.next_attempt_at-clock_timestamp())) end
         from ouf_sem.discovery_request j
         left join ouf_sem.audit_event e on j.completed_at is not null and e.event_id=j.request_id
@@ -64,19 +64,23 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
               and a.binding #>> '{request,candidate,requestId}'=j.request_id::text
           )
           select count(*) filter(where c.expires_at>clock_timestamp()) live,
-            count(*) filter(where c.adopted_artifact_id is not null or not exists(
-              select from receipts a join ouf_sem.row_model_pin_locator pin
+            count(*) filter(where c.adopted_artifact_id is not null or negative.valid_until is null
+              or exists(select from receipts where verdict='FIT')
+              or (select count(distinct (analysis_id,binding->'context',binding->>'pinHash')) from receipts)>1
+            ) unchecked,
+            count(*) filter(where negative.valid_until<=clock_timestamp()) expired
+          from ouf_sem.discovery_candidate c
+          cross join lateral (
+              select max(a.expires_at) valid_until from receipts a join ouf_sem.row_model_pin_locator pin
                 on pin.tenant_id=:tenant and pin.pin_hash=a.binding->>'pinHash'
               where a.binding #>> '{request,candidate,candidateId}'=c.candidate_id::text
                 and a.binding #>> '{context,catalogHash}'=:catalog
                 and a.binding #>> '{discovered,contentHash}'=c.content_hash
                 and a.binding #>> '{discovered,provider}'=c.provider_id
                 and a.binding #>> '{discovered,iri}'=c.canonical_uri
-                and a.verdict='INCOMPATIBLE' and a.expires_at>clock_timestamp()
-            ) or exists(select from receipts where verdict='FIT')
-              or (select count(distinct (analysis_id,binding->'context',binding->>'pinHash')) from receipts)>1
-            ) unchecked
-          from ouf_sem.discovery_candidate c where c.request_id=j.request_id and :absence
+                and a.verdict='INCOMPATIBLE'
+          ) negative
+          where c.request_id=j.request_id and :absence
         ) counts on true
         where j.requested_artifact_type='PROPERTY'
           and j.provider_policy #>> '{discoveryContext,origin,tenantId}'=:tenant
@@ -87,7 +91,7 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
         .param("catalog",current.hash().substring(7)).param("request",candidate==null?null:candidate.requestId())
         .query((rs,n)->new Search(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getString(4),
             document(rs.getString(5)),rs.getString(6)==null?null:document(rs.getString(6)),
-            rs.getLong(7),rs.getLong(8),rs.getLong(9),rs.getLong(10),rs.getLong(11))).list();
+            rs.getLong(7),rs.getLong(8),rs.getLong(9),rs.getLong(10),rs.getLong(11),rs.getLong(12))).list();
     if(jobs.size()!=1)throw new SecurityException();
     var job=jobs.getFirst();
     var policy=job.policy();
@@ -146,6 +150,7 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
     }
     for(var diagnostic:p.path("searchDiagnostics"))
       if(DiscoveryService.truncated(diagnostic.path("code").asText()))throw new Wait(job.retry());
+    if(job.expired()>0)throw DiscoveryAssessmentService.expired();
   }
 
   byte[] complete(){

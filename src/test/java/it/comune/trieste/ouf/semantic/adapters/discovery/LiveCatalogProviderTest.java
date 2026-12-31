@@ -486,4 +486,23 @@ class LiveCatalogProviderTest {
     assertThat(result.candidates()).hasSize(1);
     catalog.verifyFetches(VALID,1);
   }
+  @Test void overlongPropertyIsSkippedBeforeFetchingWithoutHidingOtherHits(){
+    String longIri=TEST_NAMESPACE+"x".repeat(2049-TEST_NAMESPACE.length());
+    var f=new LiveCatalogFetchFixture(1,longIri,VALID);
+    f.describe(VALID,"<"+VALID+"> a <urn:property> .");
+    var result=f.provider.searchWithNamespaceFilter(property);
+    f.verifyFetches(longIri,0);
+    assertThat(result.fetched().candidates()).extracting(Candidate::canonicalUri).containsExactly(VALID);
+    assertThat(result.fetched().diagnostics().code()).isEqualTo("IRI_TOO_LONG");
+    assertThat(result.namespaceExcluded()).isZero();
+  }
+  @Test void propertyAtTheByteLimitReachesFetchAndEvidence(){
+    String iri=TEST_NAMESPACE+"x".repeat(2048-TEST_NAMESPACE.length());
+    var f=new LiveCatalogFetchFixture(1,iri);
+    f.describe(iri,"<"+iri+"> a <urn:property> .");
+    var result=f.provider.searchWithNamespaceFilter(property);
+    assertThat(result.fetched().candidates()).extracting(Candidate::canonicalUri).containsExactly(iri);
+    assertThat(f.provider.admitsEvidence(f.provider.displayName(),"HIGH",iri)).isTrue();
+    assertThat(f.provider.admitsEvidence(f.provider.displayName(),"HIGH",iri+"x")).isFalse();
+  }
 }

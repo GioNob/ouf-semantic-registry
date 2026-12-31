@@ -13,6 +13,8 @@ import org.springframework.context.annotation.Configuration;
 
 @Configuration(proxyBeanMethods = false)
 public class LiveCatalogRegistry {
+  public static final int MAX_CATALOGS=16;
+  public static final int MAX_RESULTS=16;
   private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(LiveCatalogRegistry.class);
   @ConfigurationProperties("ouf.semantic.providers")
   public record Settings(List<LiveCatalogProperties> catalogs){
@@ -22,7 +24,7 @@ public class LiveCatalogRegistry {
       var paths=new HashSet<String>();
       int total=0;
       for(var entry:catalogs){
-        if(!ids.add(entry.id()) || ids.size()>16 || (total+=entry.concurrency())>24
+        if(!ids.add(entry.id()) || ids.size()>MAX_CATALOGS || (total+=entry.concurrency())>24
             || !paths.add(entry.searchPath()) || !paths.add(entry.fetchPath())
             || !"https".equals(entry.gatewayBaseUrl().getScheme())
             || !catalogs.getFirst().gatewayBaseUrl().equals(entry.gatewayBaseUrl()))

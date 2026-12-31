@@ -677,4 +677,30 @@ public class RowModelGatewayClientTest {
           .hasRootCauseMessage("PROVIDER_RESPONSE_TOO_LARGE");
     }
   }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"108000,108000,true","2,2,true","0,0,true","invalid,0,false"})
+  void notificationKeeps503WhenCancellingTheBodyFailsTheExchange(String hint,long seconds,boolean supplied) {
+    var gateway=recordingGateway(new java.util.ArrayList<>());
+    var client=mock(java.net.http.HttpClient.class);
+    var info=mock(HttpResponse.ResponseInfo.class);
+    when(info.statusCode()).thenReturn(503);
+    when(info.headers()).thenReturn(java.net.http.HttpHeaders.of(
+        java.util.Map.of("Retry-After",java.util.List.of(hint)),(k,v)->true));
+    when(client.sendAsync(any(),org.mockito.ArgumentMatchers.<HttpResponse.BodyHandler<byte[]>>any())).thenAnswer(call->{
+      HttpResponse.BodyHandler<byte[]> handler=call.getArgument(1);
+      var future=new java.util.concurrent.CompletableFuture<HttpResponse<byte[]>>();
+      handler.apply(info).onSubscribe(new java.util.concurrent.Flow.Subscription(){
+        public void request(long n){}
+        public void cancel(){future.cancel(false);}
+      });
+      return future;
+    });
+    org.springframework.test.util.ReflectionTestUtils.setField(gateway,"http",client);
+    assertThatThrownBy(()->gateway.catalogChanged(new byte[0])).isInstanceOfSatisfying(RowModelGateway.Unavailable.class,
+        e->{
+          assertThat(e.getMessage()).isEqualTo("HTTP_503");
+          assertThat(e.retryAfter).isEqualTo(Duration.ofSeconds(seconds));
+          assertThat(e.retryAfterSupplied).isEqualTo(supplied);
+        });
+  }
 }

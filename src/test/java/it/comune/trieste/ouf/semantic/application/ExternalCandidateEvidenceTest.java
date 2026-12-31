@@ -157,4 +157,12 @@ class ExternalCandidateEvidenceTest {
     assertThatThrownBy(()->MeaningAuthority.require(owner,"scope",context)).hasMessage("MEANING_ORIGIN_DENIED");
     assertThatThrownBy(()->MeaningAuthority.require(null,"scope",context)).hasMessage("MEANING_ORIGIN_DENIED");
   }
+  @Test void proofPreservesFullSizeUnicodePropertyAndLabel(){
+    var iri=IRI+"x".repeat(2048-IRI.length());
+    var label=new String(Character.toChars(0x20000)).repeat(90);
+    var rdf=RDF.replace(IRI,iri).replace("\"Colore\"","\""+label+"\"");
+    var candidate=new CandidateEvidence(iri,"PROPERTY",PROVIDER,iri,"text/turtle",DiscoveryJobService.hash(rdf),null);
+    var display=ExternalCandidateEvidence.display(candidate,rdf.getBytes(java.nio.charset.StandardCharsets.UTF_8),NAME);
+    assertThat(display.label()).isEqualTo(label);
+  }
 }

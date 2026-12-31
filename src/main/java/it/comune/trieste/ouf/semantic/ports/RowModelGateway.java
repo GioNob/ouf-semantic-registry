@@ -52,6 +52,7 @@ public interface RowModelGateway {
 
   final class Unavailable extends RuntimeException {
     public final Duration retryAfter;
+    public final boolean retryAfterSupplied;
     public final String route;
     public Unavailable(Duration retryAfter) { this(retryAfter, null); }
     /** The code is safe to log, never issuer or recipient content. */
@@ -59,7 +60,11 @@ public interface RowModelGateway {
       this(retryAfter, code, "EVIDENCE");
     }
     public Unavailable(Duration retryAfter, String code, String route) {
+      this(retryAfter,code,route,retryAfter.isPositive());
+    }
+    public Unavailable(Duration retryAfter,String code,String route,boolean retryAfterSupplied) {
       super(code);
+      this.retryAfterSupplied=retryAfterSupplied;
       this.route = route;
       this.retryAfter = retryAfter;
     }

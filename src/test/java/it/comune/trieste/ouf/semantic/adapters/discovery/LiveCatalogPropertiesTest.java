@@ -95,4 +95,13 @@ class LiveCatalogPropertiesTest {
   void rejectsInvalidConfigurationAtStartup(String setting){
     context.withPropertyValues(PROPERTY+setting).run(ctx->assertThat(ctx).hasFailed());
   }
+  @Test void propertyLimitCountsUtf8BytesIncludingNamespace(){
+    context.run(ctx->{
+      var cfg=ctx.getBean(LiveCatalogRegistry.Settings.class).catalogs().getFirst();
+      String iri="https://example.test/"+"\u00e8".repeat(1013)+"x";
+      assertThat(iri.getBytes(java.nio.charset.StandardCharsets.UTF_8)).hasSize(2048);
+      assertThat(cfg.admits(iri)).isTrue();
+      assertThat(cfg.admits(iri+"a")).isFalse();
+    });
+  }
 }

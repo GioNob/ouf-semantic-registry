@@ -109,7 +109,7 @@ class CsvDiscoveryProofTest {
     policy.putArray("admittedProviderIds").add("ONTOPIA_MIRROR").add("catalog-a");
     var audit=JSON.createObjectNode().put("completedCandidateCount",0);
     audit.set("sourceProviderIds",policy.get("admittedProviderIds"));
-    var job=new CsvDiscoveryProof.Search(UUID.randomUUID(),"scope","SUCCEEDED","ACTIVE",policy,audit,0,0,0,0,5);
+    var job=new CsvDiscoveryProof.Search(UUID.randomUUID(),"scope","SUCCEEDED","ACTIVE",policy,audit,0,0,0,0,0,5);
     assertThatThrownBy(()->query.requireComplete(query.publicationSetId(),job)).isInstanceOf(RowModelRemote.Stale.class);
     policy.put("localOnlyReason","LIVE_TERMS_OR_CATALOG_UNAVAILABLE");
     assertThatThrownBy(()->query.requireComplete(query.publicationSetId(),job)).isInstanceOf(RowModelRemote.Stale.class);
@@ -122,16 +122,16 @@ class CsvDiscoveryProofTest {
     policy.putArray("admittedProviderIds").add("ONTOPIA_MIRROR").add("catalog-a");
     var audit=JSON.createObjectNode().put("completedCandidateCount",0);
     audit.set("sourceProviderIds",policy.get("admittedProviderIds"));
-    var job=new CsvDiscoveryProof.Search(UUID.randomUUID(),"scope","SUCCEEDED","ACTIVE",policy,audit,0,0,0,0,5);
+    var job=new CsvDiscoveryProof.Search(UUID.randomUUID(),"scope","SUCCEEDED","ACTIVE",policy,audit,0,0,0,0,0,5);
     query.requireComplete(current,job);
     policy.putObject("catalogStates").put("ONTOPIA_MIRROR","ANSWERED").put("catalog-a","WAITING");
     assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     policy.remove("catalogStates");
     audit.put("completedCandidateCount",2);
     for(var incomplete:List.of(
-        new CsvDiscoveryProof.Search(job.id(),"scope","SUCCEEDED","ACTIVE",policy,audit,2,1,0,0,5),
-        new CsvDiscoveryProof.Search(job.id(),"scope","SUCCEEDED","ACTIVE",policy,audit,2,2,1,0,5),
-        new CsvDiscoveryProof.Search(job.id(),"scope","SUCCEEDED","ACTIVE",policy,audit,2,2,0,1,5)))
+        new CsvDiscoveryProof.Search(job.id(),"scope","SUCCEEDED","ACTIVE",policy,audit,2,1,0,0,0,5),
+        new CsvDiscoveryProof.Search(job.id(),"scope","SUCCEEDED","ACTIVE",policy,audit,2,2,1,0,0,5),
+        new CsvDiscoveryProof.Search(job.id(),"scope","SUCCEEDED","ACTIVE",policy,audit,2,2,0,1,0,5)))
       assertThatThrownBy(()->query.requireComplete(current,incomplete)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     audit.put("completedCandidateCount",0);
     policy.putArray("missingProviderIds").add("catalog-a");
@@ -158,9 +158,20 @@ class CsvDiscoveryProofTest {
     audit.put("completedCandidateCount",0).putArray("sourceProviderIds").add("ONTOPIA_MIRROR");
     assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     assertThatThrownBy(()->query.requireComplete(current,new CsvDiscoveryProof.Search(job.id(),"scope","CANCELLED",
-        "CANCELLED",policy,audit,0,0,0,0,5))).isInstanceOf(SecurityException.class);
+        "CANCELLED",policy,audit,0,0,0,0,0,5))).isInstanceOf(SecurityException.class);
     assertThatThrownBy(()->query.requireComplete(current,new CsvDiscoveryProof.Search(job.id(),"scope","PENDING",
-        "RETRY_WAIT",policy,audit,0,0,0,0,900))).isInstanceOfSatisfying(CsvDiscoveryProof.Wait.class,
+        "RETRY_WAIT",policy,audit,0,0,0,0,0,900))).isInstanceOfSatisfying(CsvDiscoveryProof.Wait.class,
             wait->assertThat(wait.seconds).isEqualTo(900));
+  }
+  @Test void expiredNegativeRequiresReassessment() throws Exception {
+    var query=parse((ObjectNode)fixture().get("completeQuery"));
+    var current=query.publicationSetId();
+    var policy=JSON.createObjectNode().put("publicationSetId",current.toString());
+    policy.putArray("admittedProviderIds").add("ONTOPIA_MIRROR").add("catalog-a");
+    var audit=JSON.createObjectNode().put("completedCandidateCount",1);
+    audit.set("sourceProviderIds",policy.get("admittedProviderIds"));
+    var job=new CsvDiscoveryProof.Search(UUID.randomUUID(),"scope","SUCCEEDED","ACTIVE",policy,audit,1,1,0,0,1,5);
+    assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOfSatisfying(GovernanceService.Conflict.class,
+        e->assertThat(e.reason()).isEqualTo("ASSESS_RECEIPT_EXPIRED"));
   }
 }

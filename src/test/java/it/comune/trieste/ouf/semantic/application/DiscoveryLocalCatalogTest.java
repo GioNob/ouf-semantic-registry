@@ -121,4 +121,21 @@ class DiscoveryLocalCatalogTest {
     assertThat(result.getFirst()).containsEntry("provider","a").containsEntry("otherDeclarations",List.of(second));
     assertThat(result.getLast()).containsEntry("type","PROPERTY");
   }
+  @Test void distinctCandidateBoundIsAppliedAfterGrouping(){
+    var rows=new ArrayList<Map<String,Object>>();
+    for(int i=0;i<257;i++)rows.add(Map.of("provider","a","name","A","trust","HIGH","source","s",
+        "hash","h","uri","urn:"+i,"type","PROPERTY"));
+    assertThatIllegalArgumentException().isThrownBy(()->DiscoveryService.mergeCandidates(rows,List.of("a")));
+    rows.set(256,rows.getFirst());
+    assertThat(DiscoveryService.mergeCandidates(rows,List.of("a"))).hasSize(256);
+  }
+
+  @Test void compactLabelKeepsNinetyUnicodeCharacters() throws Exception {
+    var mapper=new com.fasterxml.jackson.databind.ObjectMapper();
+    var service=new DiscoveryService(null,List.of(),null,mapper,null);
+    var label=new String(Character.toChars(0x20000)).repeat(90);
+    Map<String,Object> page=org.springframework.test.util.ReflectionTestUtils.invokeMethod(service,"compactCandidate",
+        Map.of("canonical_uri","urn:x","labels",mapper.writeValueAsString(Map.of("it",label))),List.of("it"));
+    assertThat(page).containsEntry("label",label).doesNotContainKey("truncatedFields");
+  }
 }

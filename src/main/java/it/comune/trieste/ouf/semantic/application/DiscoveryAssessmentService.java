@@ -734,7 +734,7 @@ public class DiscoveryAssessmentService {
     });
   }
 
-  private static GovernanceService.Conflict expired() {
+  static GovernanceService.Conflict expired() {
     return new GovernanceService.Conflict(STALE, "ASSESS_RECEIPT_EXPIRED");
   }
 

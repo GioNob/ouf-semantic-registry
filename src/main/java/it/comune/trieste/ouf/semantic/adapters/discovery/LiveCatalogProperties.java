@@ -30,7 +30,7 @@ public record LiveCatalogProperties(
         || !route(searchPath) || !route(fetchPath) || searchPath.equals(fetchPath)
         || !timeout(connectTimeout) || !timeout(requestTimeout)
         || maxRequestBytes<1 || maxRequestBytes>65536 || maxResponseBytes<1 || maxResponseBytes>8388608
-        || maxCandidates<1 || maxCandidates>16 || concurrency<1 || concurrency>16)
+        || maxCandidates<1 || maxCandidates>LiveCatalogRegistry.MAX_RESULTS || concurrency<1 || concurrency>16)
       throw new IllegalArgumentException("Invalid live catalog configuration");
     if (namespacePrefixes == null || namespacePrefixes.isEmpty() || namespacePrefixes.size() > 32
         || new HashSet<>(namespacePrefixes).size() != namespacePrefixes.size()
@@ -55,7 +55,7 @@ public record LiveCatalogProperties(
 
   private static boolean validPrefix(String prefix) {
     if (prefix == null || !(prefix.endsWith("/") || prefix.endsWith("#"))
-        || prefix.codePointCount(0, prefix.length()) > 2048
+        || !fitsIri(prefix)
         || prefix.codePoints().anyMatch(c -> Character.isISOControl(c)
             || (c >= 0xD800 && c <= 0xDFFF))) return false;
     try {
@@ -72,18 +72,23 @@ public record LiveCatalogProperties(
         && ("https".equals(iri.getScheme()) || "http".equals(iri.getScheme()));
   }
 
+  static boolean fitsIri(String uri){
+    return uri.length()<=2048 && uri.getBytes(java.nio.charset.StandardCharsets.UTF_8).length<=2048;
+  }
+
   boolean admits(String uri) { return identifier(namespacePrefixes,uri); }
 
   boolean admitsOntology(String uri){
     if(!uri.endsWith("/"))return admits(uri);
     return namespacePrefixes.stream().anyMatch(prefix->uri.startsWith(prefix)
-        && uri.length()-prefix.length()<=160 && identifier(List.of(prefix),uri.substring(0,uri.length()-1)));
+        && fitsIri(uri) && identifier(List.of(prefix),uri.substring(0,uri.length()-1)));
   }
 
   private static boolean identifier(List<String> prefixes,String uri){
+    if(!fitsIri(uri))return false;
     for(String prefix:prefixes)if(uri.startsWith(prefix)){
       String local=uri.substring(prefix.length());
-      if(local.length()<=160 && local.matches("[\\p{L}\\p{N}_-]+(?:[/#.-][\\p{L}\\p{N}_-]+){0,7}"))return true;
+      if(local.matches("[\\p{L}\\p{N}_-]+(?:[/#.-][\\p{L}\\p{N}_-]+){0,7}"))return true;
     }
     return false;
   }

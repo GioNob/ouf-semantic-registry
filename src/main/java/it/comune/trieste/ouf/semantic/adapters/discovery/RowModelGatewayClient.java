@@ -271,7 +271,7 @@ public final class RowModelGatewayClient implements RowModelGateway {
       check.run();
       builder.timeout(OwnerDeadline.limit(OwnerDeadline.CALLBACK));
       var response = tokens == invalidate
-          ? BoundedResponseBody.send(http, builder.build(), BoundedResponseBody.handler(65536, status -> true))
+          ? notification(builder.build())
           : BoundedResponseBody.send(http, builder.build(), joint || tokens == evidence || tokens == pin
               ? RowModelRemote.LIMIT : 65536);
       if (v2) requireCertificate(response);
@@ -335,6 +335,31 @@ public final class RowModelGatewayClient implements RowModelGateway {
       // TLS and unrecognized transport failures included: nothing was refused.
       throw new Unavailable(decision.retryAfter(), decision.code(), route(tokens));
     }
+  }
+
+  private HttpResponse<byte[]> notification(HttpRequest request) throws Exception {
+    var handler=BoundedResponseBody.handler(65536,status->true);
+    var transientResponse=new java.util.concurrent.atomic.AtomicReference<HttpResponse.ResponseInfo>();
+    try {
+      var response=BoundedResponseBody.send(http,request,info->{
+        // Cancelling an unwanted entity can also cancel the JDK exchange future.
+        if(ProviderFailurePolicy.transientStatus(info.statusCode()))transientResponse.set(info);
+        return handler.apply(info);
+      });
+      if(ProviderFailurePolicy.transientStatus(response.statusCode()))
+        throw notificationFailure(response.statusCode(),response.headers());
+      return response;
+    } catch (java.util.concurrent.CancellationException | java.util.concurrent.ExecutionException
+        | java.util.concurrent.TimeoutException failure) {
+      var info=transientResponse.get();
+      if(info==null)throw failure;
+      throw notificationFailure(info.statusCode(),info.headers());
+    }
+  }
+
+  private static Unavailable notificationFailure(int status,HttpHeaders headers){
+    var hint=ProviderFailurePolicy.retryHint(headers.firstValue("Retry-After").orElse(null),Clock.systemUTC());
+    return new Unavailable(hint.orElse(Duration.ZERO),"HTTP_"+status,"EVIDENCE",hint.isPresent());
   }
 
   static byte[] acceptJoint(HttpResponse<byte[]> response, String route) {

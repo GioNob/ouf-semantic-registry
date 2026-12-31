@@ -10,6 +10,7 @@ import org.apache.jena.vocabulary.*;
 
 /** The primary assertion selected at discovery. No inference, dereferencing or mirror substitution. */
 record ExternalCandidateEvidence(Term term,String originHash) {
+  static final int LABEL_LIMIT=90;
   record Display(String label,String definition,String providerName) {}
 
   // Only the primary, digest-checked subject may supply human-facing text.
@@ -23,7 +24,7 @@ record ExternalCandidateEvidence(Term term,String originHash) {
           .map(org.apache.jena.rdf.model.Statement::getObject).filter(n->n.isLiteral())
           .map(n->n.asLiteral()).filter(l->l.getLanguage().isEmpty() || "en".equalsIgnoreCase(l.getLanguage()))
           .map(l->l.getLexicalForm().strip()).filter(s->!s.isBlank()).sorted().findFirst().orElse(null);
-      return new Display(text(label,90),text(descriptions.getOrDefault("it",
+      return new Display(text(label,LABEL_LIMIT),text(descriptions.getOrDefault("it",
           descriptions.getOrDefault("en",descriptions.get("und"))),300),text(providerName,128));
     } finally { model.close(); }
   }
