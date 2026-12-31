@@ -25,7 +25,13 @@ public final class ReferenceCandidates {
   private record Match(String property,Evidence evidence) {}
   private record Relation(String iri,String domain,String range) {}
   private record Item(Evidence evidence,String relation,Direction direction,List<String> from,List<String> to,
-                      String target,String id,ObjectNode document) {}
+                      String target,String id,ObjectNode template) {
+    ObjectNode document() {
+      var value=template.deepCopy().put("evidence",evidence.name());
+      value.set("from",JSON.valueToTree(from));
+      return value;
+    }
+  }
   private static final Comparator<Item> ORDER=Comparator.comparing(Item::evidence).thenComparing(Item::relation)
       .thenComparing(Item::direction).thenComparing(i->String.join("\n",i.from()))
       .thenComparing(i->String.join("\n",i.to())).thenComparing(Item::target).thenComparing(Item::id);
@@ -151,7 +157,23 @@ public final class ReferenceCandidates {
     return matches;
   }
 
-  private void collect(Fact fact,String target,Direction direction,List<String> key,Set<Item> items) {
+  private static final int MAX_ITEMS=4096, MAX_VISITS=65536;
+  private record Component(int index,List<Match> options) {}
+  private record Key(String target,List<String> parts) {}
+  private enum SearchState { SEARCHING, TOO_AMBIGUOUS }
+  private static final class Search {
+    final Set<Item> items=new TreeSet<>(ORDER);
+    int visits;
+    SearchState state=SearchState.SEARCHING;
+
+    void isolate() {
+      state=SearchState.TOO_AMBIGUOUS;
+      items.clear();
+    }
+  }
+
+  private void collect(Fact fact,String target,Direction direction,List<String> key,Search search) {
+    if (search.state==SearchState.TOO_AMBIGUOUS) return;
     if (!isClass(target) || !label(fact.labels().path("it").textValue())) return;
     String domain=direction==Direction.OUTBOUND?query.recordType():target;
     String range=direction==Direction.OUTBOUND?target:query.recordType();
@@ -167,11 +189,23 @@ public final class ReferenceCandidates {
           || !fits(domain,fact.domain()) || !fits(range,fact.range())) return;
       profiles.add("p1");
     }
-    var choices=new ArrayList<List<Match>>();
+    var choices=new ArrayList<Component>();
     for (String part:key) {
       var available=matches(fact,target,part);
       if (available.isEmpty()) return;
-      choices.add(available);
+      choices.add(new Component(choices.size(),available));
+    }
+    // Assign the tightest domains first. At depth i at most i options can be taken.
+    choices.sort(Comparator.comparingInt(c->c.options().size()));
+    int minimum=1;
+    for (int i=0;i<choices.size();i++) {
+      int free=choices.get(i).options().size()-i;
+      if (free<=0) { minimum=0; break; }
+      minimum=Math.min(MAX_ITEMS+1,minimum*free);
+    }
+    if (minimum>MAX_ITEMS) {
+      search.isolate();
+      return;
     }
     var doc=JSON.createObjectNode().put("relation",fact.iri()).put("inverse",fact.inverse())
         .put("label",fact.labels().get("it").textValue()).put("direction",direction.name()).put("targetType",target);
@@ -192,47 +226,66 @@ public final class ReferenceCandidates {
           .put("definitionVersion",value.definition().get("version").intValue())
           .put("definitionHash",value.definitionHash()).putNull("draft");
     }
-    compose(choices,new ArrayList<>(),Evidence.APPROVED_PATH,doc,direction,key,items);
+    compose(choices,0,new String[key.size()],new HashSet<>(),Evidence.APPROVED_PATH,doc,direction,key,search);
   }
 
-  private int visits;
-  private void compose(List<List<Match>> choices,List<String> from,Evidence proof,ObjectNode doc,
-                       Direction direction,List<String> key,Set<Item> items) {
-    // Refuse ambiguous explosions explicitly. A truncated enumeration must never look unique.
-    if (++visits>65536 || items.size()>4096)
-      throw new ReferenceDefinitionV1.Invalid("REFERENCE_COMPONENT_INVALID","Restringere le componenti della ricerca.");
-    if (from.size()==choices.size()) {
-      var value=doc.deepCopy().put("evidence",proof.name());
-      value.set("from",JSON.valueToTree(from));
-      items.add(new Item(proof,doc.get("relation").asText(),direction,List.copyOf(from),key,
-          doc.get("targetType").asText(),doc.get("definitionId").asText(""),value));
+  private static void compose(List<Component> choices,int depth,String[] from,Set<String> used,Evidence proof,
+                              ObjectNode doc,Direction direction,List<String> key,Search search) {
+    if (++search.visits>MAX_VISITS) {
+      search.isolate();
       return;
     }
-    for (var option:choices.get(from.size())) if (!from.contains(option.property())) {
-      from.add(option.property());
-      compose(choices,from,proof.compareTo(option.evidence())>=0?proof:option.evidence(),doc,direction,key,items);
-      from.removeLast();
+    if (depth==choices.size()) {
+      search.items.add(new Item(proof,doc.get("relation").asText(),direction,List.of(from),key,
+          doc.get("targetType").asText(),doc.get("definitionId").asText(""),doc));
+      if (search.items.size()>MAX_ITEMS) search.isolate();
+      return;
+    }
+    var component=choices.get(depth);
+    for (var option:component.options()) {
+      if (!used.add(option.property())) continue;
+      from[component.index()]=option.property();
+      compose(choices,depth+1,from,used,proof.compareTo(option.evidence())>=0?proof:option.evidence(),
+          doc,direction,key,search);
+      if (search.state==SearchState.TOO_AMBIGUOUS) return;
+      used.remove(option.property());
     }
   }
 
-  private void collect(Fact fact,Set<Item> items) {
-    for (var direction:Direction.values()) {
-      if (query.targetType()!=null) collect(fact,query.targetType(),direction,query.key(),items);
-      else for (var link:links) if (link.relation().equals(fact.iri()))
-        collect(fact,link.targetType(),direction,List.of(link.property()),items);
+  private void collect(Fact fact,Map<Key,Search> searches) {
+    if (query.targetType()!=null) {
+      var key=new Key(query.targetType(),query.key());
+      var search=searches.computeIfAbsent(key,k->new Search());
+      for (var direction:Direction.values()) collect(fact,key.target(),direction,key.parts(),search);
+    } else for (var link:links) if (link.relation().equals(fact.iri())) {
+      var key=new Key(link.targetType(),List.of(link.property()));
+      var search=searches.computeIfAbsent(key,k->new Search());
+      for (var direction:Direction.values()) collect(fact,key.target(),direction,key.parts(),search);
     }
+  }
+
+  // Same canonical array as hash(all), without retaining a JSON tree for every tuple.
+  private static String catalogHash(List<Item> items) {
+    java.security.MessageDigest digest;
+    try { digest=java.security.MessageDigest.getInstance("SHA-256"); }
+    catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+    digest.update((byte)'[');
+    for (int i=0;i<items.size();i++) {
+      if (i>0) digest.update((byte)',');
+      digest.update(canonical(items.get(i).document()).getBytes(StandardCharsets.UTF_8));
+    }
+    digest.update((byte)']');
+    return "sha256:"+HexFormat.of().formatHex(digest.digest());
   }
 
   ObjectNode page(String scope) {
-    visits=0;
-    var items=new TreeSet<>(ORDER);
+    var searches=new HashMap<Key,Search>();
     if (isClass(query.recordType())) {
-      active.values().forEach(list->list.forEach(f->collect(f,items)));
-      relations.forEach(f->collect(f,items));
+      active.values().forEach(list->list.forEach(f->collect(f,searches)));
+      relations.forEach(f->collect(f,searches));
     }
-    var all=JSON.createArrayNode();
-    items.forEach(item->all.add(item.document()));
-    String catalog=hash(all);
+    var all=searches.values().stream().flatMap(s->s.items.stream()).sorted(ORDER).toList();
+    String catalog=catalogHash(all);
     var binding=JSON.createArrayNode().add(scope).add(catalog);
     ObjectNode request=JSON.valueToTree(query);
     request.remove("cursor");
@@ -247,7 +300,7 @@ public final class ReferenceCandidates {
     var rows=page.putArray("items");
     int bytes=256;
     for (int i=start;i<all.size();i++) {
-      var item=all.get(i);
+      var item=all.get(i).document();
       bytes+=canonical(item).getBytes(StandardCharsets.UTF_8).length+1;
       if (rows.size()==50 || bytes>LIMIT) return page.put("nextCursor",cursor(prefix,i));
       rows.add(item);

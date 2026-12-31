@@ -219,6 +219,83 @@ class ReferenceCandidatesTest {
         ()->revoked.page("scope")).getMessage());
   }
 
+  private static ReferenceCandidates wide(int columns,int parts) {
+    var request=fixture("request");
+    var properties=request.putArray("properties");
+    var key=request.putArray("key");
+    for (int i=0;i<columns;i++) properties.add(NS+"source"+i);
+    for (int i=0;i<parts;i++) key.add(NS+"part"+i);
+    var c=catalog(request,"Codice armadio");
+    for (var p:properties)
+      c.add(PublishedReferences.fact("PROPERTY",p.asText(),label("Numero"),literal("camera"),null,"ouf",null));
+    for (var p:key)
+      c.add(PublishedReferences.fact("PROPERTY",p.asText(),label("Codice"),literal("cabinet"),null,"ouf",null));
+    relation(c,"suppliedBy",relationship("camera","cabinet"));
+    return c;
+  }
+
+  @Test void ambiguousKeyDoesNotAbortDiscoveryOrPublishAPrefix() {
+    var page=wide(66,2).page("scope");
+    assertEquals(JSON.createArrayNode(),page.get("items"));
+    assertEquals(RowModelJson.hash(page.get("items")),page.path("catalogHash").asText());
+    assertTrue(page.path("nextCursor").isNull());
+    assertEquals(50,wide(66,1).page("scope").path("items").size());
+  }
+
+  @Test void denseMaximumShapeIsIsolatedEvenWithOneStrongAssignment() {
+    var c=wide(512,16);
+    for (int i=0;i<16;i++) {
+      c.add(PublishedReferences.fact("PROPERTY",NS+"source"+i,label("Armadio parte "+i),literal("camera"),null,"ouf",null));
+      c.add(PublishedReferences.fact("PROPERTY",NS+"part"+i,label("Parte "+i),literal("cabinet"),null,"ouf",null));
+    }
+    var page=c.page("scope");
+    assertTrue(page.path("items").isEmpty());
+    assertTrue(page.path("nextCursor").isNull());
+  }
+
+  private static ReferenceCandidates split(int strings,int integers) {
+    var c=wide(strings+integers,2);
+    for (int i=strings;i<strings+integers;i++)
+      c.add(PublishedReferences.fact("PROPERTY",NS+"source"+i,label("Numero"),
+          literal("camera").put("datatype",XSD.integer.getURI()),null,"ouf",null));
+    c.add(PublishedReferences.fact("PROPERTY",NS+"part1",label("Numero"),
+        literal("cabinet").put("datatype",XSD.integer.getURI()),null,"ouf",null));
+    return c;
+  }
+
+  @Test void exactLimitAndLastLeafOverflow() {
+    var page=split(64,64).page("scope");
+    assertEquals(50,page.path("items").size());
+    assertTrue(page.path("nextCursor").isTextual());
+    var overflow=split(241,17).page("scope");
+    assertEquals(JSON.createArrayNode(),overflow.get("items"));
+    assertTrue(overflow.path("nextCursor").isNull());
+  }
+
+  @Test void overflowAcrossRelationsDiscardsEarlierResultsToo() {
+    var c=wide(46,2);
+    relation(c,"another",relationship("camera","cabinet"));
+    var page=c.page("scope");
+    assertEquals(JSON.createArrayNode(),page.get("items"));
+    assertTrue(page.path("nextCursor").isNull());
+  }
+
+  @Test void tightLastComponentKeepsWireOrderAndCompleteHash() {
+    var c=split(511,1);
+    var page=c.page("scope");
+    assertEquals(50,page.path("items").size());
+    assertTrue(page.path("nextCursor").isTextual());
+    var expected=JSON.createArrayNode();
+    var first=(ObjectNode)page.at("/items/0");
+    assertEquals(List.of(NS+"source0",NS+"source511"),RowModelJson.strings(first.get("from")));
+    java.util.stream.IntStream.range(0,511).mapToObj(i->NS+"source"+i).sorted().forEach(iri->{
+      var row=first.deepCopy();
+      row.putArray("from").add(iri).add(NS+"source511");
+      expected.add(row);
+    });
+    assertEquals(RowModelJson.hash(expected),page.path("catalogHash").asText());
+  }
+
   @Test void strictClosedQuery() {
     var q=fixture("request");
     for(var bad:List.of(q.deepCopy().put("sourceId","x"),q.deepCopy().putNull("targetType"),
