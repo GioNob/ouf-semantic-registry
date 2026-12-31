@@ -46,7 +46,7 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
 
   // A single statement reads the worker's publication, page head and every surviving candidate.
   // Neither a cursor supplied by MCP nor a new job under another subject can prove completeness.
-  Search search(JdbcClient db,DiscoveryService sources,String catalogHash) {
+  Search search(JdbcClient db,DiscoveryService sources,RowModelCatalog.Catalog current) {
     var jobs=db.sql("""
         select j.request_id,j.created_by_subject,j.state,j.recovery_state,
           (j.provider_policy-'completedSteps')::text,e.detail_json::text,coalesce(h.candidate_count,0),
@@ -84,7 +84,7 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
           and (:absence or j.request_id=:request)
         limit 2 for share of j
         """).param("tenant",tenant).param("operation",operation.toString()).param("absence",candidate==null)
-        .param("catalog",catalogHash).param("request",candidate==null?null:candidate.requestId())
+        .param("catalog",current.hash().substring(7)).param("request",candidate==null?null:candidate.requestId())
         .query((rs,n)->new Search(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3),rs.getString(4),
             document(rs.getString(5)),rs.getString(6)==null?null:document(rs.getString(6)),
             rs.getLong(7),rs.getLong(8),rs.getLong(9),rs.getLong(10),rs.getLong(11))).list();
@@ -95,11 +95,11 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
     if(candidate!=null && !candidate.requestId().equals(job.id()))throw new SecurityException();
     if(context==null || !tenant.equals(context.origin().tenantId()) || !operation.equals(context.origin().operationId())
         || generation!=context.origin().classificationGeneration() || !evidence.equals(context.origin().evidenceHash())
-        || policy.has("publicationSetId") && !publicationSetId.toString().equals(policy.get("publicationSetId").textValue()))
+        || policy.hasNonNull("publicationSetId") && !publicationSetId.toString().equals(policy.get("publicationSetId").textValue()))
       throw new SecurityException();
     if(!sources.configurationDigest().equals(policy.path("frameDigest").textValue())
         || sources.requireActiveFrame()!=policy.path("frameGeneration").asLong(-1))throw new RowModelRemote.Stale();
-    requireComplete(job);
+    requireComplete(current.publicationSetId(),job);
     return job;
   }
 
@@ -108,7 +108,7 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
     catch(java.io.IOException malformed){throw new SecurityException();}
   }
 
-  void requireComplete(Search job) {
+  void requireComplete(UUID currentSet,Search job) {
     switch(DiscoveryJobService.RecoveryState.valueOf(job.recovery())){
       case CANCELLED,BLOCKED -> throw new SecurityException();
       case RETRY_WAIT,PAUSED_EXHAUSTED -> throw new Wait(job.retry());
@@ -120,13 +120,17 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
       case SUCCEEDED -> {}
     }
     var p=job.policy();
+    // A historical FIT can prove its release via the stored binding. Absence has no such fallback.
+    // Check before counting missing receipts: the old ones cannot match a new catalog hash.
+    if(candidate==null && (!p.hasNonNull("publicationSetId") || !publicationSetId.equals(currentSet)))
+      throw new RowModelRemote.Stale();
     var audit=job.audit();
     if(audit==null || p.has("continuationRequestId") || p.has("remainingProviders") || p.has("localOnlyReason")
         || !p.path("missingProviderIds").isEmpty() || !p.path("catalogWaits").isEmpty() || "SEARCH_INCOMPLETE".equals(p.path("noCandidateReason").textValue()))
       throw new Wait(job.retry());
     if(candidate!=null)return;
     var providers=p.path("admittedProviderIds");
-    if(!p.has("publicationSetId") || p.has("localTruncated") || p.has("truncated")
+    if(p.has("localTruncated") || p.has("truncated")
         || !providers.isArray() || providers.size()<2 || !DiscoverySourcePolicy.mirrorId(providers.path(0).textValue())
         || !providers.equals(audit.path("sourceProviderIds"))
         || !audit.path("completedCandidateCount").isIntegralNumber()

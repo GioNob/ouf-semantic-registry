@@ -44,12 +44,9 @@ public enum DiscoverySourcePolicy {
   }
 
   static boolean adequate(SemanticDiscoveryProvider.Context context,List<java.util.Map<String,Object>> candidates){
-    if(context.origin()==null)return !candidates.isEmpty();
-    if(!DiscoveryLocalCatalog.specific(context))return false;
-    String intent=String.join(" ",context.meaningTerms()).replace('_',' ');
-    return candidates.stream().anyMatch(c->"PROPERTY".equals(c.get("type"))
-        && c.get("labels") instanceof java.util.Map<?,?> labels
-        && labels.values().stream().anyMatch(label->label instanceof String s && intent.equalsIgnoreCase(s)));
+    // V2 has neither the row class nor a reader profile until assessment.
+    // Even an exact property label cannot prove a compatible domain and range.
+    return context.origin()==null && !candidates.isEmpty();
   }
 
   static void afterResult(List<SemanticDiscoveryProvider> remaining,SemanticDiscoveryProvider source,boolean adequate){

@@ -42,22 +42,5 @@ public class DiscoveryLocalCatalog {
     return row.get("label") instanceof Map<?,?> labels && labels.values().stream().anyMatch(v->v instanceof String label && term.equalsIgnoreCase(label));
   }
 
-  // A published exact label is still only a fallback if it names a generic measure.
-  private static final class Residual {
-    static final Set<String> GENERIC=load();
-    private static Set<String> load(){
-      try(var stream=DiscoveryLocalCatalog.class.getResourceAsStream("/discovery/csv-d235-residual-v1.txt")){
-        if(stream==null)throw new IllegalStateException(DiscoveryRecovery.INVALID);
-        var words=new String(stream.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8).lines().toList();
-        if(words.isEmpty())throw new IllegalStateException(DiscoveryRecovery.INVALID);
-        return Set.copyOf(words);
-      }catch(java.io.IOException invalid){throw new IllegalStateException(DiscoveryRecovery.INVALID);}
-    }
-  }
-
-  static boolean specific(Context context){
-    return context.origin()==null || !Residual.GENERIC.contains(String.join(" ",context.meaningTerms()).toLowerCase(Locale.ROOT));
-  }
-
   public boolean visible(Hit hit){return visible.test(hit.artifactId());}
 }

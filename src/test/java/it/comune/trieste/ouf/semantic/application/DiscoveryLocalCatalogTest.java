@@ -9,6 +9,35 @@ import org.junit.jupiter.api.Test;
 
 class DiscoveryLocalCatalogTest {
   interface Live extends SemanticDiscoveryProvider, SemanticDiscoveryProvider.GatewayCatalog {}
+  @Test void visibleHomonymWithoutRowClassKeepsBothMirrorAndLiveForV2Only() throws Exception {
+    var reads=mock(SemanticReadService.class);
+    UUID id=UUID.randomUUID();
+    when(reads.search("colore","ACTIVE",32,"PROPERTY",null,null,null)).thenReturn(List.of(
+        Map.of("artifact_id",id,"label",Map.of("it","Colore"),"semantic_id","urn:other:colour",
+            "domain","urn:other:class","revision_id",UUID.randomUUID(),"publication_set_id",UUID.randomUUID())));
+    var local=new DiscoveryLocalCatalog(reads,id::equals);
+    var mirror=mock(SemanticDiscoveryProvider.class);
+    when(mirror.providerId()).thenReturn("ONTOPIA_MIRROR");
+    when(mirror.configurationIdentity()).thenReturn("mirror");
+    when(mirror.enabled()).thenReturn(true);
+    when(mirror.eligible(any())).thenReturn(true);
+    var live=mock(it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogProvider.class);
+    when(live.providerId()).thenReturn("catalog-a");
+    when(live.configurationIdentity()).thenReturn("live");
+    when(live.enabled()).thenReturn(true);
+    when(live.eligible(any())).thenReturn(true);
+    var worker=spy(new DiscoveryService(null,List.of(live,mirror),null,RowModelJson.JSON,null));
+    doReturn(2L).when(worker).requireActiveFrame();
+    var v2=ExternalCandidateEvidenceTest.context("colore");
+    var legacy=new SemanticDiscoveryProvider.Context(null,List.of(),null,v2.meaningTerms(),v2.classTerms(),true);
+    var hits=local.search("PROPERTY","colore",legacy);
+    assertThat(hits).extracting(DiscoveryLocalCatalog.Hit::artifactId).containsExactly(id);
+    assertThat(worker.requestPolicy(legacy,hits)).containsEntry("localMatches",hits)
+        .containsEntry("admittedProviderIds",List.of());
+    assertThat(worker.csvPolicy("PROPERTY","colore",v2,local)).containsEntry("localMatches",hits)
+        .containsEntry("admittedProviderIds",List.of("ONTOPIA_MIRROR","catalog-a"));
+  }
+
   @Test void onlyExactVisiblePublishedTermsStopTheSearch(){
     var reads=mock(SemanticReadService.class);
     UUID id=UUID.randomUUID();

@@ -78,6 +78,8 @@ class DiscoveryCatalogRoundTest {
       var context=ExternalCandidateEvidenceTest.context("test");
       policy.put("discoveryContext",context);
       policy.put("residualHash",RowModelJson.hash(json.valueToTree(context)));
+      if(crash)policy.put("localMatches",List.of(new DiscoveryLocalCatalog.Hit(
+          UUID.randomUUID(),UUID.randomUUID(),"urn:other:test",UUID.randomUUID())));
     }
     var row=new HashMap<String,Object>();
     var job=new Job(UUID.randomUUID(),"fixture",1,row);

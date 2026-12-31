@@ -13,6 +13,14 @@ import org.junit.jupiter.api.Test;
 
 class CsvDiscoveryProofTest {
   static ObjectNode fixture() throws Exception {
+    byte[] bytes=Files.readAllBytes(Path.of("src/test/resources/discovery/owner-proof-tenant.json"));
+    assertThat(HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)))
+        .isEqualTo("0773f12d5507cb7d7951f4ae4fa007a73112a01c0c692cbd1d1abf5c3d05c8a8");
+    return read(bytes);
+  }
+
+  // Frozen Onboarding document. Only the candidate binding changed with the tenant chain.
+  static ObjectNode onboarding() throws Exception {
     byte[] bytes=Files.readAllBytes(Path.of("src/test/resources/discovery/owner-proof-proposal.json"));
     assertThat(HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)))
         .isEqualTo("3ff68c61a51f8c8c5ba061d80eb4f98af4aa4483b3bf0c40bdfac54b940945da");
@@ -93,50 +101,65 @@ class CsvDiscoveryProofTest {
     assertThat(service.csvPolicy("PROPERTY","colore",c,local)).containsEntry("localTruncated",true);
   }
 
-  @Test void onlyDurableCompleteCoverageProvesAbsence() throws Exception {
-    var query=parse((ObjectNode)fixture().get("completeQuery"));
-    var policy=JSON.createObjectNode().put("publicationSetId",query.publicationSetId().toString());
+  @Test void historicalAbsenceWithoutPublicationNeedsANewAuthorizedSearch() throws Exception {
+    var owner=onboarding();
+    assertThat(owner.get("completeQuery")).isEqualTo(fixture().get("completeQuery"));
+    var query=parse((ObjectNode)owner.get("completeQuery"));
+    var policy=JSON.createObjectNode();
     policy.putArray("admittedProviderIds").add("ONTOPIA_MIRROR").add("catalog-a");
     var audit=JSON.createObjectNode().put("completedCandidateCount",0);
     audit.set("sourceProviderIds",policy.get("admittedProviderIds"));
     var job=new CsvDiscoveryProof.Search(UUID.randomUUID(),"scope","SUCCEEDED","ACTIVE",policy,audit,0,0,0,0,5);
-    query.requireComplete(job);
+    assertThatThrownBy(()->query.requireComplete(query.publicationSetId(),job)).isInstanceOf(RowModelRemote.Stale.class);
+    policy.put("localOnlyReason","LIVE_TERMS_OR_CATALOG_UNAVAILABLE");
+    assertThatThrownBy(()->query.requireComplete(query.publicationSetId(),job)).isInstanceOf(RowModelRemote.Stale.class);
+  }
+
+  @Test void onlyDurableCompleteCoverageProvesAbsence() throws Exception {
+    var query=parse((ObjectNode)fixture().get("completeQuery"));
+    var current=query.publicationSetId();
+    var policy=JSON.createObjectNode().put("publicationSetId",current.toString());
+    policy.putArray("admittedProviderIds").add("ONTOPIA_MIRROR").add("catalog-a");
+    var audit=JSON.createObjectNode().put("completedCandidateCount",0);
+    audit.set("sourceProviderIds",policy.get("admittedProviderIds"));
+    var job=new CsvDiscoveryProof.Search(UUID.randomUUID(),"scope","SUCCEEDED","ACTIVE",policy,audit,0,0,0,0,5);
+    query.requireComplete(current,job);
     policy.putObject("catalogStates").put("ONTOPIA_MIRROR","ANSWERED").put("catalog-a","WAITING");
-    assertThatThrownBy(()->query.requireComplete(job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     policy.remove("catalogStates");
     audit.put("completedCandidateCount",2);
     for(var incomplete:List.of(
         new CsvDiscoveryProof.Search(job.id(),"scope","SUCCEEDED","ACTIVE",policy,audit,2,1,0,0,5),
         new CsvDiscoveryProof.Search(job.id(),"scope","SUCCEEDED","ACTIVE",policy,audit,2,2,1,0,5),
         new CsvDiscoveryProof.Search(job.id(),"scope","SUCCEEDED","ACTIVE",policy,audit,2,2,0,1,5)))
-      assertThatThrownBy(()->query.requireComplete(incomplete)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+      assertThatThrownBy(()->query.requireComplete(current,incomplete)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     audit.put("completedCandidateCount",0);
     policy.putArray("missingProviderIds").add("catalog-a");
-    assertThatThrownBy(()->query.requireComplete(job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     policy.remove("missingProviderIds");
     for(String flag:List.of("truncated","localTruncated","continuationRequestId","remainingProviders","localOnlyReason")){
       policy.put(flag,true);
-      assertThatThrownBy(()->query.requireComplete(job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+      assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
       policy.remove(flag);
     }
     policy.putObject("catalogWaits").put("catalog-a","RETRY_WAIT");
-    assertThatThrownBy(()->query.requireComplete(job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     policy.remove("catalogWaits");
     policy.put("noCandidateReason","SEARCH_INCOMPLETE");
-    assertThatThrownBy(()->query.requireComplete(job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     policy.remove("noCandidateReason");
     for(String code:List.of("RDF_SELECTION_TRUNCATED","SPARQL_QUERY_BUDGET_EXHAUSTED")){
       policy.putObject("searchDiagnostics").putObject("catalog-a").put("code",code);
-      assertThatThrownBy(()->query.requireComplete(job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+      assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     }
     policy.remove("searchDiagnostics");
     audit.put("completedCandidateCount",1);
-    assertThatThrownBy(()->query.requireComplete(job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     audit.put("completedCandidateCount",0).putArray("sourceProviderIds").add("ONTOPIA_MIRROR");
-    assertThatThrownBy(()->query.requireComplete(job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
-    assertThatThrownBy(()->query.requireComplete(new CsvDiscoveryProof.Search(job.id(),"scope","CANCELLED",
+    assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    assertThatThrownBy(()->query.requireComplete(current,new CsvDiscoveryProof.Search(job.id(),"scope","CANCELLED",
         "CANCELLED",policy,audit,0,0,0,0,5))).isInstanceOf(SecurityException.class);
-    assertThatThrownBy(()->query.requireComplete(new CsvDiscoveryProof.Search(job.id(),"scope","PENDING",
+    assertThatThrownBy(()->query.requireComplete(current,new CsvDiscoveryProof.Search(job.id(),"scope","PENDING",
         "RETRY_WAIT",policy,audit,0,0,0,0,900))).isInstanceOfSatisfying(CsvDiscoveryProof.Wait.class,
             wait->assertThat(wait.seconds).isEqualTo(900));
   }

@@ -55,14 +55,40 @@ class RowModelApiTest {
       })).andReturn().getResponse().getStatus()).isEqualTo(403);
     }
     verify(service,never()).csvProof(any(),any());
-    when(service.csvProof(any(),any())).thenReturn("{}".getBytes()).thenThrow(new CsvDiscoveryProof.Wait(60))
-        .thenThrow(new RowModelRemote.Stale()).thenThrow(new SecurityException());
-    for(int status:List.of(200,503,409,403)){
+    when(service.csvProof(any(),any())).thenReturn("{}".getBytes()).thenThrow(new CsvDiscoveryProof.Wait(108000))
+        .thenThrow(new SecurityException())
+        .thenThrow(new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE","ASSESS_AUTHORITY_CHANGED"));
+    for(int status:List.of(200,503,403,403)){
       var res=mvc.perform(post.with(r->bind(r,client,"SERVICE",Set.of(READ)))).andReturn().getResponse();
       assertThat(res.getStatus()).isEqualTo(status);
-      if(status==503)assertThat(res.getHeader("Retry-After")).isEqualTo("60");
+      if(status==503)assertThat(res.getHeader("Retry-After")).isEqualTo("108000");
       if(status==200)assertThat(res.getHeader("Cache-Control")).contains("no-store");
     }
+  }
+
+  static Stream<Arguments> proofConflicts(){
+    return Stream.of(
+        arguments(new RowModelRemote.Stale(),"DISCOVERY_RELEASE_CHANGED"),
+        arguments(new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE"),"DISCOVERY_RELEASE_CHANGED"),
+        arguments(new GovernanceService.Conflict("SEM_ASSESS_BINDING_STALE","ASSESS_RECEIPT_EXPIRED"),"ASSESS_RECEIPT_EXPIRED"));
+  }
+
+  @ParameterizedTest
+  @MethodSource("proofConflicts")
+  void proofConflictReturnsOnlyTheActionableCode(RuntimeException failure,String code) throws Exception {
+    var service=mock(DiscoveryAssessmentService.class);
+    when(service.csvProof(any(),any())).thenThrow(failure);
+    var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders
+        .standaloneSetup(new CsvDiscoveryProofApi(api,service)).build();
+    var post=org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post("/api/internal/v2/semantic/csv-discovery/proof").contentType("application/json").content("{}");
+    var response=mvc.perform(post.with(r->bind(r,client,"SERVICE",Set.of(READ)))).andReturn().getResponse();
+    assertThat(response.getStatus()).isEqualTo(409);
+    var mapper=new ObjectMapper();
+    assertThat(mapper.readTree(response.getContentAsByteArray())).isEqualTo(mapper.createObjectNode().put("code",code));
+    assertThat(response.getContentType()).startsWith("application/json");
+    assertThat(response.getHeader("Cache-Control")).contains("no-store");
+    assertThat(response.getHeader("Retry-After")).isNull();
   }
 
   private MockHttpServletRequest request(String subject, String actor, Set<String> scopes) {
