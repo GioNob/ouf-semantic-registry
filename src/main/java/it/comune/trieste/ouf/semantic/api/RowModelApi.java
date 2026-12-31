@@ -203,9 +203,13 @@ public final class RowModelApi implements RowModelDatabaseErrors {
   @PostMapping(value = "/terms", consumes = "application/json")
   @SemanticCapability(READ)
   public ObjectNode terms(HttpServletRequest request) throws IOException {
-    if (!v2) throw new SecurityException();
-    var authority = authorize(request, READ);
+    var authority = readAuthority(request);
     return remote.terms(request.getInputStream().readNBytes(RowModelRemote.LIMIT + 1), authority, reads);
+  }
+
+  RowModelRemote.Authority readAuthority(HttpServletRequest request) {
+    if (!v2) throw new SecurityException();
+    return authorize(request, READ);
   }
 
   @PostMapping(value = "/families", consumes = "application/json")

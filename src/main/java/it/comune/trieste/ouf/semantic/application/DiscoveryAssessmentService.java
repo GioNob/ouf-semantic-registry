@@ -143,6 +143,12 @@ public class DiscoveryAssessmentService {
 
   private Assessment assessCurrent(PrincipalContext principal, AuthorityGeneration generation,
       Supplier<AuthorityGeneration> active, AssessRequest request, AssessContext context) {
+    var selected=selection(principal.tenantId(),request,context);
+    String scope=SemanticDiscoveryDelegation.jobSubject(principal,json);
+    return transactions.execute(status -> evaluate(principal.tenantId(),scope,generation,active,request,context,selected,null));
+  }
+
+  private RowModelPins.Selection selection(String tenant,AssessRequest request,AssessContext context) {
     requireEnabled();
     if (!request.target().ordinal().equals(context.targetProfile().ordinal()) ||
         !request.target().subjectRef().equals(context.targetProfile().subjectRef()))
@@ -157,7 +163,7 @@ public class DiscoveryAssessmentService {
           !RowModelJson.hash(target).equals("sha256:" + context.targetContextDigest()))
         throw new IllegalArgumentException("SEM_ASSESS_TARGET_CONTEXT_MISMATCH");
     }
-    var selected = pins == null ? null : pins.discovery(principal.tenantId(), context.profile(), context.catalogHash());
+    var selected = pins == null ? null : pins.discovery(tenant, context.profile(), context.catalogHash());
     if (selected!=null && selected.csv()!=null)
       selected.csv().check(request.target(),context.targetProfile(),context.rowClassRef());
     else if (context.targetProfile().nonNullCount()==null) throw new IllegalArgumentException(CsvDiscoveryProfile.INVALID);
@@ -165,16 +171,60 @@ public class DiscoveryAssessmentService {
       if (selected == null || selected.proofs() == null) throw new IllegalArgumentException(CsvReaderProofs.CONTEXT);
       selected.proofs().check(request.target(), context.targetProfile());
     }
-    return transactions.execute(status -> evaluate(principal, generation, active, request, context, selected));
+    return selected;
   }
 
-  private Assessment evaluate(PrincipalContext principal, AuthorityGeneration generation, Supplier<AuthorityGeneration> active,
-      AssessRequest request, AssessContext context, RowModelPins.Selection selected) {
+  public byte[] csvProof(byte[] input,RowModelRemote.Authority reader) {
+    var tenant=reader.actor().tenantId();
+    var query=CsvDiscoveryProof.parse(input,tenant);
+    if(pins==null || !pins.live())throw new SecurityException();
+    var view=pins.current(tenant);
+    var catalog=view.catalog().hash().substring(7);
+    var job=transactions.execute(status->query.search(db,sources,catalog));
+    if(query.candidate()==null){
+      if(!view.catalog().publicationSetId().equals(query.publicationSetId()) || !view.equals(pins.current(tenant)))
+        throw new RowModelRemote.Stale();
+      return query.complete();
+    }
+    try {
+      var scope=job.scope();
+      var analysis=receiptAnalysis(query.assessRef(),scope);
+      var stored=receipt(query.assessRef(),analysis,scope);
+      var binding=stored.binding();
+      var request=binding.request();
+      var context=binding.context();
+      if(!scope.equals(binding.scope()) || !analysis.equals(request.analysisId()) || request.previousProof()!=null
+          || !query.assessRef().equals(stored.ref()) || !query.bindingHash().equals(stored.hash()) || !query.candidate().equals(request.candidate())
+          || binding.csv()==null || binding.csv().basis()==null || !"COLUMN".equals(binding.csv().term().role())
+          || !query.publicationSetId().equals(binding.csv().basis().publicationSetId())
+          || binding.result().verdict()!=Verdict.FIT || binding.discovered()==null
+          || DiscoverySourcePolicy.mirrorId(binding.discovered().provider()))throw new SecurityException();
+      if(!view.catalog().publicationSetId().equals(query.publicationSetId()) || !catalog.equals(context.catalogHash())
+          || !stored.expiresAt().toString().equals(binding.expiresAt()) || !stored.expiresAt().isAfter(now()))
+        throw new RowModelRemote.Stale();
+      // Resolve the authenticated Row Model pin before taking any job or candidate locks.
+      var selected=selection(tenant,request,context);
+      if(!view.equals(selected.view()) || !selected.pinHash().equals(binding.pinHash()))throw new RowModelRemote.Stale();
+      return transactions.execute(status->{
+        if(!scope.equals(query.search(db,sources,catalog).scope()))throw new SecurityException();
+        var fit=evaluate(tenant,scope,binding.authority(),reader::generation,request,context,selected,stored);
+        var display=db.sql("""
+            select content_bytes,provider_name from ouf_sem.discovery_candidate
+            where candidate_id=? and request_id=? and adopted_artifact_id is null
+            """).param(query.candidate().candidateId()).param(job.id())
+            .query((rs,n)->ExternalCandidateEvidence.display(binding.discovered(),rs.getBytes(1),rs.getString(2)))
+            .optional().orElseThrow(SecurityException::new);
+        return query.verified(json,fit,context,analysis,display);
+      });
+    } catch(NoSuchElementException missing){throw new SecurityException();}
+  }
+
+  private Assessment evaluate(String tenant,String scope,AuthorityGeneration generation,Supplier<AuthorityGeneration> active,
+      AssessRequest request,AssessContext context,RowModelPins.Selection selected,Receipt reread) {
     var ontology = selected == null ? this.ontology : selected.ontology();
-    String scope = SemanticDiscoveryDelegation.jobSubject(principal, json);
     String mirrorGeneration = ontology.generation();
     Instant now = now();
-    Instant expiresAt = now.plus(TTL);
+    Instant expiresAt = reread==null ? now.plus(TTL) : reread.expiresAt();
     var previous = request.previousProof();
     Receipt prior = null;
     if (previous != null) {
@@ -184,7 +234,7 @@ public class DiscoveryAssessmentService {
           || prior.binding().csv() == null || !"COLUMN".equals(prior.binding().csv().term().role())) throw stale();
       // The selector must never become part of the persisted question or its idempotency key.
       request = new AssessRequest(request.analysisId(), request.expectedRevision(), request.candidate(), request.target());
-      fenceRelease(principal.tenantId(), selected);
+      fenceRelease(tenant, selected);
       if (!generation.equals(active.get())) throw stale();
       var revision = memberRevision(request.target().path().getLast(), selected.view().catalog().publicationSetId());
       var origin = prior.binding().csv().basis();
@@ -208,12 +258,14 @@ public class DiscoveryAssessmentService {
     boolean admitted = true;
     boolean inactive = false;
     if (ref.termRef() == null) {
-      var row = candidate(ref, scope, false);
+      var row = candidate(ref, scope, reread==null ? CandidateLock.NONE : CandidateLock.SHARE);
+      if(reread!=null && row.expiresAt().isBefore(expiresAt))throw new RowModelRemote.Stale();
       if (!row.expiresAt().isAfter(now)) throw new GovernanceService.Conflict("CANDIDATE_EXPIRED");
       if (row.expiresAt().isBefore(expiresAt)) expiresAt = row.expiresAt();
       discovered = row.evidence();
       boolean mirror=OntopiaMirrorProvider.ID.equals(discovered.provider());
       if(!mirror && selected!=null && pins.live())external=external(ref,scope,discovered,false);
+      if(reread!=null && external==null)throw new SecurityException();
       term = external==null ? ontology.property(discovered.iri(), discovered.type()) : external.term();
       admitted = external!=null || matchesMirror(discovered, term);
       if (!admitted) term = new Term(discovered.iri(), discovered.type(), Set.of(), ClassExpressions.NONE,
@@ -275,8 +327,9 @@ public class DiscoveryAssessmentService {
     var binding = new Binding(rules, scope, mirrorGeneration, generation, request, context,
         discovered, published, evidenceHash, result, expiresAt.toString(), selected == null ? null : selected.pinHash(), null);
     if (selected != null) {
-      if (prior == null) fenceRelease(principal.tenantId(), selected);
-      if (!terms.isEmpty()) return prepareTerms(binding, terms, selected, active, term, prior);
+      if (prior == null) fenceRelease(tenant, selected);
+      if (!terms.isEmpty()) return prepareTerms(binding, terms, selected, active, term, prior, reread!=null);
+      if (reread!=null) throw new SecurityException();
       if (prior != null) return Assessment.reassess(RowModelCatalog.Release.attest(previous,
           prior.binding().csv().basis(), basis(selected.view(), request, context,
               published == null ? null : published.revisionId(), null, null), "FIT_NOT_CONFIRMED"));
@@ -361,7 +414,7 @@ public class DiscoveryAssessmentService {
 
   // Every member is authorized by the same column proof, not by an arbitrary caller-supplied IRI.
   private Assessment prepareTerms(Binding proof, List<CsvTerm> terms, RowModelPins.Selection selection,
-      Supplier<AuthorityGeneration> active, Term terminalTerm, Receipt prior) {
+      Supplier<AuthorityGeneration> active, Term terminalTerm, Receipt prior, boolean readOnly) {
     var set = selection.view().catalog().publicationSetId();
     var target = proof.request().target().path().getLast();
     var members = new ArrayList<AssessedTerm>();
@@ -412,7 +465,7 @@ public class DiscoveryAssessmentService {
       var binding = new Binding(proof.rules(), proof.scope(), proof.mirrorGeneration(), proof.authority(),
           proof.request(), proof.context(), proof.discovered(), proof.published(), proof.candidateEvidenceHash(),
           proof.result(), proof.expiresAt(), proof.pinHash(), new CsvBinding(term, member, basis));
-      var receipt = reconcile(binding, proof.authority(), active);
+      var receipt = readOnly ? existingTerm(binding,active) : reconcile(binding, proof.authority(), active);
       var ref = reference(member);
       members.add(new AssessedTerm(term.iri(), member == null ? term.type() : member.artifactType(), term.role(),
           ref, receipt.assessRef(), receipt.bindingHash()));
@@ -433,6 +486,22 @@ public class DiscoveryAssessmentService {
       return Assessment.reassess(RowModelCatalog.Release.attest(reuse.previousProof(), reuse.origin(),
           reuse.destination(), "SIZE_LIMIT"));
     return answer;
+  }
+
+  // Match the entire recomputed binding, including the original expiry. Never reserve or refresh a receipt.
+  private Assessment existingTerm(Binding binding,Supplier<AuthorityGeneration> active) {
+    var expires=Instant.parse(binding.expiresAt());
+    fenceAtCommit(binding.authority(),active,expires);
+    var result=binding.result();
+    return db.sql("""
+        select assess_ref,binding_hash from ouf_sem.discovery_assessment
+        where scope_ref=:scope and analysis_id=:analysis and verdict='FIT' and expires_at=:expires
+          and binding=cast(:binding as jsonb)
+          and binding_hash=encode(public.digest(convert_to(binding::text,'UTF8'),'sha256'),'hex') for share
+        """).param("scope",binding.scope()).param("analysis",binding.request().analysisId())
+        .param("expires",expires.atOffset(ZoneOffset.UTC)).param("binding",encode(binding))
+        .query((rs,n)->new Assessment(result.verdict(),rs.getObject(1,UUID.class),rs.getString(2),expires,
+            result.evidence(),result.gaps(),result.reasons())).optional().orElseThrow(SecurityException::new);
   }
 
   private Assessment reconcile(Binding binding, AuthorityGeneration generation, Supplier<AuthorityGeneration> active) {
@@ -619,7 +688,7 @@ public class DiscoveryAssessmentService {
     String currentEvidenceHash;
     try {
       if (candidate.termRef() == null) {
-        var currentCandidate = candidate(candidate, scope, true);
+        var currentCandidate = candidate(candidate, scope, CandidateLock.UPDATE);
         if (!currentCandidate.expiresAt().isAfter(now())) throw stale();
         var evidence=currentCandidate.evidence();
         ExternalCandidateEvidence external=null;
@@ -676,7 +745,9 @@ public class DiscoveryAssessmentService {
     }
   }
 
-  private CandidateRow candidate(CandidateRef candidate, String scope, boolean lock) {
+  private enum CandidateLock { NONE, SHARE, UPDATE }
+
+  private CandidateRow candidate(CandidateRef candidate, String scope, CandidateLock lock) {
     String sql = """
         select c.canonical_uri,c.artifact_type,c.provider_id,c.source_location,c.media_type,
                c.content_hash,c.ontology_sha256,c.expires_at
@@ -684,7 +755,11 @@ public class DiscoveryAssessmentService {
         where j.request_id=:request and c.candidate_id=:candidate and j.created_by_subject=:scope and j.state='SUCCEEDED'
           and j.requested_artifact_type=c.artifact_type
           and c.content_hash=encode(sha256(c.content_bytes),'hex')
-        """ + (lock ? " for update of c,j" : "");
+        """ + switch(lock){
+          case NONE -> "";
+          case SHARE -> " for share of c,j";
+          case UPDATE -> " for update of c,j";
+        };
     return db.sql(sql).param("request", candidate.requestId()).param("candidate", candidate.candidateId()).param("scope", scope)
         .query((rs, n) -> new CandidateRow(new CandidateEvidence(rs.getString(1), rs.getString(2), rs.getString(3),
             rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7)), rs.getObject(8, OffsetDateTime.class).toInstant()))

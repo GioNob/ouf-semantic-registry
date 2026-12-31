@@ -39,6 +39,21 @@ public class DiscoveryService {
   private final boolean ontopiaPublication;
   @org.springframework.beans.factory.annotation.Autowired
   private org.springframework.beans.factory.ObjectProvider<RowModelCatalog> catalogs;
+  @Value("${ouf.semantic.csv-external-discovery-v2-enabled:false}")
+  private boolean csvProofEnabled;
+
+  // Capture the publication even on zero hits, when there will be no column receipt.
+  Map<String,Object> csvPolicy(String type,String intent,SemanticDiscoveryProvider.Context context,DiscoveryLocalCatalog local){
+    var catalog=csvProofEnabled && catalogs!=null ? catalogs.getIfAvailable() : null;
+    if(catalog==null || local==null)return requestPolicy(context,local==null?List.of():local.search(type,intent,context));
+    var release=catalog.snapshot();
+    var lookup=local.lookup(type,intent,context,true);
+    var policy=requestPolicy(context,lookup.hits());
+    if(release!=catalog.snapshot())throw new RowModelCatalog.Updating();
+    policy.put("publicationSetId",release.view().catalog().publicationSetId());
+    if(lookup.truncated())policy.put("localTruncated",true);
+    return policy;
+  }
 
   private boolean catalogUpdating() {
     if (!ontopiaPublication || catalogs == null) return false;
@@ -1197,6 +1212,10 @@ public class DiscoveryService {
       throw new JobDiscoveryTraffic.Stale();
   }
 
+  static boolean truncated(String code){
+    return "RDF_SELECTION_TRUNCATED".equals(code) || "SPARQL_QUERY_BUDGET_EXHAUSTED".equals(code);
+  }
+
   private void publish(Job job,List<Step> steps){
     var candidates=candidates(steps);
     var priority=sourcePolicy.select(providers).stream().map(SemanticDiscoveryProvider::providerId).toList();
@@ -1217,8 +1236,7 @@ public class DiscoveryService {
     var diagnostics=new LinkedHashMap<String,Object>();
     if(discoveryContext(job.row().get("provider_policy")).origin()!=null && steps.stream().anyMatch(step->
         step.rejected() || step.diagnostics()!=null &&
-        ("RDF_SELECTION_TRUNCATED".equals(step.diagnostics().code())
-            || "SPARQL_QUERY_BUDGET_EXHAUSTED".equals(step.diagnostics().code())))){
+        truncated(step.diagnostics().code()))){
       diagnostics.put("noCandidateReason","SEARCH_INCOMPLETE");
     }
     if(namespaceExcluded>0){

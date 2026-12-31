@@ -28,6 +28,43 @@ class RowModelApiTest {
   private final SemanticReadService reads = mock(SemanticReadService.class);
   private final RowModelApi api = new RowModelApi(remote, settings, new RowModelNegotiation(true, List.of()), reads);
 
+  @Test void ownerProofExistsOnlyWithV2AndUsesTheOnboardingReadGrant() throws Exception {
+    var service=mock(DiscoveryAssessmentService.class);
+    var context=new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+        .withPropertyValues("ouf.iam.enabled=true","ouf.semantic.row-model.enabled=true",
+            "ouf.semantic.row-model.remote-enabled=true","ouf.semantic.row-model.v2-enabled=true")
+        .withBean(RowModelApi.class,()->api).withBean(DiscoveryAssessmentService.class,()->service)
+        .withBean(DiscoveryService.class,()->mock(DiscoveryService.class))
+        .withBean(org.springframework.transaction.PlatformTransactionManager.class,
+            ()->mock(org.springframework.transaction.PlatformTransactionManager.class))
+        .withUserConfiguration(CsvDiscoveryProofApi.class);
+    context.run(c->assertThat(c).doesNotHaveBean(CsvDiscoveryProofApi.class));
+    context.withPropertyValues("ouf.semantic.csv-external-discovery-v2-enabled=true")
+        .run(c->assertThat(c).hasSingleBean(CsvDiscoveryProofApi.class));
+    var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders
+        .standaloneSetup(new CsvDiscoveryProofApi(api,service)).build();
+    var post=org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+        .post("/api/internal/v2/semantic/csv-discovery/proof").contentType("application/json").content("{}");
+    for(int variant:List.of(1,2,3,4,5,6)){
+      assertThat(mvc.perform(post.with(r->{
+        bind(r,variant==2?"other":client,variant==1?"HUMAN":"SERVICE",
+            variant==3?Set.of(ASSESS):variant==4?Set.of(READ,ASSESS):Set.of(READ));
+        if(variant==5)r.setSecure(false);
+        if(variant==6)r.removeAttribute("jakarta.servlet.request.X509Certificate");
+        return r;
+      })).andReturn().getResponse().getStatus()).isEqualTo(403);
+    }
+    verify(service,never()).csvProof(any(),any());
+    when(service.csvProof(any(),any())).thenReturn("{}".getBytes()).thenThrow(new CsvDiscoveryProof.Wait(60))
+        .thenThrow(new RowModelRemote.Stale()).thenThrow(new SecurityException());
+    for(int status:List.of(200,503,409,403)){
+      var res=mvc.perform(post.with(r->bind(r,client,"SERVICE",Set.of(READ)))).andReturn().getResponse();
+      assertThat(res.getStatus()).isEqualTo(status);
+      if(status==503)assertThat(res.getHeader("Retry-After")).isEqualTo("60");
+      if(status==200)assertThat(res.getHeader("Cache-Control")).contains("no-store");
+    }
+  }
+
   private MockHttpServletRequest request(String subject, String actor, Set<String> scopes) {
     return bind(new MockHttpServletRequest(), subject, actor, scopes);
   }

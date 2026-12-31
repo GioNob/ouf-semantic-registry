@@ -374,6 +374,89 @@ paths:
                         properties:
                           candidates: {type: array, items: {type: object}}
                           adoptableCandidateIds: {type: array, items: {type: string, format: uuid}}
+  /api/internal/v2/semantic/csv-discovery/proof:
+    post:
+      operationId: readCsvDiscoveryProof
+      x-ouf-capability: ouf.semantic.row-model.read
+      x-ouf-mcp-exposed: false
+      description: Onboarding SERVICE over mTLS through Gateway. Requires CSV external discovery V2 and remote Row Model V2. No Idempotency-Key. Maximum response 65536 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [contract, tenantId, operationId, classificationGeneration, evidenceHash, publicationSetId, state]
+              properties:
+                contract: {type: string, enum: [CsvDiscoveryProofV1]}
+                tenantId: {type: string, minLength: 1, maxLength: 256}
+                operationId: {type: string, format: uuid}
+                classificationGeneration: {type: integer, minimum: 1, maximum: 9007199254740991}
+                evidenceHash: {type: string, pattern: '^sha256:[a-f0-9]{64}$'}
+                publicationSetId: {type: string, format: uuid}
+                state: {type: string, enum: [CANDIDATE_AVAILABLE, NO_MATCH]}
+                requestId: {type: string, format: uuid}
+                candidateId: {type: string, format: uuid}
+                assessRef: {type: string, format: uuid}
+                bindingHash: {type: string, pattern: '^[a-f0-9]{64}$'}
+              oneOf:
+                - properties: {state: {enum: [CANDIDATE_AVAILABLE]}}
+                  required: [requestId, candidateId, assessRef, bindingHash]
+                - properties: {state: {enum: [NO_MATCH]}}
+                  maxProperties: 7
+      responses:
+        '200':
+          description: Closed proof with canonical request digest. See docs/TABLE_DISCOVERY.md and the Onboarding vectors.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [requestHash, complete]
+                    properties:
+                      requestHash: {type: string, pattern: '^sha256:[a-f0-9]{64}$'}
+                      complete: {type: boolean, enum: [true]}
+                  - type: object
+                    additionalProperties: false
+                    required: [requestHash, assessment, label, definition, providerName, context, analysisId]
+                    properties:
+                      requestHash: {type: string, pattern: '^sha256:[a-f0-9]{64}$'}
+                      assessment:
+                        type: object
+                        additionalProperties: false
+                        required: [verdict, assessRef, bindingHash, expiresAt, evidence, gaps, reasonCodes, terms, published]
+                        properties:
+                          verdict: {type: string, enum: [FIT]}
+                          assessRef: {type: string, format: uuid}
+                          bindingHash: {type: string, pattern: '^[a-f0-9]{64}$'}
+                          expiresAt: {type: string, format: date-time}
+                          evidence: {type: array, items: {type: object}}
+                          gaps: {type: array, maxItems: 0, items: {type: string}}
+                          reasonCodes: {type: array, maxItems: 0, items: {type: string}}
+                          terms: {type: array, minItems: 2, items: {type: object}}
+                          published: {type: [object, 'null']}
+                      label: {type: string, minLength: 1, maxLength: 90}
+                      definition: {type: string, minLength: 1, maxLength: 300}
+                      providerName: {type: string, minLength: 1, maxLength: 128}
+                      analysisId: {type: string, pattern: '^[a-f0-9]{64}$'}
+                      context:
+                        type: object
+                        additionalProperties: false
+                        required: [profileDigest, catalogHash, rowClassRef]
+                        properties:
+                          profileDigest: {type: string, pattern: '^[a-f0-9]{64}$'}
+                          catalogHash: {type: string, pattern: '^[a-f0-9]{64}$'}
+                          rowClassRef: {type: string, format: iri}
+        '400': {description: Invalid request}
+        '403': {description: Access denied or association invalid}
+        '409': {description: Expired or stale evidence}
+        '413': {description: Document exceeds the byte limit}
+        '503':
+          description: Incomplete search or temporary unavailability
+          headers:
+            Retry-After: {schema: {type: integer, minimum: 1}}
   /api/internal/v1/semantic/row-model/terms:
     post:
       operationId: readRowModelReleaseTerms

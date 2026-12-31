@@ -24,7 +24,23 @@ Se il client remoto o IAM sono indisponibili, oppure in caso di timeout, 408, 42
 
 Prima dell'attivazione serve una prova congiunta con Gateway e Onboarding per confermare scope, mTLS e comportamento al rinnovo. Per riconoscere scadenze anticipate occorre concordare un segnale esplicito del Gateway. L'attivazione e le modifiche della configurazione del canale cambiano il digest del worker e richiedono il [cambio di frame D-141](DISCOVERY_RECOVERY.md). Il rinnovo ordinario del token mantiene lo stesso digest.
 
-Per il §3.7 occorre concordare anche la rilettura autenticata dell'assessment da Onboarding, vincolata a scope, operazione, candidato, assessRef, bindingHash e scadenza. La ricevuta di adozione non concede permessi di lettura. Non è stato aggiunto un endpoint senza contratto IAM.
+### §3.7 · Rilettura privata da Onboarding (decisione C)
+
+Con la discovery CSV V2 spenta la rotta è assente. Con IAM e Row Model remoto V2 attivi, Onboarding chiama tramite Gateway
+`POST /api/internal/v2/semantic/csv-discovery/proof` con lo stesso certificato client e il solo scope `ouf.semantic.row-model.read` di `row-model/terms`.
+Semantic controlla il peer TLS, il servizio configurato, il tenant e il grant corrente. La richiesta non ammette parametri di query né `Idempotency-Key`.
+I documenti JSON sono chiusi e limitati a 64 KiB. La risposta positiva è `no-store`. `requestHash` vale `sha256:` seguito dall'impronta esadecimale minuscola dei byte UTF-8 canonici della richiesta completa.
+
+| Stato richiesto | Verifica e risposta |
+|---|---|
+| `CANDIDATE_AVAILABLE` | L'origine V2 persistita identifica tenant, operazione, generazione e impronta. Richiesta, candidato, scope originario, ricevuta della colonna e relativo hash devono coincidere. Semantic rilegge il pin presso Onboarding prima della transazione e riesegue lo stesso valutatore di `assess` con profilo, classe, lettore e pubblicazione correnti. Per ciascun termine confronta l'intero binding ricalcolato con la ricevuta esistente. Nessuna emissione o estensione del TTL. Nome del catalogo dalla provenienza primaria, etichetta e definizione dal soggetto RDF verificato. Restituisce assessment FIT, testi, contesto e analysisId. |
+| `NO_MATCH` | La ricerca deve essere univoca. Per le nuove richieste V2 del connettore, Semantic conserva in `provider_policy` la pubblicazione consultata anche con zero corrispondenze locali e segnala eventuali tagli del risultato locale. Confronta il completamento D-235 con i provider ammessi in ordine, l'audit, il conteggio della paginazione e tutte le righe vive. Richiede copertura delle incompatibilità e nessun FIT. In assenza di esclusioni, attese, troncamenti o pagine mancanti restituisce solo `requestHash` e `complete: true`. |
+
+Nessuna chiamata a cataloghi esterni durante la rilettura. Il servizio non rilancia il job. Per avanzamento incompleto o indisponibilità temporanea restituisce 503 con `Retry-After`, anche dopo 26 ore. Il worker conserva la ripresa D-155. I job precedenti senza pubblicazione dimostrabile non certificano `NO_MATCH`. Una richiesta malformata riceve 400, una non autorizzata, annullata o con associazione errata riceve 403, una scadenza o un cambio della release riceve 409. Il superamento del limite riceve 413.
+
+Il [vettore di Onboarding 1291](../src/test/resources/discovery/owner-proof-proposal.json) resta identico byte per byte. I suoi due `bindingHash` sono quelli della 1289. La 1299 ha aggiunto il tenant all'origine persistita. Il [vettore proposto per l'allineamento](../src/test/resources/discovery/owner-proof-tenant.json) usa il tenant `t1`, i binding ricalcolati e il conseguente `requestHash` della variante candidato. Nessuna eccezione nel verificatore per le vecchie impronte.
+
+Limiti del contratto: la richiesta non trasporta selettori indipendenti di profilo, ordinale e classe. Semantic usa quelli della ricevuta autenticata e del pin corrente. Onboarding deve confrontarli con la scheda. Per `NO_MATCH` Semantic dimostra la copertura dei risultati persistiti, mentre la prova di consumo del cursore da parte di MCP resta a MCP. La qualifica del canale con Gateway e Onboarding e le prove PostgreSQL di `LiveCatalogRuntimeTest` restano separate dalle prove offline.
 
 ## Trasporto per MCP dt7
 
