@@ -26,8 +26,13 @@ import org.springframework.transaction.support.TransactionTemplate;
     "ouf.iam.enabled"}, havingValue = "true")
 @EnableConfigurationProperties({RowModelRemoteProperties.class, RowModelNegotiation.class})
 public class RowModelRemoteConfiguration {
-  @org.springframework.beans.factory.annotation.Autowired private StartupDatabase database;
-  private boolean initializing() { return database != null && !database.started(); }
+  // Looked up by each cycle: the database observer needs discovery, which needs the Gateway client built here.
+  @org.springframework.beans.factory.annotation.Autowired
+  private org.springframework.beans.factory.ObjectProvider<StartupDatabase> database;
+  private boolean initializing() {
+    var observer = database == null ? null : database.getIfAvailable();
+    return observer != null && !observer.started();
+  }
 
   @Bean TlsProbeSchedule tlsProbeSchedule(JdbcTemplate db, PlatformTransactionManager manager,
       RowModelRemoteProperties properties) {
