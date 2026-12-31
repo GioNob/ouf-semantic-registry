@@ -56,6 +56,8 @@ function initialize() {
     grants: policy.flatMap(([id, , , , subjectId]) => {
       const grant = {grantId: id, capabilityId: capability(id), tenantId: 'tenant-a', subjectId,
         validFrom: new Date(now - 60000).toISOString(), validUntil: new Date(now + 3600000).toISOString()};
+      if (id === 'discovery.adopt') grant.constraints = {effect: 'ALLOW', resourceType: 'semantic.proposalcommand',
+        resourceAttributes: {module: 'SEMANTIC'}};
       return ['discovery', 'discovery.status', 'discovery.candidates'].includes(id)
         ? [grant, {...grant, grantId: id + '.retry-after', subjectId: retryAfterSubject}] : [grant];
     }),
