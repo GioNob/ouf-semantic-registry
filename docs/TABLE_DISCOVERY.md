@@ -2,6 +2,22 @@
 
 I tre endpoint sono disponibili quando `OUF_SEM_REVIEW_BATCH_ENABLED=true`. La discovery nativa, il bridge preesistente e l’adozione per coppia continuano a usare i propri contratti. [OpenAPI](../openapi/semantic-v1.yaml) · [Schemi JSON 2020-12](../contracts/table-discovery-v1.json)
 
+## CSV_EXTERNAL_DISCOVERY_V2 · ricerca residua e proprietà esterne
+
+La [fixture del confine Semantic](../src/test/resources/discovery/external-v2.json) raccoglie richiesta, estensione della ricevuta autenticata, proiezione, polling, pagina, assessment e adozione. Gli input sintetici per le impronte sono espliciti. La chiave del batch resta opaca per Semantic. La prova del servizio confronta la risposta effettiva, incluse le evidenze del lettore e dei vincoli RDF già previste. L'esempio congelato di pagina conserva 5.5, fuori dall'intervallo persistibile [0,1]. Si propone 0.55 per la prova tra moduli.
+
+- **§3.1 e §3.4** Il Gateway certifica le parole nella delega legata al corpo. Solo la ricevuta V2 completa abilita `CSV_D235_RESIDUAL_V1`. Il job conserva operazione, generazione, impronta, parole e identità del richiedente nel perimetro esistente. Il replay controlla il contenuto. Nessuna opzione di forzatura nel corpo.
+- **§3.5 e D-235** Il mirror ha precedenza. Le corrispondenze locali esatte restano visibili. Il [vocabolario generico versionato](../src/main/resources/discovery/csv-d235-residual-v1.txt) lascia proseguire la ricerca. In questa fase la specificità è lessicale. Classe RDF e lettore arrivano solo con l'assessment. Ai cataloghi arrivano esclusivamente le parole e le lingue della proiezione.
+- **§3.6** Per una proprietà scalare esterna il servizio rilegge richiesta conclusa, audit, configurazione, provenienza primaria, RDF e relativo hash. Verifica tipo esplicito, vincoli e metadati per l'adozione. Solo le asserzioni del soggetto richiesto alimentano le regole del percorso CSV. L'ontologia accessoria non può completare vincoli mancanti. Una proprietà oggetto o un vincolo di vocabolario esterno non dimostrato restano fuori da questo percorso. Una pubblicazione omonima richiede l'identica revisione attiva nel set selezionato, con snapshot e origine corrispondenti.
+- **§3.9** L'adozione V2 richiede la ricevuta FIT per quello scope e candidato, rivalidata nel comando HUMAN. Il termine nuovo produce una bozza. Revisione e pubblicazione conservano i passaggi ordinari.
+- **§3.11–3.14 e D-155** Le risposte parziali V2 restano nel checkpoint della stessa richiesta. Ripartono solo le fonti mancanti. Troncamento, divieto e attesa non provano assenza di risultati. Le soglie temporali e di tentativi segnalano un incidente e rallentano la ripresa automatica. Revoca e prova obsoleta fermano l'uscita. Nessuna migrazione o autorità aggiuntiva.
+
+### Condizioni di attivazione
+
+`MeaningAuthority.current` deve rileggere dall'owner l'autorizzazione per identità, operazione, generazione, impronta e parole prima di ogni invio, anche dopo attese e riavvio. La ricevuta iniziale da sola non è sufficiente. In assenza dell'adattatore il worker blocca le uscite V2. V1 resta separata. Il §3.4 non fornisce a Semantic i selettori practiceRef, revision e ordinal necessari alla rilettura illustrata. Si propone una verifica autenticata presso l'owner per scope, operationId, classificationGeneration ed evidenceHash con confronto delle parole, oppure l'inclusione dei tre selettori nella delega interna. Serve una prova congiunta prima dell'attivazione.
+
+Per il §3.7 occorre concordare anche la rilettura autenticata dell'assessment da Onboarding, vincolata a scope, operazione, candidato, assessRef, bindingHash e scadenza. La ricevuta di adozione non concede permessi di lettura. Non è stato aggiunto un endpoint senza contratto IAM.
+
 ## Trasporto per MCP dt7
 
 | Endpoint POST | Capability e classe | Schema di envelope | Schema di risposta |

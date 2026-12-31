@@ -120,6 +120,9 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
     this.hLazy=new LiveCatalogHLazy(cfg,sparql,clock);
   }
   public String providerId(){return cfg.id();}
+  public boolean admitsEvidence(String name,String trust,String iri){
+    return cfg.name().equals(name) && cfg.authority().equals(trust) && hLazy.admits(iri,true);
+  }
   @Override public String displayName(){return cfg.name();}
   @Override public boolean eligible(Context context){return MeaningTerms.eligible(context,cfg.maxSearchWords());}
   @Override public int order(){return cfg.order();}
@@ -218,7 +221,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
     }
     if(truncated){
       String note="Ricerca troncata al limite dei candidati o dei recuperi RDF.";
-      diagnostics=diagnostics==null || diagnostics.code()==null
+      diagnostics=local.context().origin()!=null || diagnostics==null || diagnostics.code()==null
           ?new SearchDiagnostics("RDF_SELECTION_TRUNCATED",note,calls.sent(),
               diagnostics==null?List.of():diagnostics.lowConfidence())
           :new SearchDiagnostics(diagnostics.code(),diagnostics.explanation()+" "+note,calls.sent(),diagnostics.lowConfidence());

@@ -134,6 +134,151 @@ class PublishedLinkAssessmentTest {
     assertThat(over.assessRef()).isNull();
   }
 
+  // This fixture contains ASCII keys, integral numbers, arrays and strings only.
+  // PostgreSQL jsonb::text orders object keys by UTF-8 length, then unsigned bytes.
+  private static String jsonb(com.fasterxml.jackson.databind.JsonNode node){
+    if(node.isValueNode())return node.toString();
+    var items=new ArrayList<String>();
+    if(node.isArray()){
+      node.forEach(child->items.add(jsonb(child)));
+      return "["+String.join(", ",items)+"]";
+    }
+    var keys=new TreeSet<>(Comparator.comparingInt(String::length).thenComparing(Comparator.naturalOrder()));
+    node.fieldNames().forEachRemaining(keys::add);
+    for(String key:keys)items.add(JSON.getNodeFactory().textNode(key)+": "+jsonb(node.get(key)));
+    return "{"+String.join(", ",items)+"}";
+  }
+
+  @Test @SuppressWarnings({"rawtypes","unchecked"})
+  void externalFitIsIssuedByTheServiceOnlyAfterCheckingTheRelease() throws Exception {
+    var f=ExternalCandidateEvidenceTest.fixture();
+    var request=JSON.treeToValue(f.get("assessment"),AssessRequest.class);
+    var context=JSON.treeToValue(f.get("tableContext"),AssessContext.class);
+    var profile=context.profile();
+    var actor=new PrincipalContext("mapper","t1",PrincipalContext.ActorType.HUMAN,
+        "gateway","1","issuer","audience",Set.of("ouf.semantic.discovery"));
+    var authority=new AuthorityGeneration("fixture",1,hash(f.get("receipt")).substring(7));
+    String row=context.rowClassRef(), iri=request.target().path().getLast();
+    var mirror=RowModelMirror.synthetic("<"+row+"> a <urn:ns:owl:Class> .",hash(f.get("inputs")));
+    var ontology=new TableOntology(mirror,true);
+    var set=UUID.fromString(f.at("/inputs/catalog/publicationSetId").asText());
+    var revision=UUID.fromString(f.at("/inputs/catalog/members/0/revisionId").asText());
+    var view=new RowModelCatalog.View(new RowModelCatalog.Catalog("1",set,"sha256:"+context.catalogHash()),ontology.generation());
+    var pins=mock(RowModelPins.class);
+    when(pins.live()).thenReturn(true);
+    when(pins.current("t1")).thenReturn(view);
+    when(pins.discovery("t1",profile,context.catalogHash())).thenReturn(new RowModelPins.Selection(view,ontology,
+        hash(f.get("metadata")),null,null,new CsvDiscoveryProfile(profile,List.of("id","c"),null)));
+    var source=mock(javax.sql.DataSource.class);
+    when(source.getConnection()).thenReturn(mock(java.sql.Connection.class));
+    var service=new DiscoveryAssessmentService(db,JSON,new ReviewBatchProperties(true,10,Duration.ofMinutes(15),100),
+        ontology,new RdfInterchangeCodec(new SafeRdfParser()));
+    service.configure(new DataSourceTransactionManager(source),Optional.of(pins));
+    var sources=mock(DiscoveryService.class);
+    service.sources(sources);
+    when(sources.configurationDigest()).thenReturn("frame");
+    when(sources.requireActiveFrame()).thenReturn(7L);
+    String provider=ExternalCandidateEvidenceTest.PROVIDER,name=ExternalCandidateEvidenceTest.NAME;
+    when(sources.admitsExternal(provider,name,"HIGH",iri)).thenReturn(false,true);
+    var now=Instant.parse("2026-12-30T10:05:00Z");
+    when(rows("select clock_timestamp()").single()).thenReturn(now);
+    String rdf=ExternalCandidateEvidenceTest.RDF;
+    var candidate=new CandidateEvidence(iri,"PROPERTY",provider,iri,"text/turtle",DiscoveryJobService.hash(rdf),null);
+    when(rows("select c.canonical_uri").optional()).thenReturn(Optional.of(new CandidateRow(candidate,now.plusSeconds(3600))));
+    var assertion=mock(java.sql.ResultSet.class);
+    when(assertion.getString(1)).thenReturn(JSON.writeValueAsString(Map.of("frameDigest","frame","frameGeneration",7,
+        "admittedProviderIds",List.of(provider),"discoveryContext",ExternalCandidateEvidenceTest.context("colore"),
+        "residualHash",hash(JSON.valueToTree(ExternalCandidateEvidenceTest.context("colore"))))));
+    when(assertion.getString(2)).thenReturn(JSON.writeValueAsString(List.of(Map.of("providerId",provider,
+        "providerName",name,"providerTrust","HIGH","sourceLocation",iri,"rdfSha256",candidate.contentHash()))));
+    when(assertion.getString(3)).thenReturn(name);
+    when(assertion.getString(4)).thenReturn("HIGH");
+    when(assertion.getBytes(5)).thenReturn(rdf.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    when(statement("select j.provider_policy").query(any(RowMapper.class))).thenAnswer(call->{
+      var result=mock(JdbcClient.MappedQuerySpec.class);
+      var proof=call.getArgument(0,RowMapper.class).mapRow(assertion,0);
+      when(result.optional()).thenReturn(Optional.ofNullable(proof));
+      return result;
+    });
+    var member=statement("select revision_id from ouf_sem.semantic_publication_member");
+    var present=mock(JdbcClient.MappedQuerySpec.class);
+    var absent=mock(JdbcClient.MappedQuerySpec.class);
+    when(present.optional()).thenReturn(Optional.of(revision));
+    when(absent.optional()).thenReturn(Optional.empty());
+    when(member.param(eq("iri"),anyString())).thenAnswer(call->{
+      doReturn(row.equals(call.getArgument(1))?present:absent).when(member).query(UUID.class);
+      return member;
+    });
+    when(rows("select a.artifact_id,r.revision_id").list()).thenReturn(List.of(new Publication(
+        UUID.fromString("00000000-0000-4000-8000-000000000044"),revision,row,"1.0.0","CLASS",set,view.generation(),null,0)));
+    var digest=mock(JdbcClient.MappedQuerySpec.class);
+    var hashing=statement("select encode");
+    when(hashing.query(String.class)).thenReturn(digest);
+    when(hashing.param(eq("payload"),anyString())).thenAnswer(call->{
+      var value=JSON.readTree(call.getArgument(1,String.class));
+      when(digest.single()).thenReturn(DiscoveryJobService.hash(jsonb(value)));
+      return hashing;
+    });
+    var insert=statement("insert into ouf_sem.discovery_assessment");
+    var receipt=mock(java.sql.ResultSet.class);
+    when(receipt.next()).thenReturn(true);
+    when(receipt.getBoolean("exact")).thenReturn(true);
+    when(receipt.getObject(3,OffsetDateTime.class)).thenReturn(now.plusSeconds(900).atOffset(ZoneOffset.UTC));
+    var terminal=new java.util.concurrent.atomic.AtomicReference<Binding>();
+    when(insert.param(eq("payload"),anyString())).thenAnswer(call->{
+      var payload=JSON.readTree(call.getArgument(1,String.class));
+      var column="COLUMN".equals(payload.at("/csv/term/role").asText());
+      if(column)terminal.set(JSON.treeToValue(payload,Binding.class));
+      var ref=column?f.at("/adoption/assessRef").asText():"00000000-0000-4000-8000-000000000043";
+      when(receipt.getObject(1,UUID.class)).thenReturn(UUID.fromString(ref));
+      when(receipt.getString(2)).thenReturn(DiscoveryJobService.hash(jsonb(payload)));
+      return insert;
+    });
+    when(statement("select assess_ref,binding_hash").query(any(ResultSetExtractor.class)))
+        .thenAnswer(call->call.getArgument(0,ResultSetExtractor.class).extractData(receipt));
+    var unproven=service.assess(actor,authority,()->authority,request,context);
+    assertThat(unproven.gaps()).contains("CANDIDATE_RELEASE_UNPROVEN");
+    assertThat(unproven.terms()).isEmpty();
+    var fit=service.assess(actor,authority,()->authority,request,context);
+    assertThat(fit.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(fit.terms().getFirst().published().revisionId()).isEqualTo(revision);
+    assertThat(fit.terms().getLast().published()).isNull();
+    assertThat(fit.terms().getLast().bindingHash()).isEqualTo(fit.bindingHash());
+    assertThat(fit.evidence()).extracting(Evidence::code).contains("EXTERNAL_RELEASE_VERIFIED");
+    var response=JSON.copy().findAndRegisterModules().valueToTree(fit);
+    assertThat(response).isEqualTo(f.get("assessmentResponse"));
+
+    var stored=rows("select binding::text, binding_hash, expires_at");
+    var binding=terminal.get();
+    when(stored.optional()).thenReturn(Optional.of(new Receipt(binding,fit.assessRef(),fit.bindingHash(),fit.expiresAt())));
+    var current=new CurrentContext(profile.profileDigest(),context.catalogHash(),row);
+    var selected=pins.discovery("t1",profile,context.catalogHash());
+    when(rows("select clock_timestamp()").single()).thenReturn(fit.expiresAt(),now);
+    assertThatThrownBy(()->service.requireFit(fit.assessRef(),request.analysisId(),binding.scope(),current,
+        "t1",selected,authority,()->authority)).isInstanceOfSatisfying(GovernanceService.Conflict.class,
+        error->assertThat(error.reason()).isEqualTo("ASSESS_RECEIPT_EXPIRED"));
+    assertThatThrownBy(()->service.requireFit(fit.assessRef(),request.analysisId(),"other",current,
+        "t1",selected,authority,()->authority)).hasMessage("SEM_ASSESS_BINDING_STALE");
+
+    // An ACTIVE homonym must also be the primary provider's exact revision in this set.
+    var published=UUID.fromString("00000000-0000-4000-8000-000000000056");
+    var property=new Publication(UUID.randomUUID(),published,iri,"1.0.0","PROPERTY",set,
+        candidate.contentHash(),candidate.contentHash(),0);
+    when(absent.optional()).thenReturn(Optional.of(published));
+    var publications=rows("select a.artifact_id,r.revision_id");
+    var rowMember=new Publication(UUID.randomUUID(),revision,row,"1.0.0","CLASS",set,view.generation(),null,0);
+    when(publications.list()).thenReturn(List.of(property),List.of(property),List.of(rowMember),List.of(property));
+    var exact=mock(JdbcClient.MappedQuerySpec.class);
+    when(statement("select exists(select from ouf_sem.revision_adoption").query(Boolean.class)).thenReturn(exact);
+    when(exact.single()).thenReturn(false,true);
+    assertThatThrownBy(()->service.assess(actor,authority,()->authority,request,context))
+        .hasMessage("SEM_ASSESS_BINDING_STALE");
+    var active=service.assess(actor,authority,()->authority,request,context);
+    assertThat(active.verdict()).isEqualTo(Verdict.FIT);
+    assertThat(active.availability().published()).isEqualTo(new PublicationRef(iri,"1.0.0",published,set));
+    assertThat(active.terms().getLast().published()).isEqualTo(active.availability().published());
+  }
+
   private final JdbcClient db = mock(JdbcClient.class);
 
   private JdbcClient.StatementSpec statement(String fragment) {

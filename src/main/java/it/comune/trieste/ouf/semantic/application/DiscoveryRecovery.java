@@ -225,6 +225,9 @@ final class DiscoveryRecovery {
         provider_policy->'remainingProviders') || case when jsonb_exists(provider_policy,'catalogStates')
           then jsonb_build_array(provider_policy->'catalogStates',provider_policy->'continuedFrom',
             provider_policy->'inheritedSteps') else '[]'::jsonb end
+          || case when jsonb_exists(provider_policy,'residualHash')
+            then jsonb_build_array(provider_policy->'residualHash',provider_policy->'discoveryContext',
+              provider_policy->'localMatches') else '[]'::jsonb end
           || case when jsonb_exists(provider_policy,'globalSearchOnly')
             then jsonb_build_array(provider_policy->'globalSearchOnly') else '[]'::jsonb end)::text,'UTF8')),'hex')
       """;
@@ -793,7 +796,11 @@ final class DiscoveryRecovery {
           and provider_policy->'catalogStates'->>cast(:provider as text) in ('NEVER_SENT','WAITING')
         """).param("provider",lease.provider()).param("id",job.id()).param("worker",job.generation()).update()==1)
       seal(db,job.id());
-    if(chargeJob)db.sql("""
+    if(chargeJob)chargeRound(db,job);
+  }
+
+  static void chargeRound(JdbcClient db,Job job){
+    db.sql("""
         update ouf_sem.discovery_request set attempt_count=attempt_count+1,
           provider_policy=provider_policy || '{"roundStarted":true}'::jsonb
         where request_id=? and worker_generation=? and not (provider_policy @> '{"roundStarted":true}'::jsonb)
@@ -861,6 +868,22 @@ final class DiscoveryRecovery {
     release(job);
   }
 
+  // The denial concerns one meaning, never the health of the shared catalog.
+  void originDenied(Job job,MeaningAuthority.Denial denial){
+    var open=verified(job);
+    if(open==null){blockInvalidOwner(job);return;}
+    closeOpen(job,open,denial.getMessage());
+    if(denial.state==MeaningAuthority.State.WAIT){
+      pauseRound(job,null);
+      db.sql("""
+          update ouf_sem.discovery_request set last_error_code=?,
+            next_attempt_at=greatest(next_attempt_at,ouf_sem.discovery_retry_at(clock_timestamp(),?))
+          where request_id=? and worker_generation=?
+          """).param(denial.getMessage()).param(denial.retrySeconds).param(job.id()).param(job.generation()).update();
+      recordWait(job,"OWNER:MEANING",denial.getMessage());
+    }else stop(job,denial.getMessage());
+  }
+
   void rejectIntent(Lease lease){
     releaseRejected(lease);
     stop(lease.job(),"INTENT_INVALID");
@@ -900,24 +923,35 @@ final class DiscoveryRecovery {
   }
 
   private void recordSlotWait(Lease lease){
-    Job job=lease.job();
-    // Capacity is local. Never replace a provider outage or charge a second send.
+    recordWait(lease.job(),"SLOT:"+lease.provider(),SLOT_BUSY);
+  }
+
+  private void recordWait(Job job,String dependency,String code){
+    // Local waits must not replace a provider outage or charge a second send.
     db.sql("""
         insert into ouf_sem.discovery_incident as current_wait(incident_id,scope_subject,provider_id,state,code,attempts)
-        select gen_random_uuid(),created_by_subject,'SLOT:'||cast(:provider as text),'OPEN',:code,1
+        select gen_random_uuid(),created_by_subject,:provider,'OPEN',:code,1
         from ouf_sem.discovery_request where request_id=:job and worker_generation=:worker
           and (attempt_count>=recovery_attempt_limit or greatest(clock_timestamp(),next_attempt_at)>=budget_started_at+make_interval(secs=>:budget))
         on conflict(scope_subject,provider_id) where state='OPEN' do update
           set last_seen_at=clock_timestamp(),attempts=current_wait.attempts+1
-        """).param("provider",lease.provider()).param("code",SLOT_BUSY).param("job",job.id())
+        """).param("provider",dependency).param("code",code).param("job",job.id())
         .param("worker",job.generation()).param("budget",policy.budget().getSeconds()).update();
   }
 
   void slotRecovered(Lease lease){
+    resolvedWait(lease,"SLOT:"+lease.provider(),SLOT_BUSY);
+  }
+
+  void originRecovered(Lease lease){
+    resolvedWait(lease,"OWNER:MEANING","MEANING_VERIFICATION_UNAVAILABLE");
+  }
+
+  private void resolvedWait(Lease lease,String dependency,String code){
     db.sql("""
         update ouf_sem.discovery_incident set state='RESOLVED',resolved_at=clock_timestamp(),last_seen_at=clock_timestamp()
-        where scope_subject=? and provider_id='SLOT:'||cast(? as text) and state='OPEN' and code=?
-        """).param(lease.job().actor()).param(lease.provider()).param(SLOT_BUSY).update();
+        where scope_subject=? and provider_id=? and state='OPEN' and code=?
+        """).param(lease.job().actor()).param(dependency).param(code).update();
   }
 
   private void waitFor(Job job,String code,OffsetDateTime notBefore){

@@ -1864,6 +1864,40 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
   }
 
 
+  @ParameterizedTest @ValueSource(booleans={false,true})
+  void residualSearchSurvivesWindowRolloverButNotRevocation(boolean revoked){
+    var a=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
+    var b=new LiveCatalogFetchFixture("second",2,"LOW",VALID);
+    a.describe(VALID,"<"+VALID+"> a <urn:first> .");
+    b.failFirstSearch(ProviderFailurePolicy.http(503,"600",Clock.systemUTC()));
+    b.describe(VALID,"<"+VALID+"> a <urn:second> .");
+    List<SemanticDiscoveryProvider> providers=List.of(a.provider,b.provider);
+    var worker=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
+    worker.meaningAuthority((scope,context)->it.comune.trieste.ouf.semantic.application.MeaningAuthority.State.CURRENT);
+    var origin=new SemanticDiscoveryProvider.MeaningOrigin("MCP_ONBOARDING_METADATA_V2",UUID.randomUUID(),3,
+        "CSV_D235_RESIDUAL_V1","sha256:"+"c".repeat(64));
+    var context=new SemanticDiscoveryProvider.Context(null,List.of(),null,List.of("latitudine"),List.of(),true,origin);
+    var id=worker.request("PROPERTY","latitudine",List.of("it"),actor,context);
+    db.sql("update ouf_sem.discovery_request set created_at=timestamp '1800-01-01' where request_id=?").param(id).update();
+    assertThat(worker.executeOne()).isOne();
+    var jobs=new DiscoveryJobService(db,worker,providers,json);
+    assertThat(jobs.status(id,actor)).containsEntry("state","PENDING").containsEntry("recoveryState","RETRY_WAIT")
+        .containsEntry("missingProviderIds",List.of("second")).doesNotContainKey("continuationRequestId");
+    db.sql("""
+        update ouf_sem.discovery_request set next_attempt_at=now(),attempt_count=128,
+          budget_started_at=now()-interval '26 hours',budget_deadline=now()-interval '2 hours' where request_id=?
+        """).param(id).update();
+    db.sql("update ouf_sem.discovery_dependency set next_attempt_at=now(),retry_not_before=now() where scope_subject=?")
+        .param(actor).update();
+    var resumed=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
+    resumed.meaningAuthority((scope,c)->revoked?it.comune.trieste.ouf.semantic.application.MeaningAuthority.State.REVOKED
+        :it.comune.trieste.ouf.semantic.application.MeaningAuthority.State.CURRENT);
+    assertThat(resumed.executeOne()).isOne();
+    assertThat(jobs.status(id,actor)).containsEntry("state",revoked?"FAILED":"SUCCEEDED");
+    a.verifySearches(1);
+    b.verifySearches(revoked?1:2);
+  }
+
   @Test void automaticContinuationMergesEvidenceButLeavesAdoptablePublicationStable(){
     String extra=TEST_NAMESPACE+"extra";
     var a=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);

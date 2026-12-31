@@ -69,6 +69,13 @@ public final class AssessmentRules {
 
   record Result(Verdict verdict, List<Evidence> evidence, List<String> gaps, List<String> reasons) {
     boolean conditional() { return evidence.stream().anyMatch(e -> REQUIRED.equals(e.code())); }
+
+    Result verifiedExternal(String provider,int ordinal){
+      if(verdict!=FIT || conditional())return this;
+      var verified=new ArrayList<>(evidence);
+      verified.add(new Evidence("EXTERNAL_RELEASE_VERIFIED",ordinal,Map.of("providerId",provider)));
+      return new Result(verdict,List.copyOf(verified),gaps,reasons);
+    }
     /** The version of the rules that this outcome needed, given the one its declarations need. */
     String version(String rules) {
       if (evidence.stream().noneMatch(e -> TEXT_URI.equals(e.code()))) return rules;

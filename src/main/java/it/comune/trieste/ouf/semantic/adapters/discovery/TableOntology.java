@@ -204,20 +204,20 @@ public class TableOntology {
     return csvTerms(row, path, valueClass, published, false);
   }
 
-  public List<CsvTerm> csvTerms(String row, List<String> path, String valueClass, Term published, boolean conditional) {
+  public List<CsvTerm> csvTerms(String row, List<String> path, String valueClass, Term verifiedTerminal, boolean conditional) {
     var terms = new LinkedHashMap<String,CsvTerm>();
     if (!append(terms, row, "CLASS", "ROW_CLASS")) return List.of();
     for (int i = 0; i < path.size(); i++) {
       String iri = path.get(i);
       boolean last = i == path.size() - 1;
       Term step;
-      if (last && published != null) {
-        // The validated revision is the source for an active terminal, including native terms.
-        // No adoption is authorized by this entry and it needs no mirror definition.
-        if (!iri.equals(published.iri()) || !"PROPERTY".equals(published.type())) return List.of();
-        var prior = terms.putIfAbsent(iri, new CsvTerm(iri, "PROPERTY", "COLUMN", null));
-        if (prior != null && !"PROPERTY".equals(prior.type())) return List.of();
-        step = published;
+      if (last && verifiedTerminal != null) {
+        // Exact published revision or verified external assertion. Only the terminal
+        // can use the original discovery candidate. Every link still needs local proof.
+        if (!iri.equals(verifiedTerminal.iri()) || !"PROPERTY".equals(verifiedTerminal.type())
+            || terms.containsKey(iri)) return List.of();
+        terms.put(iri, new CsvTerm(iri, "PROPERTY", "COLUMN", null));
+        step = verifiedTerminal;
       } else {
         if (!append(terms, iri, "PROPERTY", last ? "COLUMN" : "LINK")) return List.of();
         step = property(iri);

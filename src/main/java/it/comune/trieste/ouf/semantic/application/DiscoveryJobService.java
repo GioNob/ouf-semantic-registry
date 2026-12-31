@@ -64,6 +64,17 @@ public class DiscoveryJobService {
     db.sql("select pg_advisory_xact_lock(hashtextextended(?,0))").param(actor+":"+keyHash).query().singleRow();
     var previous=existing(actor,keyHash);
     if(!previous.isEmpty())return replay(previous.getFirst(),request,actor);
+    if(context.origin()!=null){
+      // A new transport key cannot start a second job for the same owner operation.
+      var operation=context.origin().operationId().toString();
+      db.sql("select pg_advisory_xact_lock(hashtextextended(?,1))").param(actor+":"+operation).query().singleRow();
+      var prior=db.sql("""
+          select idempotency_key_hash from ouf_sem.discovery_request
+          where created_by_subject=? and idempotency_key_hash is not null
+            and provider_policy #>> '{discoveryContext,origin,operationId}'=? limit 1
+          """).param(actor).param(operation).query(String.class).optional();
+      if(prior.isPresent())throw new ArtifactService.Conflict("IDEMPOTENCY_KEY_REUSE");
+    }
     var policy=selfcheck==null?discovery.requestPolicy(context,localHits(type,intent,context))
         :discovery.selfcheckPolicy(context);
     if(selfcheck!=null)policy.put("selfcheck",selfcheck);
@@ -110,7 +121,7 @@ public class DiscoveryJobService {
     boolean representableInV32(String provider,JsonNode admitted){
       return provider!=null && provider.matches("[A-Za-z0-9._-]{1,64}") && !DiscoverySourcePolicy.mirrorId(provider)
           && admitted.isArray() && admitted.size()==1 && admitted.get(0).isTextual() && !admitted.get(0).asText().isBlank()
-          && context.verifiedTerms() && intent.equals(String.join(" ",context.meaningTerms()))
+          && context.origin()==null && context.verifiedTerms() && intent.equals(String.join(" ",context.meaningTerms()))
           && context.classTerms().isEmpty() && context.rowClass()==null
           && context.sampleValues().isEmpty() && context.description()==null;
     }
@@ -143,7 +154,7 @@ public class DiscoveryJobService {
           || !request.intent().equals(row.get("intent"))
           || !json.readTree((String)row.get("languages")).equals(json.valueToTree(request.languages()))
           || !Objects.equals(policy.get("discoveryContext"),
-              request.context().present()?json.valueToTree(request.context()):null))return false;
+              request.context().present()?json.readTree(write(request.context())):null))return false;
       var fingerprint=fingerprintV2(request);
       if(!json.valueToTree(fingerprint).equals(policy.get("requestFingerprint")))return false;
       var column=row.get("request_fingerprint");
@@ -172,7 +183,8 @@ public class DiscoveryJobService {
     }
   }
   private Map<String,Object> replay(Map<String,Object> row,RequestIdentity request,String actor){
-    if(!matches(row,request))throw new ArtifactService.Conflict("SEM_DISCOVERY_IDEMPOTENCY_CONFLICT");
+    if(!matches(row,request))throw new ArtifactService.Conflict(request.context().origin()==null
+        ?"SEM_DISCOVERY_IDEMPOTENCY_CONFLICT":"IDEMPOTENCY_KEY_REUSE");
     return status((UUID)row.get("request_id"),actor);
   }
   public Map<String,Object> status(UUID id,String actor){
@@ -188,6 +200,7 @@ public class DiscoveryJobService {
           (r.provider_policy->'catalogStates')::text as catalog_states,
           cast(r.provider_policy->>'continuationRequestId' as uuid) as continuation_id,
           (r.provider_policy->'searchDiagnostics')::text as search_diagnostics,
+          r.provider_policy->>'noCandidateReason' as search_reason,
           (select count(*) from ouf_sem.discovery_candidate c
            where c.request_id=r.request_id and r.state in ('RUNNING','SUCCEEDED') and c.expires_at>transaction_timestamp()) as candidate_count,
           ceil(extract(epoch from (case when isfinite(r.next_attempt_at) then r.next_attempt_at
@@ -229,6 +242,7 @@ public class DiscoveryJobService {
         }
       }catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalStateException("SEM_DISCOVERY_STATE_INVALID");}
     }
+    if("SEARCH_INCOMPLETE".equals(row.get("search_reason")))out.put("reasonCode","SEARCH_INCOMPLETE");
     if(row.get("search_diagnostics") instanceof String diagnostics){
       try{out.put("searchDiagnostics",json.readTree(diagnostics));}
       catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new IllegalStateException("SEM_DISCOVERY_DIAGNOSTICS_INVALID",e);}
@@ -242,7 +256,8 @@ public class DiscoveryJobService {
         case "INTENT_INVALID","SEM_DISCOVERY_NO_ENABLED_PROVIDER","SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID",
              "SEM_DISCOVERY_DEPENDENCY_PAUSED","SEM_DISCOVERY_PROVIDER_SLOT_BUSY",
              "DISCOVERY_CAPACITY_CONFIG_DRIFT","SEM_DISCOVERY_FRAME_NOT_DRAINED",
-             "ONTOPIA_INDEX_CHANGED","SEM_DISCOVERY_STATE_INVALID" -> code;
+             "ONTOPIA_INDEX_CHANGED","SEM_DISCOVERY_STATE_INVALID","MEANING_ORIGIN_DENIED",
+             "MEANING_METADATA_STALE","MEANING_VERIFICATION_UNAVAILABLE" -> code;
         case "PROVIDER_TLS_UNPROVEN","PROVIDER_UNAVAILABLE" -> "RETRY_WAIT".equals(row.get("recovery_state"))
             ?"SEM_DISCOVERY_DEPENDENCY_PAUSED":"SEM_DISCOVERY_PROVIDER_FAILED";
         case "PROVIDER_HTTP_400","PROVIDER_REQUEST_REJECTED","LIVE_CATALOG_SPARQL_RESULT_INVALID",

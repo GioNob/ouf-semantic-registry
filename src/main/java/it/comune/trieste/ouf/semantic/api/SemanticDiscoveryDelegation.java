@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.semantic.api;
 import static it.comune.trieste.ouf.semantic.application.DiscoveryJobService.SELFCHECK_SUBJECT;
 
 import com.fasterxml.jackson.databind.*;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.MeaningOrigin;
 import it.comune.trieste.ouf.authorization.PrincipalContext;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -25,12 +26,13 @@ public class SemanticDiscoveryDelegation {
   private final byte[] key;
   public record Receipt(int v,String purpose,String method,String path,String bodyHash,String capability,
       long iat,long exp,String issuer,String audience,String workload,String subject,String tenant,
-      String acr,String roles,String scope,String termsOrigin){}
+      String acr,String roles,String scope,String termsOrigin,String operationId,Long classificationGeneration,
+      String searchPolicy,String evidenceHash){}
   public SemanticDiscoveryDelegation(ObjectMapper json,
       @Value("${ouf.semantic.discovery-delegation.key-file:}") String file,
       @Value("${ouf.iam.issuer:}") String issuer,@Value("${ouf.iam.audience:}") String audience,
       @Value("${ouf.semantic.discovery-delegation.workload:}") String workload) {
-    this.json=json.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+    this.json=json.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
       .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     this.issuer=issuer;this.audience=audience;this.workload=workload;
     try {
@@ -58,7 +60,22 @@ public class SemanticDiscoveryDelegation {
       return mac.doFinal(binding);
     } catch(GeneralSecurityException e){throw new IllegalStateException("SEM_DISCOVERY_CURSOR_SIGNING_UNAVAILABLE",e);}
   }
-  record Verified(PrincipalContext principal,boolean verifiedTerms) {}
+  record Verified(PrincipalContext principal,boolean verifiedTerms,MeaningOrigin origin) {}
+
+  private static MeaningOrigin origin(JsonNode doc,Receipt r){
+    var keys=List.of("operationId","classificationGeneration","searchPolicy","evidenceHash");
+    if(!"MCP_ONBOARDING_METADATA_V2".equals(r.termsOrigin())){
+      if(keys.stream().anyMatch(doc::has) || r.termsOrigin()!=null && !"MCP_ONBOARDING_METADATA_V1".equals(r.termsOrigin()))
+        throw new SecurityException();
+      return null;
+    }
+    if(!"ouf.semantic.discovery".equals(r.capability()) || !doc.path("operationId").isTextual()
+        || !doc.path("classificationGeneration").isIntegralNumber() || !doc.path("searchPolicy").isTextual()
+        || !doc.path("evidenceHash").isTextual())throw new SecurityException();
+    var id=UUID.fromString(r.operationId());
+    if(!id.toString().equals(r.operationId()))throw new SecurityException();
+    return new MeaningOrigin(r.termsOrigin(),id,r.classificationGeneration(),r.searchPolicy(),r.evidenceHash());
+  }
 
   public PrincipalContext verify(String proof,String path,String capability,byte[] body) {
     return verified(proof,path,capability,body).principal();
@@ -74,7 +91,9 @@ public class SemanticDiscoveryDelegation {
       var mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(key,"HmacSHA256"));
       if(!MessageDigest.isEqual(mac.doFinal(("ouf-semantic-discovery-owner-v1."+parts[0]).getBytes(StandardCharsets.US_ASCII)),
           Base64.getUrlDecoder().decode(parts[1])))throw new SecurityException();
-      Receipt r=json.readValue(Base64.getUrlDecoder().decode(parts[0]),Receipt.class);
+      var doc=json.readTree(Base64.getUrlDecoder().decode(parts[0]));
+      Receipt r=json.treeToValue(doc,Receipt.class);
+      var origin=origin(doc,r);
       if(SELFCHECK_SUBJECT.equals(r.subject()))
         throw new SecurityException();
       long now=Instant.now().getEpochSecond();
@@ -92,7 +111,7 @@ public class SemanticDiscoveryDelegation {
       if(!scopes.contains(scope))throw new SecurityException();
       return new Verified(new PrincipalContext(r.subject(),r.tenant(),PrincipalContext.ActorType.HUMAN,r.workload(),r.acr(),
           r.issuer(),r.audience(),scopes,new PrincipalContext.IdentityClaims(roles,r.acr(),Set.of(),null)),
-          "ouf.semantic.discovery".equals(capability) && "MCP_ONBOARDING_METADATA_V1".equals(r.termsOrigin()));
+          origin!=null || "ouf.semantic.discovery".equals(capability) && "MCP_ONBOARDING_METADATA_V1".equals(r.termsOrigin()),origin);
     }catch(Exception e){throw new SecurityException("SEM_DISCOVERY_RECEIPT_INVALID");}
   }
   private static boolean text(String s,int max){return s!=null&&!s.isBlank()&&s.length()<=max&&s.chars().noneMatch(Character::isISOControl);}

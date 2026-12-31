@@ -43,6 +43,10 @@ class DiscoveryCatalogRoundTest {
   }
 
   private void run(List<SemanticDiscoveryProvider> providers,boolean crash) throws Exception {
+    run(providers,crash,null);
+  }
+
+  private void run(List<SemanticDiscoveryProvider> providers,boolean crash,MeaningAuthority owner) throws Exception {
     var db=mock(JdbcClient.class);
     when(db.sql(anyString())).thenReturn(statement);
     var scalar=mock(JdbcClient.MappedQuerySpec.class);
@@ -67,8 +71,14 @@ class DiscoveryCatalogRoundTest {
     when(frame.digest()).thenReturn("fixture");
     ReflectionTestUtils.setField(worker,"frame",frame);
     ReflectionTestUtils.setField(worker,"machine",machine);
-    var policy=Map.of("frameDigest","fixture","frameGeneration",0,"admittedProviderIds",
-        worker.providers().stream().map(SemanticDiscoveryProvider::providerId).toList());
+    var policy=new HashMap<String,Object>(Map.of("frameDigest","fixture","frameGeneration",0,"admittedProviderIds",
+        worker.providers().stream().map(SemanticDiscoveryProvider::providerId).toList()));
+    if(owner!=null){
+      worker.meaningAuthority(owner);
+      var context=ExternalCandidateEvidenceTest.context("test");
+      policy.put("discoveryContext",context);
+      policy.put("residualHash",RowModelJson.hash(json.valueToTree(context)));
+    }
     var row=new HashMap<String,Object>();
     var job=new Job(UUID.randomUUID(),"fixture",1,row);
     row.putAll(Map.of("provider_policy",json.writeValueAsString(policy),
@@ -99,6 +109,40 @@ class DiscoveryCatalogRoundTest {
     });
     assertThat(worker.executeOne()).isOne();
     assertThat(admitted).hasSize(providers.size()-(crash?1:0));
+  }
+
+  private it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogProvider live(String id){
+    var p=mock(it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogProvider.class);
+    when(p.providerId()).thenReturn(id);
+    when(p.displayName()).thenReturn(id);
+    when(p.configurationIdentity()).thenReturn(id);
+    when(p.enabled()).thenReturn(true);
+    when(p.concurrency()).thenReturn(1);
+    when(p.eligible(any())).thenReturn(true);
+    return p;
+  }
+
+  @Test void partialResidualDoesNotPublishAndRechecksOnReclaim() throws Exception {
+    var a=live("a");
+    var b=live("b");
+    when(a.searchWithNamespaceFilter(any(),any())).thenReturn(new NamespaceFilteredDiscoveryProvider.FilteredResult(
+        new SemanticDiscoveryProvider.SearchResult(List.of(term("a","u","HIGH")),0),0));
+    when(b.searchWithNamespaceFilter(any(),any())).thenThrow(new ProviderFailure("PROVIDER_HTTP_503"));
+    run(List.of(a,b),false,(scope,c)->MeaningAuthority.State.CURRENT);
+    verify(machine,atLeastOnce()).checkpoint(any(),contains("\"remainingProviders\":[\"b\"]"));
+    verify(machine).pauseRound(any(),isNull());
+    verify(machine,never()).continueRound(any(),any(),anyInt());
+    verify(statement,never()).param(eq("count"),anyInt());
+  }
+
+  @Test void revocationStopsTheMissingProviderAfterRestart() throws Exception {
+    var a=live("a");
+    var b=live("b");
+    run(List.of(a,b),true,(scope,c)->MeaningAuthority.State.REVOKED);
+    verify(machine).originDenied(any(),argThat(denied->denied.state==MeaningAuthority.State.REVOKED));
+    verify(a,never()).searchWithNamespaceFilter(any(),any());
+    verify(b,never()).searchWithNamespaceFilter(any(),any());
+    verify(statement,never()).param(eq("count"),anyInt());
   }
 
   @Test void coolingMayEndDuringASiblingCallButNeverReopensTheRound() throws Exception {

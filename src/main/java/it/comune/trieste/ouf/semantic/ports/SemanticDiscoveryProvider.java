@@ -45,11 +45,26 @@ public interface SemanticDiscoveryProvider {
   }
   record LowConfidence(String uri,double score,String confidence){}
 
+  record MeaningOrigin(String termsOrigin,java.util.UUID operationId,long classificationGeneration,
+                       String searchPolicy,String evidenceHash) {
+    public MeaningOrigin {
+      if(!"MCP_ONBOARDING_METADATA_V2".equals(termsOrigin) || operationId==null || operationId.equals(new java.util.UUID(0,0))
+          || classificationGeneration<1 || classificationGeneration>9007199254740991L
+          || !"CSV_D235_RESIDUAL_V1".equals(searchPolicy) || evidenceHash==null
+          || !evidenceHash.matches("sha256:[0-9a-f]{64}"))throw new IllegalArgumentException("MEANING_ORIGIN_DENIED");
+    }
+  }
+
   record Context(String rowClass,List<String> sampleValues,
                  @JsonInclude(JsonInclude.Include.NON_NULL) String description,
                  @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> meaningTerms,
                  @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> classTerms,
-                 @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean verifiedTerms){
+                 @JsonInclude(JsonInclude.Include.NON_DEFAULT) boolean verifiedTerms,
+                 @JsonInclude(JsonInclude.Include.NON_NULL) MeaningOrigin origin){
+    public Context(String rowClass,List<String> sampleValues,String description,List<String> meaningTerms,
+        List<String> classTerms,boolean verifiedTerms){
+      this(rowClass,sampleValues,description,meaningTerms,classTerms,verifiedTerms,null);
+    }
     public Context(String rowClass,List<String> sampleValues,String description,List<String> meaningTerms,List<String> classTerms){
       this(rowClass,sampleValues,description,meaningTerms,classTerms,false);
     }
@@ -59,6 +74,8 @@ public interface SemanticDiscoveryProvider {
     public static final Context EMPTY=new Context(null,List.of());
     public Context(String rowClass,List<String> sampleValues){this(rowClass,sampleValues,null);}
     public Context {
+      if(origin!=null && (!verifiedTerms || rowClass!=null || description!=null || sampleValues==null
+          || !sampleValues.isEmpty() || meaningTerms==null || meaningTerms.isEmpty()))throw invalid();
       meaningTerms=checked(meaningTerms);
       classTerms=checked(classTerms);
       if(rowClass!=null && (rowClass.isBlank() || rowClass.length()>512

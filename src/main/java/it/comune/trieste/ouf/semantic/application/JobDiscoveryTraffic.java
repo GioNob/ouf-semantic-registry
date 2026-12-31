@@ -27,6 +27,9 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
   private Route operation;
   private final java.util.EnumSet<Route> successes=java.util.EnumSet.noneOf(Route.class);
 
+  private Runnable beforeDispatch=()->{};
+  void beforeDispatch(Runnable check){beforeDispatch=check;}
+
   private boolean globalOnly;
   void globalSearchOnly(boolean limited){globalOnly=limited;}
   @Override public boolean globalSearchOnly(){return globalOnly;}
@@ -97,6 +100,7 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
 
   private final class Slot implements Reservation {
     private final UUID id;
+    private boolean refusedBeforeSend;
     Slot(UUID id){this.id=id;}
 
     @Override public void releaseUnused(){
@@ -111,6 +115,9 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
         DiscoveryRecovery.started(db,recovery,lease,true);
         return null;
       });
+      // No transaction or shared lock during owner verification, even after a slot wait.
+      try { beforeDispatch.run(); }
+      catch(MeaningAuthority.Denial denied){ refusedBeforeSend=true; throw denied; }
       // Reacquire the fence after commit. Only enqueue under it, never await
       // the HTTP response here. A rollback cannot undo the previous charge.
       return transactions.execute(tx->{
@@ -134,7 +141,8 @@ final class JobDiscoveryTraffic implements DiscoveryTraffic {
         return start.apply(timeout.compareTo(maximum)<0?timeout:maximum);
       });
     }
-    @Override public void finish(Outcome outcome, Duration retryAfter) {
+    @Override public void finish(Outcome reported, Duration retryAfter) {
+      var outcome=refusedBeforeSend?Outcome.KNOWN_ERROR:reported;
       boolean accepted=Boolean.TRUE.equals(transactions.execute(tx->{
         // Lock the frame first, but expiry only revokes execution. Evidence
         // belongs to the original live owner and reservation even after timeout.

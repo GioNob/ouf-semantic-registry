@@ -95,6 +95,25 @@ public class DiscoveryService {
   }
   public List<SemanticDiscoveryProvider> providers(){return sourcePolicy.select(providers);}
 
+  private MeaningAuthority owner;
+  @Autowired(required=false)
+  public void meaningAuthority(MeaningAuthority owner){this.owner=owner;}
+
+  boolean admitsExternal(String provider,String name,String trust,String iri){
+    return enabledProviders(providers).stream().anyMatch(p->p instanceof
+        it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogProvider live
+        && live.providerId().equals(provider) && live.admitsEvidence(name,trust,iri));
+  }
+
+  private static boolean eligible(SemanticDiscoveryProvider provider,SemanticDiscoveryProvider.Context context,
+      boolean localSpecific){
+    if(context.origin()==null)return !localSpecific && provider.eligible(context);
+    // Always give the mirror priority. Common terms are captured under caller visibility at admission.
+    if(DiscoverySourcePolicy.mirror(provider))return provider.eligible(context);
+    return !localSpecific && provider instanceof it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogProvider
+        && provider.eligible(context);
+  }
+
   public DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
       DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery,String frameId,boolean publish,String publicationPolicy){
@@ -222,12 +241,14 @@ public class DiscoveryService {
   private Map<String,Object> requestPolicy(SemanticDiscoveryProvider.Context context,List<DiscoveryLocalCatalog.Hit> hits,
       boolean selfcheck){
     if (catalogUpdating()) throw new RowModelCatalog.Updating();
-    var configured=hits.isEmpty()?enabledProviders(providers):List.<SemanticDiscoveryProvider>of();
-    var enabled=selfcheck?DiscoverySourcePolicy.selfcheck(configured):configured.stream().filter(p->p.eligible(context)).toList();
+    var configured=enabledProviders(providers);
+    boolean specific=!hits.isEmpty() && DiscoveryLocalCatalog.specific(context);
+    var enabled=selfcheck?DiscoverySourcePolicy.selfcheck(configured):configured.stream()
+        .filter(p->eligible(p,context,specific)).toList();
 
     var policy=new LinkedHashMap<String,Object>();
     if(!hits.isEmpty())policy.put("localMatches",hits);
-    else if(!selfcheck && enabled.stream().noneMatch(SemanticDiscoveryProvider.GatewayCatalog.class::isInstance)){
+    if(!specific && !selfcheck && enabled.stream().noneMatch(SemanticDiscoveryProvider.GatewayCatalog.class::isInstance)){
       boolean supplied=!context.meaningTerms().isEmpty() || !context.classTerms().isEmpty();
       if(supplied && !context.verifiedTerms())policy.put("localOnlyReason","TERMS_ORIGIN_UNVERIFIED");
       else if(catalogIssue!=null)policy.put("localOnlyReason",catalogIssue);
@@ -238,6 +259,7 @@ public class DiscoveryService {
     policy.put("frameDigest",frame.digest());
     policy.put("frameGeneration",requireActiveFrame());
     if(context.present())policy.put("discoveryContext",context);
+    if(context.origin()!=null)policy.put("residualHash",RowModelJson.hash(json.valueToTree(context)));
     policy.put("admittedProviderIds",enabled.stream().map(SemanticDiscoveryProvider::providerId).toList());
     return policy;
   }
@@ -245,8 +267,13 @@ public class DiscoveryService {
   private SemanticDiscoveryProvider.Context discoveryContext(Object policy){
     if(policy==null)return SemanticDiscoveryProvider.Context.EMPTY;
     try{
-      var context=json.readTree(policy.toString()).get("discoveryContext");
-      return context==null?SemanticDiscoveryProvider.Context.EMPTY:json.treeToValue(context,SemanticDiscoveryProvider.Context.class);
+      var root=json.readTree(policy.toString());
+      var doc=root.get("discoveryContext");
+      var context=doc==null?SemanticDiscoveryProvider.Context.EMPTY:json.treeToValue(doc,SemanticDiscoveryProvider.Context.class);
+      if(context==null || root.has("residualHash")!=(context.origin()!=null)
+          || context.origin()!=null && !RowModelJson.hash(doc).equals(root.get("residualHash").textValue()))
+        throw new IllegalStateException(INVALID);
+      return context;
     }catch(JsonProcessingException invalid){
       throw new IllegalStateException("SEM_DISCOVERY_CONTEXT_INVALID",invalid);
     }
@@ -486,7 +513,9 @@ public class DiscoveryService {
     var context=discoveryContext(job.row().get("provider_policy"));
     boolean selfcheck=DiscoveryJobService.SELFCHECK_SUBJECT.equals(job.actor());
     if(selfcheck)enabled=DiscoverySourcePolicy.selfcheck(enabled);
-    for(var p:enabled)if(p.eligible(context) && selected.put(p.providerId(),p)!=null)
+    boolean specific=context.origin()!=null && read(job.row().get("provider_policy").toString()).containsKey("localMatches")
+        && DiscoveryLocalCatalog.specific(context);
+    for(var p:enabled)if(eligible(p,context,specific) && selected.put(p.providerId(),p)!=null)
       throw new IllegalStateException("SEM_DISCOVERY_PROVIDER_IDENTITY_INVALID");
     Object policy=job.row().get("provider_policy");
     var saved=mirrorResidual(policy);
@@ -546,7 +575,7 @@ public class DiscoveryService {
     for(var step:completed){
       var provider=selected.get(step.provider());
       if(provider==null || !expectedRemaining.remove(provider))throw new IllegalStateException(INVALID);
-      DiscoverySourcePolicy.afterResult(expectedRemaining,provider,step.size()>0);
+      DiscoverySourcePolicy.afterResult(expectedRemaining,provider,DiscoverySourcePolicy.adequate(context,step.candidates()));
     }
     if(!new HashSet<>(residual).equals(expectedRemaining.stream().map(SemanticDiscoveryProvider::providerId)
         .collect(java.util.stream.Collectors.toSet())) || inherited<0 || inherited>completed.size()
@@ -796,6 +825,9 @@ public class DiscoveryService {
           throw new IllegalArgumentException("candidate bound");
       }catch(JobDiscoveryTraffic.Stale stale){
         throw stale;
+      }catch(MeaningAuthority.Denial denial){
+        transition(lease,()->machine.originDenied(lease.job(),denial));
+        return;
       }catch(JobDiscoveryTraffic.SlotWaitExpired timeout){
         transition(lease,()->machine.slotTimeout(lease));
         return;
@@ -831,7 +863,8 @@ public class DiscoveryService {
       plan.completed().add(step);
       if(plan.multipleCatalogs())plan.states().put(step.provider(),CatalogState.ANSWERED);
       boolean fallback=local && step.abstains();
-      DiscoverySourcePolicy.afterResult(plan.remaining(),provider,!step.candidates().isEmpty());
+      var context=discoveryContext(lease.job().row().get("provider_policy"));
+      DiscoverySourcePolicy.afterResult(plan.remaining(),provider,DiscoverySourcePolicy.adequate(context,step.candidates()));
       boolean last=plan.remaining().isEmpty();
       var job=lease.job();
       var checkpoint=last && !plan.multipleCatalogs()?null:checkpoint(plan,fallback?step:null);
@@ -849,6 +882,8 @@ public class DiscoveryService {
 
   private void completeReading(Lease lease,SemanticDiscoveryProvider provider,JobDiscoveryTraffic traffic,Reading reading){
     machine.slotRecovered(lease);
+    if(provider instanceof SemanticDiscoveryProvider.GatewayCatalog
+        && discoveryContext(lease.job().row().get("provider_policy")).origin()!=null)machine.originRecovered(lease);
     if(reading.optionalFailure()!=null || !(provider instanceof SemanticDiscoveryProvider.GatewayCatalog gateway)
         || !machine.releaseUnproven(lease,route->traffic.covers(gateway.requiredRoutes(route))))
       finishProvider(lease,reading.optionalFailure());
@@ -900,6 +935,10 @@ public class DiscoveryService {
         for(int left=calls.size();left>0;left--){
           var result=results.take().get();
           if(result.failure() instanceof JobDiscoveryTraffic.Stale stale)throw stale;
+          if(result.failure() instanceof MeaningAuthority.Denial denial){
+            transition(result.call().lease(),()->machine.originDenied(job,denial));
+            return;
+          }
           boolean last=left==1;
           transition(result.call().lease(),()->recordCatalog(plan,result,last));
         }
@@ -978,6 +1017,12 @@ public class DiscoveryService {
       if(!retry || due==null || next!=null && due.isBefore(next))next=due;
       retry=true;
     }
+    if(discoveryContext(job.row().get("provider_policy")).origin()!=null){
+      // A partial V2 search has one request and no adoptable preview.
+      if(retry)machine.pauseRound(job,next);
+      else machine.pause(job,blocked.state(),blocked.code(),null);
+      return;
+    }
     if(plan.hasNewCandidates() && frame.enter().state()==DiscoveryFrame.State.ACTIVE){
       // Adoption and the attested completion count belong to an immutable
       // result set. Atomically hand the checkpoint to its next publication.
@@ -1043,11 +1088,22 @@ public class DiscoveryService {
     var row=job.row();
     var query=new SemanticDiscoveryProvider.Query(row.get("requested_artifact_type").toString(),row.get("intent").toString(),
         languages(row.get("preferred_languages")),started.plusMillis(remaining),discoveryContext(row.get("provider_policy")));
+    if(gateway && query.context().origin()!=null){
+      transition(lease,()->DiscoveryRecovery.chargeRound(db,job));
+      Runnable check=()->MeaningAuthority.require(owner,job.actor(),query.context());
+      traffic.beforeDispatch(check);
+      check.run();
+    }
     if(gateway && read(row.get("provider_policy").toString()).get("globalSearchOnly") instanceof Map<?,?> limited)
       traffic.globalSearchOnly(Boolean.TRUE.equals(limited.get(lease.provider())));
     var response=provider instanceof NamespaceFilteredDiscoveryProvider filtered
         ?filtered.searchWithNamespaceFilter(query,traffic)
         :new NamespaceFilteredDiscoveryProvider.FilteredResult(provider.searchWithExclusions(query),0);
+    if(gateway && query.context().origin()!=null){
+      MeaningAuthority.require(owner,job.actor(),query.context());
+      if(traffic.optionalFailure()!=null)
+        throw new it.comune.trieste.ouf.semantic.adapters.discovery.BoundedGatewayClient.ProviderFailure(traffic.optionalFailure());
+    }
     if(gateway)transition(lease,()->DiscoveryRecovery.started(db,recovery,lease,true));
     var result=response.fetched();
     // A local SPARQL limit is a partial answer, including any candidates already found.
@@ -1157,12 +1213,18 @@ public class DiscoveryService {
       if(!step.unavailable())sources.add(step.provider());
     }
     var diagnostics=new LinkedHashMap<String,Object>();
+    if(discoveryContext(job.row().get("provider_policy")).origin()!=null && steps.stream().anyMatch(step->
+        step.rejected() || step.diagnostics()!=null &&
+        ("RDF_SELECTION_TRUNCATED".equals(step.diagnostics().code())
+            || "SPARQL_QUERY_BUDGET_EXHAUSTED".equals(step.diagnostics().code())))){
+      diagnostics.put("noCandidateReason","SEARCH_INCOMPLETE");
+    }
     if(namespaceExcluded>0){
       diagnostics.put("namespaceExcluded",namespaceExcluded);
       diagnostics.put("excludedNamespaces",excludedNamespaces);
     }
     if(!searchDiagnostics.isEmpty())diagnostics.put("searchDiagnostics",searchDiagnostics);
-    if(candidates.isEmpty()){
+    if(candidates.isEmpty() && !diagnostics.containsKey("noCandidateReason")){
       if(searchDiagnostics.values().stream().anyMatch(item->"CANDIDATE_FETCH_DENIED".equals(item.code())))
         diagnostics.put("noCandidateReason","CANDIDATE_FETCH_DENIED");
       else if(fetchDenied==0 && invalid==0 && bound==0

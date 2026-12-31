@@ -80,9 +80,16 @@ class CandidateAdoptionService {
   @Transactional(timeout=10)
   public Map<String,Object> adopt(UUID request,UUID candidate,String jobSubject,String principal,String tenant,
       OntopiaMirrorProvider selectedMirror) {
+    return adopt(request,candidate,jobSubject,principal,tenant,selectedMirror,null);
+  }
+
+  @Transactional(timeout=10)
+  public Map<String,Object> adopt(UUID request,UUID candidate,String jobSubject,String principal,String tenant,
+      OntopiaMirrorProvider selectedMirror, DiscoveryAssessmentService.Receipt receipt) {
     var row=db.sql("""
         select c.canonical_uri,c.artifact_type,c.provider_id,c.source_location,c.media_type,c.content_hash,c.content_bytes,
                c.ontology_rdf,c.ontology_sha256,c.adopted_artifact_id,
+               j.provider_policy #>> '{discoveryContext,origin,termsOrigin}'='MCP_ONBOARDING_METADATA_V2' residual,
                case when jsonb_typeof(c.discovery_labels->'it')='string' then c.discovery_labels->>'it' end discovered_italian,
                c.expires_at<=clock_timestamp() expired
           from ouf_sem.discovery_request j join ouf_sem.discovery_candidate c using(request_id)
@@ -90,6 +97,11 @@ class CandidateAdoptionService {
          for update of c,j
         """).param("r",request).param("c",candidate).param("actor",jobSubject).query().listOfRows().stream().findFirst()
         .orElseThrow(()->new NoSuchElementException("SEMANTIC_CANDIDATE_NOT_FOUND"));
+    if (Boolean.TRUE.equals(row.get("residual")) && (receipt == null
+        || receipt.binding().result().verdict() != TableDiscovery.Verdict.FIT
+        || !receipt.binding().scope().equals(jobSubject)
+        || !new TableDiscovery.CandidateRef(request,candidate,null).equals(receipt.binding().request().candidate())))
+      throw new GovernanceService.Conflict("SEM_ASSESS_FIT_REQUIRED");
     String uri=(String)row.get("canonical_uri"), type=(String)row.get("artifact_type"), provider=(String)row.get("provider_id");
     boolean mirror = OntopiaMirrorProvider.ID.equals(provider);
     var release = selectedMirror == null ? configuredMirror : selectedMirror;
@@ -134,7 +146,7 @@ class CandidateAdoptionService {
       }
 
       // metadata() merges the companion into the model. Only live mode projects before that merge.
-      String definition = live ? referenceDefinition(resource,type,provider).toString() : null;
+      String definition = live ? referenceDefinition(resource,type,provider,Boolean.TRUE.equals(row.get("residual"))).toString() : null;
       var metadata = metadata(resource,(byte[]) row.get("ontology_rdf"),companionHash);
       if (metadata.publisher() == null) throw new GovernanceService.Conflict("CANDIDATE_PUBLISHER_MISSING");
       if (!live) definition = referenceDefinition(resource,type,provider).toString();
@@ -591,8 +603,13 @@ class CandidateAdoptionService {
   }
 
   JsonNode referenceDefinition(Resource subject,String type,String provider) {
+    return referenceDefinition(subject,type,provider,false);
+  }
+
+  private JsonNode referenceDefinition(Resource subject,String type,String provider,boolean residual) {
     var definition=json.createObjectNode();
-    if(liveMirror(type,provider)) {
+    if(liveMirror(type,provider) || residual && live && "PROPERTY".equals(type)
+        && subject.hasProperty(org.apache.jena.vocabulary.RDF.type,org.apache.jena.vocabulary.OWL.DatatypeProperty)) {
       definition.set("domainRefs",json.valueToTree(assertedNames(subject,RDFS.domain)));
       // A literal datatype is not a class dependency. Keep the complete range in the RDF snapshot.
       if(subject.hasProperty(org.apache.jena.vocabulary.RDF.type,org.apache.jena.vocabulary.OWL.ObjectProperty))
