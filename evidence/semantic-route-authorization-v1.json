@@ -4,6 +4,12 @@
   "default": "DENY for registered routes without an explicit annotation",
   "routes": [
     {
+      "controller": "CsvDiscoveryProofApi.java",
+      "method": "POST",
+      "path": "/api/internal/v2/semantic/csv-discovery/proof",
+      "capability": "ouf.semantic.row-model.read"
+    },
+    {
       "controller": "ArtifactApi.java",
       "method": "POST",
       "path": "/artifacts",

@@ -49,6 +49,71 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
 
   @Autowired DiscoveryService worker;
 
+  private static RowModelRemote.Authority proofReader() {
+    var reader=mock(RowModelRemote.Authority.class);
+    var actor=mock(PrincipalContext.class);
+    when(actor.tenantId()).thenReturn(TENANT);
+    when(reader.actor()).thenReturn(actor);
+    when(reader.generation()).thenReturn(AUTH);
+    return reader;
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void proofSurvivesRestartAnd26HoursButNeverCertifiesMissingPagesOrCancelledJobs() throws Exception {
+    var query=((com.fasterxml.jackson.databind.node.ObjectNode)CsvDiscoveryProofTest.fixture().get("completeQuery"))
+        .put("tenantId",TENANT);
+    var set=id(query.get("publicationSetId").asText());
+    var pins=mock(RowModelPins.class);
+    when(pins.live()).thenReturn(true);
+    when(pins.current(TENANT)).thenReturn(new RowModelCatalog.View(new RowModelCatalog.Catalog("1",set,"sha256:"+ANALYSIS),"v"));
+    var reader=proofReader();
+    var body=json.writeValueAsBytes(query);
+    var context=ExternalCandidateEvidenceTest.context("colore");
+    var policy=JSON.createObjectNode().put("frameDigest",worker.configurationDigest())
+        .put("frameGeneration",worker.requireActiveFrame()).put("publicationSetId",set.toString())
+        .put("residualHash",hash(JSON.valueToTree(context)));
+    policy.set("discoveryContext",JSON.valueToTree(context));
+    policy.putArray("admittedProviderIds").add("ONTOPIA_MIRROR").add("catalog-a");
+    var job=UUID.randomUUID();
+    db.update("""
+        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject,
+          provider_policy,created_at,recovery_state,next_attempt_at,attempt_count,budget_started_at,budget_deadline)
+        values(?,'PROPERTY','colore','PENDING',?,cast(? as jsonb),clock_timestamp()-interval '26 hours',
+          'RETRY_WAIT',clock_timestamp()+interval '10 minutes',128,clock_timestamp()-interval '26 hours',
+          clock_timestamp()-interval '2 hours')
+        """,job,SemanticDiscoveryDelegation.jobSubject(HUMAN,json),policy.toString());
+    discovery.configure(tx.getTransactionManager(),Optional.of(pins));
+    assertThatThrownBy(()->discovery.csvProof(body,reader)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    var restarted=new DiscoveryAssessmentService(org.springframework.jdbc.core.simple.JdbcClient.create(db),json,
+        new ReviewBatchProperties(true,10,Duration.ofMinutes(15),100),null,null);
+    restarted.configure(tx.getTransactionManager(),Optional.of(pins));
+    restarted.sources(worker);
+    assertThatThrownBy(()->restarted.csvProof(body,reader)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    db.update("""
+        update ouf_sem.discovery_request set state='SUCCEEDED',recovery_state='ACTIVE',completed_at=clock_timestamp()
+        where request_id=?
+        """,job);
+    db.update("""
+        insert into ouf_sem.audit_event(event_id,event_type,subject_ref,resource_type,resource_id,detail_json)
+        select request_id,'DISCOVERY_COMPLETED',created_by_subject,'DISCOVERY_REQUEST',request_id::text,
+          '{"completedCandidateCount":0,"sourceProviderIds":["ONTOPIA_MIRROR","catalog-a"]}'::jsonb
+        from ouf_sem.discovery_request where request_id=?
+        """,job);
+    assertThat(read(restarted.csvProof(body,reader))).isEqualTo(JSON.createObjectNode()
+        .put("requestHash",hash(query)).put("complete",true));
+    for(String patch:List.of("{\"noCandidateReason\":\"SEARCH_INCOMPLETE\"}","{\"truncated\":true}",
+        "{\"catalogWaits\":{\"catalog-a\":\"RETRY_WAIT\"}}","{\"remainingProviders\":[\"catalog-a\"]}")){
+      db.update("update ouf_sem.discovery_request set provider_policy=cast(? as jsonb)||cast(? as jsonb) where request_id=?",
+          policy.toString(),patch,job);
+      assertThatThrownBy(()->restarted.csvProof(body,reader)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    }
+    db.update("update ouf_sem.discovery_request set provider_policy=cast(? as jsonb) where request_id=?",policy.toString(),job);
+    db.update("insert into ouf_sem.discovery_candidate_page_head(request_id,candidate_count) values(?,1)",job);
+    assertThatThrownBy(()->restarted.csvProof(body,reader)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    db.update("update ouf_sem.discovery_request set state='CANCELLED',recovery_state='CANCELLED' where request_id=?",job);
+    assertThatThrownBy(()->restarted.csvProof(body,reader)).isInstanceOf(SecurityException.class);
+  }
+
   @Test @org.springframework.transaction.annotation.Transactional
   void externalColumnKeepsCandidateIdentityAndRequiresHumanPublication() throws Exception {
     var row=NS+"Occultazione";
@@ -110,6 +175,39 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
       assertThat(fit.terms().getFirst().published().publicationSetId()).isEqualTo(set);
       assertThat(fit.terms().getLast().published()).isNull();
       assertThat(fit.terms().getLast().assessRef()).isEqualTo(fit.assessRef());
+      var query=((com.fasterxml.jackson.databind.node.ObjectNode)CsvDiscoveryProofTest.fixture().get("query"))
+          .put("tenantId",TENANT).put("publicationSetId",set.toString()).put("requestId",id.toString())
+          .put("candidateId",candidate.toString()).put("assessRef",fit.assessRef().toString()).put("bindingHash",fit.bindingHash());
+      var reader=proofReader();
+      var body=json.writeValueAsBytes(query);
+      var proof=read(discovery.csvProof(body,reader));
+      assertThat(proof.path("requestHash").asText()).isEqualTo(hash(query));
+      assertThat(proof.get("assessment")).isEqualTo(json.readTree(json.writeValueAsBytes(fit)));
+      assertThat(proof.get("context")).isEqualTo(json.readTree(json.writeValueAsBytes(current)));
+      assertThat(proof.get("definition").asText()).isEqualTo("Colore dell'oggetto.");
+      assertThat(read(discovery.csvProof(body,reader))).isEqualTo(proof);
+      for(String field:List.of("tenantId","operationId","classificationGeneration","evidenceHash","requestId",
+          "candidateId","assessRef","bindingHash","publicationSetId")){
+        var wrong=query.deepCopy();
+        switch(field){
+          case "tenantId" -> wrong.put(field,"other");
+          case "classificationGeneration" -> wrong.put(field,4);
+          case "evidenceHash" -> wrong.put(field,"sha256:"+"0".repeat(64));
+          case "bindingHash" -> wrong.put(field,"0".repeat(64));
+          default -> wrong.put(field,key());
+        }
+        assertThatThrownBy(()->discovery.csvProof(json.writeValueAsBytes(wrong),reader))
+            .as(field).isInstanceOf(SecurityException.class);
+      }
+      when(pins.current(TENANT)).thenReturn(new RowModelCatalog.View(
+          new RowModelCatalog.Catalog("v2",UUID.randomUUID(),view.catalog().hash()),view.generation()));
+      assertThatThrownBy(()->discovery.csvProof(body,reader)).isInstanceOf(RowModelRemote.Stale.class);
+      when(pins.current(TENANT)).thenReturn(view);
+      db.update("update ouf_sem.discovery_candidate set expires_at=clock_timestamp()-interval '1 second' where candidate_id=?",candidate);
+      assertThatThrownBy(()->discovery.csvProof(body,reader)).isInstanceOf(RowModelRemote.Stale.class);
+      db.update("update ouf_sem.discovery_candidate set expires_at=clock_timestamp()+interval '1 hour' where candidate_id=?",candidate);
+      assertThat(db.queryForObject("select count(*) from ouf_sem.discovery_assessment where binding #>> '{request,candidate,requestId}'=?",
+          Integer.class,id.toString())).isEqualTo(2);
       assertThatThrownBy(()->discovery.requireFit(fit.assessRef(),ANALYSIS,"other",current,TENANT,selected,AUTH,()->AUTH))
           .isInstanceOf(NoSuchElementException.class);
       var command=key();

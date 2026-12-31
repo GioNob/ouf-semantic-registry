@@ -75,8 +75,9 @@ public class DiscoveryJobService {
           """).param(actor).param(operation).query(String.class).optional();
       if(prior.isPresent())throw new ArtifactService.Conflict("IDEMPOTENCY_KEY_REUSE");
     }
-    var policy=selfcheck==null?discovery.requestPolicy(context,localHits(type,intent,context))
-        :discovery.selfcheckPolicy(context);
+    var policy=selfcheck!=null?discovery.selfcheckPolicy(context)
+        :context.origin()!=null?discovery.csvPolicy(type,intent,context,localCatalog)
+        :discovery.requestPolicy(context,localHits(type,intent,context));
     if(selfcheck!=null)policy.put("selfcheck",selfcheck);
     var fingerprint=fingerprintV2(request);
     policy.put("requestFingerprint",fingerprint);

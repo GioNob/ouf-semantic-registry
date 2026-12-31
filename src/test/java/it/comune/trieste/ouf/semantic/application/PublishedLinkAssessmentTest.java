@@ -171,7 +171,7 @@ class PublishedLinkAssessmentTest {
         hash(f.get("metadata")),null,null,new CsvDiscoveryProfile(profile,List.of("id","c"),null)));
     var source=mock(javax.sql.DataSource.class);
     when(source.getConnection()).thenReturn(mock(java.sql.Connection.class));
-    var service=new DiscoveryAssessmentService(db,JSON,new ReviewBatchProperties(true,10,Duration.ofMinutes(15),100),
+    var service=new DiscoveryAssessmentService(db,JSON.copy().findAndRegisterModules(),new ReviewBatchProperties(true,10,Duration.ofMinutes(15),100),
         ontology,new RdfInterchangeCodec(new SafeRdfParser()));
     service.configure(new DataSourceTransactionManager(source),Optional.of(pins));
     var sources=mock(DiscoveryService.class);
@@ -185,10 +185,14 @@ class PublishedLinkAssessmentTest {
     String rdf=ExternalCandidateEvidenceTest.RDF;
     var candidate=new CandidateEvidence(iri,"PROPERTY",provider,iri,"text/turtle",DiscoveryJobService.hash(rdf),null);
     when(rows("select c.canonical_uri").optional()).thenReturn(Optional.of(new CandidateRow(candidate,now.plusSeconds(3600))));
+    var origin=JSON.treeToValue(((com.fasterxml.jackson.databind.node.ObjectNode)f.get("receipt").deepCopy())
+        .put("tenantId",actor.tenantId()),it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.MeaningOrigin.class);
+    var discoveryContext=new it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context(
+        null,List.of(),null,List.of("colore"),List.of("oggetto"),true,origin);
     var assertion=mock(java.sql.ResultSet.class);
     when(assertion.getString(1)).thenReturn(JSON.writeValueAsString(Map.of("frameDigest","frame","frameGeneration",7,
-        "admittedProviderIds",List.of(provider),"discoveryContext",ExternalCandidateEvidenceTest.context("colore"),
-        "residualHash",hash(JSON.valueToTree(ExternalCandidateEvidenceTest.context("colore"))))));
+        "admittedProviderIds",List.of(provider),"discoveryContext",discoveryContext,
+        "residualHash",hash(JSON.valueToTree(discoveryContext)))));
     when(assertion.getString(2)).thenReturn(JSON.writeValueAsString(List.of(Map.of("providerId",provider,
         "providerName",name,"providerTrust","HIGH","sourceLocation",iri,"rdfSha256",candidate.contentHash()))));
     when(assertion.getString(3)).thenReturn(name);
@@ -246,11 +250,68 @@ class PublishedLinkAssessmentTest {
     assertThat(fit.terms().getLast().bindingHash()).isEqualTo(fit.bindingHash());
     assertThat(fit.evidence()).extracting(Evidence::code).contains("EXTERNAL_RELEASE_VERIFIED");
     var response=JSON.copy().findAndRegisterModules().valueToTree(fit);
-    assertThat(response).isEqualTo(f.get("assessmentResponse"));
+    // 1299 includes the authenticated tenant in the durable origin and hence in both receipt hashes.
+    var shared=read(java.nio.file.Files.readAllBytes(Path.of("src/test/resources/discovery/owner-proof-tenant.json")));
+    assertThat(response).isEqualTo(shared.at("/verified/assessment"));
+    var query=CsvDiscoveryProofTest.parse((com.fasterxml.jackson.databind.node.ObjectNode)shared.get("query"));
+    var display=ExternalCandidateEvidence.display(candidate,rdf.getBytes(java.nio.charset.StandardCharsets.UTF_8),name);
+    var mapper=JSON.copy().findAndRegisterModules();
+    assertThat(read(query.verified(mapper,fit,context,request.analysisId(),display))).isEqualTo(shared.get("verified"));
+    var large=new Assessment(fit.verdict(),fit.assessRef(),fit.bindingHash(),fit.expiresAt(),
+        List.of(new Evidence("TEST",1,Map.of("value","\u00e8".repeat(32768)))),List.of(),List.of(),fit.terms(),fit.availability());
+    assertThatThrownBy(()->query.verified(mapper,large,context,request.analysisId(),display))
+        .isInstanceOf(RowModelRemote.TooLarge.class);
 
     var stored=rows("select binding::text, binding_hash, expires_at");
     var binding=terminal.get();
     when(stored.optional()).thenReturn(Optional.of(new Receipt(binding,fit.assessRef(),fit.bindingHash(),fit.expiresAt())));
+    var reader=mock(RowModelRemote.Authority.class);
+    when(reader.actor()).thenReturn(actor);
+    when(reader.generation()).thenReturn(authority);
+    var job=rows("select j.request_id,j.created_by_subject");
+    var policy=JSON.readTree(assertion.getString(1));
+    var audit=JSON.createObjectNode().put("completedCandidateCount",1);
+    audit.putArray("sourceProviderIds").add(provider);
+    when(job.list()).thenReturn(List.of(new CsvDiscoveryProof.Search(query.candidate().requestId(),binding.scope(),
+        "SUCCEEDED","ACTIVE",policy,audit,1,1,0,0,5)));
+    var analysis=mock(JdbcClient.MappedQuerySpec.class);
+    when(statement("select analysis_id from ouf_sem.discovery_assessment").query(String.class)).thenReturn(analysis);
+    when(analysis.optional()).thenReturn(Optional.of(request.analysisId()));
+    var text=rows("select content_bytes,provider_name");
+    when(text.optional()).thenReturn(Optional.of(display));
+    var existing=rows("select assess_ref,binding_hash from ouf_sem.discovery_assessment");
+    var root=fit.terms().getFirst();
+    var rootFit=new Assessment(fit.verdict(),root.assessRef(),root.bindingHash(),fit.expiresAt(),
+        fit.evidence(),fit.gaps(),fit.reasonCodes());
+    when(existing.optional()).thenReturn(Optional.of(rootFit),Optional.of(fit));
+    var input=JSON.writeValueAsBytes(shared.get("query"));
+    clearInvocations(insert);
+    assertThat(read(service.csvProof(input,reader))).isEqualTo(shared.get("verified"));
+    verifyNoInteractions(insert);
+    verify(sources,never()).executeOne();
+    for(String field:List.of("operationId","classificationGeneration","evidenceHash","requestId","candidateId",
+        "assessRef","bindingHash","publicationSetId")){
+      var wrong=(com.fasterxml.jackson.databind.node.ObjectNode)shared.get("query").deepCopy();
+      switch(field){
+        case "classificationGeneration" -> wrong.put(field,4);
+        case "evidenceHash" -> wrong.put(field,"sha256:"+"0".repeat(64));
+        case "bindingHash" -> wrong.put(field,"0".repeat(64));
+        default -> wrong.put(field,UUID.randomUUID().toString());
+      }
+      assertThatThrownBy(()->service.csvProof(JSON.writeValueAsBytes(wrong),reader))
+          .as(field).isInstanceOf(SecurityException.class);
+    }
+    var differentPin=new RowModelPins.Selection(view,ontology,"sha256:"+"0".repeat(64),null,null,
+        new CsvDiscoveryProfile(profile,List.of("id","c"),null));
+    var originalPin=pins.discovery("t1",profile,context.catalogHash());
+    when(pins.discovery("t1",profile,context.catalogHash())).thenReturn(differentPin,originalPin);
+    assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOf(RowModelRemote.Stale.class);
+    when(pins.current("t1")).thenReturn(new RowModelCatalog.View(
+        new RowModelCatalog.Catalog("2",UUID.randomUUID(),view.catalog().hash()),view.generation()));
+    assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOf(RowModelRemote.Stale.class);
+    when(pins.current("t1")).thenReturn(view);
+    when(rows("select clock_timestamp()").single()).thenReturn(fit.expiresAt(),now);
+    assertThatThrownBy(()->service.csvProof(input,reader)).isInstanceOf(RowModelRemote.Stale.class);
     var current=new CurrentContext(profile.profileDigest(),context.catalogHash(),row);
     var selected=pins.discovery("t1",profile,context.catalogHash());
     when(rows("select clock_timestamp()").single()).thenReturn(fit.expiresAt(),now);
