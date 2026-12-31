@@ -364,7 +364,9 @@ final class DiscoveryRecovery {
           where scope_subject=? and provider_id=? and generation=? and completed_at is null
           """).param(deferred?"DEFERRED":"LEASE_EXPIRED").param(deferred?code:"PROVIDER_RESULT_UNPROVEN")
           .param(job.actor()).param(attempt.provider()).param(attempt.token()).update();
-      if(deferred){
+      // An owner wait is not slot contention. Keep the durable attempt without
+      // appending another slot to the job on every retry.
+      if(deferred && !"MEANING_VERIFICATION_UNAVAILABLE".equals(code)){
         db.sql("""
             update ouf_sem.discovery_request r set provider_policy=jsonb_set(r.provider_policy,'{deferredSlots}',
               coalesce(r.provider_policy->'deferredSlots','[]'::jsonb) || jsonb_build_object(
@@ -881,7 +883,10 @@ final class DiscoveryRecovery {
           where request_id=? and worker_generation=?
           """).param(denial.getMessage()).param(denial.retrySeconds).param(job.id()).param(job.generation()).update();
       recordWait(job,"OWNER:MEANING",denial.getMessage());
-    }else stop(job,denial.getMessage());
+    }else{
+      if(denial.confirmed)resolvedWait(job,"OWNER:MEANING","MEANING_VERIFICATION_UNAVAILABLE");
+      stop(job,denial.getMessage());
+    }
   }
 
   void rejectIntent(Lease lease){
@@ -940,18 +945,18 @@ final class DiscoveryRecovery {
   }
 
   void slotRecovered(Lease lease){
-    resolvedWait(lease,"SLOT:"+lease.provider(),SLOT_BUSY);
+    resolvedWait(lease.job(),"SLOT:"+lease.provider(),SLOT_BUSY);
   }
 
   void originRecovered(Lease lease){
-    resolvedWait(lease,"OWNER:MEANING","MEANING_VERIFICATION_UNAVAILABLE");
+    resolvedWait(lease.job(),"OWNER:MEANING","MEANING_VERIFICATION_UNAVAILABLE");
   }
 
-  private void resolvedWait(Lease lease,String dependency,String code){
+  private void resolvedWait(Job job,String dependency,String code){
     db.sql("""
         update ouf_sem.discovery_incident set state='RESOLVED',resolved_at=clock_timestamp(),last_seen_at=clock_timestamp()
         where scope_subject=? and provider_id=? and state='OPEN' and code=?
-        """).param(lease.job().actor()).param(dependency).param(code).update();
+        """).param(job.actor()).param(dependency).param(code).update();
   }
 
   private void waitFor(Job job,String code,OffsetDateTime notBefore){

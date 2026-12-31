@@ -77,7 +77,21 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
     return get(deadline,true,"",true,false,false,true);
   }
 
+  // Capture the expiry of this exact send under the cache lock. A concurrent refresh
+  // must neither authorize another attempt nor turn an expired token into a refusal.
+  record Issued(String value,Instant expiresAt) {
+    @Override public String toString(){return "Issued[redacted]";}
+  }
+  Issued meaningToken(long deadline,String tenant) {
+    return issued(deadline,true,"meaning:"+tenant,true,true,false,false);
+  }
+  boolean expired(Issued token){return !clock.instant().isBefore(token.expiresAt());}
+
   private String get(long deadline,boolean classifyTransportFailures,String selector,boolean durable,
+      boolean verification,boolean joint,boolean discovery) {
+    return issued(deadline,classifyTransportFailures,selector,durable,verification,joint,discovery).value();
+  }
+  private Issued issued(long deadline,boolean classifyTransportFailures,String selector,boolean durable,
       boolean verification,boolean joint,boolean discovery) {
     try {
       if(!refreshLock.tryLock(BoundedGatewayClient.remaining(deadline).toNanos(),java.util.concurrent.TimeUnit.NANOSECONDS))
@@ -89,7 +103,7 @@ final class ClientCredentialsTokenSource implements Supplier<String> {
       if (!selector.equals(cachedSelector)) clear();
       var token = refresh(deadline, classifyTransportFailures, durable, verification, joint, discovery, null);
       cachedSelector = selector;
-      return token;
+      return new Issued(token,refreshAt.plus(cfg.refreshSkew()));
     } finally { refreshLock.unlock(); }
   }
   /** The recipient refused the cached token: ask the issuer again instead of replaying it until it expires. */

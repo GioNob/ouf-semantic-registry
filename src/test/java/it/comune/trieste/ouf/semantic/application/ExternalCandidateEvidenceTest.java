@@ -31,7 +31,7 @@ class ExternalCandidateEvidenceTest {
   }
   static Context context(String word) throws Exception {
     return new Context(null,List.of(),null,List.of(word),List.of("oggetto"),true,
-        JSON.treeToValue(fixture().get("receipt"),MeaningOrigin.class));
+        JSON.treeToValue(((ObjectNode)fixture().get("receipt")).put("tenantId","tenant-a"),MeaningOrigin.class));
   }
 
   @Test void contractBindsCanonicalDocuments() throws Exception {

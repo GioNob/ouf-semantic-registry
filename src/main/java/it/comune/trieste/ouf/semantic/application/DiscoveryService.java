@@ -88,15 +88,15 @@ public class DiscoveryService {
       @Value("${ouf.semantic.discovery-worker.frame-id:}") String frameId,
       @Value("${ouf.semantic.discovery-worker.v32-provider-id:}") String v32ProviderId,
       @Value("${ouf.semantic.ontopia-publication.enabled:false}") boolean publish,
-      @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publicationPolicy){
+      @Value("${ouf.semantic.ontopia-publication.policy-ref:}") String publicationPolicy,
+      Optional<MeaningAuthority> authority){
     this(db,java.util.stream.Stream.concat(providers.stream(),inventory.entries().stream()).toList(),
         parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,publish,publicationPolicy,v32ProviderId,
-        inventory.reason());
+        inventory.reason(),authority.orElse(null));
   }
   public List<SemanticDiscoveryProvider> providers(){return sourcePolicy.select(providers);}
 
   private MeaningAuthority owner;
-  @Autowired(required=false)
   public void meaningAuthority(MeaningAuthority owner){this.owner=owner;}
 
   boolean admitsExternal(String provider,String name,String trust,String iri){
@@ -124,12 +124,13 @@ public class DiscoveryService {
       DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery,String frameId,boolean publish,String publicationPolicy,
       String v32ProviderId){
     this(db,providers,parser,json,transactions,build,capacity,sourcePolicy,recovery,frameId,publish,publicationPolicy,
-        v32ProviderId,LiveCatalogRegistry.ABSENT);
+        v32ProviderId,LiveCatalogRegistry.ABSENT,null);
   }
   private DiscoveryService(JdbcClient db,List<SemanticDiscoveryProvider> providers,SafeRdfParser parser,ObjectMapper json,
       TransactionTemplate transactions,BuildProperties build,ProviderCapacityProfile capacity,
       DiscoverySourcePolicy sourcePolicy,DiscoveryRecoveryPolicy recovery,String frameId,boolean publish,String publicationPolicy,
-      String v32ProviderId,String inventoryIssue){
+      String v32ProviderId,String inventoryIssue,MeaningAuthority owner){
+    this.owner=owner;
     this.v32ProviderId=v32ProviderId;
     this.ontopiaPublication=publish && "D-180".equals(publicationPolicy);
     this.capacity=capacity;
@@ -152,6 +153,7 @@ public class DiscoveryService {
     // An incompatible reader/writer must change the contract and drain first (D-141).
     Object authority=publish ? List.of(frameId,"ontopia-publication",publicationPolicy) : frameId;
     if(!v32ProviderId.isEmpty())authority=List.of(authority,"v32-provider",v32ProviderId);
+    if(owner!=null)authority=List.of(authority,"MeaningAuthorityV1",owner.configurationIdentity());
     frame=new DiscoveryFrame(db,DiscoveryJobService.hash(write(List.of("discovery-frame-v2",
         authority,sourcePolicy.name(),capacity.toString(),recovery.toString(),inventory))));
   }

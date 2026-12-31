@@ -14,6 +14,23 @@ import org.springframework.mock.env.MockEnvironment;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class DiscoverySelfcheckTest {
+  @Test void onlyEnabledMeaningAuthorityChangesTheWorkerFrame(){
+    var json=new ObjectMapper();
+    var legacy=new DiscoveryService(null,List.of(),null,json,null);
+    java.util.function.Function<java.util.Optional<MeaningAuthority>,DiscoveryService> worker=owner->
+        new DiscoveryService(null,List.of(),null,json,null,null,ProviderCapacityProfile.defaults(),
+            new LiveCatalogRegistry.Inventory(List.of()),DiscoverySourcePolicy.MIRROR_THEN_LIVE,
+            DiscoveryRecoveryPolicy.defaults(),"","",false,"",owner);
+    var off=worker.apply(java.util.Optional.empty());
+    assertThat(off.configurationDigest()).isEqualTo(legacy.configurationDigest());
+    var adapter=mock(MeaningAuthority.class);
+    when(adapter.configurationIdentity()).thenReturn(List.of("first"),List.of("second"));
+    var enabled=worker.apply(java.util.Optional.of(adapter));
+    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(enabled,"owner")).isSameAs(adapter);
+    assertThat(enabled.configurationDigest()).isNotEqualTo(off.configurationDigest())
+        .isNotEqualTo(worker.apply(java.util.Optional.of(adapter)).configurationDigest());
+  }
+
   @Test void admissionIsExplicitLocalHitsWinAndDisabledPolicyKeepsItsBytes() throws Exception {
     var mirror=mock(OntopiaMirrorProvider.class);
     when(mirror.enabled()).thenReturn(true);
@@ -34,7 +51,8 @@ class DiscoverySelfcheckTest {
     for(var mode:DiscoverySourcePolicy.values()){
       for(var reason:List.of(LiveCatalogRegistry.ABSENT,LiveCatalogRegistry.INVALID)){
         var service=new DiscoveryService(null,List.of(other,mirror),null,json,null,null,ProviderCapacityProfile.defaults(),
-            new LiveCatalogRegistry.Inventory(List.of(),reason),mode,DiscoveryRecoveryPolicy.defaults(),"","",false,"");
+            new LiveCatalogRegistry.Inventory(List.of(),reason),mode,DiscoveryRecoveryPolicy.defaults(),"","",false,"",
+            java.util.Optional.empty());
         org.springframework.test.util.ReflectionTestUtils.setField(service,"frame",frame);
         var database=mock(StartupDatabase.class);
         when(database.started()).thenReturn(true);

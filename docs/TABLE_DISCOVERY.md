@@ -14,7 +14,15 @@ La [fixture del confine Semantic](../src/test/resources/discovery/external-v2.js
 
 ### Condizioni di attivazione
 
-`MeaningAuthority.current` deve rileggere dall'owner l'autorizzazione per identità, operazione, generazione, impronta e parole prima di ogni invio, anche dopo attese e riavvio. La ricevuta iniziale da sola non è sufficiente. In assenza dell'adattatore il worker blocca le uscite V2. V1 resta separata. Il §3.4 non fornisce a Semantic i selettori practiceRef, revision e ordinal necessari alla rilettura illustrata. Si propone una verifica autenticata presso l'owner per scope, operationId, classificationGeneration ed evidenceHash con confronto delle parole, oppure l'inclusione dei tre selettori nella delega interna. Serve una prova congiunta prima dell'attivazione.
+L'unico interruttore della discovery CSV V2 è `ouf.semantic.csv-external-discovery-v2-enabled` (`OUF_SEM_CSV_EXTERNAL_DISCOVERY_V2_ENABLED`, predefinito `false`). Se spento, Semantic rifiuta la ricevuta V2, non registra l'adattatore e non richiede configurazioni aggiuntive. La V1 rimane invariata. L'interruttore del protocollo row-model V2 non attiva la discovery CSV.
+
+Con la discovery V2 attiva, `GatewayMeaningAuthority` usa il client remoto row-model esistente, il tenant della ricevuta autenticata, l'identità di servizio di Semantic e lo scope `ouf.onboarding.row-model.evidence.read`. L'indirizzo usa la stessa origine HTTPS di `attest-uri`. Un tenant diverso da quello configurato blocca la richiesta. I vecchi job V2 senza tenant non possono essere ripresi in sicurezza.
+
+Prima di ciascun invio SPARQL o RDF, anche dopo una pausa o un riavvio, Semantic esegue `POST /api/internal/v2/onboarding/row-model/meaning-metadata/current` attraverso il Gateway. Il corpo contiene solo `contract=MeaningAuthorityV1`, `tenantId`, `operationId`, `classificationGeneration` ed `evidenceHash`. Onboarding risolve i selettori. Solo un 200 JSON entro 1024 byte con lo stesso contratto, i tre identificativi coincidenti e `state=CURRENT` consente di proseguire. Nessun permesso viene memorizzato. Revoca, prova superata e risposta non valida fermano la generazione.
+
+Se il client remoto o IAM sono indisponibili, oppure in caso di timeout, 408, 425, 429 o 5xx, il worker salva `RETRY_WAIT` e rispetta `Retry-After` valido. D-155 mantiene la ripresa automatica anche dopo le soglie di incidente. Un 401 o 403 del Gateway consente l'attesa solo se risulta scaduto il token inviato, in base alla durata comunicata da IAM. Il tentativo successivo ottiene un nuovo token.
+
+Prima dell'attivazione serve una prova congiunta con Gateway e Onboarding per confermare scope, mTLS e comportamento al rinnovo. Per riconoscere scadenze anticipate occorre concordare un segnale esplicito del Gateway. L'attivazione e le modifiche della configurazione del canale cambiano il digest del worker e richiedono il [cambio di frame D-141](DISCOVERY_RECOVERY.md). Il rinnovo ordinario del token mantiene lo stesso digest.
 
 Per il §3.7 occorre concordare anche la rilettura autenticata dell'assessment da Onboarding, vincolata a scope, operazione, candidato, assessRef, bindingHash e scadenza. La ricevuta di adozione non concede permessi di lettura. Non è stato aggiunto un endpoint senza contratto IAM.
 

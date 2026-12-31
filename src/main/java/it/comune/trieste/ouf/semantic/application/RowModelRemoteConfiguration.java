@@ -34,7 +34,7 @@ public class RowModelRemoteConfiguration {
     return new TlsProbeSchedule(db, new TransactionTemplate(manager), properties);
   }
 
-  @Bean RowModelGateway rowModelGateway(RowModelRemoteProperties properties, ObjectMapper json,
+  @Bean RowModelGatewayClient rowModelGateway(RowModelRemoteProperties properties, ObjectMapper json,
       RowModelNegotiation negotiation) {
     if (negotiation.codelistV1Enabled() && properties.pinUri() == null)
       throw new IllegalArgumentException("ouf.semantic.row-model.remote.pin-uri required for codelist-v1-enabled");

@@ -46,9 +46,10 @@ public interface SemanticDiscoveryProvider {
   record LowConfidence(String uri,double score,String confidence){}
 
   record MeaningOrigin(String termsOrigin,java.util.UUID operationId,long classificationGeneration,
-                       String searchPolicy,String evidenceHash) {
+                       String searchPolicy,String evidenceHash,String tenantId) {
     public MeaningOrigin {
       if(!"MCP_ONBOARDING_METADATA_V2".equals(termsOrigin) || operationId==null || operationId.equals(new java.util.UUID(0,0))
+          || tenantId==null || tenantId.isBlank() || tenantId.length()>256 || tenantId.chars().anyMatch(Character::isISOControl)
           || classificationGeneration<1 || classificationGeneration>9007199254740991L
           || !"CSV_D235_RESIDUAL_V1".equals(searchPolicy) || evidenceHash==null
           || !evidenceHash.matches("sha256:[0-9a-f]{64}"))throw new IllegalArgumentException("MEANING_ORIGIN_DENIED");

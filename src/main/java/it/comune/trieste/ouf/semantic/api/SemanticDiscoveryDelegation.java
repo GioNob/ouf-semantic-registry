@@ -3,6 +3,7 @@ package it.comune.trieste.ouf.semantic.api;
 import static it.comune.trieste.ouf.semantic.application.DiscoveryJobService.SELFCHECK_SUBJECT;
 
 import com.fasterxml.jackson.databind.*;
+import it.comune.trieste.ouf.semantic.application.MeaningAuthority;
 import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.MeaningOrigin;
 import it.comune.trieste.ouf.authorization.PrincipalContext;
 import java.nio.charset.StandardCharsets;
@@ -24,14 +25,21 @@ public class SemanticDiscoveryDelegation {
   private final ObjectMapper json;
   private final String issuer,audience,workload;
   private final byte[] key;
+  private final boolean externalV2;
   public record Receipt(int v,String purpose,String method,String path,String bodyHash,String capability,
       long iat,long exp,String issuer,String audience,String workload,String subject,String tenant,
       String acr,String roles,String scope,String termsOrigin,String operationId,Long classificationGeneration,
       String searchPolicy,String evidenceHash){}
+  public SemanticDiscoveryDelegation(ObjectMapper json,String file,String issuer,String audience,String workload){
+    this(json,file,issuer,audience,workload,Optional.empty());
+  }
+  @org.springframework.beans.factory.annotation.Autowired
   public SemanticDiscoveryDelegation(ObjectMapper json,
       @Value("${ouf.semantic.discovery-delegation.key-file:}") String file,
       @Value("${ouf.iam.issuer:}") String issuer,@Value("${ouf.iam.audience:}") String audience,
-      @Value("${ouf.semantic.discovery-delegation.workload:}") String workload) {
+      @Value("${ouf.semantic.discovery-delegation.workload:}") String workload,
+      Optional<MeaningAuthority> authority) {
+    this.externalV2=authority.isPresent();
     this.json=json.copy().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
       .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
     this.issuer=issuer;this.audience=audience;this.workload=workload;
@@ -62,19 +70,20 @@ public class SemanticDiscoveryDelegation {
   }
   record Verified(PrincipalContext principal,boolean verifiedTerms,MeaningOrigin origin) {}
 
-  private static MeaningOrigin origin(JsonNode doc,Receipt r){
+  private MeaningOrigin origin(JsonNode doc,Receipt r){
     var keys=List.of("operationId","classificationGeneration","searchPolicy","evidenceHash");
     if(!"MCP_ONBOARDING_METADATA_V2".equals(r.termsOrigin())){
       if(keys.stream().anyMatch(doc::has) || r.termsOrigin()!=null && !"MCP_ONBOARDING_METADATA_V1".equals(r.termsOrigin()))
         throw new SecurityException();
       return null;
     }
-    if(!"ouf.semantic.discovery".equals(r.capability()) || !doc.path("operationId").isTextual()
+    if(!externalV2 || !"ouf.semantic.discovery".equals(r.capability()) || !doc.path("operationId").isTextual()
+        || !doc.path("tenant").isTextual()
         || !doc.path("classificationGeneration").isIntegralNumber() || !doc.path("searchPolicy").isTextual()
         || !doc.path("evidenceHash").isTextual())throw new SecurityException();
     var id=UUID.fromString(r.operationId());
     if(!id.toString().equals(r.operationId()))throw new SecurityException();
-    return new MeaningOrigin(r.termsOrigin(),id,r.classificationGeneration(),r.searchPolicy(),r.evidenceHash());
+    return new MeaningOrigin(r.termsOrigin(),id,r.classificationGeneration(),r.searchPolicy(),r.evidenceHash(),r.tenant());
   }
 
   public PrincipalContext verify(String proof,String path,String capability,byte[] body) {

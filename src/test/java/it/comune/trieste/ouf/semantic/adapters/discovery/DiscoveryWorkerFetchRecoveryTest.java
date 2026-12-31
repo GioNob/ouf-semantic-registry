@@ -11,6 +11,7 @@ import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
 import it.comune.trieste.ouf.semantic.application.DiscoveryOperations;
 import it.comune.trieste.ouf.semantic.application.DiscoveryRecoveryPolicy;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService;
+import it.comune.trieste.ouf.semantic.application.MeaningAuthority;
 import it.comune.trieste.ouf.semantic.application.DiscoverySourcePolicy;
 import it.comune.trieste.ouf.semantic.application.ProviderCapacityProfile;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
@@ -1864,6 +1865,71 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
   }
 
 
+  @Test void revocationAfterSearchPreventsRdfDispatch(){
+    var catalog=new LiveCatalogFetchFixture(1,VALID);
+    var sent=new java.util.ArrayList<String>();
+    catalog.withReservations(sent);
+    List<SemanticDiscoveryProvider> providers=List.of(catalog.provider);
+    var worker=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
+    var origin=new SemanticDiscoveryProvider.MeaningOrigin("MCP_ONBOARDING_METADATA_V2",UUID.randomUUID(),3,
+        "CSV_D235_RESIDUAL_V1","sha256:"+"c".repeat(64),"tenant-a");
+    var context=new SemanticDiscoveryProvider.Context(null,List.of(),null,List.of("latitudine"),List.of(),true,origin);
+    worker.meaningAuthority((scope,c)->sent.isEmpty()?MeaningAuthority.State.CURRENT:MeaningAuthority.State.REVOKED);
+    var id=worker.request("PROPERTY","latitudine",List.of("it"),actor,context);
+    db.sql("update ouf_sem.discovery_request set created_at=timestamp '1800-01-01' where request_id=?").param(id).update();
+    assertThat(worker.executeOne()).isOne();
+    assertThat(sent).containsExactly("search");
+    assertThat(new DiscoveryJobService(db,worker,providers,json).status(id,actor))
+        .containsEntry("state","FAILED").containsEntry("errorCode","MEANING_ORIGIN_DENIED");
+  }
+
+  @ParameterizedTest @ValueSource(strings={"CURRENT","REVOKED","STALE"})
+  void meaningWaitRechecksPersistedReceiptAfterRestart(String decision){
+    var catalog=new LiveCatalogFetchFixture(1,VALID);
+    catalog.describe(VALID,"<"+VALID+"> a <urn:property> .");
+    List<SemanticDiscoveryProvider> providers=List.of(catalog.provider);
+    var worker=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
+    var origin=new SemanticDiscoveryProvider.MeaningOrigin("MCP_ONBOARDING_METADATA_V2",UUID.randomUUID(),3,
+        "CSV_D235_RESIDUAL_V1","sha256:"+"c".repeat(64),"tenant-a");
+    var context=new SemanticDiscoveryProvider.Context(null,List.of(),null,List.of("latitudine"),List.of(),true,origin);
+    worker.meaningAuthority((scope,c)->{throw new MeaningAuthority.Temporary(Duration.ofHours(26));});
+    var id=worker.request("PROPERTY","latitudine",List.of("it"),actor,context);
+    db.sql("update ouf_sem.discovery_request set created_at=timestamp '1800-01-01' where request_id=?").param(id).update();
+    assertThat(worker.executeOne()).isOne();
+    var jobs=new DiscoveryJobService(db,worker,providers,json);
+    assertThat(jobs.status(id,actor)).containsEntry("state","PENDING").containsEntry("recoveryState","RETRY_WAIT");
+    assertThat(db.sql("""
+        select next_attempt_at>now()+interval '25 hours' and last_error_code='MEANING_VERIFICATION_UNAVAILABLE'
+          and not jsonb_exists(provider_policy,'deferredSlots')
+        from ouf_sem.discovery_request where request_id=?
+        """).param(id).query(Boolean.class).single()).isTrue();
+    assertThat(db.sql("""
+        select count(*) from ouf_sem.discovery_incident where scope_subject=? and provider_id='OWNER:MEANING' and state='OPEN'
+        """).param(actor).query(Long.class).single()).isOne();
+    catalog.verifySearches(0);
+    var resumed=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
+    resumed.meaningAuthority((scope,c)->{
+      assertThat(c.origin()).isEqualTo(origin);
+      assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+      return MeaningAuthority.State.valueOf(decision);
+    });
+    db.sql("""
+        update ouf_sem.discovery_request set next_attempt_at=now(),attempt_count=128,
+          budget_started_at=now()-interval '26 hours',budget_deadline=now()-interval '2 hours' where request_id=?
+        """).param(id).update();
+    assertThat(resumed.executeOne()).isOne();
+    boolean current=decision.equals("CURRENT");
+    var status=jobs.status(id,actor);
+    assertThat(status).containsEntry("state",current?"SUCCEEDED":"FAILED");
+    if(!current)assertThat(status).containsEntry("errorCode",decision.equals("STALE")?
+        "MEANING_METADATA_STALE":"MEANING_ORIGIN_DENIED");
+    assertThat(db.sql("""
+        select count(*) from ouf_sem.discovery_incident where scope_subject=? and provider_id='OWNER:MEANING' and state='OPEN'
+        """).param(actor).query(Long.class).single()).isZero();
+    catalog.verifySearches(current?1:0);
+    catalog.verifyFetches(VALID,current?1:0);
+  }
+
   @ParameterizedTest @ValueSource(booleans={false,true})
   void residualSearchSurvivesWindowRolloverButNotRevocation(boolean revoked){
     var a=new LiveCatalogFetchFixture("first",1,"HIGH",VALID);
@@ -1875,7 +1941,7 @@ class DiscoveryWorkerFetchRecoveryTest extends it.comune.trieste.ouf.semantic.Di
     var worker=new DiscoveryService(db,providers,parser,json,publicationTx,release,capacity);
     worker.meaningAuthority((scope,context)->it.comune.trieste.ouf.semantic.application.MeaningAuthority.State.CURRENT);
     var origin=new SemanticDiscoveryProvider.MeaningOrigin("MCP_ONBOARDING_METADATA_V2",UUID.randomUUID(),3,
-        "CSV_D235_RESIDUAL_V1","sha256:"+"c".repeat(64));
+        "CSV_D235_RESIDUAL_V1","sha256:"+"c".repeat(64),"tenant-a");
     var context=new SemanticDiscoveryProvider.Context(null,List.of(),null,List.of("latitudine"),List.of(),true,origin);
     var id=worker.request("PROPERTY","latitudine",List.of("it"),actor,context);
     db.sql("update ouf_sem.discovery_request set created_at=timestamp '1800-01-01' where request_id=?").param(id).update();

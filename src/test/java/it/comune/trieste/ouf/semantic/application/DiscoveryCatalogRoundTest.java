@@ -145,6 +145,15 @@ class DiscoveryCatalogRoundTest {
     verify(statement,never()).param(eq("count"),anyInt());
   }
 
+  @Test void authorityOutageOnReclaimPreservesDelayAndPreventsSearch() throws Exception {
+    var a=live("a");
+    var b=live("b");
+    run(List.of(a,b),true,(scope,c)->{throw new MeaningAuthority.Temporary(java.time.Duration.ofSeconds(7200));});
+    verify(machine).originDenied(any(),argThat(d->d.state==MeaningAuthority.State.WAIT && d.retrySeconds==7200));
+    verify(a,never()).searchWithNamespaceFilter(any(),any());
+    verify(b,never()).searchWithNamespaceFilter(any(),any());
+  }
+
   @Test void coolingMayEndDuringASiblingCallButNeverReopensTheRound() throws Exception {
     run(List.of(new Catalog("a",0,null),new Catalog("b",0,null)));
     verify(machine).pauseRound(any(),isNull());
