@@ -22,7 +22,7 @@ public record ReferenceDefinitionV1(String definitionHash, JsonNode definition) 
     public int status() {
       return switch (getMessage()) {
         case "REFERENCE_ARGUMENTS" -> 400;
-        case CONFLICT -> 409;
+        case CONFLICT, "REFERENCE_CURSOR_STALE" -> 409;
         default -> 422;
       };
     }
@@ -85,6 +85,10 @@ public record ReferenceDefinitionV1(String definitionHash, JsonNode definition) 
     return check(node.put("definitionId",id.toString()).put("version",version).put("revisionId",revision.toString()));
   }
 
+  static boolean iri(String value) {
+    return ColumnMeaning.iri(value) && value.codePointCount(0,value.length())<=256;
+  }
+
   static ReferenceDefinitionV1 check(JsonNode node) {
     if (!CONTRACT.equals(node.path("contract").textValue()) || !uuid(node.path("definitionId"))
         || !uuid(node.path("revisionId")) || !positive(node.path("version")))
@@ -93,7 +97,7 @@ public record ReferenceDefinitionV1(String definitionHash, JsonNode definition) 
       throw invalid("Indica la provenienza della relazione.");
     for (String field : List.of("iri","inverseIri","domain","range")) {
       String iri = node.path(field).textValue();
-      if (!ColumnMeaning.iri(iri) || iri.codePointCount(0,iri.length())>256)
+      if (!iri(iri))
         throw invalid("Serve un IRI assoluto di massimo 256 caratteri per " + field + ".");
     }
     for (String field : List.of("maxOut","maxIn")) {

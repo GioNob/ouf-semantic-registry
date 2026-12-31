@@ -20,6 +20,8 @@ public class ProposalCommandService {
   private final JdbcClient db;
   private final ObjectMapper json;
   private final ArtifactService artifacts;
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  private ReferenceRevisions references;
   private final ValidationService validation;
   private final GovernanceService governance;
   private final InterchangeService interchange;
@@ -195,6 +197,11 @@ public class ProposalCommandService {
     Object payload=sourceColumn==null?command:Map.of("artifact",command,"sourceColumn",sourceColumn);
     try {
       return execute(tenant,principal,key,"CREATE",payload,()->{
+        if (references!=null && ReferenceRevisions.requested(command.artifactType(),command.definition())) {
+          if (!"HUMAN".equals(type)) throw new GovernanceService.Forbidden("SEM_HUMAN_REQUIRED");
+          var existing=references.reconcile(tenant,principal,command);
+          if (existing!=null) return existing;
+        }
         var result=new LinkedHashMap<>(artifacts.create(command,principal,type,correlation));
         if ("PROPERTY".equals(command.artifactType()))
           result.put("possibleDuplicates",possibleDuplicates(tenant,principal,(UUID)result.get("revisionId")));

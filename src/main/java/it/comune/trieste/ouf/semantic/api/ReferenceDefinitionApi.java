@@ -21,6 +21,7 @@ final class ReferenceDefinitionApi {
   private final ReferenceRevisions revisions;
   private final String tenant;
   private final Set<String> clients;
+  private final String onboarding;
 
   ReferenceDefinitionApi(ReferenceRevisions revisions,
       @Value("${ouf.semantic.row-model.remote.tenant:}") String tenant,
@@ -28,11 +29,12 @@ final class ReferenceDefinitionApi {
       @Value("${ouf.semantic.reference-definitions.udp-client:}") String udp) {
     this.revisions=revisions;
     this.tenant=tenant;
+    this.onboarding=onboarding;
     this.clients=onboarding.isBlank() || udp.isBlank() || onboarding.equals(udp)
         ? Set.of() : Set.of(onboarding,udp);
   }
 
-  private void authorize(HttpServletRequest request, PrincipalContext actor, UUID id) {
+  private void authorize(HttpServletRequest request, PrincipalContext actor, String id) {
     RowModelApi.requirePeer(request);
     if (actor.actorType()!=PrincipalContext.ActorType.SERVICE || actor.servicePrincipalId()==null
         || !clients.contains(actor.servicePrincipalId()) || !actor.scopes().contains(READ)
@@ -41,7 +43,7 @@ final class ReferenceDefinitionApi {
     if (!(request.getServletContext().getAttribute(ServletAuthorization.RUNTIME) instanceof LocalAuthorization runtime))
       throw new RowModelRemote.PolicyUnavailable();
     RowModelApi.requireGrant(RowModelApi.live(runtime),actor,new ResourceContext(
-        "semantic.reference-definition",id.toString(),tenant,null,Map.of("module","SEMANTIC")),READ);
+        "semantic.reference-definition",id,tenant,null,Map.of("module","SEMANTIC")),READ);
   }
 
   @PostMapping(path=PATH, produces=MediaType.APPLICATION_JSON_VALUE)
@@ -55,10 +57,32 @@ final class ReferenceDefinitionApi {
       if (!"application".equalsIgnoreCase(type.getType()) || !"json".equalsIgnoreCase(type.getSubtype())
           || type.getCharset()!=null && !StandardCharsets.UTF_8.equals(type.getCharset()))
         throw ReferenceDefinitionV1.arguments();
-      var selector=ReferenceDefinitionV1.Selector.parse(request.getInputStream());
-      authorize(request,actor,selector.definitionId());
+      byte[] bytes=request.getInputStream().readNBytes(ReferenceCandidates.LIMIT+1);
+      if (bytes.length>ReferenceCandidates.LIMIT) throw ReferenceDefinitionV1.arguments();
+      var body=ReferenceDefinitionV1.read(bytes);
+      if (body.has("contract")) {
+        if (!onboarding.equals(actor.servicePrincipalId())) throw new SecurityException();
+        var query=ReferenceCandidates.parse(body);
+        authorize(request,actor,"candidates");
+        var admitted=new LinkedHashSet<UUID>();
+        var page=revisions.candidates(query,tenant+"|"+onboarding,(artifact,revision)->{
+          try {
+            authorize(request,actor,artifact.toString());
+            authorize(request,actor,revision.toString());
+            admitted.add(artifact);
+            admitted.add(revision);
+            return true;
+          } catch (RowModelRemote.PolicyUnavailable stale) { throw stale; }
+          catch (SecurityException denied) { return false; }
+        });
+        authorize(request,actor,"candidates");
+        for (var id:admitted) authorize(request,actor,id.toString());
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(page);
+      }
+      var selector=ReferenceDefinitionV1.Selector.parse(bytes);
+      authorize(request,actor,selector.definitionId().toString());
       var result=revisions.active(selector);
-      authorize(request,actor,selector.definitionId());
+      authorize(request,actor,selector.definitionId().toString());
       return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(result);
     } catch (ReferenceDefinitionV1.Invalid invalid) {
       return reject(invalid.status(),invalid.getMessage());
@@ -69,7 +93,9 @@ final class ReferenceDefinitionApi {
     } catch (SecurityException denied) {
       return reject(403,"REFERENCE_AUTHORITY");
     } catch (DataAccessException | TransactionException database) {
-      if (!RowModelFailure.temporaryDatabase(database)) return reject(422,"REFERENCE_DEFINITION_INVALID");
+      if (!RowModelFailure.transientDatabase(database)
+          && !(database instanceof org.springframework.jdbc.CannotGetJdbcConnectionException && database.getCause()==null))
+        return reject(422,"REFERENCE_DEFINITION_INVALID");
       return waiting("REFERENCE_INSTALL_WAIT");
     } catch (IOException unavailable) {
       return waiting("REFERENCE_INSTALL_WAIT");

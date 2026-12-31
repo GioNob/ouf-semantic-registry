@@ -2,6 +2,10 @@ package it.comune.trieste.ouf.semantic.application;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.JsonNode;
+import it.comune.trieste.ouf.semantic.adapters.discovery.RowModelIndex;
+import it.comune.trieste.ouf.semantic.adapters.discovery.OntopiaRelease;
+import org.apache.jena.vocabulary.RDF;
 import it.comune.trieste.ouf.semantic.adapters.discovery.TableOntology;
 import it.comune.trieste.ouf.semantic.adapters.discovery.ClassExpressions;
 import it.comune.trieste.ouf.semantic.application.AssessmentRules.Match;
@@ -90,6 +94,46 @@ final class PublishedReferences {
       terms.put(revision, term);
     }
     return term;
+  }
+
+  static ReferenceCandidates.Fact fact(String kind,String iri,JsonNode labels,JsonNode doc,Model rdf,
+                                       String origin,ReferenceDefinitionV1 active) {
+    if (active!=null) {
+      var value=active.definition();
+      return new ReferenceCandidates.Fact(value.path("iri").textValue(),"RELATIONSHIP",labels,
+          ClassExpressions.named(Set.of(value.get("domain").asText())),
+          ClassExpressions.named(Set.of(value.get("range").asText())),
+          value.get("inverseIri").asText(),Set.of(),null,null,value.get("origin").asText(),active);
+    }
+    if (!ReferenceDefinitionV1.iri(iri) || ReferenceDefinitionV1.CONTRACT.equals(doc.path("contract").asText())) return null;
+    if ("CLASS".equals(kind))
+      return new ReferenceCandidates.Fact(iri,kind,labels,ClassExpressions.NONE,ClassExpressions.NONE,
+          null,Set.of(),null,null,origin,null);
+    if (!AssessmentRules.propertyType(kind) || doc.hasNonNull("vocabularyRef")) return null;
+    var model=rdf==null?new RdfInterchangeCodec(new SafeRdfParser()).nativeView(iri,kind,null,null,doc):rdf;
+    try {
+      var term=TableOntology.assertedTerm(model,iri,kind,null);
+      var subject=model.getResource(iri);
+      if (subject.hasProperty(RDF.type,OWL.DeprecatedProperty)
+          || subject.listProperties(org.apache.jena.vocabulary.OWL2.deprecated).toList().stream()
+              .anyMatch(s->!s.getObject().isLiteral() || !"false".equals(s.getString()))) return null;
+      if (RowModelIndex.propertyKind(term.rdfTypes(),false) && "PROPERTY".equals(kind))
+        return new ReferenceCandidates.Fact(iri,kind,labels,term.domain(),term.range(),null,
+            OntopiaRelease.namedAssertions(subject,OWL.equivalentProperty),null,null,origin,null);
+      if (!RowModelIndex.propertyKind(term.rdfTypes(),true)) return null;
+      var inverses=OntopiaRelease.namedAssertions(subject,OWL.inverseOf);
+      String inverse=rdf==null?doc.path("inverseRef").textValue():inverses.size()==1?inverses.iterator().next():null;
+      if (!ReferenceDefinitionV1.iri(inverse)) return null;
+      Integer maxOut=subject.hasProperty(RDF.type,OWL.FunctionalProperty)?1:null;
+      Integer maxIn=subject.hasProperty(RDF.type,OWL.InverseFunctionalProperty)?1:null;
+      if (rdf==null && doc.hasNonNull("maxCardinality")) {
+        var limit=doc.path("maxCardinality");
+        if (!limit.isIntegralNumber() || !limit.canConvertToInt() || limit.intValue()<0) return null;
+        maxOut=limit.intValue();
+      }
+      return new ReferenceCandidates.Fact(iri,"RELATIONSHIP",labels,term.domain(),term.range(),inverse,
+          Set.of(),maxOut,maxIn,origin,null);
+    } finally { if (rdf==null) model.close(); }
   }
 
   private static final String THING = OWL.Thing.getURI();

@@ -30,6 +30,45 @@ class ReferenceDefinitionApiTest {
     return req;
   }
 
+  @Test void onlyOnboardingMaySearchAndEveryPageNeedsLiveAuthorization() throws Exception {
+    var query=json.readTree(getClass().getResourceAsStream("/reference-candidates/request.json"));
+    var page=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(
+        getClass().getResourceAsStream("/reference-candidates/active.json"));
+    page.put("nextCursor","opaque");
+    var udp=request("U");
+    udp.setContent(json.writeValueAsBytes(query));
+    assertEquals(403,api.read(udp).getStatusCode().value());
+    verifyNoInteractions(revisions);
+    when(revisions.candidates(any(),anyString(),any())).thenReturn(page);
+    var first=request("O");
+    first.setContent(json.writeValueAsBytes(query));
+    assertEquals(page,api.read(first).getBody());
+    var more=request("O");
+    ((com.fasterxml.jackson.databind.node.ObjectNode)query).put("cursor","opaque");
+    more.setContent(json.writeValueAsBytes(query));
+    more.getServletContext().setAttribute(ServletAuthorization.RUNTIME,TestAuthorization.runtime("U","SERVICE",Set.of(READ)));
+    assertEquals(403,api.read(more).getStatusCode().value());
+    verify(revisions,times(1)).candidates(any(),anyString(),any());
+    for (String invalid:List.of(query+"{}", "\ufeff"+query,
+        "{\"cursor\":null,"+query.toString().substring(1)," ".repeat(1048576)+query)) {
+      var req=request("O");
+      req.setContent(invalid.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      assertEquals(400,api.read(req).getStatusCode().value());
+    }
+  }
+
+  @Test void revisionGrantIsCheckedAgainBeforeResponding() throws Exception {
+    var req=request("O");
+    req.setContent(getClass().getResourceAsStream("/reference-candidates/request.json").readAllBytes());
+    when(revisions.candidates(any(),anyString(),any())).thenAnswer(call->{
+      java.util.function.BiPredicate<UUID,UUID> allow=call.getArgument(2);
+      assertTrue(allow.test(UUID.randomUUID(),UUID.randomUUID()));
+      req.getServletContext().setAttribute(ServletAuthorization.RUNTIME,TestAuthorization.runtime("U","SERVICE",Set.of(READ)));
+      return json.createObjectNode();
+    });
+    assertEquals(403,api.read(req).getStatusCode().value());
+  }
+
   @Test void scopePeerClientTenantAndGrantRequired() {
     var req=request("O");
     req.setSecure(false);
@@ -57,6 +96,10 @@ class ReferenceDefinitionApiTest {
         new org.springframework.jdbc.CannotGetJdbcConnectionException("private"));
     assertEquals(503,database.getStatusCode().value());
     assertEquals("5",database.getHeaders().getFirst("Retry-After"));
+    when(revisions.active(any())).thenThrow(new org.springframework.jdbc.BadSqlGrammarException("","",
+        new java.sql.SQLException("private","42000")));
+    assertEquals(422,api.read(request("U")).getStatusCode().value());
+    reset(revisions);
     var req=request("O");
     req.getServletContext().removeAttribute(ServletAuthorization.RUNTIME);
     assertEquals(Map.of("status","WAITING","code","REFERENCE_POLICY_WAIT","retryAfterSeconds",5),api.read(req).getBody());
@@ -122,6 +165,16 @@ class ReferenceDefinitionApiTest {
         assertTrue(beans.getBeansOfType(ReferenceBodyAdvice.class).isEmpty());
         assertTrue(beans.getBeansOfType(ReferenceRevisions.class).isEmpty());
       });
+  }
+
+  @Test void referenceCommandsKeepTheirByteLimitAndClosedEnvelope() throws Exception {
+    var create=json.readTree(getClass().getResourceAsStream("/reference-candidates/create.json"));
+    for (String invalid:List.of(" ".repeat(65536)+create,"{\"samples\":[],"+create.toString().substring(1))) {
+      var input=new org.springframework.mock.http.MockHttpInputMessage(invalid.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      input.getHeaders().setContentType(org.springframework.http.MediaType.APPLICATION_JSON);
+      assertThrows(ReferenceDefinitionV1.Invalid.class,()->new ReferenceBodyAdvice()
+          .beforeBodyRead(input,null,ProposalCommandApi.Create.class,null));
+    }
   }
 
   @Test void duplicateBeforeMapBinding() throws Exception {

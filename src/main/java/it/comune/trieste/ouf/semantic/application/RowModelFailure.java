@@ -74,7 +74,7 @@ public final class RowModelFailure {
 
   record Retry(String dependency, Duration after) {}
 
-  static boolean transientDatabase(Throwable failure) {
+  public static boolean transientDatabase(Throwable failure) {
     if (!RowModelFailure.temporaryDatabase(failure)) return false;
     boolean transientCause = false;
     var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());

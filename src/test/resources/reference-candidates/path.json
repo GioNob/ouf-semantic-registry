@@ -1,0 +1,19 @@
+{
+  "contract": "ReferenceCandidatesV1",
+  "recordType": "https://v.invalid/camera",
+  "properties": [
+    "https://v.invalid/powerCabinetCode"
+  ],
+  "links": [
+    {
+      "property": "https://v.invalid/powerCabinetCode",
+      "relation": "https://v.invalid/suppliedBy",
+      "targetType": "https://v.invalid/cabinet"
+    }
+  ],
+  "targetType": "https://v.invalid/cabinet",
+  "key": [
+    "https://v.invalid/cabinetCode"
+  ],
+  "cursor": null
+}

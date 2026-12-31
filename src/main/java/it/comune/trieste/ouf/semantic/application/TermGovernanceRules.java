@@ -195,6 +195,23 @@ class TermGovernanceRules {
     PreWriteRejection(Issue issue) { super(issue.code, issue.capability); }
   }
 
+  // Recheck the complete submitted document (including all three server fields) under
+  // the existing batch and revision locks. Replay of a decided card bypasses publication.
+  void requireReviewedReferences(UUID batch,List<UUID> approved) {
+    if (references==null || approved.isEmpty()) return;
+    if (db.sql("""
+        select exists(select from ouf_sem.review_batch_item i
+          join ouf_sem.artifact_revision r using(revision_id)
+          left join ouf_sem.reference_definition d on d.revision_id=r.revision_id
+          where i.review_batch_id=:id and i.revision_id in (:ids)
+            and r.definition_json->>'contract'='ReferenceDefinitionV1'
+            and (d.revision_id is null or i.submitted_content->'definition_json' is distinct from r.definition_json
+              or r.definition_json->>'definitionId' is distinct from r.artifact_id::text
+              or r.definition_json->>'revisionId' is distinct from r.revision_id::text
+              or r.definition_json->>'version' is distinct from r.revision_no::text))
+        """).param("id",batch).param("ids",approved).query(Boolean.class).single()) throw ReferenceRevisions.conflict();
+  }
+
   void requirePublishable(List<UUID> revisions) {
     var issue = check(revisions, true);
     if (issue != null) throw new PreWriteRejection(issue);

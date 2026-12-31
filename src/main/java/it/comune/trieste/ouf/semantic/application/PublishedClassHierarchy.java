@@ -30,7 +30,14 @@ final class PublishedClassHierarchy {
   private final LinkedHashMap<UUID,Parents> recent = new LinkedHashMap<>(4, .75f, true);
   private long weight;
 
+  private final java.util.function.BiPredicate<UUID,UUID> authorized;
+
   PublishedClassHierarchy(JdbcClient db, ObjectMapper json) {
+    this(db,json,null);
+  }
+
+  PublishedClassHierarchy(JdbcClient db,ObjectMapper json,java.util.function.BiPredicate<UUID,UUID> authorized) {
+    this.authorized=authorized;
     this.db = db;
     this.json = json;
   }
@@ -42,8 +49,15 @@ final class PublishedClassHierarchy {
   // Check lifecycle and publication in the caller's snapshot. Only the direct
   // edges of immutable revisions can be reused across snapshots.
   private Map<String,Parents> load(List<String> children) {
-    var ids=db.sql("select r.revision_id " + SemanticReadService.SEARCH_JOINS + CLASSES
-        + " and a.semantic_id in (:children)").param("children",children).query(UUID.class).list();
+    var ids=authorized==null
+        ? db.sql("select r.revision_id " + SemanticReadService.SEARCH_JOINS + CLASSES
+            + " and a.semantic_id in (:children)").param("children",children).query(UUID.class).list()
+        : db.sql("""
+            select artifact_id,revision_id from ouf_sem.reference_discovery
+            where artifact_type='CLASS' and semantic_id in (:children)
+            """).param("children",children).query().listOfRows().stream()
+            .filter(r->authorized.test((UUID)r.get("artifact_id"),(UUID)r.get("revision_id")))
+            .map(r->(UUID)r.get("revision_id")).toList();
     var result=new HashMap<String,Parents>();
     var missing=new ArrayList<UUID>();
     synchronized(recent){
@@ -147,8 +161,9 @@ final class PublishedClassHierarchy {
           while(!pending.isEmpty() && batch.contains(pending.getFirst())){
             var current=pending.removeFirst();
             int distance=seen.get(current);
-            distances.merge(current,distance,Math::min);
             var entry=current.equals(child)?first:published.get(current);
+            if (authorized!=null && entry==null) continue;
+            distances.merge(current,distance,Math::min);
             if(entry!=null && source.equals(entry.source()))
               enqueue(entry.parents(),distance,seen,pending);
             if(local)enqueue(mirror.classParents(current),distance,seen,pending);

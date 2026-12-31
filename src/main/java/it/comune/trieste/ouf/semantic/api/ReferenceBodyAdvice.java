@@ -38,6 +38,13 @@ class ReferenceBodyAdvice extends RequestBodyAdviceAdapter {
       var root=STRICT.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString());
       if (root==null || !root.isObject() || root.has("definition") && !root.get("definition").isObject())
         throw ReferenceDefinitionV1.arguments();
+      if (target==ProposalCommandApi.Create.class &&
+          "ReferenceDefinitionV1".equals(root.at("/definition/contract").textValue())) {
+        var fields=java.util.List.of("semanticId","artifactType","namespace","localName","ownerRef",
+            "authorityRef","semanticVersion");
+        if (body.length>65536 || root.size()!=fields.size()+2 || !root.path("labels").isObject()
+            || fields.stream().anyMatch(field->!root.path(field).isTextual())) throw ReferenceDefinitionV1.arguments();
+      }
     } catch (IOException malformed) { throw ReferenceDefinitionV1.arguments(); }
     return new HttpInputMessage() {
       public HttpHeaders getHeaders() { return input.getHeaders(); }

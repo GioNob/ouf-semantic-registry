@@ -75,6 +75,16 @@ public final class OntopiaRelease {
         : file.equals(replacement.sourceFile()) && "DEPRECATED".equals(replacement.reason());
   }
 
+  /** Only explicit named assertions can supply an inverse or a property equivalence. */
+  public static Set<String> namedAssertions(Resource subject,Property predicate) {
+    var values=new TreeSet<String>();
+    for (var statement:subject.listProperties(predicate).toList()) {
+      if (!statement.getObject().isURIResource()) return Set.of();
+      values.add(statement.getResource().getURI());
+    }
+    return Set.copyOf(values);
+  }
+
   public static Map<String,Item> prepare(OntopiaMirrorProvider mirror) {
     return prepare(mirror, false);
   }

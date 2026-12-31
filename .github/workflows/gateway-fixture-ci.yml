@@ -5,6 +5,8 @@ on:
     paths:
       - pairwise/gateway-fixture/**
       - src/**/ReferenceDefinition*.java
+      - src/**/ReferenceCandidates*.java
+      - src/test/resources/reference-candidates/**
       - src/**/ReferenceProfile.java
       - src/**/ReferenceRevisions.java
       - src/**/ReferenceBodyAdvice.java
@@ -15,6 +17,8 @@ on:
     paths:
       - pairwise/gateway-fixture/**
       - src/**/ReferenceDefinition*.java
+      - src/**/ReferenceCandidates*.java
+      - src/test/resources/reference-candidates/**
       - src/**/ReferenceProfile.java
       - src/**/ReferenceRevisions.java
       - src/**/ReferenceBodyAdvice.java
@@ -40,8 +44,8 @@ jobs:
       - name: Verify the Semantic E1 wire fixture and machine boundary
         run: |
           bash scripts/install-authorization-sdk.sh
-          mvn -B -ntp -Dtest=ReferenceDefinitionTest,ReferenceDefinitionApiTest test
-          python3 scripts/check-reference-tests.py ReferenceDefinitionTest ReferenceDefinitionApiTest
+          mvn -B -ntp -Dtest=ReferenceDefinitionTest,ReferenceDefinitionApiTest,ReferenceCandidatesTest test
+          python3 scripts/check-reference-tests.py ReferenceDefinitionTest ReferenceDefinitionApiTest ReferenceCandidatesTest
 
   fixture-java21:
     runs-on: ubuntu-24.04

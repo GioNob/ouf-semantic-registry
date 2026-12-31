@@ -335,10 +335,14 @@ public final class RowModelIndex {
     }
   }
 
+  public static boolean propertyKind(Set<String> types,boolean object) {
+    return object==types.contains(OWL.ObjectProperty.getURI())
+        && object!=types.contains(OWL.DatatypeProperty.getURI());
+  }
+
   private OntopiaIndex.Entry property(String iri, boolean object) {
     var property = active("PROPERTY", iri);
-    if (object != property.types().contains(OWL.ObjectProperty.getURI())
-        || object == property.types().contains(OWL.DatatypeProperty.getURI()))
+    if (!propertyKind(property.types(),object))
       throw new Violation("PROPERTY_KIND_INCOMPATIBLE", iri);
     if (ontology != null) {
       var facts = ontology.facts(property);

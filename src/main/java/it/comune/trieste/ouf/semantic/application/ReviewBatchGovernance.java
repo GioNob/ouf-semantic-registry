@@ -166,6 +166,7 @@ public class ReviewBatchGovernance {
         """).param("id",id).param("payload",payload).query().listOfRows();
     if(!incompatible.isEmpty()) throw new ReviewBatchProblem("DEPENDENCY_NOT_APPROVED",Map.of("reviewBatchId",id,"items",incompatible));
     termRules.requirePublishable(approved);
+    termRules.requireReviewedReferences(id,approved);
     boolean applied=db.sql("select ouf_sem.decide_review_batch(:id,cast(:payload as jsonb),:hash,:actor,:auth,:cor)")
         .param("id",id).param("payload",payload).param("hash",digest).param("actor",actor).param("auth",auth)
         .param("cor",correlation).query(Boolean.class).single();

@@ -15,6 +15,8 @@ public class ReviewBatchService {
   private final ReviewBatchProperties config;
   private final ReviewBatchCard cards;
   private final ReviewBatchObservation observations;
+  @org.springframework.beans.factory.annotation.Autowired(required=false)
+  private ReferenceRevisions references;
   ReviewBatchService(JdbcClient db,ReviewBatchLocks locks,ReviewBatchProperties config,ReviewBatchCard cards,
       ReviewBatchObservation observations) {
     this.observations=observations;
@@ -258,6 +260,13 @@ public class ReviewBatchService {
       id=next;
     }
     var prepared=cards.prepare(id,resubmit?100:config.maxItems());
+    if (references!=null) {
+      var submitted=db.sql("""
+          select revision_id from ouf_sem.review_batch_item
+          where review_batch_id=:id order by added_at,revision_id limit :cap
+          """).param("id",id).param("cap",prepared.size()).query(UUID.class).list();
+      if (!submitted.isEmpty()) references.verify(submitted);
+    }
     if((complete || cmd.expectedItems()!=null) && prepared.size()!=memberCount)
       throw new ReviewBatchProblem("TOO_LARGE",Map.of("reviewBatchId",cmd.reviewBatchId(),
           "itemCount",memberCount,"fittingItemCount",prepared.size()));
