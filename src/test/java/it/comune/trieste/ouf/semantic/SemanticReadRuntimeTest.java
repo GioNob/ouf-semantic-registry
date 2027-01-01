@@ -6,6 +6,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.fasterxml.jackson.databind.ObjectMapper;
 import it.comune.trieste.ouf.semantic.api.SemanticConsultationApi;
 import it.comune.trieste.ouf.semantic.application.SemanticReadService;
+import it.comune.trieste.ouf.authorization.*;
+import it.comune.trieste.ouf.authorization.AuthorizationPolicy.*;
 import java.nio.file.Path;
 import java.util.*;
 import org.junit.jupiter.api.Test;
@@ -21,6 +23,28 @@ class SemanticReadRuntimeTest {
   @Autowired SemanticReadService reads;
   @Autowired ObjectMapper json;
   @Autowired org.springframework.test.web.servlet.MockMvc http;
+
+  @Test void searchSkipsDeniedArtifactsBeforeApplyingTheLimit() throws Exception {
+    fixture();
+    fixture();
+    var ordered=reads.search("label","ACTIVE",100,"PROPERTY","read-test",null,null);
+    var hidden=(UUID)ordered.getFirst().get("artifact_id");
+    var allowed=ordered.get(1).get("artifact_id");
+    var owner=new LocalAuthorization(java.time.Clock.systemUTC(),java.time.Duration.ofHours(1));
+    var cap="ouf.semantic.search";
+    var now=java.time.Instant.now();
+    var deny=new GrantConstraints("DENY",null,"semantic.artifact",hidden.toString(),Map.of(),Set.of(),Set.of(),null,Set.of(),null);
+    TestAuthorization.install(owner,new PolicyBundle("fixture",1,now,
+        List.of(new CapabilityDescriptor(cap,"READ",cap,Set.of(PrincipalContext.ActorType.HUMAN))),
+        List.of(new Grant("allow",cap,"tenant-a","reader",null,null,now.minusSeconds(1),now.plusSeconds(60),null),
+            new Grant("deny",cap,"tenant-a","reader",null,null,now.minusSeconds(1),now.plusSeconds(60),deny))));
+    http.perform(get("/api/semantic/v1/search").param("q","label").param("namespace","read-test")
+        .param("type","PROPERTY").param("limit","1").with(request->{
+          TestAuthorization.bind(request,"reader","HUMAN",Set.of(cap));
+          request.getServletContext().setAttribute(ServletAuthorization.RUNTIME,owner);
+          return request;
+        })).andExpect(status().isOk()).andExpect(jsonPath("$[0].artifact_id").value(allowed.toString()));
+  }
 
   @Test void httpReadPreservesExactPinAndAuthorizationBoundary() throws Exception {
     var f=fixture();

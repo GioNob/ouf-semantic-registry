@@ -128,7 +128,8 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
         "{\"catalogWaits\":{\"catalog-a\":\"RETRY_WAIT\"}}","{\"remainingProviders\":[\"catalog-a\"]}")){
       db.update("update ouf_sem.discovery_request set provider_policy=cast(? as jsonb)||cast(? as jsonb) where request_id=?",
           policy.toString(),patch,job);
-      assertThatThrownBy(()->restarted.csvProof(body,reader)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+      assertThatThrownBy(()->restarted.csvProof(body,reader)).isNotInstanceOf(CsvDiscoveryProof.Wait.class)
+          .hasMessage("SEARCH_INCOMPLETE");
     }
     db.update("update ouf_sem.discovery_request set provider_policy=cast(? as jsonb) where request_id=?",policy.toString(),job);
     db.update("insert into ouf_sem.discovery_candidate_page_head(request_id,candidate_count) values(?,1)",job);
@@ -249,6 +250,28 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
           .hasMessage("SEM_ASSESS_BINDING_STALE");
       assertThatThrownBy(()->discovery.fenceAtCommit(AUTH,()->AUTH,Instant.EPOCH)).hasMessage("SEM_ASSESS_BINDING_STALE");
     } finally {discovery.sources(worker);}
+  }
+
+  @Test @org.springframework.transaction.annotation.Transactional
+  void csvLocalMatchesStayInTheServedPublication() throws Exception {
+    var first=publishClass("Primo");
+    publishClass("Secondo");
+    var catalog=mock(RowModelCatalog.class);
+    var release=mock(RowModelCatalog.Release.class);
+    when(release.view()).thenReturn(new RowModelCatalog.View(new RowModelCatalog.Catalog("1",first,"sha256:"+ANALYSIS),"v"));
+    when(catalog.snapshot()).thenReturn(release);
+    var factory=new org.springframework.beans.factory.support.StaticListableBeanFactory();
+    factory.addBean("catalog",catalog);
+    var service=new DiscoveryService(org.springframework.jdbc.core.simple.JdbcClient.create(db),List.of(),
+        new it.comune.trieste.ouf.semantic.domain.SafeRdfParser(),json,tx);
+    org.springframework.test.util.ReflectionTestUtils.setField(service,"catalogs",factory.getBeanProvider(RowModelCatalog.class));
+    org.springframework.test.util.ReflectionTestUtils.setField(service,"csvProofEnabled",true);
+    var local=new DiscoveryLocalCatalog(reads,id->true);
+    var later=service.csvPolicy("CLASS","Secondo",ExternalCandidateEvidenceTest.context("Secondo"),local);
+    assertThat(later).containsEntry("publicationSetId",first).doesNotContainKey("localMatches");
+    var earlier=service.csvPolicy("CLASS","Primo",ExternalCandidateEvidenceTest.context("Primo"),local);
+    assertThat((List<DiscoveryLocalCatalog.Hit>)earlier.get("localMatches"))
+        .extracting(DiscoveryLocalCatalog.Hit::publicationSetId).containsExactly(first);
   }
 
   private UUID publishClass(String name) {

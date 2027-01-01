@@ -454,7 +454,8 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     assertEquals("D-180",shared.terms().getFirst().publisher());
 
     // A practice under review keeps the revision of the publication it was opened with.
-    var next = publish(13,statements);
+    var next = publish(13,statements.replace("Elenco di prova","Nuova edizione")
+        .replace("Voci di prova","Voci aggiornate").replace("example.test/ente","example.test/nuovo"));
     restart().advance(next);
     when(catalog.snapshot()).thenReturn(next);
     assertNotEquals(named.revisionId(),store.vocabulary(next.view(),scheme).revisionId());

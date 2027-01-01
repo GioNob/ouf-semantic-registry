@@ -189,6 +189,11 @@ public class SemanticReadService {
 
   public List<Map<String,Object>> search(String q,String status,int limit,
       String type,String namespace,String domain,String range) {
+    return search(q,status,limit,type,namespace,domain,range,id -> true);
+  }
+
+  public List<Map<String,Object>> search(String q,String status,int limit,
+      String type,String namespace,String domain,String range,java.util.function.Predicate<UUID> visible) {
     bounded(q,"q",256,true); bounded(namespace,"namespace",512,false);
     bounded(domain,"domain",2048,false); bounded(range,"range",2048,false);
     if (limit<1 || limit>100) throw new IllegalArgumentException("SEM_SEARCH_LIMIT_INVALID");
@@ -250,7 +255,7 @@ public class SemanticReadService {
             lexical, refs == null ? "" : namedReferences);
     var params=new LinkedHashMap<String,Object>();
     params.put("q",q.strip()); params.put("iriQuery",q.strip().matches("[A-Za-z][A-Za-z0-9+.-]*:\\S+"));
-    params.put("status",status); params.put("n",limit);
+    params.put("status",status);
     if(type!=null){sql+=" and a.artifact_type=:type";params.put("type",type);}
     if(namespace!=null){sql+=" and a.namespace=:namespace";params.put("namespace",namespace);}
     if (refs != null) {
@@ -264,7 +269,7 @@ public class SemanticReadService {
           if (domain != null) hierarchy.put(domain,graph.get(domain));
           if (range != null) hierarchy.computeIfAbsent(range,graph::get);
         }
-        return refs.search(query,q.strip(),domain,range,limit,hierarchy);
+        return refs.search(query,q.strip(),domain,range,limit,hierarchy,visible);
       });
       // Check the admitted release outside the database snapshot used for matching.
       refs.checkCurrent();
@@ -277,8 +282,16 @@ public class SemanticReadService {
         params.put(key,filter.getValue());
       }
     }
-    sql+=" order by score desc,a.semantic_id,r.revision_no desc limit :n";
-    var rows=db.sql(sql).params(params).query().listOfRows();
+    sql+=" order by score desc,a.semantic_id,r.revision_no desc";
+    var query=db.sql(sql).params(params).withFetchSize(16);
+    var rows=searchSnapshot.execute(ignored -> query.query((org.springframework.jdbc.core.ResultSetExtractor<List<Map<String,Object>>>) rs -> {
+      var mapper=new org.springframework.jdbc.core.ColumnMapRowMapper();
+      var result=new ArrayList<Map<String,Object>>();
+      while(result.size()<limit && rs.next()){
+        if(visible.test(rs.getObject("artifact_id",UUID.class)))result.add(mapper.mapRow(rs,result.size()));
+      }
+      return result;
+    }));
     return boundedResult(JsonbRows.decode(json, rows));
   }
 

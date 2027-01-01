@@ -109,6 +109,10 @@ public class ArtifactService {
   }
   public List<Map<String,Object>> search(String q,String status,int limit){return search(q,status,limit,null,null,null,null);}
   public List<Map<String,Object>> search(String q,String status,int limit,String type,String namespace,String domain,String range){return reads.search(q,status,limit,type,namespace,domain,range);}
+  public List<Map<String,Object>> search(String q,String status,int limit,String type,String namespace,String domain,
+      String range,java.util.function.Predicate<UUID> visible){
+    return reads.search(q,status,limit,type,namespace,domain,range,visible);
+  }
   @Transactional public Map<String,Object> patch(UUID id,String etag,PatchRevision p,String actor,String actorType,String correlation){
     batchLocks.revision(id,null,actor,null,false);
     final long expected;

@@ -71,6 +71,28 @@ abstract class OntopiaRuntimeFixture extends IsolatedDiscoveryContext {
 
 }
 
+class OntopiaRetirementRuntimeTest extends OntopiaRuntimeFixture {
+  @Autowired GovernanceService governance;
+  @Autowired SemanticReadService reads;
+
+  @Test void retiringPredecessorKeepsTheSuccessorSearchable() throws Exception {
+    var first=temp.resolve("first");
+    RowModelMirror.load(first,TTL);
+    var before=member(worker(first,1,queue()).poll().view().catalog().publicationSetId(),A+"focale");
+    var second=temp.resolve("second");
+    RowModelMirror.load(second,TTL.replace("Focale","Focale aggiornata"));
+    var after=member(worker(second,2,queue()).poll().view().catalog().publicationSetId(),A+"focale");
+    assertThat(after).isNotEqualTo(before);
+    var id=db.queryForObject("select artifact_id from ouf_sem.artifact_revision where revision_id=?",UUID.class,before);
+    assertThat(governance.retiredRevision(id)).isEqualTo(before);
+    governance.lifecycle(before,"RETIRED","reviewer","HUMAN","fixture","fixture");
+    assertThat(db.queryForObject("select lifecycle_status from ouf_sem.artifact_revision where revision_id=?",
+        String.class,before)).isEqualTo("RETIRED");
+    assertThat(reads.search(A+"focale","ACTIVE",5,null,null,null,null))
+        .extracting(row->row.get("revision_id")).contains(after);
+  }
+}
+
 class OntopiaReleaseRuntimeTest extends OntopiaRuntimeFixture {
   // The actual Onboarding call is in the outbox, after admission. Every retry
   // must announce the very same set and event, even across a window change.

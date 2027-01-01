@@ -187,7 +187,7 @@ final class PublishedReferences {
   // SQL provides the text order and stable database tie-breaks. Only a
   // tie on score needs reordering. Never truncate before checking assertions.
   List<Map<String,Object>> search(JdbcClient.StatementSpec query, String q, String domain, String range, int limit,
-      Map<String,Map<String,Integer>> hierarchy) {
+      Map<String,Map<String,Integer>> hierarchy, java.util.function.Predicate<UUID> visible) {
     record Hit(double score, Via domain, Via range, int position, Map<String,Object> details) {}
     var order = Comparator.comparingDouble(Hit::score).reversed()
         .thenComparingInt(h -> h.domain.distance()).thenComparingInt(h -> h.range.distance())
@@ -201,6 +201,7 @@ final class PublishedReferences {
       while (rows.next()) {
         double score = rows.getDouble("score");
         if (best.size() == limit && score < best.getLast().score()) break;
+        if (!visible.test(rows.getObject("artifact_id",UUID.class))) continue;
         boolean property = AssessmentRules.propertyType(rows.getString("artifact_type"));
         if (!property && (domain != null || range != null)) continue;
         var term = property ? term(rows) : null;

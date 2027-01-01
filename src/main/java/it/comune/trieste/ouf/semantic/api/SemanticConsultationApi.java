@@ -30,7 +30,7 @@ public class SemanticConsultationApi {
     var signed=receipts.authorize(request,raw,SemanticReadDelegation.SEARCH,"semantic.artifact");
     var a=arguments(raw,signed,Set.of("q","limit","type","namespace","domain","range"));
     int limit=20;if(a.has("limit")){if(!a.get("limit").isIntegralNumber()||!a.get("limit").canConvertToInt())throw new IllegalArgumentException("SEM_SEARCH_LIMIT_INVALID");limit=a.get("limit").intValue();}
-    return reads.search(text(a,"q",true),"ACTIVE",limit,text(a,"type",false),text(a,"namespace",false),text(a,"domain",false),text(a,"range",false));
+    return reads.search(text(a,"q",true),"ACTIVE",limit,text(a,"type",false),text(a,"namespace",false),text(a,"domain",false),text(a,"range",false),DiscoveryVisibility.forRequest(request));
   }
   @PostMapping("/get") public Object get(@RequestBody byte[] raw,HttpServletRequest request) {
     var signed=receipts.authorize(request,raw,SemanticReadDelegation.CONSULTATION,"semantic.validation");

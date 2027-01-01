@@ -53,6 +53,7 @@ class ReferenceDefinitionRuntimeTest extends IsolatedDiscoveryContext {
     return (UUID)published.get("publicationSetId");
   }
 
+
   @Test void draftApprovalInstallationSuccessionAndHistoricalEvidence() throws Exception {
     for (String name : List.of("a","b","c"))
       publish((UUID)create(name,"1.0.0",Map.of()).get("revisionId"),null);

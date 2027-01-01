@@ -52,7 +52,10 @@ public class ArtifactApi {
     if(!"ACTIVE".equals(result.get("status")))requireDraftRead(request);
     return result;
   }
-  @SemanticCapability("ouf.semantic.search") @GetMapping("/search") List<Map<String,Object>> search(@RequestParam String q,@RequestParam(defaultValue="ACTIVE") String status,@RequestParam(defaultValue="20") int limit,@RequestParam(required=false) String type,@RequestParam(required=false) String namespace,@RequestParam(required=false) String domain,@RequestParam(required=false) String range,HttpServletRequest request) {if(!"ACTIVE".equals(status))requireDraftRead(request);return service.search(q,status,limit,type,namespace,domain,range);}
+  @SemanticCapability("ouf.semantic.search") @GetMapping("/search") List<Map<String,Object>> search(@RequestParam String q,@RequestParam(defaultValue="ACTIVE") String status,@RequestParam(defaultValue="20") int limit,@RequestParam(required=false) String type,@RequestParam(required=false) String namespace,@RequestParam(required=false) String domain,@RequestParam(required=false) String range,HttpServletRequest request) {
+    if(!"ACTIVE".equals(status))requireDraftRead(request);
+    return service.search(q,status,limit,type,namespace,domain,range,DiscoveryVisibility.forRequest(request));
+  }
   @SemanticCapability("ouf.semantic.propose") @PatchMapping("/revisions/{id}") ResponseEntity<Map<String,Object>> patch(@PathVariable UUID id,@RequestHeader("If-Match") String etag,@Valid @RequestBody PatchRevision patch,HttpServletRequest request,@RequestHeader HttpHeaders headers) {
     var actor=actors.actor(request);var result=service.patch(id,etag,patch,actor.subject(),actor.type(),correlation(headers)); return ResponseEntity.ok().eTag(result.get("etag").toString()).body(result);
   }

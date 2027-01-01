@@ -112,6 +112,20 @@ class LiveCatalogProviderTest {
     return row;
   }
 
+  @Test void reportsFullRecallWindowBeforeCollapsingLabels() {
+    for(int count:List.of(49,50,51)){
+      var rows=new ObjectMapper().createArrayNode();
+      for(int i=0;i<count;i++)label(rows,VALID,"latitudine "+i,"it");
+      var gateway=new LiveCatalogFetchFixture(2,rows);
+      gateway.describe(VALID,"<"+VALID+"> <http://www.w3.org/2000/01/rdf-schema#label> \"latitudine\"@it .");
+      var result=gateway.provider.searchWithExclusions(property);
+      assertThat(result.candidates()).hasSize(1);
+      gateway.verifyFetches(VALID,1);
+      if(count<50)assertThat(result.diagnostics()).isNull();
+      else assertThat(result.diagnostics()).isNotNull().extracting(d->d.code()).isEqualTo("RDF_SELECTION_TRUNCATED");
+    }
+  }
+
   @Test void filtersDistinctUrisBeforeFetchAndPreservesScoresOrderAndProvenance(){
     var rows=new ObjectMapper().createArrayNode();
     String other=TEST_NAMESPACE+"other";
