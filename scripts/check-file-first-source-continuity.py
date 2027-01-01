@@ -84,9 +84,10 @@ expected.add('src/main/resources/db/migration/V60__complete_review_and_ontopia_g
 expected.add('src/main/resources/db/migration/V61__tls_probe_schedule.sql')
 expected.add('src/main/resources/db/migration/V62__reference_definitions.sql')
 expected.add('src/main/resources/db/migration/V63__reference_discovery.sql')
+expected.add('src/main/resources/db/migration/V64__codelist_local_publication.sql')
 actual = {p.relative_to(root).as_posix() for p in (root / 'src/main/resources/db/migration').glob('*.sql')}
 versions = sorted(int(Path(p).name[1:].split('__', 1)[0]) for p in actual)
-if actual != expected or versions != list(range(1, 64)):
+if actual != expected or versions != list(range(1, 65)):
     raise SystemExit('file-first migration set changed; target compatibility review required')
 for name in ('SemanticIamSecurityConfiguration', 'SemanticConsultationApi', 'SemanticReadDelegation', 'ProposalCommandApi'):
     if not (root / ('src/main/java/it/comune/trieste/ouf/semantic/api/' + name + '.java')).is_file():

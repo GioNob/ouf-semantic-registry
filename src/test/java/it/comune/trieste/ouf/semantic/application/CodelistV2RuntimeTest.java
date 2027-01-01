@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import it.comune.trieste.ouf.semantic.IsolatedDiscoveryContext;
+import it.comune.trieste.ouf.semantic.api.ArtifactApi.CreateArtifact;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import it.comune.trieste.ouf.semantic.ports.RowModelGateway;
 import java.nio.file.*;
@@ -27,6 +28,9 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
   @Autowired JdbcTemplate db;
   @Autowired TransactionTemplate tx;
   @Autowired DiscoveryService discovery;
+  @Autowired ProposalCommandService commands;
+  @Autowired GovernanceService governance;
+  private Callable<RowModelCatalog.Release> follow;
   @TempDir Path temp;
 
   private byte[] bytesWithDrift(CodelistV2Index index) throws Exception {
@@ -67,7 +71,24 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     var published = worker.poll();
     assertEquals(OntopiaPublicationWorker.Phase.PUBLISHED,worker.publicationPhase());
     outbox.deliver(gateway,published.revision());
+    follow = () -> {
+      outbox.deliver(gateway,worker.poll().revision());
+      return worker.admittedForIndex();
+    };
     return worker.admittedForIndex();
+  }
+
+  private UUID publishLocal(String name) {
+    java.util.function.Function<Object,UUID> id = value -> UUID.fromString(value.toString());
+    java.util.function.Supplier<String> key = () -> UUID.randomUUID().toString();
+    String ns = "https://example.test/id/terms/", analysis = "analisi";
+    var body = new CreateArtifact(ns+name,"CLASS",ns,name,"owner","authority","1.0.0",Map.of("it",name),Map.of());
+    var revision = id.apply(commands.create(TENANT,"author","HUMAN",key.get(),body,analysis).get("revisionId"));
+    var validation = commands.validate(TENANT,"author",key.get(),revision,0);
+    var review = commands.review(TENANT,"author","HUMAN",key.get(),revision,0,id.apply(validation.get("validation_run_id")),analysis);
+    var decision = governance.decide(id.apply(review.get("challengeId")),"APPROVED","reviewer","HUMAN","fixture",analysis);
+    return id.apply(governance.publish(revision,id.apply(decision.get("decisionId")),key.get(),
+        (String)review.get("targetContentHash"),"author","HUMAN",analysis).get("publicationSetId"));
   }
 
   private void verifyAndServe(RowModelCatalog.Release release, String scheme) throws Exception {
@@ -345,6 +366,48 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
           """,Boolean.class,old));
       restart().advance(release);
       assertEquals(1L,CodelistV2Store.status(db,TENANT,set).get("attempts"));
+    }
+  }
+
+  // The national lists stay usable after a person publishes a local term, without reading the sources again.
+  @org.junit.jupiter.api.Order(9)
+  @Test void aLocalPublicationKeepsTheNationalLists() throws Exception {
+    var scheme = OntopiaReleaseTest.B+"elenco";
+    var worker = new CodelistV2Worker(db,tx,TENANT,new RowModelNegotiation(true,List.of()));
+    var national = publish(30);
+    worker.advance(national);
+    var original = national.view().catalog().publicationSetId();
+    var before = CodelistV2Store.status(db,TENANT,original);
+    var previous = national;
+    for (int round = 0; round<2; round++) {
+      // The second time the earlier build was interrupted after its lists were sealed: they are still good.
+      if (round==1) db.update("update ouf_sem.codelist_v2_run set state='PAUSED',next_at=now() where publication_set_id=?",
+          previous.view().catalog().publicationSetId());
+      var set = publishLocal("Locale"+round);
+      var release = follow.call();
+      assertEquals(set,release.view().catalog().publicationSetId());
+      assertEquals(national.view().generation(),release.view().generation());
+      // Nothing is read from the national copy: it can even be unavailable.
+      if (round==1) Files.delete(temp.resolve("mirror30/closure.json"));
+      worker.advance(release);
+      // A replica still on the earlier catalog changes nothing.
+      worker.advance(previous);
+      previous = release;
+      var catalog = mock(RowModelCatalog.class);
+      when(catalog.snapshot()).thenReturn(release);
+      var store = new CodelistV2Store(db,TENANT,catalog,1<<20);
+      var term = store.vocabulary(release.view(),scheme);
+      assertEquals(set,term.publicationSetId());
+      var index = store.compatible(TENANT,release.view(),OntopiaReleaseTest.B+"strumento",OntopiaReleaseTest.A+"Strumento");
+      assertEquals(1,index.size());
+      assertEquals(set.toString(),index.getFirst().at("/manifest/publicationSetId").asText());
+      // Same content, hence the same revision: open practices do not see a changed vocabulary.
+      assertEquals(db.queryForObject("""
+          select convert_from(manifest,'UTF8')::jsonb->>'revisionId' from ouf_sem.codelist_v2_scheme s
+          join ouf_sem.codelist_v2_run r on r.id=s.run_id where r.publication_set_id=? and s.scheme=?
+          """,String.class,original,scheme),term.revisionId().toString());
+      for (var key : List.of("state","ready","degraded","reasons"))
+        assertEquals(before.get(key),CodelistV2Store.status(db,TENANT,original).get(key));
     }
   }
 

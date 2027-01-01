@@ -51,7 +51,7 @@ class MaintenanceReturnRuntimeTest {
   private RowModelCsvStore.Claim prefix;
   private String proof, frame;
   private Assessment reader;
-  private List<String> indexes;
+  private List<String> indexes,revisions;
 
   private static String key() { return UUID.randomUUID().toString(); }
   private static UUID id(Object value) { return UUID.fromString(value.toString()); }
@@ -141,23 +141,29 @@ class MaintenanceReturnRuntimeTest {
     var formats = new RowModelNegotiation(true,List.of(),false,true,List.of(),false,true);
     new CodelistV2Worker(db,tx,TENANT,formats).advance(release);
     var store = new CodelistV2Store(db,TENANT);
-    var hashes = List.of(false,true).stream().map(third ->
-        store.index(LIST,release.view().generation(),third).manifest().required("indexHash").asText()).toList();
+    var manifests = List.of(false,true).stream().map(third ->
+        store.index(LIST,release.view().generation(),third).manifest()).toList();
+    var hashes = manifests.stream().map(m -> m.required("indexHash").asText()).toList();
+    var lists = manifests.stream().map(m -> m.required("revisionId").asText()).toList();
     var proofs = new RowModelProofs(db);
-    var evidence = JSON.createObjectNode().put("scheme",LIST).put("indexHash",hashes.getFirst());
+    var evidence = JSON.createObjectNode().put("scheme",LIST).put("indexHash",phase==0 ? hashes.getFirst() : indexes.getFirst());
     var restart = start.plusSeconds((long) OwnerDeadline.CALLBACK_LEASE_SECONDS * phase);
     var csv = new RowModelCsvStore(db,tx,custody,Clock.fixed(restart,ZoneOffset.UTC));
     var claim = csv.open("practice",CsvReaderRecovery.PREFIX+"intent");
     if (phase==0) {
       initial = release.revision();
       indexes = hashes;
+      revisions = lists;
       proof = proofs.save(TENANT,evidence);
       prefix = claim;
       event = db.queryForObject("select event_id from ouf_sem.row_model_catalog_outbox where state='READY'",UUID.class);
       reader = assess(app,release);
       decision = submit(commands,ths);
     } else {
-      assertThat(hashes).isEqualTo(indexes);
+      // The approval of phase 1 publishes local terms: the same lists are sealed again for that publication.
+      if (phase==1) assertThat(hashes).isEqualTo(indexes);
+      else assertThat(hashes).doesNotContainAnyElementsOf(indexes);
+      assertThat(lists).isEqualTo(revisions);
       assertThat(proofs.find(TENANT,evidence)).isEqualTo(proof);
       assertThat(claim.session()).isEqualTo(prefix.session());
       assertThat(claim.deadline()).isEqualTo(prefix.deadline());

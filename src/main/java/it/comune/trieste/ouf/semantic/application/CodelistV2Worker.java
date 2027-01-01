@@ -2,6 +2,7 @@ package it.comune.trieste.ouf.semantic.application;
 
 import static it.comune.trieste.ouf.semantic.application.RowModelJson.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import com.fasterxml.jackson.databind.JsonNode;
 import it.comune.trieste.ouf.semantic.adapters.discovery.*;
 import java.io.IOException;
 import java.security.*;
@@ -25,12 +26,13 @@ final class CodelistV2Worker {
     this.config = config;
   }
 
-  private record Release(UUID set, String generation, String catalog,
+  /** set: the publication in use. national: the one that brought the national copy, whose lists do not change until the next. */
+  private record Release(UUID set, UUID national, String generation, String catalog,
                          OntopiaPublication publisher, OntopiaMirrorProvider provider, RowModelIndex index) {}
   private record Ticket(UUID id, UUID token, int attempt, String checkpoint, int chunks) {}
   private record Scheme(UUID id, String iri, boolean third) {}
 
-  // V37 is durable even if a subsequent local publication has already advanced the catalog.
+  // A later local publication has its own catalog: the national release is found by its copy, the set is the current one.
   private Release admitted(RowModelCatalog.Release ready) {
     if (ready==null || ready.live()==null || ready.live().publisher==null) return null;
     String mirror = ready.installed().mirrorManifestSha256();
@@ -45,7 +47,7 @@ final class CodelistV2Worker {
           and not exists(select from ouf_sem.ontopia_release newer
               join ouf_sem.semantic_publication_set n using(publication_set_id) where n.publication_no>p.publication_no)
         order by l.epoch limit 1
-        """,rs -> rs.next() ? new Release(rs.getObject(1,UUID.class),CodelistEvidenceReader.generation(ready.view()),
+        """,rs -> rs.next() ? new Release(ready.view().catalog().publicationSetId(),rs.getObject(1,UUID.class),CodelistEvidenceReader.generation(ready.view()),
             rs.getString(2),ready.live().publisher,ready.evaluator().mirror(),ready.evaluator().second()) : null,
         tenant,mirror,ready.view().generation());
   }
@@ -62,6 +64,11 @@ final class CodelistV2Worker {
     UUID token = UUID.randomUUID();
     return tx.execute(status -> {
       db.execute("set local lock_timeout='3s'");
+      // A replica still on the earlier catalog must not retire the work of the others.
+      if (!Boolean.TRUE.equals(db.queryForObject("""
+          select (select publication_set_id from ouf_sem.row_model_catalog_outbox
+                  where tenant_id=? order by epoch desc limit 1)=?
+          """,Boolean.class,tenant,r.set))) return null;
       // Serialize replacement with lease renewal. A retired token cannot write
       // any further checkpoints, pages or publication decisions.
       // Republishing unchanged content keeps the generation: the earlier publication
@@ -112,9 +119,9 @@ final class CodelistV2Worker {
     if (!Boolean.TRUE.equals(db.queryForObject("""
         select (select publication_set_id from ouf_sem.ontopia_release join ouf_sem.semantic_publication_set
                 using(publication_set_id) order by publication_no desc limit 1)=?
-          and (select generation from ouf_sem.row_model_catalog_outbox
-               where tenant_id=? order by epoch desc limit 1)=?
-        """,Boolean.class,r.set,tenant,r.index.generation())))
+          and (select generation=? and publication_set_id=? from ouf_sem.row_model_catalog_outbox
+               where tenant_id=? order by epoch desc limit 1)
+        """,Boolean.class,r.national,r.index.generation(),r.set,tenant)))
       throw new ArtifactService.Conflict(DiscoveryFrame.DENIED);
     renew(ticket);
   }
@@ -178,7 +185,7 @@ final class CodelistV2Worker {
         .set("levels",JSON.valueToTree(levels)));
     var ticket = claim(r,profile);
     if (ticket==null) {
-      new CodelistV2Store(db,tenant).recheck(r.set,r.generation,r.publisher::checkFrame);
+      new CodelistV2Store(db,tenant).recheck(r.generation,r.publisher::checkFrame);
       return;
     }
     try {
@@ -202,6 +209,7 @@ final class CodelistV2Worker {
           select id,scheme,format_version from ouf_sem.codelist_v2_scheme
           where run_id=? and state='BUILDING' order by scheme,format_version
           """,(rs,i) -> new Scheme(rs.getObject(1,UUID.class),rs.getString(2),rs.getInt(3)==3),ticket.id);
+      pending.removeIf(scheme -> carried(r,ticket,scheme,profile));
       if (!pending.isEmpty()) {
         var links = links(r,ticket,values);
         if (links==null) return; // Invalid checkpoint discarded, retry already scheduled.
@@ -259,15 +267,33 @@ final class CodelistV2Worker {
     };
   }
 
+  private JsonNode key(Release r, Scheme scheme) {
+    return JSON.createArrayNode().add(scheme.iri).add(r.catalog).add(r.index.generation());
+  }
+
+  private String ref(Release r, Scheme scheme, String profile) {
+    return (scheme.third ? "urn:ouf:codelist:index:v3:" : "urn:ouf:codelist:index:v2:")
+        +hash(((com.fasterxml.jackson.databind.node.ArrayNode)key(r,scheme)).add(profile).add(r.set.toString()));
+  }
+
+  /** A local publication leaves the national lists as they are. Seal the verified concepts again, without the sources. */
+  private boolean carried(Release r, Ticket ticket, Scheme scheme, String profile) {
+    renew(ticket);
+    var earlier = new CodelistV2Store(db,tenant).earlier(r.national,r.set,scheme.iri,r.generation,profile,
+        ref(r,scheme,profile),scheme.third);
+    if (earlier==null) return false;
+    if (earlier.index()==null) degrade(r,ticket,scheme,earlier.reason());
+    else save(r,ticket,scheme,earlier.index());
+    return true;
+  }
+
   private void build(Release r, Ticket ticket, Scheme scheme, CodelistValues values,
                      OntopiaValuesV2 links, String profile, SortedSet<String> levels, CodelistIndexStore.Direct active) {
     CodelistV2Index index;
     try {
       require(levels.size()<=1,"LEVEL_AMBIGUOUS");
-      var key = JSON.createArrayNode().add(scheme.iri).add(r.catalog).add(r.index.generation());
-      String revision = UUID.nameUUIDFromBytes(canonical(key).getBytes(UTF_8)).toString();
-      String ref = (scheme.third ? "urn:ouf:codelist:index:v3:" : "urn:ouf:codelist:index:v2:")+hash(key.add(profile).add(r.set.toString()));
-      var pins = new CodelistV2Index.Pins(ref,revision,r.generation,r.set.toString(),scheme.iri,
+      String revision = UUID.nameUUIDFromBytes(canonical(key(r,scheme)).getBytes(UTF_8)).toString();
+      var pins = new CodelistV2Index.Pins(ref(r,scheme,profile),revision,r.generation,r.set.toString(),scheme.iri,
           values.edition(scheme.iri,revision),profile);
       index = CodelistV2Index.build(pins,links.concepts(active,levels.isEmpty() ? null : levels.first(),scheme.third),scheme.third);
     } catch (RuntimeException error) {
@@ -275,6 +301,10 @@ final class CodelistV2Worker {
       return;
     }
     if (index.pages().isEmpty()) { degrade(r,ticket,scheme,"EMPTY"); return; }
+    save(r,ticket,scheme,index);
+  }
+
+  private void save(Release r, Ticket ticket, Scheme scheme, CodelistV2Index index) {
     var manifest = canonical(index.manifest()).getBytes(UTF_8);
     var pages = index.pages().stream().map(p -> canonical(p).getBytes(UTF_8)).toList();
     tx.executeWithoutResult(status -> {

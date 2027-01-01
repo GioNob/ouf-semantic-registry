@@ -168,13 +168,16 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     try {
       // One manifest for each vocabulary, never its pages. Older publications stay readable for open practices.
       var rows = new NamedParameterJdbcTemplate(db).query("""
-          with recent as materialized (
-            select r.id,r.generation,r.publication_set_id,o.policy_ref from ouf_sem.codelist_v2_run r
-            join ouf_sem.ontopia_release o using(publication_set_id)
+          with editions as materialized (
+            select distinct on (o.publication_set_id) r.id,r.generation,r.publication_set_id,o.policy_ref,p.publication_no
+            from ouf_sem.codelist_v2_run r
             join ouf_sem.semantic_publication_set p using(publication_set_id)
+            cross join lateral (select n.publication_set_id,n.policy_ref from ouf_sem.ontopia_release n
+              join ouf_sem.semantic_publication_set s using(publication_set_id)
+              where s.publication_no<=p.publication_no order by s.publication_no desc limit 1) o
             where r.tenant_id=:tenant and r.serving and p.status='PUBLISHED'
-            order by p.publication_no desc limit 32
-          )
+            order by o.publication_set_id,p.publication_no
+          ), recent as materialized (select * from editions order by publication_no desc limit 32)
           select s.id,r.publication_set_id,s.index_hash,s.manifest,s.scheme,r.generation,r.policy_ref
           from recent r join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
           where s.state='READY' and convert_from(s.manifest,'UTF8')::jsonb->>'revisionId' in (:revisions)
@@ -320,24 +323,55 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     return checked(header);
   }
 
+  /** What an earlier publication holds for the same national copy, sealed again for this one. */
+  record Earlier(String reason, CodelistV2Index index) {}
+
+  Earlier earlier(UUID national, UUID set, String scheme, String generation, String profile, String ref, boolean third) {
+    record Found(String state, String reason, Header row) {}
+    var found = db.query("""
+        select s.state,s.reason,s.id,r.publication_set_id,s.index_hash,s.manifest
+        from ouf_sem.codelist_v2_run r join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
+          join ouf_sem.semantic_publication_set p using(publication_set_id)
+        where r.tenant_id=? and r.generation=? and r.profile_hash=? and r.publication_set_id<>?
+          and p.publication_no>=(select publication_no from ouf_sem.semantic_publication_set where publication_set_id=?)
+          and s.scheme=? and s.format_version=?
+          and (s.state='READY' or s.state='DEGRADED' and s.reason is distinct from 'INTEGRITY')
+        order by s.state='READY' desc,p.publication_no desc limit 1
+        """,(rs,i) -> new Found(rs.getString(1),rs.getString(2),new Header(rs.getObject(3,UUID.class),
+            rs.getObject(4,UUID.class),rs.getString(5),rs.getBytes(6))),
+        tenant,generation,profile,set,national,scheme,third ? 3 : 2);
+    if (found.isEmpty()) return null;
+    if ("DEGRADED".equals(found.getFirst().state())) return new Earlier(found.getFirst().reason(),null);
+    try {
+      var header = validate(found.getFirst().row(),scheme,generation,profile);
+      var concepts = new ArrayList<JsonNode>();
+      scan(header,concepts::add,() -> {});
+      var old = CodelistV2Index.Pins.from(header.manifest());
+      return new Earlier(null,CodelistV2Index.build(new CodelistV2Index.Pins(ref,old.revisionId(),generation,
+          set.toString(),scheme,old.edition(),profile),concepts,third));
+    } catch (IllegalArgumentException damaged) {
+      return null; // The national copy is still there: build it again from the source.
+    }
+  }
+
   // A quarantined seal may have been restored. Reserve its next check before
   // reading bytes, then compare the reservation again before restoring access.
-  void recheck(UUID set, String generation, Runnable frame) {
+  void recheck(String generation, Runnable frame) {
     record Probe(Header header, String scheme, String profile, java.sql.Timestamp next) {}
     var due = db.query("""
         with candidate as (
-          select s.id,r.profile_hash from ouf_sem.codelist_v2_scheme s
+          select s.id,r.profile_hash,r.publication_set_id from ouf_sem.codelist_v2_scheme s
           join ouf_sem.codelist_v2_run r on r.id=s.run_id
-          where r.tenant_id=? and r.publication_set_id=? and r.generation=? and r.serving
+          where r.tenant_id=? and r.generation=? and r.serving
             and s.reason='INTEGRITY' and s.retry_at<=clock_timestamp()
           order by s.retry_at,s.id limit 1 for update of s skip locked
         )
         update ouf_sem.codelist_v2_scheme s
         set retry_at=clock_timestamp()+interval '1 millisecond' * ?
         from candidate c where s.id=c.id
-        returning s.id,s.index_hash,s.manifest,s.scheme,c.profile_hash,s.retry_at
-        """,(rs,i) -> new Probe(new Header(rs.getObject(1,UUID.class),set,rs.getString(2),rs.getBytes(3)),
-            rs.getString(4),rs.getString(5),rs.getTimestamp(6)),tenant,set,generation,RowModelFailure.backoff(5).toMillis());
+        returning s.id,s.index_hash,s.manifest,s.scheme,c.profile_hash,s.retry_at,c.publication_set_id
+        """,(rs,i) -> new Probe(new Header(rs.getObject(1,UUID.class),rs.getObject(7,UUID.class),rs.getString(2),rs.getBytes(3)),
+            rs.getString(4),rs.getString(5),rs.getTimestamp(6)),tenant,generation,RowModelFailure.backoff(5).toMillis());
     for (var probe : due) {
       try { scan(validate(probe.header(),probe.scheme(),generation,probe.profile()),concept -> {},() -> {}); }
       catch (IllegalArgumentException corrupt) { continue; }
@@ -410,7 +444,12 @@ public final class CodelistV2Store implements CodelistV2Indexes {
                (r.reason is not distinct from 'CLOSURE_INVALID' or r.attempts>=128 or r.started_at<=now()-interval '24 hours'),
                s.state,s.reason,count(s.id)
         from ouf_sem.codelist_v2_run r left join ouf_sem.codelist_v2_scheme s on s.run_id=r.id and s.format_version=?
-        where r.tenant_id=? and r.publication_set_id=? and r.is_current and (not ? or r.includes_v3)
+          cross join (select cast(? as uuid) id) p
+        where r.tenant_id=? and r.is_current and (not ? or r.includes_v3)
+          and r.generation=coalesce((select o.generation from ouf_sem.codelist_v2_run o
+              where o.tenant_id=r.tenant_id and o.publication_set_id=p.id order by o.is_current desc limit 1),
+            (select 'sha256:'||o.generation from ouf_sem.row_model_catalog_outbox o
+              where o.tenant_id=r.tenant_id order by o.epoch desc limit 1))
         group by r.id,s.state,s.reason
         """,rs -> {
           counts.put("state",rs.getString(1));
@@ -424,7 +463,7 @@ public final class CodelistV2Store implements CodelistV2Indexes {
           counts.merge(state,rs.getLong(7),(old,n) -> (Long)old+(Long)n);
           String reason = rs.getString(blocked ? 2 : 6);
           if (reason!=null) reasons.merge(reason,rs.getLong(7),Long::sum);
-        },third ? 3 : 2,tenant,set,third);
+        },third ? 3 : 2,set,tenant,third);
     return counts;
   }
 }
