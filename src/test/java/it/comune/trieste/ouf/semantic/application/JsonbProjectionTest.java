@@ -38,7 +38,17 @@ class JsonbProjectionTest {
     row.put("description", jsonb("{}"));
     row.put("definition", raw);
     row.put("raw_definition", raw);
-    when(db.sql(anyString()).params(anyMap()).query().listOfRows()).thenReturn(List.of(row));
+    var columns = List.copyOf(row.keySet());
+    var meta = mock(java.sql.ResultSetMetaData.class);
+    when(meta.getColumnCount()).thenReturn(columns.size());
+    when(meta.getColumnLabel(anyInt())).thenAnswer(i -> columns.get(i.<Integer>getArgument(0)-1));
+    var rows = mock(java.sql.ResultSet.class);
+    when(rows.next()).thenReturn(true, false);
+    when(rows.getMetaData()).thenReturn(meta);
+    when(rows.getObject(anyInt())).thenAnswer(i -> row.get(columns.get(i.<Integer>getArgument(0)-1)));
+    when(db.sql(anyString()).params(anyMap()).withFetchSize(anyInt())
+        .query(any(org.springframework.jdbc.core.ResultSetExtractor.class)))
+        .thenAnswer(i -> i.<org.springframework.jdbc.core.ResultSetExtractor<?>>getArgument(0).extractData(rows));
     var reads = new SemanticReadService(db, json, 1024);
     var results = reads.search("term", "ACTIVE", 1, "CLASS", null, null, null);
     assertThat(results.getFirst()).containsEntry("definition", Map.of("items", List.of(1, 2)));

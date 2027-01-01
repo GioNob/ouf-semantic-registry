@@ -263,7 +263,8 @@ class SemanticConsultationV2Test {
         claims.put("path", path);
       }
     }
-    verify(reads).search("term", "ACTIVE", 20, null, null, null, null);
+    // The search always carries the reader's permissions on each artifact.
+    verify(reads).search(eq("term"), eq("ACTIVE"), eq(20), isNull(), isNull(), isNull(), isNull(), notNull());
     verify(batch.service).search(anyList(), eq(1), any());
     verifyNoInteractions(pins);
   }
