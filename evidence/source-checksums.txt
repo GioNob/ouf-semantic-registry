@@ -166,11 +166,11 @@ cea9a9704773fdc78cab37c0e36a5626ae1800660c4f60ea1308d4376b90a08c  src/main/java/
 00f142471f1a2e25b98a2a63d8bd23920f2455b8f0d0a2a6826601c569c74dda  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/ItalianDiscoveryText.java
 97b4c224c9bd33ce9e070217eacce133072cfa05ac1238c637867bb92ee0ef4b  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/LiveCatalogHLazy.java
 e1022a547630bc1abd3f745c9b82dc9441dc2ba14ba103194998c31d35303d2c  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/LiveCatalogProperties.java
-76928ee56aef4f58ba64243b2882841b8a18ee5b8ded3f2113c89e18cfe75b0b  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/LiveCatalogProvider.java
+2cd81a1edf6423a1a5b840f56a7e0c7d3399e78c6e14ab30b9c5fed6a1798f1f  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/LiveCatalogProvider.java
 7b62e9cf80975ffb55ebbd6dfd8d4b1014c9692e956289f2450fdfda3ec9cee8  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/LiveCatalogRanking.java
 24023c293f7e33a640bd206751a6434adf8f1f82ce85e8a6c9b563c2aecb926e  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/LiveCatalogRegistry.java
 f8d1fd6770bb2de6e75c96b34b92f0c390630329536db7538ad04c6acd6145bd  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/LiveCatalogSparql.java
-072cac010f4235e8c612f18c231286de1f655af9377008bc6c5d619f67da6e96  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/LiveCatalogSparqlOrder.java
+46bb62e42a04620372a014b07d98498564f4b4c307176c15782a7356c8260479  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/LiveCatalogSparqlOrder.java
 104d8aa9d47b5d229ff4edc245ef101f1888c6f2f1a5624088e706ab9925c237  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/MeaningTerms.java
 595b70b94f63e297589a9ca4ac734ec3235ffdd6b3f68a44ed1b1165cf29a392  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntologyProvenance.java
 9a883e1385e55229bdc5af7a4fb4d43e34b222a4a62d8340296969f46696c127  src/main/java/it/comune/trieste/ouf/semantic/adapters/discovery/OntopiaIndex.java

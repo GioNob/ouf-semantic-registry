@@ -58,6 +58,20 @@ class LiveCatalogGeneratedQueriesTest {
   }
 
   @Test
+  void noConstantIsEverASortKey(){ // Virtuoso 7 refuses it with SQ200.
+    for(String term:List.of("latitudine","di")){
+      var local=new Context(null,List.of(),null,List.of(term),List.of(),true);
+      var forms=capture(TEST_GRAPH,List.of(NS),true,query("PROPERTY",term,List.of(),local));
+      org.assertj.core.api.Assertions.assertThat(forms).isNotEmpty();
+      for(String form:forms){
+        String order=form.substring(form.lastIndexOf("ORDER BY"));
+        var constants=Pattern.compile("BIND\\([0-9]+ AS (\\?\\w+)\\)").matcher(form);
+        while(constants.find())org.assertj.core.api.Assertions.assertThat(order).doesNotContain(constants.group(1));
+      }
+    }
+  }
+
+  @Test
   void onlyDedicatedTermsReachEitherDialect() throws IOException {
     var local=new Context("internal-column-123",List.of("Rossi","032006"),"Testo privato",
         List.of("indirizzo","completo"),List.of(),true);

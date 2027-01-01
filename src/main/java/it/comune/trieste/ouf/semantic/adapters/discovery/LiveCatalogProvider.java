@@ -318,7 +318,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
     String rankEvidence=relevance+(groups.isEmpty()?" BIND(0 AS ?score) FILTER(?legacyMatch)":
         " BIND(IF(?legacyMatch,1,0) + COALESCE(?providerScore/(1+?providerScore),0) AS ?score)"
             +" FILTER(?legacyMatch || BOUND(?providerScore))");
-    return body+LiveCatalogSparqlOrder.sparqlOrder(q,search,rankEvidence,"DESC(?score) ");
+    return body+LiveCatalogSparqlOrder.sparqlOrder(q,search,rankEvidence,groups.isEmpty()?"":"DESC(?score) ");
   }
 
   private String diagnosticNamespace(String resource){

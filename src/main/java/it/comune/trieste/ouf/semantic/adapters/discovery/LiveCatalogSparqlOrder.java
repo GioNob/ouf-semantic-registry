@@ -33,6 +33,8 @@ final class LiveCatalogSparqlOrder {
     String relevanceOrder=search.byWords()
         ?"DESC(?matchCount) DESC(?labelMatchCount) DESC(?languagePoints) DESC(?labelQuality)"
         :"DESC(?labelMatchCount) DESC(?labelQuality) DESC(?languagePoints)";
+    // Virtuoso 7 refuses a constant sort key (SQ200), as in a probe without preferred languages.
+    if(languages.isEmpty())relevanceOrder=relevanceOrder.replace(" DESC(?languagePoints)","");
     // Keep the relay's ordering before the endpoint truncates its recall window.
     return " BIND(REPLACE(REPLACE(?searchLabel,"+sparqlLiteral(SPACE_RUN)+",\" \"),"
         +sparqlLiteral(EDGE_SPACES)+",\"\") AS ?normalizedLabel)"
