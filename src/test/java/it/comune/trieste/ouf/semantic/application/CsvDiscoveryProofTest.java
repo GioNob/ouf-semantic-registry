@@ -96,7 +96,8 @@ class CsvDiscoveryProofTest {
     ReflectionTestUtils.setField(service,"csvProofEnabled",true);
     assertThat(service.csvPolicy("PROPERTY","colore",c,local))
         .containsEntry("publicationSetId",tenantView.catalog().publicationSetId()).doesNotContainKey("localTruncated");
-    when(reads.search("colore","ACTIVE",33,"PROPERTY",null,null,null))
+    when(reads.search(eq("colore"),eq("ACTIVE"),eq(33),eq("PROPERTY"),isNull(),isNull(),isNull(),any(),
+        eq(tenantView.catalog().publicationSetId())))
         .thenReturn(Collections.nCopies(33,Map.of("local_name","different")));
     assertThat(service.csvPolicy("PROPERTY","colore",c,local)).containsEntry("localTruncated",true);
   }
@@ -139,18 +140,20 @@ class CsvDiscoveryProofTest {
     policy.remove("missingProviderIds");
     for(String flag:List.of("truncated","localTruncated","continuationRequestId","remainingProviders","localOnlyReason")){
       policy.put(flag,true);
-      assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+      if(flag.equals("truncated") || flag.equals("localTruncated"))
+        assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(GovernanceService.Conflict.class).hasMessage("SEARCH_INCOMPLETE");
+      else assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
       policy.remove(flag);
     }
     policy.putObject("catalogWaits").put("catalog-a","RETRY_WAIT");
     assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
     policy.remove("catalogWaits");
     policy.put("noCandidateReason","SEARCH_INCOMPLETE");
-    assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+    assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(GovernanceService.Conflict.class).hasMessage("SEARCH_INCOMPLETE");
     policy.remove("noCandidateReason");
     for(String code:List.of("RDF_SELECTION_TRUNCATED","SPARQL_QUERY_BUDGET_EXHAUSTED")){
       policy.putObject("searchDiagnostics").putObject("catalog-a").put("code",code);
-      assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(CsvDiscoveryProof.Wait.class);
+      assertThatThrownBy(()->query.requireComplete(current,job)).isInstanceOf(GovernanceService.Conflict.class).hasMessage("SEARCH_INCOMPLETE");
     }
     policy.remove("searchDiagnostics");
     audit.put("completedCandidateCount",1);

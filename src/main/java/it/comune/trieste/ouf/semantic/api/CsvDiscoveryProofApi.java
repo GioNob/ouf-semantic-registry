@@ -47,7 +47,8 @@ public final class CsvDiscoveryProofApi implements RowModelDatabaseErrors {
     // The commit fence can also detect loss of authority or expiry after the initial read.
     if(failure instanceof GovernanceService.Conflict conflict){
       if("ASSESS_AUTHORITY_CHANGED".equals(conflict.reason()))return denied();
-      if("ASSESS_RECEIPT_EXPIRED".equals(conflict.reason()))code="ASSESS_RECEIPT_EXPIRED";
+      if("ASSESS_RECEIPT_EXPIRED".equals(conflict.reason()) || "SEARCH_INCOMPLETE".equals(conflict.reason()))
+        code=conflict.reason();
     }
     return ResponseEntity.status(409).cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON)
         .body(Map.of("code",code));

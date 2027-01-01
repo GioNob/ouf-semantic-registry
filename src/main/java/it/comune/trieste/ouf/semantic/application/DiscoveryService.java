@@ -47,7 +47,7 @@ public class DiscoveryService {
     var catalog=csvProofEnabled && catalogs!=null ? catalogs.getIfAvailable() : null;
     if(catalog==null || local==null)return requestPolicy(context,local==null?List.of():local.search(type,intent,context));
     var release=catalog.snapshot();
-    var lookup=local.lookup(type,intent,context,true);
+    var lookup=local.lookup(type,intent,context,release.view().catalog().publicationSetId());
     var policy=requestPolicy(context,lookup.hits());
     if(release!=catalog.snapshot())throw new RowModelCatalog.Updating();
     policy.put("publicationSetId",release.view().catalog().publicationSetId());

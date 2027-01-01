@@ -459,7 +459,9 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     restart().advance(next);
     when(catalog.snapshot()).thenReturn(next);
     assertNotEquals(named.revisionId(),store.vocabulary(next.view(),scheme).revisionId());
-    assertEquals(answer.terms().getFirst(),reads.publishedTerms(ids).terms().getFirst());
+    assertEquals(List.of(silent,named.revisionId(),unknown),reads.publishedTerms(ids).missing());
+    var current = store.vocabulary(next.view(),scheme).revisionId();
+    assertEquals("Nuova edizione",reads.publishedTerms(List.of(current)).terms().getFirst().label().it());
 
     var foreign = new SemanticReadService(org.springframework.jdbc.core.simple.JdbcClient.create(db),JSON,262144);
     foreign.configureVocabularies(Optional.of(new CodelistV2Store(db,"other",catalog,0)));

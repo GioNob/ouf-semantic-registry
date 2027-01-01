@@ -166,13 +166,14 @@ public final class CodelistV2Store implements CodelistV2Indexes {
   List<SemanticReadService.PublishedTerm> published(List<UUID> revisions) {
     if (catalog==null || revisions.isEmpty()) return List.of();
     try {
-      // One manifest for each vocabulary, never its pages. Older publications stay readable for open practices.
+      var release = catalog.snapshot();
+      // Only the matching national mirror can supply metadata for a sealed revision.
       var rows = new NamedParameterJdbcTemplate(db).query("""
           with editions as materialized (
-            select distinct on (o.publication_set_id) r.id,r.generation,r.publication_set_id,o.policy_ref,p.publication_no
+            select distinct on (o.publication_set_id) r.id,r.generation,r.publication_set_id,o.policy_ref,o.manifest_sha256,p.publication_no
             from ouf_sem.codelist_v2_run r
             join ouf_sem.semantic_publication_set p using(publication_set_id)
-            cross join lateral (select n.publication_set_id,n.policy_ref from ouf_sem.ontopia_release n
+            cross join lateral (select n.publication_set_id,n.policy_ref,n.manifest_sha256 from ouf_sem.ontopia_release n
               join ouf_sem.semantic_publication_set s using(publication_set_id)
               where s.publication_no<=p.publication_no order by s.publication_no desc limit 1) o
             where r.tenant_id=:tenant and r.serving and p.status='PUBLISHED'
@@ -180,12 +181,13 @@ public final class CodelistV2Store implements CodelistV2Indexes {
           ), recent as materialized (select * from editions order by publication_no desc limit 32)
           select s.id,r.publication_set_id,s.index_hash,s.manifest,s.scheme,r.generation,r.policy_ref
           from recent r join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
-          where s.state='READY' and convert_from(s.manifest,'UTF8')::jsonb->>'revisionId' in (:revisions)
-          """,Map.of("tenant",tenant,"revisions",revisions.stream().map(UUID::toString).toList()),
+          where r.manifest_sha256=:mirror and s.state='READY'
+            and convert_from(s.manifest,'UTF8')::jsonb->>'revisionId' in (:revisions)
+          """,Map.of("tenant",tenant,"mirror",release.pins().mirrorManifestSha256(),"revisions",revisions.stream().map(UUID::toString).toList()),
           (rs,i) -> new Published(new Header(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),
               rs.getString(3),rs.getBytes(4)),rs.getString(5),rs.getString(6),rs.getString(7)));
       if (rows.isEmpty()) return List.of();
-      var mirror = catalog.snapshot().evaluator().mirror();
+      var mirror = release.evaluator().mirror();
       var terms = new LinkedHashMap<UUID,SemanticReadService.PublishedTerm>();
       for (var row : rows) {
         try {

@@ -78,7 +78,12 @@ class OntopiaRetirementRuntimeTest extends OntopiaRuntimeFixture {
   @Test void retiringPredecessorKeepsTheSuccessorSearchable() throws Exception {
     var first=temp.resolve("first");
     RowModelMirror.load(first,TTL);
-    var before=member(worker(first,1,queue()).poll().view().catalog().publicationSetId(),A+"focale");
+    var initial=worker(first,1,queue());
+    var gateway=mock(RowModelGateway.class);
+    queue().deliver(gateway,initial.poll().revision());
+    var published=initial.poll();
+    queue().deliver(gateway,published.revision());
+    var before=member(published.view().catalog().publicationSetId(),A+"focale");
     var second=temp.resolve("second");
     RowModelMirror.load(second,TTL.replace("Focale","Focale aggiornata"));
     var after=member(worker(second,2,queue()).poll().view().catalog().publicationSetId(),A+"focale");

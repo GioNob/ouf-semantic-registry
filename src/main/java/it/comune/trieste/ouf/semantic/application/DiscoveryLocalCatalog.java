@@ -19,16 +19,18 @@ public class DiscoveryLocalCatalog {
   }
 
   List<Hit> search(String type,String intent,Context context){
-    return lookup(type,intent,context,false).hits();
+    return lookup(type,intent,context,null).hits();
   }
 
   record Lookup(List<Hit> hits,boolean truncated) {}
-  Lookup lookup(String type,String intent,Context context,boolean coverage){
+  Lookup lookup(String type,String intent,Context context,UUID publicationSet){
+    boolean coverage=publicationSet!=null;
     String text=context.meaningTerms().isEmpty()?intent:String.join(" ",context.meaningTerms());
     if(text.length()>256 || text.isBlank())return new Lookup(List.of(),true);
     String domain=Set.of("PROPERTY","RELATIONSHIP").contains(type)?context.rowClass():null;
     String term=text.replace('_',' ').strip();
-    var rows=reads.search(term,"ACTIVE",coverage?33:32,type,null,domain,null);
+    var rows=coverage ? reads.search(term,"ACTIVE",33,type,null,domain,null,id->true,publicationSet)
+        : reads.search(term,"ACTIVE",32,type,null,domain,null);
     var hits=rows.stream().limit(32)
         .filter(row->exact(row,term))
         .filter(row->visible.test((UUID)row.get("artifact_id")))

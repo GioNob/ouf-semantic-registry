@@ -171,7 +171,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
     var seen=new HashSet<Identity>();
     var excludedNamespaces=new LinkedHashMap<String,Integer>();
     int attempted=0,namespaceExcluded=0,denied=0,invalid=0,bound=0;
-    boolean truncated=false;
+    boolean truncated=q.context().rowClass()==null && calls.bindingCount==50;
     for(var match:matches){
       String uri=match.uri();
       if(!seen.add(new Identity(uri,match.artifactType()==null?q.artifactType():match.artifactType())))continue;
@@ -244,7 +244,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
   private final class QueryCalls implements LiveCatalogHLazy.Queries {
     private final Instant deadline;
     private final DiscoveryTraffic traffic;
-    private int sent, invalidBindings, oversizedIris;
+    private int sent, invalidBindings, oversizedIris, bindingCount;
 
     QueryCalls(Instant deadline,DiscoveryTraffic traffic){this.deadline=deadline;this.traffic=traffic;}
 
@@ -281,6 +281,7 @@ public class LiveCatalogProvider implements NamespaceFilteredDiscoveryProvider,
         if(root!=null && root.path("results").path("bindings").isArray()){
           traffic.succeeded(DiscoveryTraffic.Route.search);
           // Validate the entire binding before ranking, namespace accounting or another GET.
+          bindingCount=root.path("results").path("bindings").size();
           var accepted=json.createArrayNode();
           for(var row:root.path("results").path("bindings")){
             if(!DiscoveryText.valid(row)){invalidBindings++;continue;}

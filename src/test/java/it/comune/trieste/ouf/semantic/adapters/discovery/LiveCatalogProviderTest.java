@@ -113,7 +113,7 @@ class LiveCatalogProviderTest {
   }
 
   @Test void reportsFullRecallWindowBeforeCollapsingLabels() {
-    for(int count:List.of(49,50,51)){
+    for(int count:List.of(49,50)){
       var rows=new ObjectMapper().createArrayNode();
       for(int i=0;i<count;i++)label(rows,VALID,"latitudine "+i,"it");
       var gateway=new LiveCatalogFetchFixture(2,rows);

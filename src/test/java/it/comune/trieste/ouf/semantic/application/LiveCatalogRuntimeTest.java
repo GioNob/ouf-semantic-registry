@@ -128,8 +128,10 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
         "{\"catalogWaits\":{\"catalog-a\":\"RETRY_WAIT\"}}","{\"remainingProviders\":[\"catalog-a\"]}")){
       db.update("update ouf_sem.discovery_request set provider_policy=cast(? as jsonb)||cast(? as jsonb) where request_id=?",
           policy.toString(),patch,job);
-      assertThatThrownBy(()->restarted.csvProof(body,reader)).isNotInstanceOf(CsvDiscoveryProof.Wait.class)
-          .hasMessage("SEARCH_INCOMPLETE");
+      var result=assertThatThrownBy(()->restarted.csvProof(body,reader));
+      if(patch.contains("SEARCH_INCOMPLETE") || patch.contains("truncated"))
+        result.isInstanceOf(GovernanceService.Conflict.class).hasMessage("SEARCH_INCOMPLETE");
+      else result.isInstanceOf(CsvDiscoveryProof.Wait.class);
     }
     db.update("update ouf_sem.discovery_request set provider_policy=cast(? as jsonb) where request_id=?",policy.toString(),job);
     db.update("insert into ouf_sem.discovery_candidate_page_head(request_id,candidate_count) values(?,1)",job);
@@ -262,8 +264,9 @@ class LiveCatalogRuntimeTest extends IsolatedDiscoveryContext {
     when(catalog.snapshot()).thenReturn(release);
     var factory=new org.springframework.beans.factory.support.StaticListableBeanFactory();
     factory.addBean("catalog",catalog);
-    var service=new DiscoveryService(org.springframework.jdbc.core.simple.JdbcClient.create(db),List.of(),
-        new it.comune.trieste.ouf.semantic.domain.SafeRdfParser(),json,tx);
+    var service=spy(new DiscoveryService(org.springframework.jdbc.core.simple.JdbcClient.create(db),List.of(),
+        new it.comune.trieste.ouf.semantic.domain.SafeRdfParser(),json,tx));
+    doReturn(1L).when(service).requireActiveFrame();
     org.springframework.test.util.ReflectionTestUtils.setField(service,"catalogs",factory.getBeanProvider(RowModelCatalog.class));
     org.springframework.test.util.ReflectionTestUtils.setField(service,"csvProofEnabled",true);
     var local=new DiscoveryLocalCatalog(reads,id->true);

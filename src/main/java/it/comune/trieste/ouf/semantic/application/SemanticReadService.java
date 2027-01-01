@@ -80,7 +80,8 @@ public class SemanticReadService {
       and r.lifecycle_status in ('ACTIVE','DEPRECATED','RETIRED')
       """;
   static final String SEARCH_JOINS = searchJoins(false);
-  static String searchJoins(boolean pinned) {
+  static String searchJoins(boolean pinned) { return searchJoins(pinned ? "?" : null); }
+  private static String searchJoins(String parameter) {
     return """
       from ouf_sem.semantic_artifact a
       join ouf_sem.artifact_revision r on r.artifact_id=a.artifact_id
@@ -93,7 +94,7 @@ public class SemanticReadService {
         %s
         order by s.publication_no desc,m.publication_set_id limit 1
       ) p on true
-      """.formatted(pinned ? "and m.publication_set_id=?" : "");
+      """.formatted(parameter==null ? "" : "and m.publication_set_id="+parameter);
   }
   static final String CURRENT_PUBLISHED =
       "a.retired_at is null and ar.revision_id=r.revision_id and p.publication_set_id is not null";
@@ -194,6 +195,11 @@ public class SemanticReadService {
 
   public List<Map<String,Object>> search(String q,String status,int limit,
       String type,String namespace,String domain,String range,java.util.function.Predicate<UUID> visible) {
+    return search(q,status,limit,type,namespace,domain,range,visible,null);
+  }
+
+  List<Map<String,Object>> search(String q,String status,int limit,String type,String namespace,String domain,
+      String range,java.util.function.Predicate<UUID> visible,UUID publicationSet) {
     bounded(q,"q",256,true); bounded(namespace,"namespace",512,false);
     bounded(domain,"domain",2048,false); bounded(range,"range",2048,false);
     if (limit<1 || limit>100) throw new IllegalArgumentException("SEM_SEARCH_LIMIT_INVALID");
@@ -204,7 +210,7 @@ public class SemanticReadService {
     boolean active = "ACTIVE".equals(status), filtered = domain != null || range != null;
     boolean propertySearch = active && (type == null || AssessmentRules.propertyType(type));
     if (active && filtered && !propertySearch) return List.of();
-    var refs = propertySearch ? new PublishedReferences(live && filtered ? catalog : null,discovery,null,json) : null;
+    var refs = propertySearch ? new PublishedReferences(live && filtered ? catalog : null,discovery,publicationSet,json) : null;
     if (refs!=null && references!=null) refs.includeReferenceDefinitions();
     String lexical = """
         ((not :iriQuery and (a.semantic_id %% :q or a.local_name %% :q)) or
@@ -229,6 +235,7 @@ public class SemanticReadService {
             where lower(ref.iri)=lower(:q) or lower(regexp_replace(ref.iri,'^.*[/#:]',''))=lower(:q)
           )))
         """;
+    String joins=publicationSet==null ? SEARCH_JOINS : searchJoins(":publicationSet");
     String sql="""
         with search_terms as (
           select tsvector_to_array(to_tsvector('italian',:q)) terms
@@ -251,11 +258,12 @@ public class SemanticReadService {
           and (%s%s)
         """.formatted(refs == null ? DETAIL : DETAIL+PublishedReferences.FIELDS,
             SEARCH_DEFINITION,refs == null ? "" : ","+lexical+" lexical_match",
-            refs == null ? SEARCH_JOINS : SEARCH_JOINS+PublishedReferences.JOIN,CURRENT_PUBLISHED,
+            refs == null ? joins : joins+PublishedReferences.JOIN,CURRENT_PUBLISHED,
             lexical, refs == null ? "" : namedReferences);
     var params=new LinkedHashMap<String,Object>();
     params.put("q",q.strip()); params.put("iriQuery",q.strip().matches("[A-Za-z][A-Za-z0-9+.-]*:\\S+"));
     params.put("status",status);
+    if(publicationSet!=null)params.put("publicationSet",publicationSet);
     if(type!=null){sql+=" and a.artifact_type=:type";params.put("type",type);}
     if(namespace!=null){sql+=" and a.namespace=:namespace";params.put("namespace",namespace);}
     if (refs != null) {

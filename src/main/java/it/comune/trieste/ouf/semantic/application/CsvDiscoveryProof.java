@@ -128,14 +128,17 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
     // Check before counting missing receipts: the old ones cannot match a new catalog hash.
     if(candidate==null && (!p.hasNonNull("publicationSetId") || !publicationSetId.equals(currentSet)))
       throw new RowModelRemote.Stale();
+    if("SEARCH_INCOMPLETE".equals(p.path("noCandidateReason").textValue()))
+      throw new GovernanceService.Conflict("SEARCH_INCOMPLETE","SEARCH_INCOMPLETE");
     var audit=job.audit();
     if(audit==null || p.has("continuationRequestId") || p.has("remainingProviders") || p.has("localOnlyReason")
-        || !p.path("missingProviderIds").isEmpty() || !p.path("catalogWaits").isEmpty() || "SEARCH_INCOMPLETE".equals(p.path("noCandidateReason").textValue()))
+        || !p.path("missingProviderIds").isEmpty() || !p.path("catalogWaits").isEmpty())
       throw new Wait(job.retry());
     if(candidate!=null)return;
     var providers=p.path("admittedProviderIds");
-    if(p.has("localTruncated") || p.has("truncated")
-        || !providers.isArray() || providers.size()<2 || !DiscoverySourcePolicy.mirrorId(providers.path(0).textValue())
+    if(p.has("localTruncated") || p.has("truncated"))
+      throw new GovernanceService.Conflict("SEARCH_INCOMPLETE","SEARCH_INCOMPLETE");
+    if(!providers.isArray() || providers.size()<2 || !DiscoverySourcePolicy.mirrorId(providers.path(0).textValue())
         || !providers.equals(audit.path("sourceProviderIds"))
         || !audit.path("completedCandidateCount").isIntegralNumber()
         || audit.path("completedCandidateCount").asLong()!=job.head() || job.live()!=job.head()
@@ -149,7 +152,8 @@ public record CsvDiscoveryProof(String tenant,UUID operation,long generation,Str
         throw new Wait(job.retry());
     }
     for(var diagnostic:p.path("searchDiagnostics"))
-      if(DiscoveryService.truncated(diagnostic.path("code").asText()))throw new Wait(job.retry());
+      if(DiscoveryService.truncated(diagnostic.path("code").asText()))
+        throw new GovernanceService.Conflict("SEARCH_INCOMPLETE","SEARCH_INCOMPLETE");
     if(job.expired()>0)throw DiscoveryAssessmentService.expired();
   }
 
