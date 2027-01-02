@@ -90,10 +90,10 @@ class RowModelUnattendedRecoveryTest {
     assertThat(state(2)).isEqualTo("ACKED");
   }
 
-  @Test void waitsGrowToAQuarterOfAnHourAndHonourTheRecipient() {
+  @Test void waitsGrowToAMinuteAndHonourTheRecipient() {
     fault = new RowModelGateway.Unavailable(Duration.ZERO);
     long now = 0;
-    for (int wait : new int[]{5, 15, 60, 300, 900, 900}) {
+    for (int wait : new int[]{5, 15, 60, 60, 60, 60}) {
       queue(now).deliver(owner, release(2).revision());
       int calls = sent.size();
       queue(now + wait - 1).deliver(owner, release(2).revision());
