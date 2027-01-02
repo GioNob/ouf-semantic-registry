@@ -162,6 +162,19 @@ class RowModelOutboxRuntimeTest {
     assertThat(state()).isEqualTo("ACKED/2");
   }
 
+  @Test void aLongRefusalNeverDelaysTheConfirmationByMoreThanAMinute() {
+    doThrow(new RowModelGateway.Rejected()).when(gateway).catalogChanged(any());
+    for (int i = 0; i < 9; i++) restart(i * 61).deliver(gateway, release(2).revision());
+    verify(gateway, times(9)).catalogChanged(any());
+    assertThat(state()).isEqualTo("BLOCKED/9");
+    // The permissions are open: the next notice closes the wait within the same minute.
+    doNothing().when(gateway).catalogChanged(any());
+    restart(8 * 61 + 59).deliver(gateway, release(2).revision());
+    assertThat(state()).isEqualTo("BLOCKED/9");
+    restart(9 * 61).deliver(gateway, release(2).revision());
+    assertThat(state()).isEqualTo("ACKED/10");
+  }
+
   @Test void expiredWorkerCannotCompleteAnotherClaim() {
     var denied = mock(RowModelGateway.class);
     doThrow(new RowModelGateway.Rejected()).when(denied).catalogChanged(any());

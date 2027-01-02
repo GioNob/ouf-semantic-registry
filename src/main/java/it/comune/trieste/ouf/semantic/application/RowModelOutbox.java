@@ -28,6 +28,8 @@ public final class RowModelOutbox {
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(RowModelOutbox.class);
   private static final int LEASE = OwnerDeadline.CALLBACK_LEASE_SECONDS;
   private static final Duration WINDOW = Duration.ofHours(24);
+  // One small notice per tenant. A longer pause only delays who waits for the confirmation.
+  private static final Duration PACE = Duration.ofMinutes(1);
   private final JdbcTemplate db;
   private final TransactionTemplate tx;
   private final String tenant, destination;
@@ -253,7 +255,7 @@ public final class RowModelOutbox {
       var requested = RowModelFailure.retryAfter(failure);
       boolean supplied = failure instanceof RowModelGateway.Unavailable response && response.retryAfterSupplied;
       var delay = requested != null && (supplied || requested.isPositive())
-          ? requested : RowModelFailure.backoff(claim.attempts);
+          ? requested : Collections.min(List.of(RowModelFailure.backoff(claim.attempts), PACE));
       var next = clock.instant().plus(delay);
       var denial = failure instanceof RowModelGateway.Rejected rejected ? rejected.denial : null;
       String cause = denial != null ? "HELD_" + denial : RowModelFailure.code(failure);
