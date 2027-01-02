@@ -36,11 +36,11 @@ class ReviewBatchPageTest {
     all.set(size-1,Map.of("revisionId",new UUID(0,size-1),"rowVersion",1));
     assertThat(ReviewBatchObservation.page(new HashMap<>(head),all,0,null,json)).doesNotContainEntry("version",version);
   }
-  @ParameterizedTest @ValueSource(strings={"max-items=1","max-items=101","challenge-ttl=PT14M59S","challenge-ttl=PT60M1S",
+  @ParameterizedTest @ValueSource(strings={"max-items=1","max-items=101","challenge-ttl=PT14M59S","challenge-ttl=PT8H1S",
       "max-collecting-items=99","max-collecting-items=4097"})
   void invalidInstallationValueNamesThePropertyAtStartup(String setting) {
     String prefix="ouf.semantic.review-batch.";
-    var values=new LinkedHashMap<String,String>(Map.of("max-items","100","challenge-ttl","PT60M","max-collecting-items","1024"));
+    var values=new LinkedHashMap<String,String>(Map.of("max-items","100","challenge-ttl","PT8H","max-collecting-items","1024"));
     var field=setting.substring(0,setting.indexOf('='));
     values.put(field,setting.substring(setting.indexOf('=')+1));
     new org.springframework.boot.test.context.runner.ApplicationContextRunner().withUserConfiguration(ReviewBatchProperties.Binding.class)

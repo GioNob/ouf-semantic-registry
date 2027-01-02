@@ -53,6 +53,8 @@ class ProposalCommandRuntimeTest {
     var receipt=postCommand("review",review,reviewKey,CAPS,200);
     assertThat(receipt.get("targetContentHash").asText()).isEqualTo(validated.get("validated_content_hash").asText());
     assertThat(receipt.get("humanAuthorityRequired").asBoolean()).isTrue();
+    // D-256: a person has the working day to decide.
+    assertThat(db.sql("select expires_at-created_at>=interval '8 hours' from ouf_sem.approval_challenge where revision_id=:r").param("r",UUID.fromString(r)).query(Boolean.class).single()).isTrue();
     assertThat(postCommand("review",review,reviewKey,CAPS,200)).isEqualTo(receipt);
     assertThat(db.sql("select count(*) from ouf_sem.approval_challenge where revision_id=:r").param("r",UUID.fromString(r)).query(Long.class).single()).isEqualTo(1L);
     assertThat(db.sql("select count(*) from ouf_sem.artifact_active_revision where artifact_id=:a").param("a",UUID.fromString(created.get("artifactId").asText())).query(Long.class).single()).isZero();

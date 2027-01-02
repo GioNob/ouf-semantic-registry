@@ -291,7 +291,7 @@ public class ProposalCommandService {
         currentRun=(UUID)refreshed.get("validation_run_id");
       }
       Map<String,Object> out=new LinkedHashMap<>(governance.challenge(revision,
-          String.valueOf(current.get("current_hash")),Duration.ofMinutes(15),principal,type,correlation));
+          String.valueOf(current.get("current_hash")),batchProperties.challengeTtl(),principal,type,correlation));
       out.put("validationRunId",currentRun);
       out.put("expectedRowVersion",version);
       out.put("humanAuthorityRequired",true);

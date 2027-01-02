@@ -1202,7 +1202,7 @@ Questa evidence conferma che, nel laboratorio corrente, la candidate projection 
 | Proprietà sotto `ouf.semantic.review-batch` | Variabile | Tipo e intervallo inclusivo | Default |
 |---|---|---|---|
 | max-items | OUF_SEM_REVIEW_BATCH_MAX_ITEMS | intero, 2–100 termini per invio | 100 |
-| challenge-ttl | OUF_SEM_REVIEW_BATCH_CHALLENGE_TTL | durata ISO 8601, PT15M–PT60M | PT60M |
+| challenge-ttl | OUF_SEM_REVIEW_BATCH_CHALLENGE_TTL | durata ISO 8601, PT15M–PT8H. Vale anche per la revisione di un solo termine | PT8H |
 | max-collecting-items | OUF_SEM_REVIEW_BATCH_MAX_COLLECTING_ITEMS | intero, 100–4096 termini in raccolta | 1024 |
 
 Sono impostazioni prive di segreti. Acquisire i valori effettivi nel registro della configurazione insieme alla versione del modulo. Ripristinarli prima di avviare il servizio. Il TTL viene fissato all’invio di ciascun lotto.
