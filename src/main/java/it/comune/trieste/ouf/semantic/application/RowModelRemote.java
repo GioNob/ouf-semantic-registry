@@ -233,10 +233,11 @@ public final class RowModelRemote {
       CodelistV2Contract.shape(request.get("indexRef"),"iri");
       String reference = request.get("indexRef").asText();
       authority.require(reference);
-      var release = catalog.snapshot();
-      var result = exchangeFor(request).index(tenant,release.view(),request);
+      var view = catalog.snapshot().view();
+      var result = exchangeFor(request).index(tenant,view,request);
       authority.require(reference);
-      if (catalog.snapshot() != release) throw new Stale();
+      var current = catalog.snapshot().view();
+      if (!CodelistEvidenceReader.generation(view).equals(CodelistEvidenceReader.generation(current))) throw new Stale();
       return result;
     }
     if (negotiation.codelistV1Enabled() && body.length > 65536) throw new TooLarge();

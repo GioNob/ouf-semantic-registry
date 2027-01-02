@@ -136,6 +136,16 @@ class CodelistV2ExchangeTest {
       }));
     }
     assertEquals(4,reads.get());
+    var first = catalog.snapshot();
+    var local = new RowModelCatalog.Catalog("2",UUID.randomUUID(),hash(query));
+    var later = new RowModelCatalog.Release(null,new RowModelCatalog.View(local,view.generation()),null,null);
+    when(catalog.snapshot()).thenReturn(first,later);
+    var body = JSON.writeValueAsBytes(query);
+    assertEquals(fixture.pages.get(0),service.indexPage(body,tenant,ref -> {}));
+    var changed = new RowModelCatalog.Release(null,new RowModelCatalog.View(local,hash(owner)),null,null);
+    when(catalog.snapshot()).thenReturn(first,changed);
+    assertThrows(RowModelRemote.Stale.class, () -> service.indexPage(body,tenant,ref -> {}));
+    when(catalog.snapshot()).thenReturn(first);
     fixture.pages.removeAll();
     assertThrows(IllegalArgumentException.class, () -> service.indexPage(JSON.writeValueAsBytes(query),tenant,ref -> {}));
   }

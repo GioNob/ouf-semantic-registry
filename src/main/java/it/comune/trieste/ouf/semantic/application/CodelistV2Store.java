@@ -302,6 +302,31 @@ public final class CodelistV2Store implements CodelistV2Indexes {
     }
   }
 
+  @Override public CodelistV2Projection pinned(String tenant, RowModelCatalog.View view, JsonNode rule, boolean third) {
+    if (!this.tenant.equals(tenant)) throw new SecurityException();
+    var set = UUID.fromString(rule.get("publicationSetId").asText());
+    var pin = CodelistEvidenceReader.generation(view);
+    var scheme = rule.at("/target/schemeIri").asText();
+    // A completed run keeps serving its own publication after a local change retires its build lease.
+    record Stored(Header row, String profile) {}
+    var rows = db.query("""
+        select s.id,s.index_hash,s.manifest,r.profile_hash
+        from ouf_sem.codelist_v2_run r join ouf_sem.codelist_v2_scheme s on s.run_id=r.id
+        where r.tenant_id=? and r.publication_set_id=? and r.generation=? and r.serving and r.state<>'BLOCKED'
+          and s.scheme=? and s.format_version=? and (s.format_version=2 or r.includes_v3)
+          and s.state='READY' and s.index_hash=?
+        """,(rs,i) -> new Stored(new Header(rs.getObject(1,UUID.class),set,rs.getString(2),rs.getBytes(3)),rs.getString(4)),
+        tenant,set,pin,scheme,third ? 3 : 2,rule.get("indexHash").asText());
+    if (rows.size()==1) {
+      var stored = rows.getFirst();
+      return new Sealed(validate(stored.row(),scheme,pin,stored.profile()));
+    }
+    if (rows.isEmpty() && set.equals(view.catalog().publicationSetId()) && catalog!=null
+        && catalog.snapshot().evaluator().second().enumeration(rule.at("/target/propertyIri").asText()))
+      return CodelistV2Indexes.super.pinned(tenant,view,rule,third);
+    throw new RowModelRemote.Stale();
+  }
+
   public CodelistV2Index index(String scheme, String generation) {
     return index(scheme,generation,false);
   }

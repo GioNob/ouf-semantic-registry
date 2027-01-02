@@ -203,16 +203,16 @@ final class CodelistV2Exchange {
         },tenant,third ? RULE3 : "ouf.codelist.rule.v2",request.get("indexRef").asText(),request.get("indexHash").asText());
     if (results.isEmpty()) throw new RowModelRemote.Stale();
     var rule = results.getFirst();
-    for (var index : choices(tenant,view,rule.get("target")).ready()) {
-      var m = index.manifest();
-      if (!m.get("indexRef").equals(request.get("indexRef"))) continue;
-      same(m,rule,"indexHash","snapshotHash","revisionId","edition","generation","publicationSetId");
-      same(m,rule.get("target"),"schemeIri");
-      int ordinal = number.intValue();
-      var response = ordinal < 0 ? m : index.page(ordinal);
-      bounded(response);
-      return response;
-    }
-    throw new RowModelRemote.Stale();
+    if (!CodelistEvidenceReader.generation(view).equals(rule.get("generation").asText()))
+      throw new RowModelRemote.Stale();
+    var index = indexes.pinned(tenant,view,rule,third);
+    var m = index.manifest();
+    require(third==thirdManifest(m),"CODELIST_RELEASE");
+    same(m,rule,"indexRef","indexHash","snapshotHash","revisionId","edition","generation","publicationSetId");
+    same(m,rule.get("target"),"schemeIri");
+    int ordinal = number.intValue();
+    var response = ordinal < 0 ? m : index.page(ordinal);
+    bounded(response);
+    return response;
   }
 }

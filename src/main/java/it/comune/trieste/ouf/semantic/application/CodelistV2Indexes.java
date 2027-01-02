@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.application;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
 import java.util.Map;
@@ -12,6 +13,17 @@ public interface CodelistV2Indexes {
 
   /** The sealed vocabulary of this release as a term, or null when the release does not serve it. */
   default SemanticReadService.ReleaseTerm vocabulary(RowModelCatalog.View release, String scheme) { return null; }
+
+  /** In-memory documents are available only in the release that produced them. */
+  default CodelistV2Projection pinned(String tenant, RowModelCatalog.View view, JsonNode rule, boolean third) {
+    if (!view.catalog().publicationSetId().toString().equals(rule.get("publicationSetId").asText()))
+      throw new RowModelRemote.Stale();
+    var target = rule.get("target");
+    var choices = select(tenant,view,target.get("propertyIri").asText(),target.get("rangeIri").asText(),third);
+    for (var index : choices.ready())
+      if (rule.get("indexRef").equals(index.manifest().get("indexRef"))) return index;
+    throw new RowModelRemote.Stale();
+  }
 
   record Selection(List<CodelistV2Projection> ready, Map<String,Long> degraded) {}
 

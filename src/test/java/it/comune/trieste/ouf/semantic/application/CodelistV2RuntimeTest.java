@@ -91,8 +91,8 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
         (String)review.get("targetContentHash"),"author","HUMAN",analysis).get("publicationSetId"));
   }
 
-  private void verifyAndServe(RowModelCatalog.Release release, String scheme) throws Exception {
-    var f = new CodelistV2ExchangeTest();
+  private RowModelRemote verifyAndServe(CodelistV2ExchangeTest f, RowModelCatalog.Release release,
+                                        String scheme, String entry) throws Exception {
     when(f.catalog.snapshot()).thenReturn(release);
     String property = OntopiaReleaseTest.B+"strumento", range = OntopiaReleaseTest.A+"Strumento";
     var store = new CodelistV2Store(db,TENANT,f.catalog,1<<20);
@@ -109,11 +109,13 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
         .put("rangeIri",range).putNull("branchIri").putNull("level");
     ((ObjectNode)proposal.get("validity")).put("requireInterval",false);
     f.fixture.observations.removeAll();
-    f.fixture.observe("entry-1",3);
+    f.fixture.observe(entry,3);
     var generation = CodelistEvidenceReader.generation(view);
-    ((ObjectNode)f.fixture.evidence.get("context")).put("tenant",TENANT)
+    var profile = hash(f.request.get("profileId"));
+    ((ObjectNode)f.fixture.evidence.get("context")).put("tenant",TENANT).put("profileHash",profile)
         .put("generation",generation).put("catalogHash",view.catalog().hash());
-    f.owner.put("tenant",TENANT).put("generation",generation).set("catalog",JSON.valueToTree(view.catalog()));
+    f.owner.put("tenant",TENANT).put("profileHash",profile).put("generation",generation)
+        .set("catalog",JSON.valueToTree(view.catalog()));
     f.owner.putArray("evidenceHashes").add(CodelistV2Exchange.attestation(f.request));
     var remote = new RowModelRemote(f.catalog,f.gateway,f.config,new RowModelProofs(db,grants),
         new RowModelCsvStore(db,null,f.key,Clock.systemUTC()),new RowModelPins(TENANT,f.catalog,f.gateway,db,Clock.systemUTC()));
@@ -140,6 +142,7 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
       var response = remote.indexPage(JSON.writeValueAsBytes(query.put("ordinal",ordinal)),TENANT,ref -> {});
       assertTrue(response.equals(ordinal<0 ? published.getFirst().get("manifest") : published.getFirst().at("/pages/0")));
     }
+    return remote;
   }
 
   @org.junit.jupiter.api.Order(2)
@@ -275,7 +278,7 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
     assertEquals(0L,status.get("building"));
     assertEquals(Map.of("EMPTY",1L,"INVALID_PROJECTION",1L),status.get("reasons"));
     var previous = store.index(scheme,generation);
-    verifyAndServe(release,scheme);
+    verifyAndServe(new CodelistV2ExchangeTest(),release,scheme,"entry-1");
     var id = db.queryForObject("select id from ouf_sem.codelist_v2_scheme where scheme=?",UUID.class,scheme);
     var clean = db.queryForObject("select content from ouf_sem.codelist_v2_page where scheme_id=?",byte[].class,id);
     db.update("update ouf_sem.codelist_v2_page set content=? where scheme_id=?",bytesWithDrift(previous),id);
@@ -367,6 +370,58 @@ class CodelistV2RuntimeTest extends IsolatedDiscoveryContext {
       restart().advance(release);
       assertEquals(1L,CodelistV2Store.status(db,TENANT,set).get("attempts"));
     }
+  }
+
+  @org.junit.jupiter.api.Order(10)
+  @Test void receiptKeepsTheExactIndexAcrossLocalPublication() throws Exception {
+    var scheme = OntopiaReleaseTest.B+"elenco";
+    var extra = new StringBuilder();
+    for (int i=0; i<256; i++) extra.append("""
+        m:voce%d a skos:Concept, x:Strumento ; skos:inScheme m:elenco ; skos:notation "other-%d" .
+        """.formatted(i,i));
+    var national = publish(31,extra.toString());
+    restart().advance(national);
+    var f = new CodelistV2ExchangeTest();
+    var remote = verifyAndServe(f,national,scheme,"entry-31");
+    var store = new CodelistV2Store(db,TENANT);
+    var original = store.index(scheme,national.view().generation());
+    assertEquals(2,original.pages().size());
+    var set = publishLocal("Locale31");
+    var local = follow.call();
+    restart().advance(local);
+    when(f.catalog.snapshot()).thenReturn(local);
+    var current = store.index(scheme,local.view().generation());
+    assertEquals(set.toString(),current.manifest().get("publicationSetId").asText());
+    assertEquals(original.manifest().get("snapshotHash"),current.manifest().get("snapshotHash"));
+    var query = JSON.createObjectNode().put("ordinal",-1);
+    query.putArray("extensions").add(CodelistV2Contract.PROFILE);
+    for (var key : List.of("indexRef","indexHash")) {
+      assertNotEquals(original.manifest().get(key),current.manifest().get(key));
+      query.set(key,current.manifest().get(key));
+    }
+    assertThrows(RowModelRemote.Stale.class,() -> remote.indexPage(JSON.writeValueAsBytes(query),TENANT,ref -> {}));
+    db.update("update ouf_sem.codelist_v2_run set used_at=now()-interval '8 days' where tenant_id=? and publication_set_id=?",
+        TENANT,national.view().catalog().publicationSetId());
+    new CodelistRetention(db,tx,TENANT,null,null,
+        new CodelistArchive(1L<<30,java.time.Duration.ofDays(7),java.time.Duration.ofHours(1),1)).run();
+    for (var key : List.of("indexRef","indexHash")) query.set(key,original.manifest().get(key));
+    for (int ordinal=-1; ordinal<original.pages().size(); ordinal++) {
+      var expected = ordinal<0 ? original.manifest() : original.pages().get(ordinal);
+      var actual = remote.indexPage(JSON.writeValueAsBytes(query.put("ordinal",ordinal)),TENANT,ref -> {});
+      assertArrayEquals(JSON.writeValueAsBytes(expected),JSON.writeValueAsBytes(actual));
+    }
+    var manifest = JSON.writeValueAsBytes(query.put("ordinal",-1));
+    var page = JSON.writeValueAsBytes(query.put("ordinal",0));
+    var next = publish(32);
+    when(f.catalog.snapshot()).thenReturn(next);
+    assertThrows(RowModelRemote.Stale.class,() -> remote.indexPage(manifest,TENANT,ref -> {}));
+    when(f.catalog.snapshot()).thenReturn(local);
+    assertEquals(1,db.update("""
+        update ouf_sem.codelist_v2_page p set content=? from ouf_sem.codelist_v2_scheme s
+        where p.scheme_id=s.id and p.ordinal=0 and s.index_hash=?
+        """,bytesWithDrift(original),original.manifest().get("indexHash").asText()));
+    assertThrows(IllegalArgumentException.class,() -> remote.indexPage(page,TENANT,ref -> {}));
+    assertThrows(RowModelRemote.Stale.class,() -> remote.indexPage(manifest,TENANT,ref -> {}));
   }
 
   // The national lists stay usable after a person publishes a local term, without reading the sources again.
