@@ -72,11 +72,14 @@ class FileFirstIamHttpRuntimeTest {
   }
   String jwt(String actor)throws Exception{return jwt(actor,"ouf-api-gateway",Instant.now().plusSeconds(300),List.of("semantic-editor"));}
   void policy(boolean allow)throws Exception {
+    policy(allow ? CAPS : Set.of());
+  }
+  void policy(Set<String> allowed)throws Exception {
     var now=Instant.now();
     var descriptors=CAPS.stream().sorted().map(c->new CapabilityDescriptor(c,"EXECUTE",c,
         Set.of(PrincipalContext.ActorType.HUMAN,PrincipalContext.ActorType.AI_AGENT))).toList();
     var role=new GrantConstraints("ALLOW","semantic-editor",null,null,Map.of(),Set.of(),Set.of(),null,Set.of(),null);
-    var grants=allow?CAPS.stream().sorted().map(c->new Grant("grant:"+c,c,"tenant-a",null,null,null,now.minusSeconds(5),now.plusSeconds(600),role)).toList():List.<Grant>of();
+    var grants=allowed.stream().sorted().map(c->new Grant("grant:"+c,c,"tenant-a",null,null,null,now.minusSeconds(5),now.plusSeconds(600),role)).toList();
     var runtime=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
     TestAuthorization.install(runtime,new PolicyBundle("fresh-role-policy",1,now,descriptors,grants));
     http.getDispatcherServlet().getServletContext().setAttribute(ServletAuthorization.RUNTIME,runtime);
@@ -143,8 +146,20 @@ class FileFirstIamHttpRuntimeTest {
     policy(false);
     http.perform(get("/api/semantic/v1/search").param("q",label).header("Authorization","Bearer "+human)).andExpect(status().isForbidden());
     assertThat(context.getBeansOfType(it.comune.trieste.ouf.semantic.application.DiscoveryWorker.class)).isEmpty();
-    assertThat(context.getEnvironment().getProperty("ouf.semantic.providers.schema-gov.enabled")).isEqualTo("false");
+    assertThat(context.getBean(it.comune.trieste.ouf.semantic.adapters.discovery.LiveCatalogRegistry.Inventory.class).entries()).isEmpty();
   }
+  @Test void publicationRequiresCatalogRead() throws Exception {
+    String path = "/api/semantic/v1/ontopia/publication";
+    policy(Set.of("ouf.semantic.read"));
+    http.perform(get(path)).andExpect(status().isUnauthorized());
+    String token = "Bearer " + jwt("HUMAN");
+    http.perform(get(path).header("Authorization", token)).andExpect(status().isOk())
+        .andExpect(header().string("Cache-Control", "no-store"))
+        .andExpect(jsonPath("$.status").value("DISABLED"));
+    policy(Set.of("ouf.semantic.search"));
+    http.perform(get(path).header("Authorization", token)).andExpect(status().isForbidden());
+  }
+
   @Test void invalidJwtOrMissingCurrentRoleCannotReleaseReads()throws Exception {
     policy(true);
     for(String token:List.of(jwt("HUMAN","wrong-audience",Instant.now().plusSeconds(300),List.of("semantic-editor")),

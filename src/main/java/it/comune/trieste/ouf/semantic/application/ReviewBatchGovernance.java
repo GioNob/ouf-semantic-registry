@@ -3,7 +3,6 @@ package it.comune.trieste.ouf.semantic.application;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.*;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.*;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -15,8 +14,10 @@ public class ReviewBatchGovernance {
   private final ObjectMapper json;
   private final ReviewBatchLocks locks;
   private final GovernanceService governance;
-  ReviewBatchGovernance(JdbcClient db,ObjectMapper json,ReviewBatchLocks locks,GovernanceService governance){
-    this.db=db;this.json=json;this.locks=locks;this.governance=governance;
+  private final TermGovernanceRules termRules;
+  ReviewBatchGovernance(JdbcClient db,ObjectMapper json,ReviewBatchLocks locks,GovernanceService governance,
+      TermGovernanceRules termRules){
+    this.db=db;this.json=json;this.locks=locks;this.governance=governance;this.termRules=termRules;
   }
   public boolean isBatch(UUID id,java.util.function.Supplier<String> tenant) {
     var matches=db.sql("""
@@ -31,6 +32,15 @@ public class ReviewBatchGovernance {
   }
   public record Choice(int position,UUID revisionId,String decision,String comment){}
   public record Decision(String expectedContentHash,List<Choice> items) {}
+
+  // Persist the decision's wire values in position order, independent of DTO
+  // declaration order, mapper inclusion settings and presentation of the card.
+  static String decisionDigest(Decision decision) {
+    var values=RowModelJson.JSON.createArrayNode().add("review-decision-v1").add(decision.expectedContentHash());
+    for(var choice:decision.items())
+      values.addArray().add(choice.position()).add(choice.revisionId().toString()).add(choice.decision()).add(choice.comment());
+    return SemanticReadService.definitionSha256(RowModelJson.canonical(values));
+  }
   public Decision parse(JsonNode body) {
     var rows=body.path("items");
     if(body.size()!=2 || !body.path("expectedContentHash").isTextual() || !body.path("expectedContentHash").asText("").matches("[a-f0-9]{64}") ||
@@ -107,13 +117,13 @@ public class ReviewBatchGovernance {
       throw new ReviewBatchProblem("DECISION_REQUIRED",Map.of("reviewBatchId",row.get()));
     }
   }
-  @Transactional(timeout=10)
+  @Transactional(timeout=10, noRollbackFor = TermGovernanceRules.PreWriteRejection.class)
   public Map<String,Object> decide(UUID id,Decision decision,String actor,String type,String auth,String correlation) {
     if(!"HUMAN".equals(type)) throw new GovernanceService.Forbidden("SEM_HUMAN_REQUIRED");
     String payload,digest;
     try {
       payload=json.writeValueAsString(decision.items());
-      digest=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(decision)));
+      digest=decisionDigest(decision);
     } catch(Exception e){throw new IllegalStateException("SEMANTIC_DECISION_ENCODING_FAILED",e);}
     var batch=db.sql("select * from ouf_sem.review_batch where review_batch_id=:id for update")
         .param("id",id).query().singleRow();
@@ -121,6 +131,9 @@ public class ReviewBatchGovernance {
       if(actor.equals(batch.get("decided_by_subject")) && digest.equals(batch.get("decision_request_hash"))) return response(id);
       throw new ReviewBatchProblem("ALREADY_DECIDED",Map.of("reviewBatchId",id));
     }
+    if(Boolean.TRUE.equals(batch.get("require_complete")) &&
+        decision.items().stream().map(Choice::decision).distinct().limit(2).count()>1)
+      throw new ReviewBatchProblem("UNITARY_DECISION_REQUIRED",Map.of("reviewBatchId",id));
     locks.lockMembers(id);locks.lockChallenges(id);
     if(!"UNDER_REVIEW".equals(batch.get("state")) || locks.expire(id)) throw new GovernanceService.Conflict("APPROVAL_CHALLENGE_NOT_OPEN");
     if(!decision.expectedContentHash().equals(batch.get("content_hash"))) throw new ReviewBatchProblem("STALE_CARD",Map.of("reviewBatchId",id));
@@ -138,6 +151,10 @@ public class ReviewBatchGovernance {
       if(!"OPEN".equals(entry.get("status")) || !"UNDER_REVIEW".equals(entry.get("lifecycle_status")) ||
           !Boolean.TRUE.equals(entry.get("bound"))) throw new GovernanceService.Conflict("APPROVAL_CHALLENGE_NOT_OPEN");
     }
+    var approved=decision.items().stream().filter(choice -> "APPROVED".equals(choice.decision()))
+        .map(Choice::revisionId).toList();
+    if(!approved.isEmpty())
+      ReviewBatchService.requireWholeEnums(db,id,(i,revision)->approved.contains(revision));
     var incompatible=db.sql("""
         with choices as (select * from jsonb_to_recordset(cast(:payload as jsonb)) as x(position int,decision text))
         select distinct i.position,other.position as "dependsOnPosition" from ouf_sem.review_batch_item i
@@ -148,6 +165,8 @@ public class ReviewBatchGovernance {
         and other.decision<>'APPROVED' order by 1,2
         """).param("id",id).param("payload",payload).query().listOfRows();
     if(!incompatible.isEmpty()) throw new ReviewBatchProblem("DEPENDENCY_NOT_APPROVED",Map.of("reviewBatchId",id,"items",incompatible));
+    termRules.requirePublishable(approved);
+    termRules.requireReviewedReferences(id,approved);
     boolean applied=db.sql("select ouf_sem.decide_review_batch(:id,cast(:payload as jsonb),:hash,:actor,:auth,:cor)")
         .param("id",id).param("payload",payload).param("hash",digest).param("actor",actor).param("auth",auth)
         .param("cor",correlation).query(Boolean.class).single();

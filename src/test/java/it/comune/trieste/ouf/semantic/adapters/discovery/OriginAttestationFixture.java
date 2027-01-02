@@ -32,9 +32,9 @@ final class OriginAttestationFixture {
     return Clock.fixed(Instant.ofEpochSecond(second), ZoneOffset.UTC);
   }
 
-  static SchemaGovProperties routes(String search, String fetch) {
-    return new SchemaGovProperties(true, GATEWAY, search, fetch, Duration.ofSeconds(2), Duration.ofSeconds(2),
-        8192, 1, 1, Duration.ZERO, 3, Duration.ofSeconds(30), List.of("https://terms.invalid/"));
+  static LiveCatalogProperties routes(String search, String fetch) {
+    return CatalogFixture.config( GATEWAY, search, fetch, Duration.ofSeconds(2), Duration.ofSeconds(2),
+        8192, 1, List.of("https://terms.invalid/"));
   }
 
   static String sign(String method, String rawTarget, String nonce, String origin, long iat, long exp) {

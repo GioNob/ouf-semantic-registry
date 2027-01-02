@@ -9,6 +9,12 @@ import java.net.http.HttpResponse;
 public interface RateLimitOriginVerifier {
   Origin verifiedOrigin(String method, URI target, HttpResponse.ResponseInfo response);
 
+  /** Stable public trust configuration. A custom verifier must identify its authority. */
+  default String configurationIdentity(){
+    if(this==UNATTESTED)return "UNATTESTED";
+    throw new IllegalStateException("DISCOVERY_ATTESTATION_IDENTITY_REQUIRED");
+  }
+
   default Origin verifiedOrigin(String method, URI target, String exchangeId, HttpResponse.ResponseInfo response) {
     return verifiedOrigin(method, target, response);
   }

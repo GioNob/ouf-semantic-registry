@@ -6,6 +6,10 @@ import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import javax.net.ssl.SSLContext;
+import org.springframework.boot.ssl.SslBundles;
+import org.springframework.boot.ssl.SslBundle;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Route;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Origin;
@@ -13,6 +17,24 @@ import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Origin;
 public class BoundedGatewayClient {
   private static final String EXCHANGE_ID = "X-OUF-Exchange-Id";
   private final Duration connectTimeout;
+  private record Tls(SSLContext context,ProviderFailurePolicy.Decision failure){}
+  private volatile Tls tls=new Tls(null,null);
+  private String catalog,authority;
+
+  void expectCatalog(String id,String trust){
+    if(catalog!=null)throw new IllegalStateException("Gateway client already bound");
+    catalog=id;
+    authority=trust;
+  }
+
+  void verifyCatalog(HttpHeaders headers,Route route){
+    if(catalog==null)return;
+    if(!headers.allValues("X-OUF-Catalog").equals(java.util.List.of(catalog))
+        || !headers.allValues("X-OUF-Authority").equals(java.util.List.of(authority))
+        || route==Route.fetch && !headers.allValues("X-OUF-RDF-Scope").equals(
+            java.util.List.of("OUTGOING_ASSERTED_SUBJECT_TRIPLES")))
+      throw new ProviderFailure("GATEWAY_ORIGIN_VIOLATION");
+  }
   private final java.util.function.Supplier<String> tokenSource;
   private final RateLimitOriginVerifier originVerifier;
   public BoundedGatewayClient(Duration connectTimeout){this(connectTimeout,null);}
@@ -23,6 +45,36 @@ public class BoundedGatewayClient {
     this.tokenSource=tokenSource;this.originVerifier=originVerifier;
     this.connectTimeout=connectTimeout;
   }
+  static void gatewayTls(SslBundles bundles, Consumer<SSLContext> install) {
+    onBundle(bundles,bundle->install.accept(bundle.createSslContext()));
+  }
+  private static void onBundle(SslBundles bundles,Consumer<SslBundle> install){
+    if (!bundles.getBundleNames().contains("ingresso")) return;
+    // Serialize the initial snapshot with a renewal during registration.
+    synchronized (install) {
+      bundles.addBundleUpdateHandler("ingresso", updated -> {
+        synchronized (install) { install.accept(updated); }
+      });
+      install.accept(bundles.getBundle("ingresso"));
+    }
+  }
+  void configureTls(SslBundles bundles) {
+    // Keep the configured identity across certificate rotation. Do not retain
+    // an old context or fall back to default trust after an unsuccessful update.
+    onBundle(bundles,bundle->{
+      try{tls=new Tls(java.util.Objects.requireNonNull(bundle.createSslContext()),null);}
+      catch(RuntimeException failure){tls=new Tls(null,ProviderFailurePolicy.exception(failure));}
+    });
+  }
+  private SSLContext currentTls(){
+    var snapshot=tls;
+    if(snapshot.failure()!=null)throw new ProviderFailure(snapshot.failure());
+    return snapshot.context();
+  }
+  void validateLocalCredentials() {
+    if (tokenSource instanceof ClientCredentialsTokenSource oauth) oauth.validateLocal();
+  }
+
   public Response get(URI base,URI uri,Duration timeout,int maxBytes,Set<String> mediaTypes){
     return get(base,uri,timeout,maxBytes,mediaTypes,DiscoveryTraffic.NONE,null);
   }
@@ -38,45 +90,63 @@ public class BoundedGatewayClient {
         .header("Content-Type","application/x-www-form-urlencoded; charset=UTF-8").POST(HttpRequest.BodyPublishers.ofString(form)).build();
     return send(base,req,maxBytes,mediaTypes,traffic,Route.search,null);
   }
+  private static final com.fasterxml.jackson.databind.ObjectReader ERROR_BODY=
+      new com.fasterxml.jackson.databind.ObjectMapper()
+          .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+          .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+          .readerFor(com.fasterxml.jackson.databind.JsonNode.class);
+
+  static boolean invalidIntent(byte[] body){
+    try{
+      com.fasterxml.jackson.databind.JsonNode error=ERROR_BODY.readValue(body);
+      return error!=null && "INTENT_INVALID".equals(error.path("error").textValue());
+    }catch(java.io.IOException malformed){return false;}
+  }
+
   private Response send(URI base,HttpRequest req,int maxBytes,Set<String> mediaTypes,DiscoveryTraffic traffic,Route route,String resource){
     URI uri=req.uri();
     requireSameOrigin(base,uri);
     var outstanding=new AtomicReference<>(req.headers().firstValue(EXCHANGE_ID).orElseThrow());
     var limited=new AtomicReference<Origin>();
-    var rejected=new AtomicReference<ProviderFailurePolicy.Decision>();
-    var boundedBody=BoundedResponseBody.handler(maxBytes);
-    var reservation=traffic.acquire();
+    var boundedBody=BoundedResponseBody.handler(maxBytes,
+        status->status==422 && route==Route.search && catalog!=null,Math.min(4096,maxBytes));
+    long deadline=System.nanoTime()+req.timeout().orElseThrow().toNanos();
+    var reservation=traffic.acquire(req.timeout().orElseThrow());
+    HttpRequest bounded;
+    SSLContext context;
+    try{
+      context=currentTls();
+      bounded=HttpRequest.newBuilder(req,(name,value)->true).timeout(remaining(deadline)).build();
+    }catch(RuntimeException beforeSend){
+      reservation.releaseUnused();
+      throw beforeSend;
+    }
     var outcome=DiscoveryTraffic.Outcome.UNCERTAIN;
     Duration retryAfter=null;
     try{
-      var res=dispatchOnce(req,headers->{
+      var res=dispatchOnce(context,bounded,headers->{
         String exchangeId=outstanding.getAndSet(null);
-        // A slow error body cannot mask an explicitly transient status or its cooldown.
-        if(headers.statusCode()!=200){
-          var failure=ProviderFailurePolicy.http(headers.statusCode(),
-              headers.headers().firstValue("Retry-After").orElse(null),java.time.Clock.systemUTC());
-          if(headers.statusCode()==429 && exchangeId!=null)limited.set(origin(req,exchangeId,headers));
-          if(headers.statusCode()==429 || failure.kind()==ProviderFailurePolicy.Kind.TRANSIENT
-              || failure.code().equals("PROVIDER_RETRY_AFTER_INVALID")){
-            rejected.set(failure);
-            throw new ProviderFailure(failure);
-          }
-        }
+        if(headers.statusCode()==429 && exchangeId!=null)limited.set(origin(req,exchangeId,headers));
         return boundedBody.apply(headers);
       },()->traffic.sent(route,resource),reservation);
       outcome=DiscoveryTraffic.Outcome.KNOWN_ERROR;
+      if(res.statusCode()==422 && route==Route.search && catalog!=null && invalidIntent(res.body()))
+        throw new ProviderFailure("INTENT_INVALID");
       if(res.statusCode()/100==3)throw new ProviderFailure("PROVIDER_REDIRECT_FORBIDDEN");
       if(res.statusCode()!=200)throw new ProviderFailure(ProviderFailurePolicy.http(res.statusCode(),res.headers().firstValue("retry-after").orElse(null),java.time.Clock.systemUTC()));
+      verifyCatalog(res.headers(),route);
       var type=res.headers().firstValue("content-type").orElse("").split(";",2)[0].trim().toLowerCase(java.util.Locale.ROOT);
       if(!mediaTypes.contains(type))throw new ProviderFailure("PROVIDER_MEDIA_TYPE_REJECTED");
       outcome=DiscoveryTraffic.Outcome.SUCCESS;
       return new Response(res.body(),type);
     }catch(Exception e){
       var decision=ProviderFailurePolicy.exception(e);
+      boolean lost=ProviderFailurePolicy.issuerNetworkFailure(e);
+      if (lost) decision=ProviderFailurePolicy.code("PROVIDER_UNAVAILABLE");
       if(decision.kind()==ProviderFailurePolicy.Kind.TRANSIENT)retryAfter=decision.retryAfter();
-      if(rejected.get()!=null || decision.code().equals("PROVIDER_UNAVAILABLE"))
+      if(decision.code().equals("PROVIDER_UNAVAILABLE") && !lost)
         outcome=DiscoveryTraffic.Outcome.KNOWN_ERROR;
-      if(decision.kind()==ProviderFailurePolicy.Kind.CANCELLED)Thread.currentThread().interrupt();
+      if(decision.kind()==ProviderFailurePolicy.Kind.INTERRUPTED)Thread.currentThread().interrupt();
       if(e instanceof RuntimeException runtime)throw runtime;
       throw new ProviderFailure(decision,e);
     }finally{
@@ -87,11 +157,13 @@ public class BoundedGatewayClient {
       }finally{reservation.finish(outcome,retryAfter);}
     }
   }
-  private HttpResponse<byte[]> dispatchOnce(HttpRequest request,HttpResponse.BodyHandler<byte[]> handler,
+  private HttpResponse<byte[]> dispatchOnce(SSLContext current,HttpRequest request,HttpResponse.BodyHandler<byte[]> handler,
       Runnable dispatched,DiscoveryTraffic.Reservation reservation) throws Exception {
     // Isolate this HTTP/1.1 send from stale pooled connections and HTTP/2 stream retries.
-    var http=HttpClient.newBuilder().connectTimeout(connectTimeout).version(HttpClient.Version.HTTP_1_1)
-        .followRedirects(HttpClient.Redirect.NEVER).build();
+    var builder=HttpClient.newBuilder().connectTimeout(connectTimeout).version(HttpClient.Version.HTTP_1_1)
+        .followRedirects(HttpClient.Redirect.NEVER);
+    if(current!=null)builder.sslContext(current);
+    var http=builder.build();
     try{return BoundedResponseBody.send(http,request,handler,dispatched,reservation);}
     finally{http.shutdownNow();}
   }
@@ -108,10 +180,11 @@ public class BoundedGatewayClient {
   }
   private HttpRequest.Builder request(URI base,URI target,Duration timeout){
     requireSameOrigin(base,target); // Never obtain or disclose a token to another origin.
+    currentTls();
     var builder=HttpRequest.newBuilder(URI.create(target.toASCIIString()));
     long deadline=System.nanoTime()+timeout.toNanos();
     if(tokenSource!=null){
-      String token=tokenSource instanceof ClientCredentialsTokenSource oauth?oauth.get(deadline):tokenSource.get();
+      String token=tokenSource instanceof ClientCredentialsTokenSource oauth?oauth.discoveryToken(deadline):tokenSource.get();
       builder.header("Authorization","Bearer "+token);
     }
     return builder.header(EXCHANGE_ID,UUID.randomUUID().toString()).timeout(remaining(deadline));

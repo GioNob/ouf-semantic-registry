@@ -12,7 +12,9 @@ const classLabels = {
   POIState: 'Stato del Punto di Interesse',
 };
 export const classes = Object.keys(classLabels);
-export const retryAfterIntent = 'retryafterd080';
+export const retryAfterIntent = 'attesa';
+export const retrySeconds = 120;
+const attempts = [];
 export const retryAfterSubject = 'retry-after-agent';
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export const encoded = value => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -54,6 +56,8 @@ function initialize() {
     grants: policy.flatMap(([id, , , , subjectId]) => {
       const grant = {grantId: id, capabilityId: capability(id), tenantId: 'tenant-a', subjectId,
         validFrom: new Date(now - 60000).toISOString(), validUntil: new Date(now + 3600000).toISOString()};
+      if (id === 'discovery.adopt') grant.constraints = {effect: 'ALLOW', resourceType: 'semantic.proposalcommand',
+        resourceAttributes: {module: 'SEMANTIC'}};
       return ['discovery', 'discovery.status', 'discovery.candidates'].includes(id)
         ? [grant, {...grant, grantId: id + '.retry-after', subjectId: retryAfterSubject}] : [grant];
     }),
@@ -102,6 +106,11 @@ function serve() {
   createServer({key: readFileSync('/private/tls.key'), cert: readFileSync('/private/tls.crt')}, async (req, res) => {
     const url = new URL(req.url, issuer);
     function reply(status, body, type = 'application/json') {
+      if (url.pathname === '/search' || url.pathname === '/fetch') {
+        res.setHeader('X-OUF-Catalog', 'first');
+        res.setHeader('X-OUF-Authority', 'HIGH');
+        if (url.pathname === '/fetch') res.setHeader('X-OUF-RDF-Scope', 'OUTGOING_ASSERTED_SUBJECT_TRIPLES');
+      }
       res.writeHead(status, {'content-type': type});
       res.end(Buffer.isBuffer(body) ? body : JSON.stringify(body));
     }
@@ -122,21 +131,27 @@ function serve() {
     if (req.headers.authorization !== 'Bearer ' + token) return reply(403, {});
     const query = form.get('query');
     if (req.method === 'POST' && url.pathname === '/search' && query?.includes('SELECT')) {
+      const vars = ['resource', 'label'];
+      const withDescriptions = query.includes('?descriptionMatchCount');
+      if (withDescriptions) vars.push('descriptionMatchCount');
       if (query.includes(retryAfterIntent)) {
-        res.writeHead(429, {'retry-after': '9223372036854775807'});
-        return res.end();
+        attempts.push(Date.now());
+        writeFileSync('/state/provider-times.json', JSON.stringify(attempts));
+        if (attempts.length === 1) {
+          res.writeHead(429, {'retry-after': String(retrySeconds)});
+          return res.end();
+        }
+        return reply(200, {head: {vars}, results: {bindings: []}},
+          'application/sparql-results+json');
       }
       if (!query.includes('?resource a owl:Class') ||
           !(query.includes('"punto di interesse"') || (query.includes('"punto"') && query.includes('"interesse"'))))
         return reply(400, {error: 'Unexpected D-080 search query'});
       if (query.includes('?legacyMatch') &&
-          (!query.includes('FROM <https://github.com/italia/daf-ontologie-vocabolari-controllati>') ||
+          (!query.includes('FROM <https://catalog.example/graph>') ||
            !query.includes('STRSTARTS(STR(?resource), "https://w3id.org/italia/onto/")') ||
            !query.includes('ORDER BY DESC(?score)')))
         return reply(400, {error: 'Unexpected scoped D-080 search query'});
-      const vars = ['resource', 'label'];
-      const withDescriptions = query.includes('?descriptionMatchCount');
-      if (withDescriptions) vars.push('descriptionMatchCount');
       const bindings = classes.map(name => ({
         resource: {type: 'uri', value: ontology + '/' + name},
         label: {type: 'literal', 'xml:lang': 'it', value: classLabels[name]},

@@ -13,9 +13,15 @@ public interface DiscoveryTraffic {
       return send.apply(timeout);
     }
     default void finish(Outcome outcome, java.time.Duration retryAfter) {}
+    /** Capacity was reserved, but dispatch was never entered. */
+    default void releaseUnused() {}
   }
 
   default Reservation acquire() { return new Reservation() {}; }
+  default Reservation acquire(java.time.Duration allowance) { return acquire(); }
+  default boolean globalSearchOnly() { return false; }
+  default void operation(Route route) {}
+  default void succeeded(Route route) {}
   default void optionalBackoff(String code, java.time.Duration retryAfter) {}
   default void sent(Route route, String resource) {}
   default void excluded() {}

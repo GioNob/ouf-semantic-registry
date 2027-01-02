@@ -15,6 +15,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 @Component
+@org.springframework.core.annotation.Order(org.springframework.core.Ordered.HIGHEST_PRECEDENCE)
 public final class RequestObservabilityFilter extends OncePerRequestFilter {
   public static final String CORRELATION_HEADER = "X-Correlation-Id";
   public static final String CORRELATION_ATTRIBUTE = "ouf.correlationId";
@@ -29,6 +30,7 @@ public final class RequestObservabilityFilter extends OncePerRequestFilter {
   @Override
   protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
       FilterChain chain) throws ServletException, IOException {
+    long started = System.nanoTime();
     String supplied = request.getHeader(CORRELATION_HEADER);
     String correlationId = supplied != null && supplied.matches(SAFE_ID)
         ? supplied : UUID.randomUUID().toString();
@@ -37,7 +39,7 @@ public final class RequestObservabilityFilter extends OncePerRequestFilter {
     Timer.Sample sample = Timer.start(meters);
     MDC.put("correlationId", correlationId);
     try {
-      chain.doFilter(request, response);
+      OwnerResponse.handle(request, response, chain, started);
     } finally {
       long durationNanos = sample.stop(Timer.builder("ouf.semantic.http.requests")
           .description("Bounded-cardinality Semantic Registry HTTP request latency")

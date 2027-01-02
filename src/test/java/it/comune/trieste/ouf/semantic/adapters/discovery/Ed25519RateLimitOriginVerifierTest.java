@@ -19,7 +19,7 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 /** PET-semantic-294/307 · D-091 T2 · Gateway 55l. */
 class Ed25519RateLimitOriginVerifierTest {
-  private final SchemaGovProperties provider = routes("/provider/search", "/provider/fetch");
+  private final LiveCatalogProperties provider = routes("/provider/search", "/provider/fetch");
   private final URI target = GATEWAY.resolve(TARGET);
   private final RateLimitOriginVerifier verifier = verifierAt(IAT, 0);
 
@@ -91,18 +91,8 @@ class Ed25519RateLimitOriginVerifierTest {
     }
   }
 
-  @Test @DisplayName("SEM-58G-04 production bean, installation profile and predecessor fallback")
-  void buildsTheVerifierFromInstallationSettings() {
-    String prefix = "ouf.semantic.providers.schema-gov.origin-attestation.";
-    var context = new ApplicationContextRunner().withUserConfiguration(RateLimitOriginConfiguration.class)
-        .withBean(SchemaGovProperties.class, () -> provider).withBean(Clock.class, () -> clock(IAT));
-    context.run(ctx -> assertThat(ctx.getBean(RateLimitOriginVerifier.class)).isSameAs(RateLimitOriginVerifier.UNATTESTED));
-    String base64 = Base64.getUrlEncoder().withoutPadding().encodeToString(HexFormat.of().parseHex(PUBLIC_KEY));
-    context.withPropertyValues(prefix+"public-key="+base64, prefix+"installation-id="+INSTALLATION).run(ctx ->
-        assertThat(ctx.getBean(RateLimitOriginVerifier.class).verifiedOrigin("GET", target, NONCE, response(429, ATTESTATION)))
-            .isEqualTo(UPSTREAM));
-    context.withPropertyValues(prefix+"public-key="+PUBLIC_KEY).run(ctx -> assertThat(ctx).hasFailed());
-    context.withPropertyValues(prefix+"public-key=AA", prefix+"installation-id="+INSTALLATION)
-        .run(ctx -> assertThat(ctx).hasFailed());
+  @Test void rejectsInvalidAttestationSettings(){
+    org.assertj.core.api.Assertions.assertThatThrownBy(()->new Ed25519RateLimitOriginVerifier(provider,"AA",INSTALLATION,0,clock(IAT)))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 }

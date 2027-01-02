@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
+import it.comune.trieste.ouf.semantic.application.DiscoveryFixtures;
+
 import static it.comune.trieste.ouf.semantic.application.TableDiscovery.*;
 import static org.assertj.core.api.Assertions.*;
 
@@ -24,9 +26,9 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 @SpringBootTest(properties = {"ouf.semantic.review-batch.enabled=true", "ouf.semantic.discovery-worker.enabled=false",
-    "ouf.semantic.providers.schema-gov.enabled=false", "ouf.authorization.ths.public-origin=https://ths.example.test"})
+    "ouf.semantic.providers.catalogs=", "ouf.authorization.ths.public-origin=https://ths.example.test"})
 @Import(TableDiscoveryRuntimeTest.Fixture.class)
-class TableDiscoveryRuntimeTest {
+class TableDiscoveryRuntimeTest extends it.comune.trieste.ouf.semantic.IsolatedDiscoveryContext {
   private static final String CLV = OntopiaSnapshot.ONTO + "CLV/dt6-" + UUID.randomUUID() + "/";
   private static final String SCHOOL = OntopiaSnapshot.ONTO + "School/";
   private static final String ROW_CLASS = SCHOOL + "Sede";
@@ -38,6 +40,7 @@ class TableDiscoveryRuntimeTest {
   private static final Profile PROFILE = new Profile("school-profile", 1, "table:0", "a".repeat(64), "c".repeat(64));
   private static final CurrentContext CURRENT = new CurrentContext(PROFILE.profileDigest(), CATALOG, ROW_CLASS);
 
+  @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryService frameService;
   @Autowired JdbcClient db;
   @Autowired ObjectMapper json;
   @Autowired OntopiaMirrorProvider mirror;
@@ -93,12 +96,16 @@ class TableDiscoveryRuntimeTest {
     var catalog = assessments.assess(ACTOR, AUTHORITY, () -> AUTHORITY, catalogRequest,
         context(29, DataType.STRING, catalogHash, new CatalogMembership(1, List.of())));
     assertThat(catalog.verdict()).isEqualTo(Verdict.FIT);
-    var reused = commands.adoptAssessed(ACTOR, key(), analysis, catalog.assessRef(),
+    var historicalKey = key();
+    var reused = commands.adoptAssessed(ACTOR, historicalKey, analysis, catalog.assessRef(),
         new CurrentContext(PROFILE.profileDigest(), catalogHash, ROW_CLASS), AUTHORITY, () -> AUTHORITY);
     assertThat(reused).containsEntry("requestId", null).containsEntry("candidateId", null)
         .containsEntry("status", "ACTIVE").containsEntry("origin", "PUBLISHED").containsEntry("semanticVersion", "1.0.0")
         .containsEntry("revisionId", revision.toString())
         .containsEntry("publicationSetId", published.toString());
+    assertThat(commands.receipt(ACTOR.tenantId(), ACTOR.subjectId(), historicalKey))
+        .containsEntry("result", reused);
+    assertThat(reused).containsKeys("receiptSemantics", "runtimeAuthorityIssued", "notReleaseAcceptance");
     String activeKey = key();
     var activeAdoption = adopt(analysis, to29, activeKey);
     assertThat(activeAdoption).containsEntry("origin", "PUBLISHED");
@@ -109,6 +116,260 @@ class TableDiscoveryRuntimeTest {
     governance.lifecycle(revision, "DEPRECATED", ACTOR.subjectId(), "HUMAN", "fixture", analysis);
     assertThatThrownBy(() -> adopt(analysis, to29, activeKey)).hasMessage(STALE);
     assertThat(commands.receipt(ACTOR.tenantId(), ACTOR.subjectId(), activeKey)).containsEntry("result", activeAdoption);
+  }
+
+  @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
+
+  @Test void typedAndTextualReceiptsAreDistinctAndReconciled() throws Exception {
+    var member = importProperty("int");
+    UUID set = publish(member.revision(),key());
+    var pins = org.mockito.Mockito.mock(RowModelPins.class);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("release",set,"sha256:"+CATALOG),ontology.generation());
+    var vector = json.readTree(Files.readAllBytes(java.nio.file.Path.of("contracts/ouf.csv-reader-proofs.v1/01.json")));
+    var selected = DiscoveryFixtures.typed(view,ontology,"sha256:"+OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8)),
+        vector.get("transport"));
+    var profile = new Profile(key(),1,"table:0",PROFILE.schemaHash(),PROFILE.profileDigest());
+    org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(selected);
+    org.mockito.Mockito.when(pins.current(ACTOR.tenantId())).thenReturn(view);
+    var dynamic = new DiscoveryAssessmentService(db,json,new ReviewBatchProperties(true,10,
+        java.time.Duration.ofHours(1),1024),ontology,rdf);
+    dynamic.configure(transactions,Optional.of(pins));
+    var batch = OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    var candidate = new CandidateRef(null,null,member.revision());
+    var receipts = new ArrayList<Assessment>();
+    for (String id : List.of("IDENTITY","INTEGER_V1")) {
+      boolean typed = id.equals("INTEGER_V1");
+      var args = json.createObjectNode();
+      if (typed) args.set("proofHash",vector.get("proofHash"));
+      var request = new AssessRequest(batch,1L,candidate,new Target(0,ROW_CLASS,List.of(member.iri()),new Transform(id,1,args)));
+      var type = typed ? DataType.INTEGER : DataType.STRING;
+      var target = new TargetProfile(0,ROW_CLASS,type,3L,0L,null);
+      var fields = new TreeMap<String,Object>(Map.of("ordinal",0,"subjectRef",ROW_CLASS,"dataType",type,
+          "nonNullCount",3,"invalidCount",0));
+      var context = new AssessContext(profile,CATALOG,ROW_CLASS,OntopiaSnapshot.sha256(json.writeValueAsBytes(fields)),target,null,null);
+      var receipt = dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context);
+      assertThat(dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context)).isEqualTo(receipt);
+      if (typed) {
+        assertThat(db.sql("select expected_revision from ouf_sem.csv_reader_practice where pin_hash=:pin")
+            .param("pin",selected.pinHash()).query(Long.class).single()).isEqualTo(1L);
+        var foreign = new AssessRequest(batch,2L,candidate,request.target());
+        assertThatThrownBy(() -> dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,foreign,context)).hasMessage(STALE);
+        // The revision is fixed for the whole practice: an expired receipt must give way, more than once.
+        for (int round=0; round<2; round++) {
+          var previous = receipt;
+          db.sql("alter table ouf_sem.discovery_assessment disable trigger user").update();
+          db.sql("update ouf_sem.discovery_assessment set expires_at=clock_timestamp()-interval '1 second' where analysis_id=:a")
+              .param("a",batch).update();
+          db.sql("alter table ouf_sem.discovery_assessment enable trigger user").update();
+          Callable<Assessment> again = () -> dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context);
+          try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(again);
+            var second = pool.submit(again);
+            receipt = first.get(20,TimeUnit.SECONDS);
+            assertThat(second.get(20,TimeUnit.SECONDS)).isEqualTo(receipt);
+          }
+          assertThat(receipt.assessRef()).isNotEqualTo(previous.assessRef());
+          assertThat(receipt.expiresAt()).isAfter(java.time.Instant.now());
+          assertThat(again.call()).isEqualTo(receipt);
+        }
+        // A permission changed after the verification: the same question gets a new receipt at once.
+        var earlier = receipt;
+        var changed = new DiscoveryAssessmentService.AuthorityGeneration(AUTHORITY.bundleId(),AUTHORITY.version()+1,
+            "b".repeat(64));
+        Callable<Assessment> renewed = () -> dynamic.assess(ACTOR,changed,() -> changed,request,context);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+          var first = pool.submit(renewed);
+          var second = pool.submit(renewed);
+          receipt = first.get(20,TimeUnit.SECONDS);
+          assertThat(second.get(20,TimeUnit.SECONDS)).isEqualTo(receipt);
+        }
+        assertThat(receipt.assessRef()).isNotEqualTo(earlier.assessRef());
+        assertThat(renewed.call()).isEqualTo(receipt);
+        assertThatThrownBy(() -> dynamic.assess(ACTOR,AUTHORITY,() -> changed,request,context)).hasMessage(STALE);
+      }
+      receipts.add(receipt);
+    }
+    assertThat(receipts.getLast().verdict()).isEqualTo(Verdict.FIT);
+    assertThat(receipts.getFirst().bindingHash()).isNotEqualTo(receipts.getLast().bindingHash());
+    assertThat(receipts.getFirst().assessRef()).isNotEqualTo(receipts.getLast().assessRef());
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.CsvSource({"ouf.csv-reader-proofs.v1,DATE_ISO_V1,0","ouf.csv-reader-proofs.v2,DATE_ISO_V1,0",
+      "ouf.csv-reader-proofs.v2,DATE_DMY_V1,0","ouf.csv-reader-proofs.v3,DATE_DMY_V1,1"})
+  void aDayInAUnionOfDatatypesGetsAReceiptThatAnEarlierRefusalNeverBlocks(String contract, String reader, int invalid) throws Exception {
+    var member = importRange("[ <http://www.w3.org/2002/07/owl#unionOf> (<%1$sdate> <%1$sdateTime> <%1$stime>) ]"
+        .formatted("http://www.w3.org/2001/XMLSchema#"));
+    UUID set = publish(member.revision(),key());
+    var pins = org.mockito.Mockito.mock(RowModelPins.class);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("release",set,"sha256:"+CATALOG),ontology.generation());
+    var transport = json.createObjectNode().put("contract",contract);
+    var column = transport.putArray("columns").addObject().put("nonNullCount",120).put("columnHash","sha256:"+"e".repeat(64));
+    var proof = column.putObject(reader).put("validCount",120-invalid).put("invalidCount",invalid);
+    if (reader.equals("DATE_DMY_V1")) proof.put("ambiguousCount",invalid > 0 ? 0 : 120);
+    if (invalid > 0) column.put("partial",true);
+    String pin = "sha256:"+OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    // Without the automatic rules the outcome is still the one of the earlier version, under the same pin.
+    var before = DiscoveryFixtures.typed(view,ontology,pin,transport);
+    var after = DiscoveryFixtures.typed(view,new TableOntology(mirror,true,Map.of()),pin,transport);
+    var profile = new Profile(key(),1,"table:0",PROFILE.schemaHash(),PROFILE.profileDigest());
+    org.mockito.Mockito.when(pins.current(ACTOR.tenantId())).thenReturn(view);
+    var dynamic = new DiscoveryAssessmentService(db,json,new ReviewBatchProperties(true,10,
+        java.time.Duration.ofHours(1),1024),ontology,rdf);
+    dynamic.configure(transactions,Optional.of(pins));
+    var batch = OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    var args = json.createObjectNode().put("proofHash",DiscoveryFixtures.digest(before));
+    var request = new AssessRequest(batch,1L,new CandidateRef(null,null,member.revision()),
+        new Target(0,ROW_CLASS,List.of(member.iri()),new Transform(reader,1,args)));
+    var target = new TargetProfile(0,ROW_CLASS,DataType.DATE,120L,(long)invalid,null);
+    var fields = new TreeMap<String,Object>(Map.of("ordinal",0,"subjectRef",ROW_CLASS,"dataType",DataType.DATE,
+        "nonNullCount",120,"invalidCount",invalid));
+    var context = new AssessContext(profile,CATALOG,ROW_CLASS,OntopiaSnapshot.sha256(json.writeValueAsBytes(fields)),target,null,null);
+    var receipts = new ArrayList<Assessment>();
+    for (var selected : List.of(before,after,before,after)) {
+      org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(selected);
+      receipts.add(dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context));
+    }
+    assertThat(receipts.subList(2,4)).isEqualTo(receipts.subList(0,2));
+    assertThat(receipts).extracting(Assessment::verdict).startsWith(Verdict.INSUFFICIENT_EVIDENCE,Verdict.FIT);
+    assertThat(receipts.subList(0,2)).extracting(r -> db.sql("select binding->>'rules' from ouf_sem.discovery_assessment where assess_ref=:ref")
+        .param("ref",r.assessRef()).query(String.class).single())
+        .containsExactly("d129-assess-csv-typed-v1","d129-assess-csv-typed-v2");
+    var adopter = new ProposalCommandService(db,json,null,null,governance,interchange,null,null,null,null,null,dynamic);
+    adopter.assessmentTransactions(transactions);
+    var current = new CurrentContext(profile.profileDigest(),CATALOG,ROW_CLASS);
+    assertThat(adopter.adoptAssessed(ACTOR,key(),batch,receipts.get(1).assessRef(),current,AUTHORITY,() -> AUTHORITY))
+        .containsEntry("revisionId",member.revision().toString()).containsEntry("status","ACTIVE");
+    // The verified union is read only with the rules that admitted it.
+    org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(before);
+    assertThatThrownBy(() -> adopter.adoptAssessed(ACTOR,key(),batch,receipts.get(1).assessRef(),current,AUTHORITY,() -> AUTHORITY))
+        .hasMessage(STALE);
+  }
+
+  @Test void textInAnAddressRangeGetsAReceiptThatAnEarlierRefusalNeverBlocks() throws Exception {
+    var member = importRange("<http://www.w3.org/2001/XMLSchema#anyURI>");
+    UUID set = publish(member.revision(),key());
+    var pins = DiscoveryFixtures.livePins();
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("release",set,"sha256:"+CATALOG),ontology.generation());
+    var transport = json.createObjectNode();
+    transport.putArray("columns");
+    String pin = "sha256:"+OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    var before = DiscoveryFixtures.typed(view,ontology,pin,transport);
+    var after = DiscoveryFixtures.typed(view,new TableOntology(mirror,true,Map.of()),pin,transport);
+    var profile = new Profile(key(),1,"table:0",PROFILE.schemaHash(),PROFILE.profileDigest());
+    org.mockito.Mockito.when(pins.current(ACTOR.tenantId())).thenReturn(view);
+    var dynamic = new DiscoveryAssessmentService(db,json,new ReviewBatchProperties(true,10,
+        java.time.Duration.ofHours(1),1024),ontology,rdf);
+    dynamic.configure(transactions,Optional.of(pins));
+    var batch = OntopiaSnapshot.sha256(key().getBytes(StandardCharsets.UTF_8));
+    var request = new AssessRequest(batch,1L,new CandidateRef(null,null,member.revision()),
+        new Target(0,ROW_CLASS,List.of(member.iri()),new Transform("IDENTITY",1,json.createObjectNode())));
+    var target = new TargetProfile(0,ROW_CLASS,DataType.STRING,120L,0L,null);
+    var fields = new TreeMap<String,Object>(Map.of("ordinal",0,"subjectRef",ROW_CLASS,"dataType",DataType.STRING,
+        "nonNullCount",120,"invalidCount",0));
+    var context = new AssessContext(profile,CATALOG,ROW_CLASS,OntopiaSnapshot.sha256(json.writeValueAsBytes(fields)),target,null,null);
+    var receipts = new ArrayList<Assessment>();
+    for (var selected : List.of(before,after,before,after)) {
+      org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(selected);
+      receipts.add(dynamic.assess(ACTOR,AUTHORITY,() -> AUTHORITY,request,context));
+    }
+    assertThat(receipts.subList(2,4)).isEqualTo(receipts.subList(0,2));
+    assertThat(receipts).extracting(Assessment::verdict).startsWith(Verdict.INCOMPATIBLE,Verdict.FIT);
+    assertThat(receipts.get(1).evidence()).extracting(Evidence::code).contains("TEXT_IN_ANY_URI");
+    assertThat(receipts.subList(0,2)).extracting(r -> db.sql("select binding->>'rules' from ouf_sem.discovery_assessment where assess_ref=:ref")
+        .param("ref",r.assessRef()).query(String.class).single())
+        .containsExactly("d129-assess-v2","d129-assess-v8");
+    var adopter = new ProposalCommandService(db,json,null,null,governance,interchange,null,null,null,null,null,dynamic);
+    adopter.assessmentTransactions(transactions);
+    var current = new CurrentContext(profile.profileDigest(),CATALOG,ROW_CLASS);
+    assertThat(adopter.adoptAssessed(ACTOR,key(),batch,receipts.get(1).assessRef(),current,AUTHORITY,() -> AUTHORITY))
+        .containsEntry("revisionId",member.revision().toString()).containsEntry("status","ACTIVE");
+    // The receipt is read only with the rules that admitted it.
+    org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(),profile,CATALOG)).thenReturn(before);
+    assertThatThrownBy(() -> adopter.adoptAssessed(ACTOR,key(),batch,receipts.get(1).assessRef(),current,AUTHORITY,() -> AUTHORITY))
+        .hasMessage(STALE);
+  }
+
+  @Test void manifestMembershipAndStableAssessmentUnderContention() throws Exception {
+    var member = importProperty();
+    var other = importProperty();
+    assertThat(assessments.rowClasses(new RowClassesRequest(key(), PROFILE, CATALOG,
+        new ProfileSummary(1L, List.of(new Column(0, "Region", DataType.STRING, 1L))), List.of()))
+        .catalogHash()).isNull();
+    String analysis = "a".repeat(64);
+    publish(member.revision(), key());
+    String iri = CLV + "Region";
+    var cls = seed(ontology.csvCandidate(iri,"CLASS"), "Regione");
+    var adoptedClass = commands.adopt(ACTOR,key(),cls.requestId(),cls.candidateId());
+    UUID classRevision = UUID.fromString(adoptedClass.get("revisionId").toString());
+    UUID set = publish(classRevision, key());
+    publish(other.revision(), key());
+    var pins = org.mockito.Mockito.mock(RowModelPins.class);
+    var view = new RowModelCatalog.View(new RowModelCatalog.Catalog("release", set, "sha256:" + CATALOG), ontology.generation());
+    var selected = new RowModelPins.Selection(view, ontology, "sha256:" + "f".repeat(64));
+    var profile = new Profile(key(), 1, "table:0", PROFILE.schemaHash(), PROFILE.profileDigest());
+    org.mockito.Mockito.when(pins.discovery(ACTOR.tenantId(), profile, CATALOG)).thenReturn(selected);
+    org.mockito.Mockito.when(pins.current(ACTOR.tenantId())).thenReturn(view);
+    var dynamic = new DiscoveryAssessmentService(db, json, new ReviewBatchProperties(true, 10,
+        java.time.Duration.ofHours(1), 1024), ontology, rdf);
+    dynamic.configure(transactions, Optional.of(pins));
+    var target = new TargetProfile(0, ROW_CLASS, DataType.STRING, 2L, 0L, null);
+    var digest = OntopiaSnapshot.sha256(("{\"dataType\":\"STRING\",\"invalidCount\":0,\"nonNullCount\":2,"
+        + "\"ordinal\":0,\"subjectRef\":\"" + ROW_CLASS + "\"}").getBytes(StandardCharsets.UTF_8));
+    var context = new AssessContext(profile, CATALOG, ROW_CLASS, digest, target, null, null);
+    var transform = new Transform("IDENTITY", 1, json.createObjectNode());
+    var request = new AssessRequest(analysis, 1L, new CandidateRef(null, null, member.revision()),
+        new Target(0, ROW_CLASS, List.of(member.iri()), transform));
+    Callable<Assessment> work = () -> dynamic.assess(ACTOR, AUTHORITY, () -> AUTHORITY, request, context);
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var first = pool.submit(work);
+      var second = pool.submit(work);
+      var receipt = first.get(20, TimeUnit.SECONDS);
+      assertThat(receipt.verdict()).isEqualTo(Verdict.FIT);
+      assertThat(second.get(20, TimeUnit.SECONDS)).isEqualTo(receipt);
+      assertThat(work.call()).isEqualTo(receipt);
+    }
+    var adopter = new ProposalCommandService(db, json, null, null, governance, interchange, null, null,
+        null, null, null, dynamic);
+    adopter.assessmentTransactions(transactions);
+    var fit = work.call();
+    var current = new CurrentContext(profile.profileDigest(), CATALOG, ROW_CLASS);
+    String command = key();
+    var adopted = adopter.adoptAssessed(ACTOR, command, analysis, fit.assessRef(), current, AUTHORITY, () -> AUTHORITY);
+    assertThat(adopted).containsEntry("origin", "PUBLISHED").containsEntry("targetOrdinal", 0)
+        .containsEntry("bindingHash", fit.bindingHash()).containsEntry("publicationSetId", set.toString()).hasSize(13);
+    var reconciled = adopter.receipt(ACTOR.tenantId(), ACTOR.subjectId(), command);
+    assertThat(reconciled).containsEntry("operation", "ADOPT").containsEntry("result", adopted)
+        .containsEntry("historicalSnapshot", true).containsEntry("ownerStateMustBeRechecked", true);
+    var stored = db.sql("""
+        select result_json::text from ouf_sem.proposal_command_receipt
+        where tenant_id=:tenant and principal_id=:principal and idempotency_key=:key
+        """).param("tenant", ACTOR.tenantId()).param("principal", ACTOR.subjectId()).param("key", command)
+        .query(String.class).single();
+    assertThat(json.readTree(stored).size()).isEqualTo(16);
+    assertThat(adopter.adoptAssessed(ACTOR, command, analysis, fit.assessRef(), current, AUTHORITY, () -> AUTHORITY))
+        .isEqualTo(adopted);
+    var changed = new AssessRequest(analysis, 1L, request.candidate(), new Target(0, ROW_CLASS,
+        request.target().path(), new Transform("identity", 1, json.createObjectNode())));
+    assertThatThrownBy(() -> dynamic.assess(ACTOR, AUTHORITY, () -> AUTHORITY, changed, context))
+        .hasMessage("IDEMPOTENCY_KEY_REUSE");
+    var foreign = new AssessRequest(analysis, 1L, new CandidateRef(null, null, other.revision()),
+        new Target(0, ROW_CLASS, List.of(other.iri()), transform));
+    assertThatThrownBy(() -> dynamic.assess(ACTOR, AUTHORITY, () -> AUTHORITY, foreign, context))
+        .hasMessage("SEM_ASSESS_PUBLISHED_TERM_NOT_FOUND");
+    var reads = new SemanticReadService(db, json, 262144);
+    var exact = reads.exact(member.iri(), member.revision(), set);
+    assertThat(json.valueToTree(exact).properties()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder(
+        "semanticId", "semanticVersion", "revisionId", "publicationSetId", "artifactType", "status");
+    assertThatThrownBy(() -> reads.exact(other.iri(), other.revision(), set)).isInstanceOf(NoSuchElementException.class);
+    var published = dynamic.rowClasses(ACTOR, new RowClassesRequest(analysis, profile, CATALOG,
+        new ProfileSummary(2L, List.of(new Column(0, "Region", DataType.STRING, 2L))), List.of()));
+    assertThat(published.candidates()).anyMatch(c -> new PublicationRef(iri, "1.0.0", classRevision, set)
+        .equals(c.publicationRef()));
+    var classes = dynamic.rowClasses(ACTOR, new RowClassesRequest(analysis, profile, CATALOG,
+        new ProfileSummary(2L, List.of(new Column(0, "Sede", DataType.STRING, 2L))), List.of(ROW_CLASS)));
+    assertThat(classes.catalogHash()).isEqualTo(CATALOG);
+    assertThat(classes.candidates()).anyMatch(c -> c.classRef().equals(ROW_CLASS) && c.publicationRef() == null);
   }
 
   @Test void activeTermOutsideCatalogCannotReceiveAnAssessment() {
@@ -235,18 +496,31 @@ class TableDiscoveryRuntimeTest {
 
   private record ImportedProperty(UUID revision, String iri) {}
 
-  private ImportedProperty importProperty() {
+  private ImportedProperty importProperty() { return importProperty("string"); }
+
+  private ImportedProperty importProperty(String datatype) {
+    return importRange("<http://www.w3.org/2001/XMLSchema#"+datatype+">");
+  }
+
+  private ImportedProperty importRange(String range) {
     String namespace = "https://example.test/imported/";
     String local = "property-" + key();
     String iri = namespace + local;
     byte[] turtle = """
         <%s> a <http://www.w3.org/2002/07/owl#DatatypeProperty> ;
           <http://www.w3.org/2000/01/rdf-schema#domain> <%s> ;
-          <http://www.w3.org/2000/01/rdf-schema#range> <http://www.w3.org/2001/XMLSchema#string> .
-        """.formatted(iri, ROW_CLASS).getBytes(StandardCharsets.UTF_8);
+          <http://www.w3.org/2000/01/rdf-schema#range> %s .
+        """.formatted(iri, ROW_CLASS, range).getBytes(StandardCharsets.UTF_8);
     var draft = interchange.importDraft(iri, "PROPERTY", namespace, local, "owner", "authority", "1.0.0",
         "text/turtle", turtle, ACTOR.subjectId());
-    return new ImportedProperty((UUID) draft.get("revisionId"), iri);
+    return new ImportedProperty(labelImportedFixture(draft), iri);
+  }
+
+  private UUID labelImportedFixture(Map<String,Object> draft) {
+    var revision = (UUID) draft.get("revisionId");
+    db.sql("update ouf_sem.artifact_revision set label_json = '{\"it\": \"Termine di prova\"}' where revision_id = ?")
+        .param(revision).update();
+    return revision;
   }
 
   private Map<String,Object> adopt(String analysis, Assessment receipt, String key) {
@@ -254,23 +528,24 @@ class TableDiscoveryRuntimeTest {
   }
 
   private CandidateRef seed(String search, String localName) {
-    UUID request = UUID.randomUUID(), candidate = UUID.randomUUID();
     var term = mirror.search(new Query("PROPERTY", search, List.of("it"))).stream()
         .filter(result -> result.canonicalUri().equals(CLV + localName)).findFirst().orElseThrow();
-    db.sql("""
-        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject)
-        values(:request,'PROPERTY',:intent,'SUCCEEDED',:scope)
-        """).param("request", request).param("intent", "source ordinal 26: " + search)
-        .param("scope", SemanticDiscoveryDelegation.jobSubject(ACTOR,json)).update();
+    return seed(term,search);
+  }
+
+  private CandidateRef seed(it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Candidate term, String search) {
+    UUID request = UUID.randomUUID(), candidate = UUID.randomUUID();
+    DiscoveryFixtures.completed(db,frameService,request,term.artifactType(),search,SemanticDiscoveryDelegation.jobSubject(ACTOR,json));
     db.sql("""
         insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,
-          artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,ontology_rdf,ontology_sha256,expires_at)
-        values(:candidate,:request,:provider,:iri,:source,'PROPERTY','HIGH',1,'{}',:hash,:media,:bytes,:ontology,:companion,
-          clock_timestamp()+interval '1 hour')
+          artifact_type,provider_trust,score,normalized_payload,content_hash,media_type,content_bytes,ontology_rdf,ontology_sha256,expires_at,discovery_labels)
+        values(:candidate,:request,:provider,:iri,:source,:kind,'HIGH',1,'{}',:hash,:media,:bytes,:ontology,:companion,
+          clock_timestamp()+interval '1 hour',cast(:labels as jsonb))
         """).param("candidate", candidate).param("request", request).param("provider", mirror.providerId())
         .param("iri", term.canonicalUri()).param("source", term.sourceLocation()).param("hash", OntopiaSnapshot.sha256(term.content()))
         .param("media", term.mediaType()).param("bytes", term.content()).param("ontology", term.ontologyProvenance())
-        .param("companion", OntopiaSnapshot.sha256(term.ontologyProvenance())).update();
+        .param("companion", OntopiaSnapshot.sha256(term.ontologyProvenance())).param("kind",term.artifactType())
+        .param("labels",json.valueToTree(term.labels()).toString()).update();
     return new CandidateRef(request, candidate, null);
   }
 
@@ -285,7 +560,10 @@ class TableDiscoveryRuntimeTest {
   static class Fixture {
     @Bean @Primary OntopiaMirrorProvider tableMirror() throws Exception {
       try (var in = Objects.requireNonNull(getClass().getResourceAsStream("/discovery/ontopia/schools-index-v1.ttl"))) {
-        String metadata = "\nclv:coordinateSystem <http://purl.org/dc/terms/publisher> <https://example.test/ontology-owner> .\n";
+        String metadata = """
+            clv:coordinateSystem <http://purl.org/dc/terms/publisher> <https://example.test/ontology-owner> .
+            clv:Region <http://purl.org/dc/terms/publisher> <https://example.test/ontology-owner> .
+            """;
         byte[] turtle = (new String(in.readAllBytes(), StandardCharsets.UTF_8)
             .replace(OntopiaSnapshot.ONTO + "CLV/", CLV) + metadata).getBytes(StandardCharsets.UTF_8);
         var temp = Files.createTempDirectory("d129-ontopia");
@@ -296,10 +574,7 @@ class TableDiscoveryRuntimeTest {
           OntopiaSnapshotBuilder.write(build, dir);
           return OntopiaMirrorProviderTest.provider(dir, OntopiaMirrorProviderTest.manifestPin(dir), OntopiaSnapshot.ONTO);
         } finally {
-          Files.deleteIfExists(dir.resolve(OntopiaSnapshot.ARTIFACT));
-          Files.deleteIfExists(dir.resolve(OntopiaSnapshot.MANIFEST));
-          Files.deleteIfExists(dir);
-          Files.deleteIfExists(temp);
+          org.springframework.util.FileSystemUtils.deleteRecursively(temp);
         }
       }
     }

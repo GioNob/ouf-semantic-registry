@@ -3,6 +3,77 @@ info:
   title: OUF Semantic Registry API
   version: 1.0.0
 paths:
+  /api/semantic/v1/ontopia/publication:
+    get:
+      operationId: getOntopiaPublication
+      description: Requires ouf.semantic.read. Reports the configured mirror and ontology namespaces.
+      security: [{bearerAuth: []}]
+      responses:
+        '200':
+          description: Current publication or loader state
+          headers:
+            Cache-Control: {required: true, schema: {const: no-store}}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  incidentOpen:
+                    type: boolean
+                    description: Open for a prolonged reservation, an abnormal loss or terms retained in the current release.
+                oneOf:
+                  - properties:
+                      status: {enum: [DISABLED, PENDING]}
+                  - required: [reason, retryAt]
+                    properties:
+                      status: {const: WAITING}
+                      reason: {enum: [CATALOG_PAUSED, PUBLICATION_PAUSED]}
+                      retryAt: {type: string, format: date-time}
+                  - required: [reason]
+                    properties:
+                      status: {const: REJECTED}
+                      retryAt: {type: string, format: date-time}
+                      reason: {enum: [CATALOG_REJECTED, RETRY_EXHAUSTED, ONTOPIA_SCOPE_CHANGED,
+                        ONTOPIA_SUPERSEDED, ONTOPIA_EMPTY_SCOPE, ONTOPIA_NOT_VERIFIED, ONTOPIA_PIN_CHANGED,
+                        ONTOPIA_AMBIGUOUS_IDENTITY, ONTOPIA_REMOVAL_UNPROVEN, ONTOPIA_ABNORMAL_LOSS, ONTOPIA_REJECTED]}
+                  - required: [commit, manifestSha256, classes, properties, relations, excluded]
+                    properties:
+                      status: {const: PUBLISHED}
+                      commit: {type: string, pattern: '^[0-9a-f]{40}$'}
+                      manifestSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+                      classes: {type: integer, minimum: 0}
+                      properties: {type: integer, minimum: 0}
+                      relations: {type: integer, minimum: 0}
+                      retainedTruncated: {type: boolean}
+                      retained:
+                        description: Active revisions kept from earlier copies, ordered by consumer count then IRI. Absent when resolved.
+                        type: array
+                        maxItems: 10000
+                        items:
+                          type: object
+                          required: [iri, name, reason, revisionId, manifestSha256, sourceLocation, fileSha256]
+                          properties:
+                            iri: {type: string}
+                            name: {type: string}
+                            reason: {type: string}
+                            revisionId: {type: string, format: uuid}
+                            manifestSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+                            sourceLocation: {type: string}
+                            fileSha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+                      excluded:
+                        description: All exclusions and conflicts in IRI order, omitting terms removed from the mirror.
+                        type: array
+                        maxItems: 10000
+                        items:
+                          type: object
+                          required: [iri, reason]
+                          properties:
+                            iri: {type: string}
+                            reason: {type: string}
+        '401': {description: Bearer token required}
+        '403': {description: Catalog read denied}
+        '503': {description: Complete exclusion list exceeds the response limit}
   /api/semantic/v1/artifacts:
     post:
       operationId: createSemanticArtifact
@@ -220,6 +291,11 @@ paths:
   /api/internal/v1/semantic/discovery/request:
     post:
       operationId: requestDelegatedSemanticDiscovery
+      description: >
+        Live discovery requires termsOrigin MCP_ONBOARDING_METADATA_V1 on the signed
+        Gateway receipt. MCP and Onboarding must verify both lists against row data
+        before attestation. Arguments cannot assert provenance. Without proof or when
+        the lists exceed 48 UTF-16 units combined, only local sources are eligible.
       x-ouf-mcp-capability: ouf.semantic.discovery
       requestBody:
         required: true
@@ -241,6 +317,8 @@ paths:
                     idempotencyKey: {type: string, minLength: 16, maxLength: 128}
                     rowClass: {type: string, maxLength: 512}
                     sampleValues: {type: array, maxItems: 8, items: {type: string, maxLength: 128}}
+                    meaningTerms: {type: array, maxItems: 3, items: {type: string, minLength: 2, maxLength: 32}}
+                    classTerms: {type: array, maxItems: 3, items: {type: string, minLength: 2, maxLength: 32}}
       responses:
         '200':
           description: Current discovery job. An idempotent replay returns the current observation.
@@ -296,6 +374,234 @@ paths:
                         properties:
                           candidates: {type: array, items: {type: object}}
                           adoptableCandidateIds: {type: array, items: {type: string, format: uuid}}
+  /api/internal/v2/semantic/csv-discovery/proof:
+    post:
+      operationId: readCsvDiscoveryProof
+      x-ouf-capability: ouf.semantic.row-model.read
+      x-ouf-mcp-exposed: false
+      description: Onboarding SERVICE over mTLS through Gateway. Requires CSV external discovery V2 and remote Row Model V2. No Idempotency-Key. Maximum response 65536 bytes.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [contract, tenantId, operationId, classificationGeneration, evidenceHash, publicationSetId, state]
+              properties:
+                contract: {type: string, enum: [CsvDiscoveryProofV1]}
+                tenantId: {type: string, minLength: 1, maxLength: 256}
+                operationId: {type: string, format: uuid}
+                classificationGeneration: {type: integer, minimum: 1, maximum: 9007199254740991}
+                evidenceHash: {type: string, pattern: '^sha256:[a-f0-9]{64}$'}
+                publicationSetId: {type: string, format: uuid}
+                state: {type: string, enum: [CANDIDATE_AVAILABLE, NO_MATCH]}
+                requestId: {type: string, format: uuid}
+                candidateId: {type: string, format: uuid}
+                assessRef: {type: string, format: uuid}
+                bindingHash: {type: string, pattern: '^[a-f0-9]{64}$'}
+              oneOf:
+                - properties: {state: {enum: [CANDIDATE_AVAILABLE]}}
+                  required: [requestId, candidateId, assessRef, bindingHash]
+                - properties: {state: {enum: [NO_MATCH]}}
+                  maxProperties: 7
+      responses:
+        '200':
+          description: Closed proof with canonical request digest. See docs/TABLE_DISCOVERY.md and the Onboarding vectors.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [requestHash, complete]
+                    properties:
+                      requestHash: {type: string, pattern: '^sha256:[a-f0-9]{64}$'}
+                      complete: {type: boolean, enum: [true]}
+                  - type: object
+                    additionalProperties: false
+                    required: [requestHash, assessment, label, definition, providerName, context, analysisId]
+                    properties:
+                      requestHash: {type: string, pattern: '^sha256:[a-f0-9]{64}$'}
+                      assessment:
+                        type: object
+                        additionalProperties: false
+                        required: [verdict, assessRef, bindingHash, expiresAt, evidence, gaps, reasonCodes, terms, published]
+                        properties:
+                          verdict: {type: string, enum: [FIT]}
+                          assessRef: {type: string, format: uuid}
+                          bindingHash: {type: string, pattern: '^[a-f0-9]{64}$'}
+                          expiresAt: {type: string, format: date-time}
+                          evidence: {type: array, items: {type: object}}
+                          gaps: {type: array, maxItems: 0, items: {type: string}}
+                          reasonCodes: {type: array, maxItems: 0, items: {type: string}}
+                          terms: {type: array, minItems: 2, items: {type: object}}
+                          published: {type: [object, 'null']}
+                      label: {type: string, minLength: 1, maxLength: 90}
+                      definition: {type: string, minLength: 1, maxLength: 300}
+                      providerName: {type: string, minLength: 1, maxLength: 128}
+                      analysisId: {type: string, pattern: '^[a-f0-9]{64}$'}
+                      context:
+                        type: object
+                        additionalProperties: false
+                        required: [profileDigest, catalogHash, rowClassRef]
+                        properties:
+                          profileDigest: {type: string, pattern: '^[a-f0-9]{64}$'}
+                          catalogHash: {type: string, pattern: '^[a-f0-9]{64}$'}
+                          rowClassRef: {type: string, format: iri}
+        '400': {description: Invalid request}
+        '403': {description: Access denied or association invalid}
+        '409':
+          description: Reassess the same candidate on expiry. A changed or unprovable release requires a new authorized search.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [ASSESS_RECEIPT_EXPIRED, DISCOVERY_RELEASE_CHANGED]}
+        '413': {description: Document exceeds the byte limit}
+        '503':
+          description: Incomplete search or temporary unavailability
+          headers:
+            Retry-After: {schema: {type: integer, minimum: 1}}
+  /api/internal/v1/semantic/row-model/terms:
+    post:
+      operationId: readRowModelReleaseTerms
+      x-ouf-capability: ouf.semantic.row-model.read
+      description: Onboarding SERVICE over mTLS, remote v2 only. No Idempotency-Key. The request and response are each limited to 2 MiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [catalog, generation, terms]
+              properties:
+                catalog: {$ref: '../contracts/ouf.row-model.v2/ouf.row-model.v2.schema.json#/$defs/catalog'}
+                generation: {type: string, minLength: 1}
+                terms:
+                  type: array
+                  minItems: 1
+                  maxItems: 512
+                  uniqueItems: true
+                  description: Absolute IRIs in strictly increasing UTF-16 order.
+                  items: {type: string, format: iri, maxLength: 2048}
+      responses:
+        '200':
+          description: Active published members of the requested release in request order.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [catalog, generation, terms]
+                properties:
+                  catalog: {$ref: '../contracts/ouf.row-model.v2/ouf.row-model.v2.schema.json#/$defs/catalog'}
+                  generation: {type: string, minLength: 1}
+                  terms:
+                    type: array
+                    minItems: 1
+                    maxItems: 512
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [semanticId, semanticVersion, revisionId, publicationSetId, artifactType]
+                      properties:
+                        semanticId: {type: string, format: iri}
+                        semanticVersion: {type: string}
+                        revisionId: {type: string, format: uuid}
+                        publicationSetId: {type: string, format: uuid}
+                        artifactType: {type: string}
+        '400': {description: Invalid request or ordering}
+        '403': {description: Missing authority or disabled v2}
+        '409': {description: Catalog or generation changed}
+        '413': {description: Size limit exceeded}
+        '422':
+          description: At least one term is unavailable in this release.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {const: SEM_TERM_NOT_IN_RELEASE}
+        '503': {description: Release unavailable}
+  /api/internal/v1/semantic/row-model/families:
+    post:
+      operationId: readRowModelFamilies
+      x-ouf-capability: ouf.semantic.row-model.read
+      description: Onboarding SERVICE over mTLS, remote v2 only. No Idempotency-Key. Request and response each limited to 2 MiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [catalog, generation, terms, roots]
+              properties:
+                catalog: {$ref: '../contracts/ouf.row-model.v2/ouf.row-model.v2.schema.json#/$defs/catalog'}
+                generation: {type: string, minLength: 1}
+                terms:
+                  type: array
+                  minItems: 1
+                  maxItems: 512
+                  uniqueItems: true
+                  description: Absolute IRIs in strictly increasing UTF-16 order.
+                  items: {type: string, format: iri, maxLength: 2048}
+                roots:
+                  type: array
+                  minItems: 1
+                  maxItems: 32
+                  uniqueItems: true
+                  description: Absolute IRIs in strictly increasing UTF-16 order.
+                  items: {type: string, format: iri, maxLength: 2048}
+      responses:
+        '200':
+          description: One entry per term in request order, with reachable roots in request order.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [catalog, generation, families]
+                properties:
+                  catalog: {$ref: '../contracts/ouf.row-model.v2/ouf.row-model.v2.schema.json#/$defs/catalog'}
+                  generation: {type: string, minLength: 1}
+                  families:
+                    type: array
+                    minItems: 1
+                    maxItems: 512
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [iri, roots]
+                      properties:
+                        iri: {type: string, format: iri}
+                        roots:
+                          type: array
+                          maxItems: 32
+                          uniqueItems: true
+                          items: {type: string, format: iri}
+        '400':
+          description: Invalid request or ordering. Empty roots return ROW_ROOTS.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                properties:
+                  code: {const: ROW_ROOTS}
+        '403': {description: Missing authority or disabled v2}
+        '404': {description: Families disabled}
+        '409': {description: Catalog or generation changed}
+        '413': {description: Size limit exceeded}
+        '422': {description: SEM_TERM_NOT_IN_RELEASE}
+        '503': {description: Release unavailable}
   /api/internal/v1/semantic/discovery/row-classes:
     post:
       operationId: findSemanticRowClasses
@@ -310,7 +616,7 @@ paths:
             schema: {$ref: '../contracts/table-discovery-v1.json#/$defs/rowClassesEnvelope'}
       responses:
         '200':
-          description: Candidates in deterministic order. A recommendation is optional.
+          description: Candidates in deterministic order. In row-model v2 the response includes catalogHash and any proven publicationRef. A recommendation is optional.
           content:
             application/json:
               schema: {$ref: '../contracts/table-discovery-v1.json#/$defs/rowClassesResponse'}
@@ -325,8 +631,9 @@ paths:
       x-ouf-mcp-capability: ouf.semantic.discovery.assess
       description: >
         Stores an assessment for the exact target in the verified analysis context.
-        For termRef, TableContext.catalogMembership proves that the exact published revision
-        belongs to the catalogHash. The signed body is limited to 65536 bytes.
+        For termRef in row-model v2 the server verifies the exact revision in the publication set
+        pinned by the manifest hash. Only legacy callers send TableContext.catalogMembership.
+        The signed body is limited to 65536 bytes.
       parameters:
         - {name: X-OUF-Semantic-Discovery-Receipt, in: header, required: true, schema: {type: string}}
       requestBody:
@@ -515,6 +822,26 @@ paths:
     post: {operationId: adoptSemanticCandidate, responses: {'200': {description: Candidate adopted as draft}}}
   /api/semantic/v1/discovery/providers:
     get: {operationId: listSemanticProviders, responses: {'200': {description: Provider status}}}
+  /api/semantic/v1/operations/discovery/drain:
+    get:
+      operationId: readSemanticDiscoveryDrain
+      x-ouf-required-capability: ouf.semantic.discovery.operations.read
+      description: Requires the configured operations tenant. The digest identifies the responding instance.
+      responses:
+        '200':
+          description: Current database fence and fresh drain evidence. Do not cache.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state, generation, urgent, configurationDigest]
+                properties:
+                  state: {type: string, enum: [ACTIVE, DRAINING, DRAINED, DRAIN_FAILED]}
+                  generation: {type: integer, format: int64, minimum: 0}
+                  deadline: {type: string, format: date-time, nullable: true}
+                  urgent: {type: boolean}
+                  configurationDigest: {type: string, pattern: '^[0-9a-f]{64}$'}
+        '403': {$ref: '#/components/responses/Problem'}
   /api/semantic/v1/operations/discovery:
     get:
       operationId: readSemanticDiscoveryOperations
@@ -612,6 +939,8 @@ paths:
                   humanAuthorityRequired: {type: boolean, const: true}
         '403': {$ref: '#/components/responses/Problem'}
 components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
   responses:
     Problem:
       description: RFC 9457 problem detail
@@ -660,6 +989,25 @@ components:
       properties:
         requestId: {type: string, format: uuid}
         state: {type: string, enum: [PENDING, RUNNING, SUCCEEDED, FAILED, CANCELLED]}
+        localOnlyReason:
+          type: string
+          enum: [TERMS_ORIGIN_UNVERIFIED, LIVE_TERMS_OR_CATALOG_UNAVAILABLE, LIVE_CATALOG_NOT_CONFIGURED, LIVE_CATALOG_CONFIGURATION_INVALID]
+        continuationRequestId:
+          type: string
+          format: uuid
+          description: >
+            A separate automatic search for missing catalogs. Read its status with the
+            same authority. Each successful publication has its own immutable count,
+            candidate IDs and source evidence. Follow the link for the merged results.
+        missingProviderIds:
+          type: array
+          items: {type: string}
+          description: Catalogs unavailable or outstanding at this observation or publication.
+        catalogStates:
+          type: object
+          additionalProperties:
+            type: string
+            enum: [NEVER_SENT, SENT, ANSWERED, WAITING, REJECTED]
         completedCandidateCount:
           type: integer
           minimum: 0
@@ -686,6 +1034,7 @@ components:
         errorCode:
           type: string
           description: >
+            INTENT_INVALID rejects only the current search.
             SEM_DISCOVERY_RATE_LIMITED reports HTTP 429 with unattested origin.
             While retrying, nextAttemptAt respects both Retry-After and the durable backoff.
             Provider timeouts and transient HTTP 5xx use SEM_DISCOVERY_PROVIDER_FAILED.

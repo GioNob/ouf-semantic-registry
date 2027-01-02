@@ -1,5 +1,6 @@
 package it.comune.trieste.ouf.semantic.adapters.discovery;
 
+import it.comune.trieste.ouf.semantic.domain.DiscoveryText;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic;
 import java.nio.charset.StandardCharsets;
@@ -20,19 +21,31 @@ final class OntologyProvenance {
   private final Map<String,Optional<byte[]>> projections=new HashMap<>();
   private final int limit;
   private final Predicate<String> admitted;
-  private int namespaceExcluded;
+  private int namespaceExcluded, invalidText;
   private boolean gatewayUnavailable;
   private final DiscoveryTraffic traffic;
   OntologyProvenance(int limit, Predicate<String> admitted){this(limit,admitted,DiscoveryTraffic.NONE);}
   OntologyProvenance(int limit, Predicate<String> admitted,DiscoveryTraffic traffic){
     this.limit=limit;this.admitted=admitted;this.traffic=traffic;
   }
+  int invalidText(){return invalidText;}
   int namespaceExcluded(){return namespaceExcluded;}
 
   Description inspect(String uri,BoundedGatewayClient.Response description){
+    return inspect(uri,description,false);
+  }
+
+  Description inspectOutgoing(String uri,BoundedGatewayClient.Response description){
+    return inspect(uri,description,true);
+  }
+
+  private Description inspect(String uri,BoundedGatewayClient.Response description,boolean outgoing){
     Model model=parser.model(description.body(),description.mediaType());
     try {
+      DiscoveryText.requireRepresentable(model);
       var subject=model.getResource(uri);
+      if(outgoing && (model.isEmpty() || model.listSubjects().filterDrop(subject::equals).hasNext()))
+        throw new SafeRdfParser.UnsafeRdf("RDF_SUBJECT_MISMATCH");
       var labels=new TreeMap<String,String>();
       subject.listProperties(RDFS.label).forEachRemaining(s->{
         if(s.getObject().isLiteral()){
@@ -81,6 +94,7 @@ final class OntologyProvenance {
       var response=fetch.apply(uri);
       Model model=parser.model(response.body(),response.mediaType());
       try {
+        DiscoveryText.requireRepresentable(model);
         var lines=new TreeSet<String>();
         int count=0;
         var statements=model.getResource(uri).listProperties();
@@ -98,15 +112,19 @@ final class OntologyProvenance {
         if(!lines.isEmpty())traffic.useful(uri);
         return Optional.of(String.join("",lines).getBytes(StandardCharsets.UTF_8));
       } finally {model.close();}
-    } catch(SafeRdfParser.UnsafeRdf rejected){return Optional.empty();}
+    } catch(SafeRdfParser.UnsafeRdf rejected){
+      if("RDF_TEXT_INVALID".equals(rejected.getMessage()))invalidText++;
+      return Optional.empty();
+    }
     catch(BoundedGatewayClient.ProviderFailure failure){
-      if(failure.decision().kind()==ProviderFailurePolicy.Kind.CANCELLED || Thread.currentThread().isInterrupted())throw failure;
+      if(failure.decision().kind()==ProviderFailurePolicy.Kind.INTERRUPTED || Thread.currentThread().isInterrupted())throw failure;
       String code=failure.decision().code();
+      if(Set.of("GATEWAY_ORIGIN_VIOLATION","PROVIDER_TLS_UNPROVEN","PROVIDER_CERTIFICATE_REVOKED","PROVIDER_UNAVAILABLE","PROVIDER_TIMEOUT").contains(code))throw failure;
       if(failure.decision().kind()==ProviderFailurePolicy.Kind.TRANSIENT)
         traffic.optionalBackoff(code,failure.decision().retryAfter());
       if(code.equals("PROVIDER_HTTP_429_RETRY_AFTER_INVALID"))throw failure;
       gatewayUnavailable=failure.decision().kind()==ProviderFailurePolicy.Kind.TRANSIENT || code.startsWith("GATEWAY_")
-          || code.equals("PROVIDER_TLS_UNPROVEN") || code.equals("PROVIDER_HTTP_401") || code.equals("PROVIDER_HTTP_403");
+          || code.equals("PROVIDER_HTTP_401") || code.equals("PROVIDER_HTTP_403");
       return Optional.empty();
     }
   }

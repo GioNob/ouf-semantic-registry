@@ -34,14 +34,13 @@ public final class OntopiaGatewayFixture implements AutoCloseable {
     Duration timeout=Duration.ofSeconds(5);
     endpoint=HttpServer.create();
     try(var original=resource("POI-AP_IT.ttl");var fetched=resource("fetched/PointOfInterest.ttl")){
-      Model ontology=dataset.getNamedModel(SchemaGovProperties.HLazy.DEFAULT.graph().toString());
+      Model ontology=dataset.getNamedModel(CatalogFixture.DEFAULT.graph().toString());
       RDFDataMgr.read(ontology,original,Lang.TURTLE);
       poiBytes=fetched.readAllBytes();
       endpoint.bind(new InetSocketAddress("127.0.0.1",0),0);
       base=URI.create("http://127.0.0.1:"+endpoint.getAddress().getPort());
-      var cfg=new SchemaGovProperties(true,base,"/search","/fetch",timeout,timeout,maxBytes,5,1,
-          Duration.ofSeconds(1),1,Duration.ofSeconds(30),List.of("https://w3id.org/italia/onto/"));
-      provider=new SchemaGovProvider(cfg,gateway,json,Clock.systemUTC());
+      var cfg=CatalogFixture.config(base,"/search","/fetch",timeout,timeout,maxBytes,5,List.of("https://w3id.org/italia/onto/"));
+      provider=new LiveCatalogProvider(cfg,gateway,json,Clock.systemUTC());
       for(String name:List.of("MultiplePointOfInterest","POINameInTime","POIState","PointOfInterest","PointOfInterestCategory")){
         String uri=ONTOLOGY+"/"+name;
         serve(uri,uri.equals(POI)?poiBytes:description(ontology,uri));

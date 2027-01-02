@@ -17,33 +17,9 @@ final class ItalianDiscoveryText {
       "che","chi","i","e","o","a");
   private static final List<String> SUFFIXES=List.of("zioni","zione","mente","ita","ici","ico","ica",
       "che","chi","i","e","o","a","es","s");
-  private static final Map<String,List<String>> SYNONYMS=Map.ofEntries(
-      syn("denominazione","nome","name","legal name"),
-      syn("pec","posta elettronica certificata","certified email","email certificata"),
-      syn("email","posta elettronica","email address"),syn("mail","email"),
-      syn("sito","website","pagina web"),syn("web","website"),
-      syn("cap","codice avviamento postale","post code"),
-      syn("latitudine","lat","latitude"),syn("longitudine","long","longitude"),
-      syn("paese","country"),syn("nazione","country"),syn("comune","citta","city","municipality"),
-      syn("indirizzo","address"),syn("codice","identificativo","identifier"),
-      syn("abbinamento","attribuzione","assignment"),syn("note","nota","descrizione","description"),
-      syn("fonte","sorgente","provenienza","source"),syn("istituto","istituzione scolastica","institute"),
-      syn("scuola","istituzione scolastica","school"),syn("teatro","theatre","theater"),
-      syn("plesso","punto di erogazione"),syn("anno","year"),syn("data","date"),
-      syn("scolastico","accademico"),syn("coordinate","coordinata"),syn("sistema","system"),
-      syn("provincia","province"),syn("regione","region"),syn("direttivo","direzione","centrale"),
-      syn("categoria","tipo","tipologia"));
   private static final Pattern ACCENTS=Pattern.compile("\\p{Mn}+");
   private static final Pattern SEPARATOR=Pattern.compile("[^a-z0-9]+");
   private static final Pattern DIGITS=Pattern.compile("[0-9]+");
-  private static final Pattern DECIMAL=Pattern.compile("-?[0-9]+[.,][0-9]+");
-  private static final Pattern PERIOD=Pattern.compile("[0-9]{4}[/-][0-9]{2,4}");
-  private static final Pattern CODE=Pattern.compile("[A-Z]+:[0-9]+");
-  private static final Set<String> BOOLEAN=Set.of("SI","NO","S","N","TRUE","FALSE","0","1","Y","YES");
-
-  private static Map.Entry<String,List<String>> syn(String word,String... alternatives){
-    return Map.entry(word,List.of(alternatives));
-  }
 
   record Group(String token,List<List<String>> alternatives,double weight){}
   record Word(String text,boolean prefix){
@@ -62,38 +38,82 @@ final class ItalianDiscoveryText {
         .filter(word->!word.isEmpty()).toList();
   }
 
-  // Longer, curated phrases are folded before their component words are considered.
-  private static final Map<String,List<String>> CONCEPTS=new TreeMap<>(Map.ofEntries(
-      syn("cap","codice di avviamento postale","post code","postal code","postcode","zip code"),
-      syn("pec","posta elettronica certificata","certified email","email certificata"),
-      syn("email","posta elettronica","email address","indirizzo email","mail"),
-      syn("website","sito web","pagina web","web site","sito","website"),
-      syn("indirizzo","address","addresses","indirizzo completo","full address"),
-      syn("latitudine","lat","latitude"),syn("longitudine","long","longitude"),
-      syn("nome","denominazione","name"),syn("comune","city","cities","municipality","città"),
-      syn("regione","region"),syn("provincia","province","sigla provincia"),
-      syn("paese","country","nazione"),syn("sistema","system"),syn("coordinate","coordinate","coordinata"),
-      syn("metodo","method"),syn("assegnazione","assignment","attribuzione"),
-      syn("codice","code","identifier","identificativo"),syn("data","date"),
-      syn("nota","note","notes"),syn("fonte","source","provenienza"),
-      syn("scuola","school"),syn("ordine","level"),syn("anno","year")));
+  // Keep directional query expansions out of equivalence matching and vice versa.
+  private record Forms(String word, List<String> recall, List<String> equivalent) {}
+  private static Forms both(String word, String... variants) {
+    return new Forms(word, List.of(variants), List.of(variants));
+  }
+  private static Forms recall(String word, String... variants) {
+    return new Forms(word, List.of(variants), List.of());
+  }
+  private static Forms fold(String word, String... variants) {
+    return new Forms(word, List.of(), List.of(variants));
+  }
+  private static final List<Forms> FORMS = List.of(
+      new Forms("cap", List.of("codice avviamento postale","post code"),
+          List.of("codice di avviamento postale","post code","postal code","postcode","zip code")),
+      both("pec","posta elettronica certificata","certified email","email certificata"),
+      new Forms("email", List.of("posta elettronica","email address"),
+          List.of("posta elettronica","email address","indirizzo email","mail")),
+      recall("mail","email"), recall("sito","website","pagina web"), recall("web","website"),
+      fold("website","sito web","pagina web","web site","sito"),
+      new Forms("indirizzo",List.of("address"),List.of("address","addresses","indirizzo completo","full address")),
+      both("latitudine","lat","latitude"), both("longitudine","long","longitude"),
+      recall("denominazione","nome","name","legal name"), fold("nome","denominazione","name"),
+      new Forms("comune",List.of("citta","city","municipality"),List.of("city","cities","municipality","citt\u00e0")),
+      both("regione","region"), new Forms("provincia",List.of("province"),List.of("province","sigla provincia")),
+      new Forms("paese",List.of("country"),List.of("country","nazione")), recall("nazione","country"),
+      both("sistema","system"), both("coordinate","coordinata"), fold("metodo","method"),
+      fold("assegnazione","assignment","attribuzione"), recall("abbinamento","attribuzione","assignment"),
+      new Forms("codice",List.of("identificativo","identifier"),List.of("code","identifier","identificativo")),
+      both("data","date"), fold("nota","note","notes"), recall("note","nota","descrizione","description"),
+      new Forms("fonte",List.of("sorgente","provenienza","source"),List.of("source","provenienza")),
+      new Forms("scuola",List.of("istituzione scolastica","school"),List.of("school")),
+      fold("ordine","level"), both("anno","year"), recall("istituto","istituzione scolastica","institute"),
+      recall("teatro","theatre","theater"), recall("plesso","punto di erogazione"),
+      recall("scolastico","accademico"), recall("direttivo","direzione","centrale"),
+      recall("categoria","tipo","tipologia"));
+  private static final Map<String,List<String>> SYNONYMS = FORMS.stream()
+      .collect(java.util.stream.Collectors.toUnmodifiableMap(Forms::word, Forms::recall));
   private static final Set<String> GRAMMAR=Set.of("has","have","ha","is","are");
-  private record Alias(List<String> words,String concept){}
-  private static final List<Alias> ALIASES=CONCEPTS.entrySet().stream()
-      .flatMap(entry->java.util.stream.Stream.concat(java.util.stream.Stream.of(entry.getKey()),entry.getValue().stream())
-          .map(phrase->new Alias(contentRoots(phrase),entry.getKey())))
-      .sorted(Comparator.comparingInt((Alias alias)->alias.words().size()).reversed().thenComparing(Alias::concept))
-      .toList();
+  record Alias(List<String> words,String concept){}
+  private static final List<Alias> ALIASES=aliases(true);
+  static final List<Alias> LITERAL_ALIASES=aliases(false);
 
-  private static List<String> contentRoots(String text){
-    return tokens(text).stream().filter(word->!ignored(word) && !GRAMMAR.contains(word))
-        .map(word->stem(word)).toList();
+  private static List<Alias> aliases(boolean stemmed){
+    var full = FORMS.stream().filter(entry -> !entry.equivalent().isEmpty())
+        .flatMap(entry->java.util.stream.Stream.concat(java.util.stream.Stream.of(entry.word()),entry.equivalent().stream())
+            .map(phrase->new Alias(contentWords(phrase,stemmed),entry.word()))).toList();
+    // A three-word expansion of an acronym also admits the shortened phrase
+    // when the two outer words identify a unique concept.
+    var shortened = new HashMap<List<String>,Set<String>>();
+    for (var alias : full) {
+      var words=alias.words();
+      if(words.size()!=3 || alias.concept().length()!=3)continue;
+      var initials=words.stream().map(word->word.substring(0,1)).collect(java.util.stream.Collectors.joining());
+      if(initials.equals(alias.concept()))
+        shortened.computeIfAbsent(List.of(words.getFirst(),words.getLast()),ignored->new HashSet<>()).add(initials);
+    }
+    return java.util.stream.Stream.concat(full.stream(),shortened.entrySet().stream()
+        .filter(e->e.getValue().size()==1 && full.stream().noneMatch(a->a.words().equals(e.getKey())))
+        .map(e->new Alias(e.getKey(),e.getValue().iterator().next())))
+        .sorted(Comparator.comparingInt((Alias alias)->alias.words().size()).reversed().thenComparing(Alias::concept))
+        .toList();
+  }
+
+  static boolean contentWord(String word){
+    return !ignored(word) && !GRAMMAR.contains(word);
+  }
+
+  private static List<String> contentWords(String text,boolean stemmed){
+    var words=OntopiaKeywords.words(text,!stemmed).stream().filter(ItalianDiscoveryText::contentWord);
+    return (stemmed?words.map(ItalianDiscoveryText::stem):words).toList();
   }
 
   static Set<String> concepts(String text){return concepts(text,Integer.MAX_VALUE);}
 
   static Set<String> concepts(String text,int limit){
-    var words=contentRoots(text);
+    var words=contentWords(text,true);
     var result=new LinkedHashSet<String>();
     for(int i=0;i<words.size() && result.size()<limit;){
       Alias matched=null;
@@ -117,7 +137,7 @@ final class ItalianDiscoveryText {
     return STOP.contains(word) || DiscoveryStopWords.ignored(word);
   }
 
-  // The R3 recall templates use the #79 tokens, stems and sample classification.
+  // The live grammar uses the original tokenization and stemming.
   static List<Group> groups(String text,int limit){
     return groups(queryTokens(text),limit,ItalianDiscoveryText::queryTokens);
   }
@@ -146,19 +166,6 @@ final class ItalianDiscoveryText {
     return groups.stream().flatMap(group->java.util.stream.Stream.concat(
         java.util.stream.Stream.of(List.of(group.token())),group.alternatives().stream()))
         .map(words->words.stream().map(ItalianDiscoveryText::queryStem).toList()).distinct().toList();
-  }
-
-  static boolean textSamples(List<String> values){
-    return !values.isEmpty() && !values.stream().allMatch(v->BOOLEAN.contains(v.toUpperCase(Locale.ROOT)))
-        && !values.stream().allMatch(DECIMAL.asMatchPredicate())
-        && !values.stream().allMatch(PERIOD.asMatchPredicate())
-        && !values.stream().allMatch(CODE.asMatchPredicate());
-  }
-
-  static List<List<Word>> sampleAlternatives(List<String> values){
-    return values.stream().flatMap(v->queryTokens(v).stream()).filter(w->w.length()>=3 && !ignored(w)
-            && !DIGITS.matcher(w).matches()).distinct().limit(32)
-        .map(w->List.of(w.length()>4?queryStem(w):new Word(w,false))).toList();
   }
 
   private static String stem(String token){
@@ -200,7 +207,7 @@ final class ItalianDiscoveryText {
         .count()/content.size();
   }
 
-  static Score score(List<Group> groups,List<String> labels,String comment,String uri,SchemaGovProperties.Scoring config){
+  static Score score(List<Group> groups,List<String> labels,String comment,String uri,LiveCatalogProperties.Scoring config){
     if(groups.isEmpty())return new Score(0,0,0,0,0,false);
     var local=tokens(localName(uri));
     var effectiveLabels=labels.isEmpty()?List.of(String.join(" ",local)):labels;

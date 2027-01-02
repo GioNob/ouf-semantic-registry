@@ -2,6 +2,21 @@
   "scope": "Java REST controller route declarations. Markers are navigation aids, not proof that each route invokes authorization. Domain guards and deployment filters require separate evidence.",
   "controllers": [
     {
+      "repository": "GioNob/ouf-semantic-registry",
+      "source": "src/main/java/it/comune/trieste/ouf/semantic/api/CsvDiscoveryProofApi.java",
+      "mappings": [
+        {
+          "line": 24,
+          "declaration": "@PostMapping(value=\"/api/internal/v2/semantic/csv-discovery/proof\",consumes=\"application/json\",produces=\"application/json\")"
+        }
+      ],
+      "authorizationMarkers": [
+        "SemanticCapability",
+        "RowModelApi.readAuthority"
+      ],
+      "evidenceLevel": "STATIC_CONTROLLER_INVENTORY_NOT_ROUTE_ACCEPTANCE"
+    },
+    {
       "repository": "GioNob/ouf-source-onboarding",
       "source": "src/main/java/it/comune/trieste/ouf/onboarding/api/AuthorizationAdminApi.java",
       "mappings": [

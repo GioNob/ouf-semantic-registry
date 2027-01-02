@@ -573,9 +573,28 @@ e le proprietà del percorso, del manifesto e dei namespace sono registrati nel
 [manuale del mirror](../ONTOPIA_MIRROR.md).
 
 Il default di `ouf.semantic.providers.source-policy` (`OUF_SEM_DISCOVERY_SOURCE_POLICY`)
-diventa `MIRROR_THEN_NATIONAL`. L'alias storico `NATIONAL_THEN_MIRROR` è ancora accettato.
+è `MIRROR_THEN_LIVE`. Per usare esclusivamente la copia locale impostare `MIRROR_ONLY`.
 `Arguments.description` conserva fino a 500 caratteri come evidenza secondaria. Il
 checkpoint locale usa `provider_policy.mirrorResidual` nel JSONB esistente.
+
+**Prova interna del worker D-213** (`ouf.discovery-selfcheck.v1`). In una nuova banca
+PostgreSQL separata usare `MIRROR_ONLY` o `MIRROR_THEN_LIVE`, mirror abilitato con
+manifesto verificato e worker pianificato. La prova ammette solo il mirror anche con
+cataloghi configurati. Non importare dati dalle banche precedenti. Configurare lo stesso vettore su
+tutte le istanze del frame. Non occorrono grant, token, file di segnale o rotte aggiuntive.
+
+| Proprietà sotto `ouf.semantic.discovery.selfcheck` | Variabile | Origine |
+|---|---|---|
+| `kind` | `OUF_SEM_DISCOVERY_SELFCHECK_KIND` | `policy.search.kind` |
+| `intent` | `OUF_SEM_DISCOVERY_SELFCHECK_INTENT` | `policy.search.intent`, testo di ricerca pubblico senza URL o dati personali |
+| `iri` | `OUF_SEM_DISCOVERY_SELFCHECK_IRI` | `policy.search.iri`, identificativo OntoPiA confrontato localmente |
+| `tenant` | `OUF_SEM_DISCOVERY_SELFCHECK_TENANT` | Identificativo dell'ente dell'installazione |
+
+Con tutti e quattro i valori assenti o vuoti la funzione resta `OFF`. Una configurazione
+parziale o invalida produce `FAILING` con causa `CONFIG_INVALID`. In
+`/actuator/health/readiness` leggere `components.discoveryFrame.details.selfcheck` e
+`selfcheckCause`. La prova non cambia la prontezza. Per il piano di apertura verificare
+le [evidenze nella banca corrente](../DISCOVERY_RECOVERY.md#prova-interna-del-worker).
 
 La soglia nazionale resta governata da `h-lazy.accept-threshold`. Il rango normalizzato
 del profilo accetta valori a partire da 0.5. I default di `h-lazy.scoring.range-evidence`
@@ -586,6 +605,265 @@ Le chiavi nazionali `h-lazy.scoring.description-factor` (0.08, da 0 a 1) e
 la descrizione e la compatibilità del tipo. La ricerca nazionale senza contesto
 normalizza il peso dei valori sulla scala lessicale.
 
+
+### 14.5 Registro D-065 per la verifica locale dei piani (D-135)
+
+| Proprietà Spring | Variabile | Default | Uso |
+|---|---|---|---|
+| `ouf.semantic.row-model.enabled` | `OUF_SEM_ROW_MODEL_ENABLED` | `false` | Registra il servizio interno di valutazione `ouf.row-model.v1` all'avvio. Indipendente da `review-batch`. |
+| `ouf.semantic.row-model.catalog-hash` | `OUF_SEM_ROW_MODEL_CATALOG_HASH` | vuoto | Se abilitato, richiede `sha256:` e 64 cifre esadecimali minuscole. Usare H del manifest completo del catalogo approvato. |
+
+Registrare insieme il digest del catalogo, il pin del [mirror locale](../ONTOPIA_MIRROR.md),
+i namespace ammessi e la versione del modulo. I digest sono pubblici. Distribuire i due pin come
+coppia verificata per la stessa release. Il digest del catalogo si calcola sul JSON canonico e
+quello del mirror sui byte del suo manifest. Non usare il catalogo sintetico dei test in esercizio.
+Con servizio abilitato, l'assenza del mirror verificato o di un pin di catalogo ben formato
+impedisce l'inizializzazione. Un manifest difforme blocca la singola valutazione.
+
+Al cambio di release, ripetere la verifica e ottenere una nuova conferma. Per il ritorno,
+disabilitare il flag e riavviare. Il controllo locale da solo non apre rotte e
+non modifica la ricerca remota né le ricevute D-129. [Interfaccia e limiti](../TABLE_DISCOVERY.md#verifica-locale-dei-piani-d-135).
+
+### 14.6 Registro D-065 per il canale remoto D-135
+
+Richiede V31, `ouf.iam.enabled=true`, bundle attivo e i due flag row-model.
+Tutte le variabili nella tabella hanno prefisso `OUF_SEM_ROW_MODEL_`. I valori vuoti
+sono da configurare per l'installazione prima dell'attivazione. I percorsi di rete
+sono indirizzi di deployment HTTPS senza query, frammenti, credenziali o redirect.
+
+| Proprietà sotto `ouf.semantic.row-model` | Suffisso variabile | Default e vincoli |
+|---|---|---|
+| remote-enabled | REMOTE_ENABLED | `false`. Se attivo insieme a ENABLED, il file di release sostituisce il pin statico CATALOG_HASH del servizio locale. |
+| remote.tenant | TENANT | Vuoto. Un tenant per questa identità di servizio. |
+| remote.onboarding-client | ONBOARDING_CLIENT | Vuoto. Unico client SERVICE autorizzabile in ingresso. |
+| remote.release-file | RELEASE_FILE | Vuoto. Percorso assoluto, file di controllo in sola lettura, massimo 4096 byte. |
+| remote.catalog-file | CATALOG_FILE | Vuoto. Percorso assoluto al manifest completo di pubblicazione, massimo 2 MiB. |
+| remote.attest-uri | ATTEST_URI | Vuoto. Destinazione Gateway per `/attest`. |
+| remote.invalidate-uri | INVALIDATE_URI | Vuoto. Stessa origine Gateway, destinazione distinta per `/catalog-changed`. |
+| remote.token-endpoint | TOKEN_ENDPOINT | Vuoto. Issuer Client Credentials del workload Semantic. |
+| remote.client-id | CLIENT_ID | Vuoto. Identità Semantic distinta dal client Onboarding. |
+| remote.client-secret-file | CLIENT_SECRET_FILE | Vuoto. Percorso assoluto al mount protetto come per il workload di discovery. Registrare solo il riferimento al segreto. |
+
+Distribuire il mirror OntoPiA abilitato e il catalogo approvato. Montare separatamente
+il file di controllo dell'operatore con i soli campi `epoch` (intero positivo crescente),
+`catalogHash` (H del catalogo) e `mirrorManifestSha256` (64 cifre esadecimali minuscole).
+Sostituire atomicamente questo file per ultimo. Verificare che ogni replica osservi
+la medesima coppia prima del cambio successivo. Il mirror di discovery conserva i propri pin. Una coppia incoerente o
+un ritorno a un'epoca precedente blocca la lettura. Il primo caricamento registra
+la base. I cambi di hash o generazione creano un evento per tenant ed epoca osservata.
+
+Conservare `ouf_sem.row_model_catalog_outbox` nel backup transazionale. Contiene
+metadati del tenant e della release, digest di destinazione, UUID, stato, tentativi e tempi.
+Non contiene credenziali né modelli. Ripristinare insieme configurazione, pin, catalogo,
+mirror e storia Flyway. Spegnere entrambi i flag per il ritorno senza eliminare V30.
+Non reimpostare tentativi o scadenze. Dopo una modifica dell'identità o della destinazione il
+catalogo riparte da solo al primo caricamento: l'annuncio non ancora confermato va subito alla
+nuova destinazione con lo stesso eventId, quelli già confermati non si ripetono. Tutte le repliche
+devono avere la stessa configurazione. Una verifica CSV già sigillata resta invece legata alla
+destinazione per cui è nata e riparte solo se quella configurazione torna.
+
+Ogni replica ammette due valutazioni simultanee per lasciare capacità alle letture
+di controllo. Un worker dedicato controlla la release ogni 5 secondi e annuncia la sola
+release corrente. Onboarding conferma un evento solo se coincide con il catalogo che rilegge,
+e invalida ogni pratica legata a un altro: un evento superato non è più confermabile e quello
+nuovo ne ha tutto l'effetto. Perciò una nuova release chiude come ACKED gli eventi precedenti.
+Il destinatario deduplica per eventId. Lease di 30 secondi, chiamate token e
+Gateway limitate a 5 secondi ciascuna. Rete, TLS, token, 401, 403, 404, 409, 429, 5xx, certificato
+e database sono attese, con 5/15/60/300/900 secondi più jitter fino al 20%,
+rispettando Retry-After fino a un giorno, senza numero massimo. Ogni 24 ore o 128 tentativi si apre
+una nuova finestra (`recovery_session`) che mantiene il passo più lento e lascia un avviso nei log.
+BLOCKED indica che il destinatario ha rifiutato il contenuto: non trattiene il catalogo né la
+release successiva, e si riprova allo stesso passo. Le righe BLOCKED o EXHAUSTED lasciate dalla
+versione precedente ripartono da sole. `last_error`, `failing_since` e `next_at` dicono perché
+l'evento aspetta, da quando e fino a quando.
+Controllare le metriche `ouf.semantic.row.model.catalog.ready`,
+`ouf.semantic.row.model.notifications.pending`, `.stopped` ed `.errors`.
+La disponibilità del catalogo resta distinta dalla vitalità del processo.
+
+Con v2 attivo il worker prepara la release all'avvio. La readiness rimane DOWN
+fino alla verifica dei file, della generazione e dell'ammissione nell'outbox.
+La liveness resta indipendente. La metrica `ouf.semantic.row.model.catalog.phase`
+espone lo stato corrente con etichetta `state` e vale 1 per la sola fase attiva.
+Se il pin coincide con quello di discovery, il
+worker ricontrolla i digest di manifest e artefatto e riusa la proiezione immutabile.
+Il catalogo non modifica i pin di discovery. Durante il cambio di epoca, il lettore
+che osserva i nuovi pin risponde 503 con `Retry-After` senza servire la vecchia
+release. Il controllo ordinario ha cadenza di 5 secondi, dopo ogni ciclo.
+
+V36 conserva in `ouf_sem.row_model_catalog_load` un solo caricamento aperto per tenant.
+Includere la tabella nel backup coerente con l'outbox. Lo stato BUILDING prenota
+un tentativo per al massimo 300 secondi, inclusa la ricostruzione di un mirror
+diverso da discovery. Un esito tardivo non può pubblicare. PAUSED applica le attese
+5/15/60/300/900 secondi più jitter fino al 20%, senza numero massimo: 24 ore o 128 tentativi
+aprono una nuova finestra. BLOCKED indica che i file installati sono stati rifiutati. Il catalogo
+non si serve, e il controllo si ripete allo stesso passo, quindi basta ripristinare il file.
+Nuovi pin si provano subito. Se PostgreSQL non risponde o nega
+l'accesso, il processo sospende i caricamenti, interroga il database al più ogni
+72 secondi e riparte da solo, senza riavvio. Ogni errore del database
+è un'attesa, salvo dati non validi (SQLSTATE 22, 23 e 44). La readiness espone
+`cause`, e `failing_since` l'inizio dell'incidente.
+
+### 14.7 D-135 ondata 2, profilo privato Semantic
+
+#### D-065 ? qualifica e rotazione sprint 05 / 31
+
+Nessun nuovo archivio di servizio n? parametro applicativo. Per [le prove isolate](../ROW_MODEL_QUALIFICATION.md) registrare anche le seguenti voci.
+
+| Voce e tipo | Contenuto e segreti | Cattura e ripristino |
+|---|---|---|
+| OUF_SEM_ROW_MODEL_CSV_KEY_FILE, percorso assoluto | Riferimento versionato al file binario segreto di 32 byte, mai il contenuto nel profilo | Catturare il riferimento, custodire la versione nel sistema di segreti separato. Rimontare la medesima versione in sola lettura su tutte le repliche prima di riaprire. |
+| V32 checkpoint e pagine PostgreSQL | Metadati di sessione, digest, scadenze, cursore e pagine cifrate, contenuto riservato. Nessuna chiave | Backup consistente del DB con V30?V32. In ripristino verificare versione della chiave, pin, tentativi e autorit? ancora validi. Nessun recupero automatico su deriva. |
+| RETURN_OFFLINE, booleano, RETURN_POSTGRES_IMAGE e RETURN_NODE_IMAGE, riferimenti immagine | Parametri del solo test D-080, senza credenziali | Registrare valori e digest nel rapporto di esecuzione. Ripetere con immagini verificate gi? locali e RETURN_OFFLINE=true. |
+| row.load, booleano JVM e target/row-load-{false,true}.csv | Banco disabilitato di default, soli indici sintetici, nomi fase e tempi o tipo di errore, senza segreti | Conservare campioni minimizzati con revisione e seme nel rapporto di prova. Rigenerabili su DB usa e getta, mai ripristinare in esercizio. |
+| SPRINT_FIXTURES e SYNTHETIC_TEST_LOG, percorsi del comando di prova | Directory dei JSON e log Maven sintetico locale, senza dati o variabili di installazione | Archiviare solo matrice minimizzata e H. Ricostruire da contratti e run corrispondenti. |
+
+Con Deploy 37 bloccare nuove sessioni e separare le repliche in rotazione dal traffico. Rilevare soltanto conteggi aggregati
+
+```sql
+select state, count(*) from ouf_sem.row_model_csv_checkpoint group by state;
+select count(*) from ouf_sem.row_model_csv_page;
+```
+
+Drenare con vecchia versione fino a zero READING, PAUSED e pagine, oppure mantenere gli scope e i relativi scrittori isolati con la versione precedente. Nessuna sostituzione a caldo. Distribuire insieme il nuovo riferimento, verificare ACL, identit? di versione fuori banda e riavvio di ogni replica prima della riammissione. Mai stampare file, celle, token o digest della chiave. Tenere la chiave precedente custodita finch? esistono checkpoint o copie recuperabili che la richiedono. Per il ritorno isolare prima ogni nuova sessione incompatibile e rimontare la versione corretta. Ripetere l'autorizzazione, conservare la scadenza originale e controllare il primo offset.
+
+Un errore di autenticazione della prima pagina impedisce il subentro e lascia il checkpoint intatto. Isolare la replica e riconciliare chiave e integrit? senza retry automatico. Prima della prima pagina manca una prova crittografica locale di uguaglianza fra repliche. Il controllo di distribuzione di 37 resta necessario. Non concedere mai l'accesso a una pagina sulla sola base della chiave.
+
+
+`ouf.semantic.row-model.v2-enabled` (`OUF_SEM_ROW_MODEL_V2_ENABLED`) vale `false` per default.
+Richiede il canale del §14.6. Configurare IAM, mTLS del workload e rotte private Gateway prima
+di abilitare il profilo concordato. L'URI di attestazione deve terminare in
+`/api/internal/v2/onboarding/row-model/attest`. La lettura delle prove usa la stessa origine
+e lo stesso percorso con ultimo segmento `csv-evidence`. Il client HTTP usa il contesto TLS
+della JVM e verifica il certificato locale della sessione sui callback v2.
+Imporre mTLS al Gateway prima di accettare il corpo e sul connettore verso Semantic.
+Il runtime richiede HTTPS, catena client del container e scope SERVICE esatto quando
+v2 è abilitato. Qualificare anche la corrispondenza tra certificati e workload.
+Il limite richiesta è 65536 byte per `csv-evidence` e `catalog-changed`, 2 MiB per
+`assess`, `attest`, `codelist` e `terms`. Esporre per Onboarding il POST privato
+`/api/internal/v1/semantic/row-model/terms` con lo stesso scope del catalogo
+`ouf.semantic.row-model.read`, corpo JSON e senza `Idempotency-Key`.
+La lettura `catalog` continua a richiedere un corpo di zero byte.
+
+`ouf.semantic.row-model.families-enabled` (`OUF_SEM_ROW_MODEL_FAMILIES_ENABLED`)
+vale `false` di serie. Con il servizio remoto v2 attivo, il POST privato
+`/api/internal/v1/semantic/row-model/families` restituisce 404 finché è spento.
+Se abilitato usa gli stessi controlli di `terms` e lo stesso limite di 2 MiB
+per richiesta e risposta. Onboarding invia `catalog`, `generation`, `terms`
+(da 1 a 512 IRI) e `roots` (da 1 a 32 IRI), con liste ordinate senza duplicati.
+Una lista di radici vuota produce 400 con codice `ROW_ROOTS`.
+La risposta contiene `catalog`, `generation` e `families`, una voce `{iri, roots}`
+per termine. Le radici segnalano legami possibili anche attraverso unioni,
+intersezioni, proprietà superiori, equivalenti e inverse. Una radice nominata
+conta anche fuori dalla copia. Per classi e proprietà assenti dalla copia si
+legge la definizione pubblicata. Se insufficiente, si riportano tutte le radici.
+La decisione resta alla persona in THS.
+
+Con IAM e i tre interruttori row-model attivi, per CSV non configurare singoli file
+in `ouf.semantic.row-model.sources`. Il percorso storico SCHEMA usa ancora la lista
+per le collezioni (`collection:0`). Non convertire pratiche precedenti.
+Per `table:0` abilitare sul Gateway la lettura
+`GET /api/internal/v2/onboarding/row-model/pin?profileId=…&profileVersion=…`
+con scope `ouf.onboarding.row-model.pin.read` sulla stessa base di `attest`.
+O negozia alla creazione della pratica la terna ordinata `ouf.row-model.v2`,
+`ouf.mapping-bundle.v1`, `ouf.lot-outcome.v1`. Il pin attivo deve concordare con
+tenant, fonte, pratica, profilo, file, catalogo e generazione. Se la lettura fallisce
+nessuna nuova approvazione è possibile. Per le API mantenere il claim SERVICE
+`source_id` e i grant della fonte. Per le sole bozze CSV usare token senza
+`source_id`, con mTLS e scope singolo. Per assess e codelist serve la conferma
+THS della [regola D-147](../TABLE_DISCOVERY.md#pratiche-csv-in-bozza-d-147)
+nel tenant per il `servicePrincipalId` di Onboarding. Non configurare un grant
+generico come sostituto. Per codelist iniziare con la risoluzione
+del profilo, ad esempio in row-classes. V34 conserva il selettore e la versione
+massima in `row_model_pin_locator`. Ogni uso richiede una nuova lettura da O.
+
+Le prove seguenti arrivano nel pin per CSV e dalla configurazione per SCHEMA.
+
+| Lista per fonte | Prova di configurazione |
+|---|---|
+| `classifications` | `catalogHash,generation,field,propertyIri,rangeIri,valueMapRef,branch,level,edition,period,evidenceRef`. Ramo e livello attestano il perimetro della mappa congelata. `descriptionField` per PAIR e `sentinels` per i codici speciali. Indicare il repertorio intero solo se ammesso e `atemporal` solo se attestato. |
+| `sharedLists` | `field,scope,evidenceHash` per una lista condivisa. |
+| `points` | `field,propertyIri,rangeIri,evidenceHash` per il tipo geometrico e la prova del CRS geografico. |
+
+Per PAIR su SCHEMA aggiungere `relation` alla classificazione. I membri sono
+`values` (coppie complete `code,description`), `pairsHash` ed `evidenceHash`.
+Calcolare `pairsHash` come H dell'array senza count, dopo la pulizia esterna del
+codice, ordinato per codice e descrizione UTF-16. Per
+`[{"code":"01","description":"Blu"},{"code":"02","description":"Verde"}]`
+vale `sha256:9c4c6d30c4765857b96a84abf2e4464101bb728748b55cd52d28908d2efdb27d`.
+La classificazione eredita i pin di fonte e unità. `evidenceRef` deve risolvere
+l'attestazione della relazione e comparire in `evidenceRefs`. Includere la
+dipendenza testuale `descriptionField` nella stessa occorrenza.
+
+`evidenceHash` è H dell'intero oggetto ATTESTED approvato. Aggiornare il pin in O per CSV e le
+copie di configurazione per SCHEMA dopo ogni cambio. Conservare nel backup V31
+`row_model_codelist_proof` (digest protetti e coperture), `row_model_catalog_recovery`
+(operatore, decisione, motivazione, limiti e storico) e l'outbox con sessione e cumulativo.
+Per D-080 bloccare nuove richieste, drenare o isolare le pratiche e le notifiche, spegnere
+anche i due flag remoti del §14.6, fermare i worker e tornare sullo stesso DB popolato.
+Mantenere tabelle, storico, pin e sessioni per la ripresa. La prova in
+`scripts/predecessor-return/run.sh` verifica la permanenza della prova e dei checkpoint.
+
+V32 aggiunge `row_model_csv_checkpoint` e `row_model_csv_page`. Con v2 remoto e IAM attivi, anche senza fonti configurate, montare
+in sola lettura, con ACL riservata al servizio, un file regolare di 32 byte casuali
+per AES-256-GCM. Configurare il percorso assoluto in `ouf.semantic.row-model.csv-key-file`
+(`OUF_SEM_ROW_MODEL_CSV_KEY_FILE`). Custodire la chiave separatamente dal DB, uguale
+fra repliche e riavvii. Drenare o isolare prima di ruotarla. Non inserire chiavi,
+CSV o prove di produzione nel repository o nei log.
+
+Le proprietà `ouf.semantic.row-model.csv` consentono di ridurre i massimi
+`max-columns=512`, `max-cells=2000000` e `page-rows=512`. `max-rows`
+(`OUF_SEM_ROW_MODEL_CSV_MAX_ROWS`) vale 10000 e arriva a 1000000: è il numero di righe
+di un file e va tenuto uguale a quello di Onboarding. Oltre il limite Semantic risponde
+subito 413, prima di leggere le righe. Restano fermi 2 milioni di celle.
+`max-bytes` (`OUF_SEM_ROW_MODEL_CSV_MAX_BYTES`) è il peso massimo delle pagine di un file:
+vale 128 MiB, cioè 64 byte per cella, e arriva a 1 GiB. Le pagine stanno in memoria durante
+la verifica: alzarlo solo insieme alla memoria del servizio.
+L'archivio delle verifiche dei vocabolari ha limite e conservazione propri: vedere
+[CODELIST_V1](../CODELIST_V1.md#conservazione-dellarchivio).
+V34 registra la testa in `row_model_csv_review`. V35 aggiunge l'identità cifrata
+del servizio e la vista `row_model_csv_status`. V36 conserva in ogni verifica
+la versione del pin all'ammissione. Aggiornare le repliche prima di ammettere
+nuovi comandi. Per lo storico V36 recupera il numero solo a parità di impronta
+con il pin ancora disponibile. Senza questa prova serve intervento per un
+salto di revisione. V36 impedisce nuovi inserimenti senza numero del pin
+e rende visibili anche i checkpoint privi di verifica nella vista di stato.
+Per questi ultimi la pratica e la revisione sono nulle. Prima della migrazione
+fermare i vecchi scrittori. V36 libera i posti delle riletture già `ACKED`
+con ricevuta persistita nello stesso scope e conserva le ricevute. Dopo
+l'aggiornamento verificare nella vista che per quelle righe `checkpoint` sia nullo.
+Dopo un timeout del callback
+Semantic ripete autonomamente l'attestazione identica. Conservare le tabelle
+nei backup. Per stati e transizioni consultare [TABLE_DISCOVERY](../TABLE_DISCOVERY.md#macchina-a-stati-della-verifica-csv-e-della-consegna).
+
+La capacità è di 32 ambiti attivi, sospesi o in attesa di ricevuta per DB. Dal quinto
+tentativo, o se l'attesa supera 15 minuti, una verifica non occupa più un posto. Non c'è un numero massimo di tentativi:
+ogni 24 ore o 128 tentativi si apre una nuova finestra allo stesso passo, con lease di 30 secondi rinnovato
+per pagina. Attese di 5, 15, 60, 300 e 900 secondi più jitter fino al 20%,
+rispettando eventuali attese superiori di Onboarding, fino a un giorno. A ogni ripresa riautorizzare
+l'intero snapshot. Le consegne in RECONCILE trattengono le prove cifrate
+fuori dalla capacità ordinaria. Mantenere la fonte originale presso Onboarding. Monitorare
+`ouf.semantic.row.model.csv.paused` e `ouf.semantic.row.model.csv.stopped`.
+Un permesso che manca è un'attesa: si ricontrolla a ogni passo e la verifica riprende quando torna.
+Le modifiche ai permessi di altri non la toccano. BLOCKED è definitivo: regola DENY esplicita, pin
+revocato, contenuto o catalogo diversi, dato manomesso. Il rimedio è una nuova revisione da
+Onboarding. EXHAUSTED indica una lettura che nessun comando ha ripreso per una finestra intera: il
+comando successivo la ricomincia. Le verifiche fermate dalla versione precedente hanno un nuovo
+controllo completo, le consegne da sole e le letture al comando successivo. Con un ritorno alla
+versione precedente, le verifiche iniziate da questa vanno ripetute con una nuova revisione.
+Il riarmo seguente riguarda solo le notifiche di catalogo lasciate EXHAUSTED dalla versione precedente,
+e serve solo ad anticiparle.
+
+Solo HUMAN autorizzato nel tenant con scope e capability `ouf.semantic.row-model.retry`
+può inviare `POST /trusted-human/v1/semantic/row-model/catalog-changed/retry`, JSON
+`{eventId,reason}`, motivazione 1–512 caratteri senza segreti. Spring Security verifica
+il cookie Secure SameSite Strict `__Host-OUF-SEM-XSRF` con l'header `X-XSRF-TOKEN`.
+Prima del POST usare una GET trusted autorizzata della stessa origine sotto
+`/api/trusted-human/v1/` con bearer HUMAN e scope retry per emettere il cookie.
+Trasmettere il bearer e un solo header CSRF, senza `X-CSRF-TOKEN`. Limite 8192 byte.
+L'operazione restituisce 204 solo dopo il commit. Vale per la testa EXHAUSTED,
+con destinazione invariata. Conserva eventId e Retry-After, apre al massimo 128 tentativi
+in 24 ore e impedisce ai worker di sessioni precedenti di concludere un nuovo tentativo.
+In caso di 409 rileggere lo stato operativo prima di una nuova decisione.
 
 ## 15. Esempio laboratorio — lifecycle InstallationConfiguration
 
@@ -924,7 +1202,7 @@ Questa evidence conferma che, nel laboratorio corrente, la candidate projection 
 | Proprietà sotto `ouf.semantic.review-batch` | Variabile | Tipo e intervallo inclusivo | Default |
 |---|---|---|---|
 | max-items | OUF_SEM_REVIEW_BATCH_MAX_ITEMS | intero, 2–100 termini per invio | 100 |
-| challenge-ttl | OUF_SEM_REVIEW_BATCH_CHALLENGE_TTL | durata ISO 8601, PT15M–PT60M | PT60M |
+| challenge-ttl | OUF_SEM_REVIEW_BATCH_CHALLENGE_TTL | durata ISO 8601, PT15M–PT8H. Vale anche per la revisione di un solo termine | PT8H |
 | max-collecting-items | OUF_SEM_REVIEW_BATCH_MAX_COLLECTING_ITEMS | intero, 100–4096 termini in raccolta | 1024 |
 
 Sono impostazioni prive di segreti. Acquisire i valori effettivi nel registro della configurazione insieme alla versione del modulo. Ripristinarli prima di avviare il servizio. Il TTL viene fissato all’invio di ciascun lotto.

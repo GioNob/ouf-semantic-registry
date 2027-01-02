@@ -15,7 +15,7 @@ public record DiscoveryRecoveryPolicy(
     @DefaultValue(DiscoveryRecoveryPolicy.JITTER) double jitter,
     @DefaultValue(DiscoveryRecoveryPolicy.LEASE) Duration workerLease,
     @DefaultValue("PT1S") Duration slotRetry) {
-  private static final String BUDGET = "PT1H";
+  private static final String BUDGET = "PT24H";
   private static final String ATTEMPTS = "128";
   private static final String INITIAL = "PT5S";
   private static final String SECOND = "PT15S";
@@ -48,6 +48,11 @@ public record DiscoveryRecoveryPolicy(
     return new DiscoveryRecoveryPolicy(Duration.parse(BUDGET), Integer.parseInt(ATTEMPTS),
         List.of(INITIAL, SECOND, THIRD, FOURTH, CAP).stream().map(Duration::parse).toList(),
         Duration.parse(CAP), Double.parseDouble(JITTER), Duration.parse(LEASE), Duration.ofSeconds(1));
+  }
+
+  // Keep the installed configuration identity stable even for older, higher caps.
+  @Override public Duration backoffCap() {
+    return backoffCap.compareTo(Duration.parse(CAP)) > 0 ? Duration.parse(CAP) : backoffCap;
   }
 
   Long[] backoffSeconds() {

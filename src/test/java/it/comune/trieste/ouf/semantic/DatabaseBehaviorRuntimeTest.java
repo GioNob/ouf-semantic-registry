@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic;
 
+import it.comune.trieste.ouf.semantic.application.DiscoveryFixtures;
+
 import static org.assertj.core.api.Assertions.*;
 
 import java.nio.charset.StandardCharsets;
@@ -13,9 +15,10 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 
 @SpringBootTest(properties={
     "ouf.semantic.discovery-worker.enabled=false",
-    "ouf.semantic.providers.schema-gov.enabled=false"
+    "ouf.semantic.providers.catalogs="
 })
 class DatabaseBehaviorRuntimeTest {
+  @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryService frameService;
   @Autowired JdbcClient db;
 
   @Test
@@ -86,20 +89,16 @@ class DatabaseBehaviorRuntimeTest {
   void candidateAdoptionIsIdempotentAndFreezesSourceBytes() {
     UUID request=UUID.randomUUID(),candidate=UUID.randomUUID();
     byte[] payload="@prefix ex: <https://example.test/> .".getBytes(StandardCharsets.UTF_8);
-    db.sql("""
-        insert into ouf_sem.discovery_request
-          (request_id,requested_artifact_type,intent,state,created_by_subject)
-        values(:r,'CLASS','place','SUCCEEDED','tester')
-        """).param("r",request).update();
+    DiscoveryFixtures.completed(db,frameService,request,"CLASS","place","tester");
     db.sql("""
         insert into ouf_sem.discovery_candidate
           (candidate_id,request_id,provider_id,canonical_uri,source_location,
            artifact_type,provider_trust,score,normalized_payload,content_hash,
            media_type,content_bytes,expires_at)
-        values(:c,:r,'SCHEMA_GOV_IT',:uri,:uri,'CLASS','HIGH',0.9,'{}',:h,
+        values(:c,:r,'first',:uri,:uri,'CLASS','HIGH',0.9,'{}',:h,
                'text/turtle',:bytes,transaction_timestamp()+interval '1 hour')
         """).param("c",candidate).param("r",request)
-        .param("uri","https://schema.gov.it/test/"+candidate)
+        .param("uri","https://catalog.example/test/"+candidate)
         .param("h",sha256(payload)).param("bytes",payload).update();
 
     String semanticId="ouf:adopted:"+candidate;

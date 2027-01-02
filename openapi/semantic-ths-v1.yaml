@@ -25,7 +25,7 @@ paths:
             items: {type: string, format: uuid}
       responses:
         '200':
-          description: Each list follows request order. An unavailable revision is represented only by its requested UUID.
+          description: Each list follows request order. A published vocabulary of the national copy is a VOCABULARY term named by its Italian title. An unavailable revision, or a vocabulary whose Italian title cannot be read, is represented only by its requested UUID.
           content:
             application/json:
               schema:
@@ -60,6 +60,16 @@ paths:
   /api/trusted-human/v1/semantic-approval-challenges/{id}/decision:
     post:
       operationId: decideSemanticApproval
+      description: |
+        La decisione singola APPROVED richiede ouf.semantic.approve.
+        Nel gruppo, anche una sola approvazione richiede ouf.semantic.approve e ouf.semantic.publish.
+        REJECTED e CHANGES_REQUESTED richiedono ouf.semantic.reject.
+        Un gruppo misto richiede tutti i permessi delle scelte presenti.
+      x-ouf-human-capabilities:
+        APPROVED: [ouf.semantic.approve]
+        BATCH_APPROVED: [ouf.semantic.approve, ouf.semantic.publish]
+        REJECTED: [ouf.semantic.reject]
+        CHANGES_REQUESTED: [ouf.semantic.reject]
       x-ouf-mcp-exposed: false
       parameters: [$ref: '#/components/parameters/Id']
       requestBody:
@@ -67,14 +77,37 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              required: [decision]
-              properties:
-                decision: {type: string, enum: [APPROVED, REJECTED]}
-      responses: {'200': {description: Human decision recorded}}
+              oneOf:
+                - type: object
+                  required: [decision]
+                  properties:
+                    decision: {type: string, enum: [APPROVED, REJECTED]}
+                - type: object
+                  additionalProperties: false
+                  required: [expectedContentHash, items]
+                  properties:
+                    expectedContentHash: {type: string, pattern: '^[0-9a-f]{64}$'}
+                    items:
+                      type: array
+                      minItems: 1
+                      maxItems: 100
+                      items:
+                        type: object
+                        additionalProperties: false
+                        required: [position, revisionId, decision]
+                        properties:
+                          position: {type: integer, minimum: 1}
+                          revisionId: {type: string, format: uuid}
+                          decision: {enum: [APPROVED, REJECTED, CHANGES_REQUESTED]}
+                          comment: {type: string, maxLength: 500, description: Per CHANGES_REQUESTED sono obbligatori almeno dieci caratteri diversi da spazi.}
+      responses:
+        '200': {description: Human decision recorded}
+        '403': {description: Il campo detail spiega quale permesso manca per rifiutare.}
+        '409': {description: SEM_REVIEW_BATCH_ENUM_INCOMPLETE se il gruppo separa le voci o lascia vuoto un elenco.}
   /api/trusted-human/v1/semantic-approval-challenges/{id}/publish:
     post:
       operationId: publishApprovedSemanticRevision
+      description: Requires ouf.semantic.publish.
       x-ouf-mcp-exposed: false
       parameters:
         - $ref: '#/components/parameters/Id'
@@ -204,10 +237,19 @@ components:
         semanticVersion: {type: [string, 'null']}
         label: {$ref: '#/components/schemas/LocalizedText'}
         description: {$ref: '#/components/schemas/LocalizedText'}
-        publisher: {type: string, description: Publisher recorded in the adopted revision or its artifact authority_ref.}
+        datatype: {type: string, description: Tipo dichiarato nella definizione della proprietà pubblicata.}
+        unit:
+          type: object
+          additionalProperties: false
+          required: [label]
+          properties:
+            label: {type: string, minLength: 1, maxLength: 128}
+            iri: {type: string, format: uri}
+        vocabularyRef: {type: string, format: uri, description: Elenco a cui è collegata la proprietà o la voce.}
+        publisher: {type: string, description: Publisher recorded in the adopted revision or in the national copy of a vocabulary. Otherwise the authority_ref of the artifact or the policy of the publication.}
         license: {type: [string, 'null']}
         licenseWarning: {enum: ['licenza mancante', null]}
-        publicationSetId: {type: string, format: uuid, description: First published set containing this exact revision and semanticId.}
+        publicationSetId: {type: string, format: uuid, description: First published set containing this exact revision and semanticId. For a vocabulary the set its index was built for.}
         status: {const: ACTIVE}
   parameters:
     Id:

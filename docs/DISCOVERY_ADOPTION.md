@@ -90,7 +90,39 @@ Inviare da 1 a 64 UUID in un solo parametro. I duplicati contano per il limite e
 
 Per la scheda usare `label.it`, `description.it`, `artifactType`, `publisher`, `license` e `licenseWarning` restituiti dal registro. Anche `en` è disponibile per etichetta e descrizione. Una traduzione assente vale `null`. Il publisher proviene dalla provenienza della revisione adottata, con ripiego su `authority_ref` dell’artefatto. Se la revisione non documenta una licenza, `license` vale `null` e `licenseWarning` vale `licenza mancante`. La THS deve rendere visibili le lacune e gli UUID in `missing`, senza completarli con i testi di `reviewTerms` dell’agente.
 
+Lo stesso parametro accetta la revisione di un vocabolario della copia nazionale, cioè il `revisionId` del suo indice pubblicato. In quel caso il termine ha `artifactType` `VOCABULARY` e `label.it` riporta il titolo italiano. La ricerca riguarda le ultime 32 pubblicazioni e legge un manifesto per vocabolario, mai le voci. Un vocabolario senza titolo italiano resta in `missing`. Se la copia nazionale non è disponibile restano in `missing` soltanto i vocabolari.
+
+## Termini pubblicati e proposte CSV
+
+La scheda usa la revisione restituita da `semantic-published-terms`. Per una proprietà sono facoltativi `datatype` (IRI), `unit` (oggetto con `label` obbligatoria e `iri` facoltativo) e `vocabularyRef` (IRI dell’elenco). Anche una voce può avere `vocabularyRef`. I campi mancanti sono omessi. La definizione italiana confluisce in `description.it` con ripiego sulla descrizione della revisione. Una revisione dismessa rimane in `missing`.
+
+Nel batch `ouf.semantic.published-batch.v2`, `includeTermDetails` è un booleano facoltativo. Assente o falso mantiene la risposta storica. Se vero aggiunge ai singoli risultati solo `unit` e/o `vocabularyRef` disponibili. Non modifica l’ordine. Per conoscere il datatype usare la revisione pubblicata indicata da `revisionId`. Il lettore proposto riguarda la colonna, non definisce la proprietà.
+
+Alla creazione di una proprietà `possibleDuplicates` è una lista, anche vuota, fissata dalla ricevuta del comando. Contiene al massimo 20 risultati, prima gli attivi poi gli altri, con spareggio per identificativo semantico e UUID di revisione. Una revisione attiva o una bozza propria riporta `semanticId`, `revisionId` e `status` (ACTIVE, DRAFT o UNDER_REVIEW). Per ciascuna bozza di un altro autore dello stesso tenant compare solo `{"status":"PENDING"}`. Il suggerimento non autorizza il riuso. Gateway, MCP e Onboarding devono conservare questa alternativa senza completarla con identità. Il vettore condiviso è [term-details.json](../src/test/resources/review-batch/term-details.json).
+
+## Proiezioni riservate nella ricerca
+
+I corpi MCP di classe e valutazione restano invariati. In assenza dei conteggi è necessario un pin verificato dal proprietario. Per consentire il confronto delle impronte, la risposta autenticata alla lettura del pin da parte di Semantic può contenere insieme tre documenti, sotto le chiavi `pin` (pin tecnico), `csvPin` e `csvSource` (le due proiezioni di Onboarding). Il pin tecnico resta interno allo scambio tra servizi. Il suo digest continua a identificare la pratica anche durante la compilazione. Il profilo di ricerca deriva da `csvSource`, con `verification=PROFILE_VERIFIED` su `csvPin`. Con lettori, `csvSource` contiene esattamente `source`, `contract` e `readerProofs`. L’impronta delle prove riguarda l’intero documento `readerProofs` ridotto. La risposta storica con il solo pin tecnico rimane valida per il profilo completo.
+
+Se presenti accanto ai documenti, i `codelistSummaries` sono informativi. Per ciascuna colonna si accettano `contract`, `field`, `status` ed eventualmente `reason` e `schemeIri`. La verifica di copertura richiede sempre la ricevuta tecnica.
+
+Nel solo batch v2 senza `rowCount`, Gateway deve attestare `verification=PROFILE_VERIFIED` nella busta firmata, fuori da `Arguments`, dopo aver verificato il vincolo con la pratica. Il riepilogo contiene `dataType` e l’eventuale `readers` ridotto (lettore e indicatori, senza ordinale). Il batch ordina i risultati e non emette ricevute di compatibilità. La valutazione successiva verifica l’ordinale e la prova contro il pin del proprietario. Il batch v1 rimane una ricerca lessicale.
+
 ## Catalogo e grant al rilascio
+
+Il rifiuto e la richiesta di modifiche richiedono un permesso distinto. Aggiungere al catalogo HUMAN di Onboarding il descrittore seguente e assegnarlo solo ai ruoli autorizzati. Nel gruppo ogni scelta APPROVED richiede sia `ouf.semantic.approve` sia `ouf.semantic.publish`. Se manca il permesso di rifiuto la decisione restituisce HTTP 403 con codice `SEM_CAPABILITY_REQUIRED:ouf.semantic.reject` e spiegazione in `detail`.
+
+```json
+{
+  "ownerRef": "semantic",
+  "descriptor": {
+    "capabilityId": "ouf.semantic.reject",
+    "operation": "COMMAND",
+    "requiredScope": "ouf.semantic.reject",
+    "allowedActors": ["HUMAN"]
+  }
+}
+```
 
 Aggiungere questo elemento a `catalogue/r4a-semantic-human-capabilities.json` nell’artefatto Onboarding.
 

@@ -1,4 +1,5 @@
 /target/
+/vendor/authorization-sdk/target/
 /build/
 /tooling/node_modules/
 /.lab-tmp/

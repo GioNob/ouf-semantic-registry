@@ -1,0 +1,39 @@
+{
+  "contract": "ouf.semantic.published-batch.v2",
+  "ruleVersion": "D187-v1",
+  "publicationSetId": "12345678-1234-4234-8234-123456789abc",
+  "results": [
+    {
+      "intentId": "c2",
+      "state": "PROPOSALS",
+      "hasMore": false,
+      "complete": true,
+      "hits": [
+        {
+          "semanticId": "https://w3id.org/italia/onto/l0/name",
+          "semanticVersion": "1.0.0",
+          "revisionId": "abcdef12-1234-4234-8234-123456789abc",
+          "path": [
+            "https://w3id.org/italia/onto/CLV/hasAddress",
+            "https://w3id.org/italia/onto/CLV/hasCity",
+            "https://w3id.org/italia/onto/l0/name"
+          ],
+          "label": "Nome del comune dell’indirizzo",
+          "score": 9000,
+          "reasons": [
+            "CLASS_LABEL",
+            "GENERIC_NAME"
+          ],
+          "reader": "IDENTITY"
+        }
+      ]
+    },
+    {
+      "intentId": "c3",
+      "state": "NONE",
+      "hasMore": false,
+      "complete": true,
+      "hits": []
+    }
+  ]
+}

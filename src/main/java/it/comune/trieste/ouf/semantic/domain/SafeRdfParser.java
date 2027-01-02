@@ -29,7 +29,10 @@ public class SafeRdfParser {
   };
   public Parsed parse(byte[] bytes,String mediaType){
     Model model=model(bytes,mediaType);
-    try{return new Parsed(model.size(),sha256(bytes));}finally{model.close();}
+    try{
+      DiscoveryText.requireRepresentable(model);
+      return new Parsed(model.size(),sha256(bytes));
+    }finally{model.close();}
   }
   public Model model(byte[] bytes,String mediaType){
     if(bytes==null||bytes.length==0||bytes.length>MAX_BYTES)throw new UnsafeRdf("RDF_SIZE_LIMIT");

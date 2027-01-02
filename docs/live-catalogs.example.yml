@@ -1,0 +1,44 @@
+# Overlay facoltativo. Gateway HTTPS e identita di servizio vanno configurati insieme.
+ouf:
+  semantic:
+    providers:
+      catalogs:
+        - id: public
+          name: Schema.gov.it
+          authority: HIGH
+          order: 1
+          profile: sparql-v1
+          gateway-base-url: https://gateway.example
+          search-path: /catalogs/public/search
+          fetch-path: /catalogs/public/fetch
+          namespace-prefixes: [https://w3id.org/italia/onto/]
+          probe-term: latitudine
+          probe-resource: https://w3id.org/italia/onto/CLV/lat
+          max-search-words: 3
+          request-timeout: 5s
+          max-request-bytes: 65536
+          max-response-bytes: 8388608
+          max-candidates: 10
+          concurrency: 1
+          h-lazy:
+            graph: https://github.com/italia/daf-ontologie-vocabolari-controllati
+            metadata-prefixes:
+              - https://w3id.org/italia/onto/ADMS/
+              - https://w3id.org/italia/onto/NDC/
+              - https://w3id.org/italia/onto/dcatapit/
+              - "http://dati.gov.it/onto/dcatapit#"
+        - id: second
+          name: Catalogo di esempio
+          authority: LOW
+          order: 2
+          profile: sparql-v1
+          gateway-base-url: https://gateway.example
+          search-path: /catalogs/second/search
+          fetch-path: /catalogs/second/fetch
+          namespace-prefixes: [https://catalogo.example/vocab/]
+          probe-term: titolo
+          probe-resource: https://catalogo.example/vocab/titolo
+          max-response-bytes: 1048576
+          h-lazy:
+            graph: https://catalogo.example/graph
+            metadata-prefixes: []

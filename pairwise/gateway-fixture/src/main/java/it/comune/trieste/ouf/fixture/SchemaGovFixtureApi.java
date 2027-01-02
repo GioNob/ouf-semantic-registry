@@ -22,10 +22,10 @@ public class SchemaGovFixtureApi {
   SchemaGovFixtureApi(SchemaGovProxy proxy){this.proxy=proxy;}
 
   @PostMapping(path="/semantic-providers/schema-gov/sparql",consumes=MediaType.APPLICATION_FORM_URLENCODED_VALUE)
-  ResponseEntity<byte[]> sparql(@RequestBody byte[] body,HttpServletRequest request){authenticate(request);return response(proxy.sparql(body,correlation(request)));}
+  ResponseEntity<byte[]> sparql(@RequestBody byte[] body,HttpServletRequest request){authenticate(request);return response(proxy.sparql(body,correlation(request)),false);}
 
   @GetMapping("/semantic-providers/schema-gov/fetch")
-  ResponseEntity<byte[]> fetch(@RequestParam("uri") String uri,HttpServletRequest request){authenticate(request);return response(proxy.fetch(uri,correlation(request)));}
+  ResponseEntity<byte[]> fetch(@RequestParam("uri") String uri,HttpServletRequest request){authenticate(request);return response(proxy.fetch(uri,correlation(request)),true);}
 
   // Ephemeral fixture issuer only: this is not production IAM or JWT admission.
   @PostMapping(path="/fixture/oauth/token",consumes=MediaType.APPLICATION_FORM_URLENCODED_VALUE)
@@ -43,7 +43,12 @@ public class SchemaGovFixtureApi {
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
   }
   private boolean equal(String a,String b){return MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8),b.getBytes(StandardCharsets.UTF_8));}
-  private ResponseEntity<byte[]> response(SchemaGovProxy.ProxyResponse result){return ResponseEntity.ok().contentType(MediaType.parseMediaType(result.mediaType())).body(result.body());}
+  static ResponseEntity<byte[]> response(SchemaGovProxy.ProxyResponse result,boolean fetch){
+    var response=ResponseEntity.ok().contentType(MediaType.parseMediaType(result.mediaType()))
+        .header("X-OUF-Catalog","public").header("X-OUF-Authority","HIGH");
+    if(fetch)response.header("X-OUF-RDF-Scope","OUTGOING_ASSERTED_SUBJECT_TRIPLES");
+    return response.body(result.body());
+  }
   private String correlation(HttpServletRequest request){String value=request.getHeader(CORRELATION);return value!=null&&value.matches("[A-Za-z0-9._:-]{1,128}")?value:UUID.randomUUID().toString();}
 
   @ExceptionHandler(SchemaGovProxy.GatewayFailure.class)

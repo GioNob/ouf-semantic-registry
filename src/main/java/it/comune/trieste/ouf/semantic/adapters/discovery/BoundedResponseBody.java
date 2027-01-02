@@ -9,17 +9,36 @@ import java.util.concurrent.*;
 import java.util.concurrent.Flow;
 
 /** Bounds both allocation and elapsed time, including receipt after response headers. */
-final class BoundedResponseBody implements HttpResponse.BodySubscriber<byte[]> {
+public final class BoundedResponseBody implements HttpResponse.BodySubscriber<byte[]> {
   private final int limit;
   private final CompletableFuture<byte[]> result=new CompletableFuture<>();
   private final ByteArrayOutputStream bytes=new ByteArrayOutputStream();
   private Flow.Subscription subscription;
   private BoundedResponseBody(int limit){this.limit=limit;}
   static HttpResponse.BodyHandler<byte[]> handler(int limit) {
-    if(limit<1)throw new IllegalArgumentException("positive response bound required");
-    return info->new BoundedResponseBody(limit);
+    return handler(limit, status -> false);
   }
-  static HttpResponse<byte[]> send(java.net.http.HttpClient client,java.net.http.HttpRequest request,int limit) throws Exception {
+  static HttpResponse.BodyHandler<byte[]> handler(int limit,java.util.function.IntPredicate errorDocument) {
+    return handler(limit,errorDocument,limit);
+  }
+  static HttpResponse.BodyHandler<byte[]> handler(int limit,java.util.function.IntPredicate errorDocument,int errorLimit) {
+    if(limit<1 || errorLimit<1)throw new IllegalArgumentException("positive response bound required");
+    return info->{
+      int status=info.statusCode();
+      // A rejected exchange is already classified. Never wait for its entity.
+      if(status==200 || status==204)return new BoundedResponseBody(limit);
+      if(status/100==4 && !ProviderFailurePolicy.transientStatus(status) && errorDocument.test(status))
+        return new BoundedResponseBody(errorLimit);
+      return new HttpResponse.BodySubscriber<byte[]>() {
+        public CompletionStage<byte[]> getBody(){return CompletableFuture.completedFuture(new byte[0]);}
+        public void onSubscribe(Flow.Subscription subscription){subscription.cancel();}
+        public void onNext(List<ByteBuffer> buffers){}
+        public void onError(Throwable error){}
+        public void onComplete(){}
+      };
+    };
+  }
+  public static HttpResponse<byte[]> send(java.net.http.HttpClient client,java.net.http.HttpRequest request,int limit) throws Exception {
     return send(client,request,handler(limit));
   }
   static HttpResponse<byte[]> send(java.net.http.HttpClient client,java.net.http.HttpRequest request,

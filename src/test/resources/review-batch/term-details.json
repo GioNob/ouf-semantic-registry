@@ -1,0 +1,38 @@
+{
+  "terms": [
+    {
+      "name": "Posti", "artifactType": "PROPERTY",
+      "definition": {
+        "domainRefs": ["urn:fixture:Spazio"],
+        "datatype": "http://www.w3.org/2001/XMLSchema#integer",
+        "unit": {"label": "posti"},
+        "description": {"it": "Posti disponibili per il pubblico"}
+      }
+    },
+    {
+      "name": "Area", "artifactType": "PROPERTY",
+      "definition": {
+        "domainRefs": ["urn:fixture:Spazio"],
+        "datatype": "http://www.w3.org/2001/XMLSchema#decimal",
+        "unit": {"label": "metri quadrati"},
+        "description": {"it": "Superficie disponibile per il pubblico"}
+      }
+    },
+    {"name": "Materiali", "artifactType": "VOCABULARY", "definition": {}},
+    {"name": "Legno", "artifactType": "CONCEPT", "definition": {"vocabularyRef": "urn:fixture:Materiali"}},
+    {"name": "Vetro", "artifactType": "CONCEPT", "definition": {"vocabularyRef": "urn:fixture:Materiali"}},
+    {
+      "name": "Materiale", "artifactType": "PROPERTY",
+      "definition": {"domainRefs": ["urn:fixture:Spazio"], "vocabularyRef": "urn:fixture:Materiali"}
+    }
+  ],
+  "possibleDuplicates": [
+    {"semanticId": "urn:fixture:Posti", "revisionId": "00000000-0000-4000-8000-000000000001", "status": "ACTIVE"},
+    {"status": "PENDING"}
+  ],
+  "includeTermDetails": true,
+  "hitDetails": [
+    {"unit": {"label": "posti"}},
+    {"vocabularyRef": "urn:fixture:Materiali"}
+  ]
+}

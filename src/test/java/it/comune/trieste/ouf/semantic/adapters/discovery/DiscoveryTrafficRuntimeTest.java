@@ -14,6 +14,7 @@ import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
 import it.comune.trieste.ouf.semantic.application.DiscoveryService;
 import it.comune.trieste.ouf.semantic.domain.SafeRdfParser;
 import it.comune.trieste.ouf.semantic.ports.DiscoveryTraffic.Origin;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context;
 import java.io.IOException;
 import java.net.*;
 import java.time.*;
@@ -30,9 +31,9 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.support.TransactionTemplate;
 
-@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs="})
 @AutoConfigureMockMvc
-class DiscoveryTrafficRuntimeTest {
+class DiscoveryTrafficRuntimeTest extends it.comune.trieste.ouf.semantic.DiscoveryInstallation {
   static final String NS="https://terms.example.test/";
   static final String EXCLUDED="https://excluded.example.test/a";
   static final String A=NS+"a", B=NS+"b", ONTOLOGY=NS+"ontology";
@@ -46,29 +47,30 @@ class DiscoveryTrafficRuntimeTest {
   @Autowired MeterRegistry meters;
   @Autowired MockMvc http;
   HttpServer gateway;
-  SchemaGovProperties cfg;
+  LiveCatalogProperties cfg;
 
   @BeforeEach void start() throws IOException {
     gateway=HttpServer.create(new InetSocketAddress("localhost",0),0);
     gateway.start();
     var base=URI.create("http://localhost:"+gateway.getAddress().getPort());
-    cfg=new SchemaGovProperties(true,base,"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(2),
-        8192,8,1,Duration.ofMillis(100),3,Duration.ofSeconds(30),List.of(NS));
+    cfg=CatalogFixture.config(base,"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(2),
+        8192,8,List.of(NS));
   }
 
   @AfterEach void stop(){
     gateway.stop(0);
-    db.sql("update ouf_sem.discovery_request set state='CANCELLED', lease_until=null where created_by_subject=? and state in ('PENDING','RUNNING')")
-        .param(actor).update();
   }
 
   DiscoveryService worker(BoundedGatewayClient client){
-    var provider=new SchemaGovProvider(cfg,client,json,Clock.systemUTC());
+    var provider=new LiveCatalogProvider(cfg,client,json,Clock.systemUTC());
     return new DiscoveryService(db,List.of(provider),parser,json,tx);
   }
   DiscoveryService worker(){return worker(new BoundedGatewayClient(cfg.connectTimeout()));}
   UUID queue(DiscoveryService worker){
-    UUID id=worker.request("CLASS","fixture",List.of(),actor);
+    return queue(worker,actor);
+  }
+  UUID queue(DiscoveryService worker,String subject){
+    UUID id=worker.request("CLASS","fixture",List.of(),subject,CatalogFixture.terms("fixture"));
     db.sql("update ouf_sem.discovery_request set created_at=timestamp '1800-01-01' where request_id=?").param(id).update();
     return id;
   }
@@ -89,6 +91,9 @@ class DiscoveryTrafficRuntimeTest {
     try(x){
       byte[] bytes=body.getBytes(UTF_8);
       x.getResponseHeaders().add("Content-Type",type);
+      x.getResponseHeaders().set("X-OUF-Catalog","first");
+      x.getResponseHeaders().set("X-OUF-Authority","HIGH");
+      x.getResponseHeaders().set("X-OUF-RDF-Scope","OUTGOING_ASSERTED_SUBJECT_TRIPLES");
       x.sendResponseHeaders(200,bytes.length);
       x.getResponseBody().write(bytes);
     }
@@ -109,6 +114,154 @@ class DiscoveryTrafficRuntimeTest {
     assertThat(count(id,"getExcluded")).isEqualTo(excluded);
     assertThat(count(id,"getUseful")).isEqualTo(useful);
     assertThat(count(id,"getRepeated")).isEqualTo(repeated);
+  }
+
+  @Test void aLocalQueryLimitLeavesTheNextSearchFreeToRun(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+      throws Exception {
+    var defaults=CatalogFixture.DEFAULT;
+    var settings=new LiveCatalogProperties.HLazy(defaults.graph(),defaults.profileTtl(),2,defaults.metadataPrefixes(),
+        defaults.acceptThreshold(),defaults.localThreshold(),defaults.scoring());
+    cfg=CatalogFixture.config(cfg.gatewayBaseUrl(),"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(2),
+        8192,8,List.of(NS),settings);
+    gateway.createContext("/search",x->{
+      if(searches.incrementAndGet()==1)reply(x,"application/json","""
+          {"results":{"bindings":[{"resource":{"value":"https://terms.example.test/School"},
+            "t":{"value":"http://www.w3.org/2002/07/owl#Class"},
+            "p":{"value":"http://www.w3.org/2000/01/rdf-schema#label"},
+            "label":{"value":"Istituzione scolastica"}}]}}
+          """);
+      else if(searches.get()==2)reply(x,"application/json","""
+          {"results":{"bindings":[
+            {"resource":{"value":"https://terms.example.test/a"},"t":{"value":"http://www.w3.org/2002/07/owl#DatatypeProperty"},
+             "p":{"value":"http://www.w3.org/2000/01/rdf-schema#label"},"label":{"value":"fixture"}},
+            {"resource":{"value":"https://terms.example.test/b"},"t":{"value":"http://www.w3.org/2002/07/owl#DatatypeProperty"},
+             "p":{"value":"http://www.w3.org/2000/01/rdf-schema#label"},"label":{"value":"fixture"}}]}}
+          """);
+      else reply(x,"application/json","{\"results\":{\"bindings\":[]}}");
+    });
+    gateway.createContext("/fetch",x->reply(x,"text/turtle","<"+resource(x)+"> a <http://www.w3.org/2002/07/owl#DatatypeProperty> ."));
+    var reader=it.comune.trieste.ouf.semantic.api.SemanticDiscoveryDelegation.jobSubject(
+        it.comune.trieste.ouf.authorization.TestAuthorization.principal("reader","HUMAN",Set.of()).context(),json);
+    var service=worker();
+    var context=CatalogFixture.context("fixture",new Context("School",List.of()));
+    var first=service.request("PROPERTY","fixture",List.of(),reader,context);
+    db.sql("update ouf_sem.discovery_request set created_at=timestamp '1799-01-01' where request_id=?").param(first).update();
+    // Provider health and admission are scoped to the subject of the search.
+    var next=queue(service,reader);
+    assertThat(service.executeOne()).isOne();
+    var jobs=new DiscoveryJobService(db,service,service.providers(),json);
+    var result=jobs.status(first,reader);
+    assertThat(result).containsEntry("state","SUCCEEDED").doesNotContainKeys("errorCode","pollAfterSeconds");
+    assertThat(result.get("searchDiagnostics").toString()).contains("SPARQL_QUERY_BUDGET_EXHAUSTED");
+    var page=it.comune.trieste.ouf.semantic.SemanticDiscoveryMcpTest.signedPage(dir,jobs,
+        Map.of("requestId",first,"projection","COMPACT","limit",1,"includeState",true));
+    var restarted=worker();
+    var later=it.comune.trieste.ouf.semantic.SemanticDiscoveryMcpTest.signedPage(dir,
+        new DiscoveryJobService(db,restarted,restarted.providers(),json),
+        Map.of("requestId",first,"cursor",page.required("nextCursor").asText(),"limit",1));
+    for(var response:List.of(page,later)){
+      assertThat(response.path("reasonCode").asText()).isEqualTo("SPARQL_QUERY_BUDGET_EXHAUSTED");
+      assertThat(response.path("candidateCount").asInt()).isEqualTo(2);
+      assertThat(response.path("candidates").size()).isOne();
+      assertThat(response.has("recoveryState")).isTrue();
+    }
+    assertThat(later.has("nextCursor")).isFalse();
+    assertThat(later.at("/candidates/0/candidateId")).isNotEqualTo(page.at("/candidates/0/candidateId"));
+    assertThat(jobs.providerStatus("first",true,reader)).containsEntry("state","HEALTHY").containsEntry("incident_id",null);
+    assertThat(jobs.providerStatus("first",true,actor)).containsEntry("recoveryState","NOT_OBSERVED");
+    assertThat(service.executeOne()).isOne();
+    assertThat(jobs.status(next,reader)).containsEntry("state","SUCCEEDED");
+    counts(first,2,2,0,2,0);
+    counts(next,1,0,0,0,0);
+  }
+
+  @Test void gatewayIntentErrorIsTerminalOnlyForTheRejectedQuery(){
+    gateway.createContext("/search",x->{
+      if(searches.incrementAndGet()==1){
+        try(x){
+          byte[] body="{\"error\":\"INTENT_INVALID\"}".getBytes(UTF_8);
+          x.getResponseHeaders().set("Content-Type","application/json");
+          x.sendResponseHeaders(422,body.length);
+          x.getResponseBody().write(body);
+        }
+      }else reply(x,"application/json","{\"results\":{\"bindings\":[]}}");
+    });
+    var service=worker();
+    var rejected=queue(service);
+    assertThat(service.executeOne()).isOne();
+    assertThat(searches).hasValue(1);
+    assertThat(db.sql("select last_error_code from ouf_sem.discovery_request where request_id=?")
+        .param(rejected).query(String.class).single()).isEqualTo("INTENT_INVALID");
+    var next=queue(service);
+    assertThat(service.executeOne()).isOne();
+    assertThat(db.sql("select state from ouf_sem.discovery_request where request_id=?")
+        .param(next).query(String.class).single()).isEqualTo("SUCCEEDED");
+    assertThat(searches).hasValue(2);
+  }
+
+  @Test void idleProbeDefersAtCapacityThenChargesBothCallsAfterReconciliation(){
+    cfg=CatalogFixture.config(cfg.gatewayBaseUrl(),"/search","/fetch",Duration.ofSeconds(2),Duration.ofSeconds(3),
+        8192,1,List.of("https://w3id.org/italia/onto/"));
+    gateway.createContext("/search",x->{
+      if(searches.incrementAndGet()==1){
+        try(x){
+          x.getResponseHeaders().set("Retry-After","93600");
+          x.sendResponseHeaders(503,-1);
+        }
+      }else reply(x,"application/json","{\"results\":{\"bindings\":[{\"resource\":{\"value\":\""+cfg.probeResource()+"\"}}]}}");
+    });
+    gateway.createContext("/fetch",x->{fetches.incrementAndGet();description(x);});
+    var service=worker();
+    var job=queue(service);
+    assertThat(service.executeOne()).isOne();
+    db.sql("""
+        update ouf_sem.discovery_incident set failed_route=null,first_seen_at=now()-interval '2 hours',
+          last_seen_at=now()-interval '2 hours'
+        """).update();
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now()").update();
+    // Simulate process loss after an ordinary replica dispatched into the only cell.
+    db.sql("""
+        update ouf_sem.discovery_provider_slot set reservation=gen_random_uuid(),outcome='IN_FLIGHT',
+          expires_at=now()+interval '1 minute',reconcile_at=now()+interval '5 minutes'
+        """).update();
+    assertThat(service.executeOne()).isZero();
+    assertThat(searches).hasValue(1);
+    assertThat(db.sql("""
+        select i.state='OPEN' and i.last_seen_at<now()-interval '1 hour' and i.attempts=1
+          and d.retry_not_before<=now()+interval '1 second'
+        from ouf_sem.discovery_incident i join ouf_sem.discovery_dependency d using(incident_id)
+        """).query(Boolean.class).single()).isTrue();
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now()").update();
+    db.sql("update ouf_sem.discovery_provider_slot set expires_at=now(),reconcile_at=now()").update();
+    assertThat(worker().executeOne()).isZero();
+    assertThat(searches).hasValue(2);
+    assertThat(fetches).hasValue(1);
+    assertThat(db.sql("select acquisitions from ouf_sem.discovery_provider_capacity").query(Long.class).single()).isEqualTo(3);
+    assertThat(db.sql("select outcome from ouf_sem.discovery_provider_slot").query(String.class).single()).isEqualTo("SUCCESS");
+    assertThat(db.sql("select state from ouf_sem.discovery_incident").query(String.class).single()).isEqualTo("RESOLVED");
+    counts(job,1,0,0,0,0);
+    assertThat(meters.get(PREFIX+"searchSent").gauge().value()).isEqualTo(2);
+    assertThat(meters.get(PREFIX+"getSent").gauge().value()).isEqualTo(1);
+  }
+
+  @Test void abandonedProbeReservationUsesTheExistingReconciliationDeadline(){
+    gateway.createContext("/search",x->{try(x){x.sendResponseHeaders(401,-1);}});
+    var service=worker();
+    queue(service);
+    assertThat(service.executeOne()).isOne();
+    db.sql("update ouf_sem.discovery_dependency set retry_not_before=now()+interval '15 minutes'").update();
+    assertThat(db.sql("""
+        select s.status from ouf_sem.discovery_dependency d cross join lateral
+          ouf_sem.acquire_discovery_slot(d.incident_id,0,d.provider_id,d.generation,
+            'default','first','1',1,60,300,30,gen_random_uuid(),true,true) s
+        """).query(String.class).single()).isEqualTo("ACQUIRED");
+    assertThat(db.sql("""
+        select outcome='RESERVED' and expires_at<=clock_timestamp()+interval '60 seconds'
+          and reconcile_at<=clock_timestamp()+interval '300 seconds' from ouf_sem.discovery_provider_slot
+        """).query(Boolean.class).single()).isTrue();
+    db.sql("update ouf_sem.discovery_provider_slot set expires_at=now(),reconcile_at=now()").update();
+    assertThat(worker().executeOne()).isZero();
+    assertThat(db.sql("select outcome from ouf_sem.discovery_provider_slot").query(String.class).single()).isEqualTo("RECONCILED");
   }
 
   @Test @DisplayName("SEM-55K-01 filter, usable descriptions and shared ontology")

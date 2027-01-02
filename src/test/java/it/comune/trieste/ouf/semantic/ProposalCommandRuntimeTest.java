@@ -21,7 +21,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 
-@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false"})
+@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs="})
 @AutoConfigureMockMvc
 class ProposalCommandRuntimeTest {
   @Autowired ProposalCommandService commands;
@@ -53,6 +53,8 @@ class ProposalCommandRuntimeTest {
     var receipt=postCommand("review",review,reviewKey,CAPS,200);
     assertThat(receipt.get("targetContentHash").asText()).isEqualTo(validated.get("validated_content_hash").asText());
     assertThat(receipt.get("humanAuthorityRequired").asBoolean()).isTrue();
+    // D-256: a person has the working day to decide.
+    assertThat(db.sql("select expires_at-created_at>=interval '8 hours' from ouf_sem.approval_challenge where revision_id=:r").param("r",UUID.fromString(r)).query(Boolean.class).single()).isTrue();
     assertThat(postCommand("review",review,reviewKey,CAPS,200)).isEqualTo(receipt);
     assertThat(db.sql("select count(*) from ouf_sem.approval_challenge where revision_id=:r").param("r",UUID.fromString(r)).query(Long.class).single()).isEqualTo(1L);
     assertThat(db.sql("select count(*) from ouf_sem.artifact_active_revision where artifact_id=:a").param("a",UUID.fromString(created.get("artifactId").asText())).query(Long.class).single()).isZero();
@@ -80,6 +82,35 @@ class ProposalCommandRuntimeTest {
     assertThat(governance.publish(revision,(UUID)decision.get("decisionId"),key(),expected,"human","HUMAN","test"))
         .containsEntry("status","PUBLISHED");
   }
+  @Test void duplicateHintsAreScopedAndReplayable() {
+    var domain=command();
+    commands.create("tenant-a","agent","AI_AGENT",key(),domain,"test");
+    java.util.function.Function<String,CreateArtifact> property=unit -> {
+      var c=command();
+      return new CreateArtifact(c.semanticId(),"PROPERTY",c.namespace(),c.localName(),c.ownerRef(),c.authorityRef(),
+          c.semanticVersion(),Map.of("it",c.localName()),Map.of("domainRefs",List.of(domain.semanticId()),
+          "description",Map.of("it","Massa misurata"),"unit",Map.of("label",unit),
+          "datatype","http://www.w3.org/2001/XMLSchema#decimal"));
+    };
+    var first=commands.create("tenant-a","agent","AI_AGENT",key(),property.apply("kg"),"test");
+    var other=commands.create("tenant-a","agent","AI_AGENT",key(),property.apply("g"),"test");
+    assertThat(other.get("possibleDuplicates")).isEqualTo(List.of());
+    var original=property.apply("kg");
+    var definition=new java.util.HashMap<String,Object>(original.definition());
+    definition.put("description",Map.of("it","\tMassa  misurata\n"));
+    var draft=new CreateArtifact(original.semanticId(),"PROPERTY",original.namespace(),original.localName(),
+        original.ownerRef(),original.authorityRef(),original.semanticVersion(),original.labels(),definition);
+    var k=key();
+    var next=commands.create("tenant-a","agent","AI_AGENT",k,draft,"test");
+    assertThat(next).containsEntry("status","DRAFT").containsEntry("possibleDuplicates",List.of(
+        Map.of("semanticId",first.get("semanticId"),"revisionId",first.get("revisionId"),"status","DRAFT")));
+    assertThat(commands.create("tenant-a","agent","AI_AGENT",k,draft,"test")).isEqualTo(next);
+    var pending=commands.create("tenant-a","other","AI_AGENT",key(),property.apply("kg"),"test");
+    assertThat(pending).containsEntry("possibleDuplicates",List.of(Map.of("status","PENDING"),Map.of("status","PENDING")));
+    assertThat(commands.create("tenant-b","agent","AI_AGENT",key(),property.apply("kg"),"test"))
+        .containsEntry("possibleDuplicates",List.of());
+  }
+
   @Test void duplicateCreateWithChangedIntentConflicts() {
     String k=key();var c=command();commands.create("tenant-a","agent","AI_AGENT",k,c,"test");
     assertThatThrownBy(()->commands.create("tenant-a","agent","AI_AGENT",k,command(),"test")).hasMessage("IDEMPOTENCY_KEY_REUSE");

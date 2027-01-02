@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic.api;
 
+import it.comune.trieste.ouf.semantic.application.DiscoveryFixtures;
+
 import static org.assertj.core.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -20,11 +22,12 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 
-@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false",
+@SpringBootTest(properties={"ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs=",
     "ouf.authorization.ths.public-origin=https://ths.example.test","ouf.semantic.review-batch.enabled=false"})
 @AutoConfigureMockMvc
 @Import(SignedProposalFixture.Fixture.class)
 class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
+  @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryService frameService;
   @Autowired ProposalCommandService commands;
   @Autowired GovernanceService governance;
 
@@ -48,6 +51,7 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     var args=new LinkedHashMap<>(Map.<String,Object>of("semanticId",root+localName,"namespace",root,
         "localName",localName,"artifactType","VALUE_MAP","semanticVersion","1.0.0","ownerRef","owner",
         "authorityRef","authority","commandKey",key,"definition",definition,"rationale",Map.of("sourceColumn",source)));
+    args.put("labels",Map.of("it","Codici servizio"));
     byte[] envelope=envelope(cap,"COMMAND",key,args);
     assertThat(envelope.length).isBetween(65537,1048576);
     var created=send("create",cap,cap,key,args,CAPS,200);
@@ -159,7 +163,7 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     String readCap="ouf.semantic.proposal.read";
     var read=new CapabilityDescriptor(readCap,"READ",readCap,human);
     var grant=new Grant("grant",ADOPT,"tenant-a","agent",null,null,
-        now.minusSeconds(60),now.plusSeconds(600));
+        now.minusSeconds(60),now.plusSeconds(600),adoptionScope());
     var readGrant=new Grant("read",readCap,"tenant-a","agent",null,null,grant.validFrom(),grant.validUntil());
     var runtime=new LocalAuthorization(Clock.systemUTC(),Duration.ofHours(1));
     TestAuthorization.install(runtime,new PolicyBundle("fixture",1,now,List.of(descriptor,read),List.of(grant,readGrant)));
@@ -170,8 +174,7 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     String uri="https://example.org/"+candidate;
     String actor="mcp-discovery-v1:"+HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(
         json.writeValueAsBytes(List.of("https://auth.test/realms/ouf","tenant-a","agent"))));
-    db.sql("insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject) values(:j,'CLASS','place','SUCCEEDED',:actor)")
-        .param("j",job).param("actor",actor).update();
+    DiscoveryFixtures.completed(db,frameService,job,"CLASS","place",actor);
     byte[] bytes=("<"+uri+"> a <http://www.w3.org/2002/07/owl#Class> ; <http://purl.org/dc/terms/publisher> <urn:publisher> .").getBytes(StandardCharsets.UTF_8);
     db.sql("""
         insert into ouf_sem.discovery_candidate(candidate_id,request_id,provider_id,canonical_uri,source_location,artifact_type,
@@ -206,9 +209,15 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     byte[] changed=envelope(ADOPT,"COMMAND",key,extra);
     http.perform(post(path).header("X-OUF-Semantic-Proposal-Receipt",proof(path,ADOPT,key,changed))
         .contentType(MediaType.APPLICATION_JSON).content(changed)).andExpect(status().isForbidden());
-    TestAuthorization.install(runtime,new PolicyBundle("fixture",2,now,List.of(descriptor,read),List.of(readGrant)));
+    var generic=new Grant("generic",ADOPT,"tenant-a","agent",null,null,grant.validFrom(),grant.validUntil());
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",2,now,List.of(descriptor,read),List.of(readGrant,generic)));
+    http.perform(post(path).header("X-OUF-Semantic-Proposal-Receipt",proof(path,ADOPT,tableKey,tableRaw))
+        .contentType(MediaType.APPLICATION_JSON).content(tableRaw)).andExpect(status().isForbidden())
+        .andExpect(jsonPath("$.code").value("SEM_CAPABILITY_REQUIRED:"+ADOPT));
     http.perform(signed).andExpect(status().isForbidden());
     http.perform(lookup).andExpect(status().isForbidden());
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",3,now,List.of(descriptor,read),List.of(readGrant,grant)));
+    http.perform(lookup).andExpect(status().isOk()).andExpect(jsonPath("$.result.revisionId").value(receipt.required("revisionId").asText()));
   }
   @Test void unsignedBodyAndTamperedReceiptCannotEstablishIdentity()throws Exception{
     String path="/api/semantic/v1/proposal-commands/create";byte[] raw=envelope("ouf.semantic.propose","COMMAND","intent-1",Map.of("commandKey","intent-1"));
@@ -259,6 +268,11 @@ class SemanticProposalReceiptHttpTest extends SignedProposalFixture {
     TestAuthorization.install(runtime,new PolicyBundle("fixture",2,now,descriptors,List.of(readGrant,genericAdoption)));
     http.perform(lookup).andExpect(status().isForbidden()).andExpect(jsonPath("$.result").doesNotExist());
     TestAuthorization.install(runtime,new PolicyBundle("fixture",3,now,descriptors,List.of(readGrant,genericAdoption,analysisAdoption,revocation)));
+    http.perform(lookup).andExpect(status().isForbidden()).andExpect(jsonPath("$.result").doesNotExist());
+    var role=new Grant("role",ADOPT,"tenant-a","agent",null,null,readGrant.validFrom(),readGrant.validUntil(),adoptionScope());
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",4,now,descriptors,List.of(readGrant,role)));
+    http.perform(lookup).andExpect(status().isOk()).andExpect(jsonPath("$.result.assessRef").value(assessRef.toString()));
+    TestAuthorization.install(runtime,new PolicyBundle("fixture",5,now,descriptors,List.of(readGrant,role,revocation)));
     http.perform(lookup).andExpect(status().isForbidden()).andExpect(jsonPath("$.result").doesNotExist());
   }
 }

@@ -34,4 +34,6 @@ WORKDIR /app
 COPY --from=packaged-app /application.jar /app/application.jar
 USER 10001:10001
 EXPOSE 8080
+# A process without memory ends, and the container starts it again. MemoryGuard ends the one that only collects.
+ENV JDK_JAVA_OPTIONS="-XX:+ExitOnOutOfMemoryError"
 ENTRYPOINT ["java","-XX:MaxRAMPercentage=75","-jar","/app/application.jar"]

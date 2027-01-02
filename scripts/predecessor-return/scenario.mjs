@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { classes, encoded, issuer, key, ontology, resources, retryAfterIntent, retryAfterSubject, reviewerToken, sha256 } from './fixture.mjs';
+import { classes, encoded, issuer, key, ontology, resources, retryAfterIntent, retryAfterSubject, retrySeconds, reviewerToken, sha256 } from './fixture.mjs';
 
 const base = 'http://127.0.0.1:8080';
 const phase = process.argv[2];
 const predecessorSchema = Number(process.argv[3]);
+const legacy = phase === 'baseline' || phase === 'return';
+const provider = legacy ? process.env.PREDECESSOR_PROVIDER_ID : 'first';
+assert.ok(provider, 'Expected a configured discovery provider');
 const rdf = resources('/ontopia');
 const cap = name => 'ouf.semantic.' + name;
 
@@ -32,6 +35,7 @@ function delegated(domain, route, capability, scope, args, {actor = 'HUMAN', com
   const receipt = {v: 1, purpose, method: 'POST', path, capability: cap(capability), iat: now, exp: now + 30,
     issuer, audience: 'gateway', workload: 'workload', subject, tenant: 'tenant-a', acr: '1', roles: '', scope};
   const headers = {};
+  if (route === 'discovery/request' && !legacy) receipt.termsOrigin = 'MCP_ONBOARDING_METADATA_V1';
   if (proposal) {
     Object.assign(envelope, {Identity: {PrincipalID: 'agent', TenantID: 'tenant-a', ActorType: actor}, IdempotencyKey: commandKey});
     Object.assign(receipt, {actor, idempotencyKey: commandKey});
@@ -52,17 +56,22 @@ function proposal(route, args, commandKey = randomUUID()) {
     {actor: adoption ? 'HUMAN' : 'AI_AGENT', commandKey, operation: 'COMMAND'});
 }
 
+function requestDiscovery({meaningTerms, ...args}, subject) {
+  // V32 has no terms field. Preserve the original intent, key and subject on both replays.
+  if (!legacy) args.meaningTerms = meaningTerms;
+  return delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), args, {operation: 'COMMAND', subject});
+}
+
 async function discover(uri) {
-  const request = await delegated('discovery', 'discovery/request', 'discovery', cap('discovery'), {
-    requestedArtifactType: 'CLASS', intent: 'punto di interesse', preferredLanguages: ['it'], idempotencyKey: randomUUID(),
-  }, {operation: 'COMMAND'});
-  const requestId = request.requestId;
+  const args = {requestedArtifactType: 'CLASS', intent: 'punto di interesse', meaningTerms: ['punto','di','interesse'], preferredLanguages: ['it'], idempotencyKey: randomUUID()};
+  const {requestId} = await requestDiscovery(args);
   for (let i = 0; i < 60; i++) {
     const status = await delegated('discovery', 'discovery/status', 'discovery.status', cap('discovery'), {requestId});
     if (status.state === 'SUCCEEDED') {
       const rows = await delegated('discovery', 'discovery/candidates', 'discovery.candidates', cap('discovery'), {requestId});
-      const match = rows.find(row => row.canonical_uri === uri && row.provider_id === 'SCHEMA_GOV_IT');
+      const match = rows.find(row => row.canonical_uri === uri && row.provider_id === provider);
       assert.ok(match, 'Expected discovered class ' + uri);
+      if (phase === 'candidate') writeFileSync('/state/discovery.json', JSON.stringify({args, requestId}));
       return {requestId, candidateId: match.candidate_id};
     }
     assert.ok(['PENDING', 'RUNNING'].includes(status.state) && !status.errorCode,
@@ -72,58 +81,85 @@ async function discover(uri) {
   throw new Error('Discovery deadline');
 }
 
-function retryAfterDiscovery(route, capability, args, operation = 'READ') {
+function retryAfterDiscovery(route, capability, args) {
   return delegated('discovery', 'discovery/' + route, capability, cap('discovery'), args,
-    {subject: retryAfterSubject, operation});
+    {subject: retryAfterSubject});
 }
 
 async function seedRetryAfter() {
-  const args = {requestedArtifactType: 'CLASS', intent: retryAfterIntent, preferredLanguages: ['it'], idempotencyKey: randomUUID()};
-  const {requestId} = await retryAfterDiscovery('request', 'discovery', args, 'COMMAND');
+  const args = {requestedArtifactType: 'CLASS', intent: retryAfterIntent, meaningTerms: [retryAfterIntent], preferredLanguages: ['it'], idempotencyKey: randomUUID()};
+  const {requestId} = await requestDiscovery(args, retryAfterSubject);
   for (let i = 0; i < 60; i++) {
     const status = await retryAfterDiscovery('status', 'discovery.status', {requestId});
-    if (status.recoveryState === 'PAUSED_EXHAUSTED') {
+    if (status.recoveryState === 'RETRY_WAIT') {
       assert.equal(status.requestId, requestId);
-      await checkRetryAfter(args, status, 28);
-      writeFileSync('/state/retry-after.json', JSON.stringify({args, requestId, budgetDeadline: status.budgetDeadline}));
+      const checkpoint = {args, requestId, nextAttemptAt: status.nextAttemptAt, budgetDeadline: status.budgetDeadline};
+      await checkRetryAfter(checkpoint, status);
+      writeFileSync('/state/retry-after.json', JSON.stringify(checkpoint));
       return;
     }
     assert.equal(status.recoveryState, 'ACTIVE');
     await sleep(500);
   }
-  throw new Error('Retry-After job did not exhaust its budget');
+  throw new Error('Missing Retry-After checkpoint');
 }
 
 const millis = value => typeof value === 'number' ? value : Date.parse(value);
 
-async function checkRetryAfter(args, status, schema) {
-  const {requestId, nextAttemptAt, budgetDeadline} = status;
+async function checkRetryAfter(checkpoint, status) {
+  const {args, requestId, nextAttemptAt, budgetDeadline} = checkpoint;
+  const calls = load('provider-times');
+  assert.equal(calls.length, 1, 'Unexpected provider call during the hold');
+  assert.ok(millis(nextAttemptAt) >= calls[0] + retrySeconds * 1000);
+  assert.ok(millis(nextAttemptAt) < millis(budgetDeadline));
+  assert.equal(status.requestId, requestId);
   assert.equal(status.state, 'PENDING');
-  assert.equal(status.recoveryState, 'PAUSED_EXHAUSTED');
-  assert.equal(status.errorCode, schema >= 24 ? 'SEM_DISCOVERY_RATE_LIMITED' : 'SEM_DISCOVERY_PROVIDER_FAILED');
+  assert.equal(status.recoveryState, 'RETRY_WAIT');
+  assert.equal(status.errorCode, 'SEM_DISCOVERY_RATE_LIMITED');
   assert.equal(status.attemptCount, 1);
   assert.equal(status.candidateCount, 0);
-  assert.ok(Number.isFinite(millis(budgetDeadline)), 'Expected a finite discovery budget deadline');
-  assert.ok(!Object.hasOwn(status, 'pollAfterSeconds'), 'An exhausted job must not invite polling');
-  if (schema >= 24) assert.deepEqual(status.allowedActions, ['NONE']);
-  if (schema >= 28) {
-    assert.equal(nextAttemptAt, null);
-  } else {
-    // V28 keeps a finite compatibility value for the predecessor's status SQL.
-    assert.equal(millis(nextAttemptAt), millis(budgetDeadline));
+  const checkPoll = result => {
+    assert.deepEqual(result.allowedActions, ['POLL_DISCOVERY']);
+    assert.ok(result.pollAfterSeconds > 0 && Date.now() + result.pollAfterSeconds * 1000 >= millis(nextAttemptAt));
+  };
+  // Countdown fields change between requests. The absolute deadline and identity must not.
+  for (const result of [status, await requestDiscovery(args, retryAfterSubject)]) {
+    assert.equal(result.requestId, requestId);
+    assert.equal(result.recoveryState, 'RETRY_WAIT');
+    assert.equal(millis(result.nextAttemptAt), millis(nextAttemptAt));
+    assert.equal(millis(result.budgetDeadline), millis(budgetDeadline));
+    checkPoll(result);
   }
-  assert.deepEqual(await retryAfterDiscovery('request', 'discovery', args, 'COMMAND'), status);
+  const page = await retryAfterDiscovery('candidates', 'discovery.candidates', {requestId, includeState: true, limit: 1});
+  assert.equal(page.requestId, requestId);
+  assert.equal(page.state, status.state);
+  assert.equal(page.recoveryState, status.recoveryState);
+  assert.deepEqual(page.candidates, []);
+  checkPoll(page);
+}
+
+async function resumed() {
+  const {args, requestId, nextAttemptAt} = load('retry-after');
+  const status = await retryAfterDiscovery('status', 'discovery.status', {requestId});
+  assert.equal(status.requestId, requestId);
+  assert.equal(status.state, 'SUCCEEDED');
+  assert.equal(status.attemptCount, 2);
+  assert.equal(status.candidateCount, 0);
+  assert.deepEqual(await requestDiscovery(args, retryAfterSubject), status);
+  const schema = legacy ? predecessorSchema : Number.POSITIVE_INFINITY;
   const page = await retryAfterDiscovery('candidates', 'discovery.candidates',
     {requestId, ...(schema >= 24 ? {includeState: true} : {}), ...(schema >= 25 ? {limit: 1} : {})});
   if (schema >= 24) {
     assert.equal(page.requestId, requestId);
     assert.equal(page.state, status.state);
-    assert.equal(page.recoveryState, status.recoveryState);
     assert.equal(page.candidateCount, 0);
     assert.deepEqual(page.allowedActions, ['NONE']);
     assert.ok(!Object.hasOwn(page, 'pollAfterSeconds'));
   }
   assert.deepEqual(schema >= 24 ? page.candidates : page, []);
+  const calls = load('provider-times');
+  assert.ok(calls.length >= 2 && calls.slice(1).every(time => time >= millis(nextAttemptAt)));
+  assert.ok(calls[1] >= calls[0] + retrySeconds * 1000);
 }
 
 function ths(path, body, headers) {
@@ -249,7 +285,7 @@ async function publishValueMap() {
   const entries = [{code: 'b', concept}, {code: 'B', concept}];
   const labels = {it: 'Codici servizio'};
   const sourceColumn = {fieldName: 'codice_servizio', sourceId: 'source-1'};
-  const ref = await publishNative({semanticId: 'https://example.org/mappe/CodiciServizio', artifactType: 'VALUE_MAP',
+  const ref = await publishNative({semanticId: 'https://example.org/mappe/CodiciServizio', artifactType: 'VALUE_MAP', labels,
     definition: {targetVocabulary, entries, labels}, rationale: {sourceColumn}}, card => {
     const review = card.valueMapReview;
     assert.equal(review.name, labels.it);
@@ -341,6 +377,17 @@ try {
   throw error;
 }
 console.log(phase + ': release readiness and cutover UP');
+const load = name => JSON.parse(readFileSync('/state/' + name + '.json'));
+if (phase === 'drain' || phase === 'return') {
+  const {args, requestId} = load('discovery');
+  const status = await delegated('discovery', 'discovery/status', 'discovery.status', cap('discovery'), {requestId});
+  assert.equal(status.requestId, requestId);
+  assert.equal(status.state, 'SUCCEEDED');
+  assert.deepEqual(await requestDiscovery(args), status);
+  if (phase === 'return' && predecessorSchema >= 32) {
+    await assert.rejects(requestDiscovery({...args, intent: 'altro intento'}), /HTTP 409 SEM_DISCOVERY_IDEMPOTENCY_CONFLICT\b/);
+  }
+}
 if (phase === 'baseline' || phase === 'candidate') {
   if (phase === 'candidate') {
     await candidateBatches();
@@ -351,16 +398,21 @@ if (phase === 'baseline' || phase === 'candidate') {
   await readPublished(record, record.publicationSetId);
   writeFileSync('/state/' + phase + '.json', JSON.stringify(record));
   console.log(phase + ': published and resolved ' + record.semanticId + ' revision ' + record.revisionId);
-  if (phase === 'candidate') await seedRetryAfter();
+} else if (phase === 'hold') {
+  await seedRetryAfter();
+} else if (phase === 'resumed') {
+  await resumed();
+} else if (phase === 'drain') {
+  const checkpoint = load('retry-after');
+  await checkRetryAfter(checkpoint, await retryAfterDiscovery('status', 'discovery.status',
+    {requestId: checkpoint.requestId}));
+  const {args} = load('discovery');
+  await assert.rejects(requestDiscovery({...args, idempotencyKey: randomUUID()}), /HTTP 409 SEM_DISCOVERY_FRAME_NOT_DRAINED\b/);
+  console.log('drain: replay accepted and new admission refused');
 } else if (phase === 'return') {
   assert.ok(Number.isInteger(predecessorSchema) && predecessorSchema > 0);
-  const load = name => JSON.parse(readFileSync('/state/' + name + '.json'));
-  const limited = load('retry-after');
-  const status = await retryAfterDiscovery('status', 'discovery.status', {requestId: limited.requestId});
-  assert.equal(status.requestId, limited.requestId);
-  assert.equal(millis(status.budgetDeadline), millis(limited.budgetDeadline));
-  await checkRetryAfter(limited.args, status, predecessorSchema);
-  console.log('return: exhausted Retry-After job remains readable and replayable');
+  await resumed();
+  console.log('return: the resumed request remains readable and replayable');
   const batches = load('batches');
   const batchAware = predecessorSchema >= 26;
   const oldReceipt = await delegated('proposal', 'read', 'proposal.read', cap('proposal.read') + ' ' + cap('approval.request'),

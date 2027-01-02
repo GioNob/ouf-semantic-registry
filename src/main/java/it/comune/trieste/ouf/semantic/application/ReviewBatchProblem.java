@@ -14,6 +14,7 @@ public class ReviewBatchProblem extends RuntimeException {
       case "NOT_FOUND" -> HttpStatus.NOT_FOUND;
       case "ITEM_NOT_OWNED" -> HttpStatus.FORBIDDEN;
       case "STALE_CARD" -> HttpStatus.PRECONDITION_FAILED;
+      case "TOO_LARGE" -> HttpStatus.UNPROCESSABLE_ENTITY;
       default -> HttpStatus.CONFLICT;
     };
   }

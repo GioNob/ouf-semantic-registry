@@ -9,7 +9,14 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.Principal;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import it.comune.trieste.ouf.semantic.api.SemanticCapability;
+import it.comune.trieste.ouf.semantic.application.DiscoveryJobService;
+import it.comune.trieste.ouf.semantic.ports.SemanticDiscoveryProvider.Context;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RestController;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -20,6 +27,19 @@ public class AuthenticatedSemanticFixture {
   public static void main(String[] args) {
     SpringApplication.run(new Class<?>[]{SemanticRegistryApplication.class, FixtureConfiguration.class}, args);
   }
+  static final String ADDRESS="/api/semantic/v1/fixture/address";
+  // Synthetic metadata fixed by this laboratory. No caller-supplied term can be attested.
+  static Context addressTerms(){return new Context(null,List.of(),null,List.of("Address"),List.of(),true);}
+
+  @RestController
+  record AddressLookup(DiscoveryJobService jobs,TrustedActorResolver actors) {
+    @SemanticCapability("ouf.semantic.discovery") @PostMapping(ADDRESS)
+    Map<String,Object> lookup(HttpServletRequest request){
+      return jobs.request("CLASS","Address",List.of("en","it"),actors.actor(request).subject(),null,addressTerms());
+    }
+  }
+
+  @org.springframework.context.annotation.Import(AddressLookup.class)
   @Configuration(proxyBeanMethods=false)
   public static class FixtureConfiguration {
     @Bean FilterRegistrationBean<FixtureIdentityFilter> fixtureIdentityFilter() {
@@ -45,7 +65,7 @@ public class AuthenticatedSemanticFixture {
       }
       String path=request.getRequestURI(), method=request.getMethod();
       boolean allowed=(method.equals("GET") && path.equals("/api/semantic/v1/references:resolve"))
-          || (method.equals("POST") && path.equals("/api/semantic/v1/discovery-requests"))
+          || (method.equals("POST") && (path.equals("/api/semantic/v1/discovery-requests") || path.equals(ADDRESS)))
           || (method.equals("GET") && path.matches("/api/semantic/v1/discovery-requests/[a-f0-9-]+"))
           || (method.equals("GET") && path.matches("/api/semantic/v1/discovery-requests/[a-f0-9-]+/candidates"))
           || (method.equals("POST") && path.matches("/api/semantic/v1/discovery-requests/[a-f0-9-]+/candidates/[a-f0-9-]+:adopt"))

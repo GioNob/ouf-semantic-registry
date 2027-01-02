@@ -31,7 +31,7 @@ final class Ed25519RateLimitOriginVerifier implements RateLimitOriginVerifier.Ex
   private final int skewSeconds;
   private final Clock clock;
 
-  Ed25519RateLimitOriginVerifier(SchemaGovProperties provider, String publicKey, String installation,
+  Ed25519RateLimitOriginVerifier(LiveCatalogProperties provider, String publicKey, String installation,
       int skewSeconds, Clock clock) {
     this.gateway = provider.gatewayBaseUrl();
     if (gateway == null || !"https".equalsIgnoreCase(gateway.getScheme()))
@@ -46,6 +46,10 @@ final class Ed25519RateLimitOriginVerifier implements RateLimitOriginVerifier.Ex
     this.installation = installation;
     this.skewSeconds = skewSeconds;
     this.clock = clock;
+  }
+
+  @Override public String configurationIdentity(){
+    return "Ed25519:"+HexFormat.of().formatHex(key.getEncoded())+":"+skewSeconds+":"+installation;
   }
 
   private String routePath(String configuredPath) {

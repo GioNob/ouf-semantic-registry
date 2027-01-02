@@ -41,12 +41,31 @@ class ClientCredentialsTokenSourceTest {
   @AfterEach void stop(){server.stop(0);}
   GatewayOAuthProperties config(boolean enabled,URI endpoint,int limit,Duration timeout){return new GatewayOAuthProperties(enabled,endpoint,"custom-client",secret,"gateway.invoke",timeout,Duration.ofSeconds(10),limit);}
   ClientCredentialsTokenSource source(){return new ClientCredentialsTokenSource(config(true,base.resolve("/oauth/token"),32768,Duration.ofSeconds(2)),new ObjectMapper(),clock,true);}
+  @Test void tokenReuseIsLimitedToOneVerifiedSelector() {
+    var tokens = source();
+    for (String selector : List.of("one", "one", "two", "one"))
+      tokens.get(System.nanoTime() + Duration.ofSeconds(2).toNanos(), true, selector);
+    assertThat(tokenCalls).hasValue(3);
+  }
+
   @Test void authenticatesGetAndPostAndCachesToken() {
     var source=source();var client=new BoundedGatewayClient(Duration.ofSeconds(1),source);
     client.get(base,base.resolve("/gateway/search"),Duration.ofSeconds(1),100,Set.of("application/json"));
     client.postForm(base,base.resolve("/gateway/search"),"query=x",Duration.ofSeconds(1),100,Set.of("application/json"));
     assertThat(authorization).isEqualTo("Bearer fixture.token");assertThat(tokenCalls).hasValue(1);assertThat(gatewayCalls).hasValue(2);
     assertThat(form).contains("grant_type=client_credentials","client_id=custom-client","client_secret=test-secret","scope=gateway.invoke");
+  }
+  @Test void allAcquisitionsClassifyTransientIssuerResponses() {
+    status=503;
+    var tokens=source();
+    assertThatThrownBy(tokens::get).hasMessage("PROVIDER_HTTP_503");
+    assertThatThrownBy(()->tokens.get(System.nanoTime()+Duration.ofSeconds(2).toNanos(),true))
+        .hasMessage("PROVIDER_HTTP_503");
+    status=403;
+    assertThatThrownBy(()->tokens.get(System.nanoTime()+Duration.ofSeconds(2).toNanos(),true))
+        .hasMessage("GATEWAY_TOKEN_REJECTED");
+    assertThat(tokenCalls).hasValue(3);
+    assertThat(gatewayCalls).hasValue(0);
   }
   @Test void concurrentCallsObtainOneTokenAndRenewBeforeExpiry() throws Exception {
     var source=source();try(var executor=Executors.newFixedThreadPool(6)){

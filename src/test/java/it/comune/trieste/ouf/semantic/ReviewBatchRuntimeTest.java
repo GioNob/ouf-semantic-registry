@@ -1,5 +1,7 @@
 package it.comune.trieste.ouf.semantic;
 
+import it.comune.trieste.ouf.semantic.application.DiscoveryFixtures;
+
 import static org.assertj.core.api.Assertions.*;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -23,22 +25,28 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
-@SpringBootTest(properties={"ouf.authorization.ths.public-origin=https://ths.example.org","ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.schema-gov.enabled=false","OUF_SEM_REVIEW_BATCH_ENABLED=true","ouf.semantic.review-batch.max-collecting-items=4096"})
+@SpringBootTest(properties={"ouf.authorization.ths.public-origin=https://ths.example.org","ouf.semantic.discovery-worker.enabled=false","ouf.semantic.providers.catalogs=","OUF_SEM_REVIEW_BATCH_ENABLED=true","ouf.semantic.review-batch.max-collecting-items=4096"})
 @org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 @org.springframework.test.annotation.DirtiesContext
+@org.junit.jupiter.api.Timeout(value=90,unit=java.util.concurrent.TimeUnit.SECONDS,threadMode=org.junit.jupiter.api.Timeout.ThreadMode.SAME_THREAD)
 class ReviewBatchRuntimeTest {
   private static final IsolatedSemanticDatabase DATABASE=new IsolatedSemanticDatabase();
   @org.springframework.test.context.DynamicPropertySource
   static void dedicatedDatabase(org.springframework.test.context.DynamicPropertyRegistry properties) throws Exception {
     DATABASE.register(properties);
+    // Interrupting the JUnit thread alone cannot cancel a PostgreSQL lock wait.
+    properties.add("spring.datasource.hikari.connection-init-sql",
+        ()->"set lock_timeout='10s'; set statement_timeout='30s'");
   }
   @org.junit.jupiter.api.AfterAll static void releaseDatabase(@Autowired javax.sql.DataSource source) throws Exception {
     DATABASE.release(source);
   }
+  @Autowired it.comune.trieste.ouf.semantic.application.DiscoveryService frameService;
   @Autowired ProposalCommandService commands;
   @Autowired ProposalObservation single;
   @Autowired ArtifactService artifacts;
   @Autowired GovernanceService governance;
+  @Autowired SemanticReadService reads;
   @Autowired ReviewBatchGovernance ths;
   @Autowired ReviewBatchObservation observations;
   @Autowired ReviewBatchCard cards;
@@ -68,7 +76,10 @@ class ReviewBatchRuntimeTest {
   }
   private UUID add(String ctx,Item item){return command(key(),"ADD",ctx,null,item);}
   private void submit(String ctx,UUID batch){assertThat(command(key(),"SUBMIT",ctx,batch,null)).isEqualTo(batch);}
-  private Map<String,Object> read(UUID batch){return observations.read(tenant,actor,null,batch,0,null);}
+  private Map<String,Object> read(UUID batch){
+    ReviewBatchPlans.sameAsView(db,batch);
+    return observations.read(tenant,actor,null,batch,0,null);
+  }
   @SuppressWarnings("unchecked")
   private List<Map<String,Object>> rows(Map<String,Object> result){return (List<Map<String,Object>>)result.get("items");}
   private ReviewBatchGovernance.Decision decision(UUID batch,String... outcomes){
@@ -86,6 +97,194 @@ class ReviewBatchRuntimeTest {
   private Map<String,Object> decide(UUID batch,ReviewBatchGovernance.Decision decision){
     return ths.decide(batch,decision,"reviewer","HUMAN","fixture","test");
   }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void nativeEnumAndNumberArePublishedTogetherAndReusable(boolean overflow) {
+    var ctx=context();
+    var root="https://example.org/"+key()+"/";
+    var domain=List.of(root+"Object");
+    var vocabulary=Map.<String,Object>of("vocabularyRef",root+"Palette");
+    var number=Map.<String,Object>of("domainRefs",domain,"datatype","http://www.w3.org/2001/XMLSchema#integer",
+        "unit",Map.of("label","pezzi"),"description",Map.of("it","Numero di elementi"));
+    var kinds=List.of("CLASS","VOCABULARY","CONCEPT","PROPERTY","CONCEPT","PROPERTY");
+    var names=List.of("Object","Palette","Amber","Shade","Blue","Count");
+    var definitions=List.of(Map.<String,Object>of(),Map.<String,Object>of(),vocabulary,
+        Map.<String,Object>of("domainRefs",domain,"vocabularyRef",root+"Palette"),vocabulary,number);
+    UUID batch=overflow?seedCollection(ctx,96):null;
+    for (int i=0;i<names.size();i++) {
+      var name=names.get(i);
+      var command=new CreateArtifact(root+name,kinds.get(i),root,name,"owner","authority","1.0.0",
+          Map.of("it",name),definitions.get(i));
+      var item=validate(id(commands.create(tenant,actor,"HUMAN",key(),command,"test").get("revisionId")),0);
+      var collected=add(ctx,item);
+      if (batch==null) batch=collected;
+      assertThat(collected).isEqualTo(batch);
+    }
+    var submitted=batch;
+    if(overflow) {
+      assertThatThrownBy(() -> submit(ctx,submitted)).hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+      assertThat(read(batch)).containsEntry("state","COLLECTING").containsEntry("itemCount",102)
+          .doesNotContainKeys("currentChallenge","remainingBatchId");
+      return;
+    }
+    submit(ctx,batch);
+    var partial=decision(batch,"APPROVED","APPROVED","APPROVED","APPROVED","REJECTED","APPROVED");
+    assertThatThrownBy(() -> decide(submitted,partial)).hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+    assertThat(read(batch)).containsEntry("state","UNDER_REVIEW");
+    assertThat(json.valueToTree(decide(batch,decision(batch,"APPROVED"))).at("/counts/published").asInt()).isEqualTo(6);
+    var other=new CreateArtifact(root+"Total","PROPERTY",root,"Total","owner","authority","1.0.0",
+        Map.of("it","Totale"),number);
+    var created=commands.create(tenant,actor,"HUMAN",key(),other,"test");
+    var matches=json.valueToTree(created.get("possibleDuplicates"));
+    assertThat(matches.path(0).path("semanticId").asText()).isEqualTo(root+"Count");
+    assertThat(matches.path(0).path("status").asText()).isEqualTo("ACTIVE");
+  }
+
+  @Test void completeSubmissionChecksLockedMembersAndReplaysWithoutSubmittingTwice() throws Exception {
+    var ns="https://example.org/"+key()+"/";
+    var setup=context();
+    var domain=add(setup,typed("CLASS",ns,"Object","1.0.0",Map.of()));
+    submit(setup,domain);
+    decide(domain,decision(domain,"APPROVED"));
+    var number=Map.<String,Object>of("domainRefs",List.of(ns+"Object"),"datatype","http://www.w3.org/2001/XMLSchema#integer",
+        "unit",Map.of("label","pezzi"),"description",Map.of("it","Numero di elementi"));
+    var ctx=context();
+    var first=typed("PROPERTY",ns,"CountA","1.0.0",number);
+    var second=typed("PROPERTY",ns,"CountB","1.0.0",number);
+    var batch=add(ctx,first);
+    var before=read(batch).get("version");
+    add(ctx,second);
+    var version=read(batch).get("version");
+    var root=json.createObjectNode().put("batchAction","SUBMIT").put("reviewContextRef",ctx)
+        .put("reviewBatchId",batch.toString()).put("requireComplete",true).put("expectedItemCount",2)
+        .put("expectedBatchVersion",before.toString());
+    var path="/api/semantic/v1/proposal-commands/review";
+    var caps=Set.of("ouf.semantic.approval.request");
+    var wrong=new Item(first.revisionId(),first.expectedRowVersion()+1,UUID.randomUUID());
+    root.set("expectedItems",json.valueToTree(List.of(second,wrong)));
+    var mismatch=post(path,root,caps,409);
+    assertThat(mismatch.path("code").asText()).isEqualTo("SEM_REVIEW_BATCH_CHANGED");
+    assertThat(mismatch.at("/missingItems/0/validationRunId").asText()).isEqualTo(wrong.validationRunId().toString());
+    assertThat(mismatch.at("/extraItems/0/validationRunId").asText()).isEqualTo(first.validationRunId().toString());
+    root.set("expectedItems",json.valueToTree(List.of(second,first)));
+    assertThat(post(path,root,caps,409).path("versionChanged").asBoolean()).isTrue();
+    assertThat(read(batch)).containsEntry("state","COLLECTING").containsEntry("version",version);
+    root.put("expectedBatchVersion",version.toString());
+    var request=json.treeToValue(root,Review.class);
+    String k=key();
+    var receipt=commands.reviewBatch(tenant,actor,"HUMAN",k,request,"test");
+    assertThat(commands.reviewBatch(tenant,actor,"HUMAN",k,request,"test")).isEqualTo(receipt);
+    root.set("expectedItems",json.valueToTree(List.of(second,wrong)));
+    assertThatThrownBy(()->commands.reviewBatch(tenant,actor,"HUMAN",k,json.treeToValue(root,Review.class),"test"))
+        .hasMessage("IDEMPOTENCY_KEY_REUSE");
+    var mixed=decision(batch,"APPROVED","REJECTED");
+    var pathDecision="/api/trusted-human/v1/semantic-approval-challenges/"+batch+"/decision";
+    var choices=json.valueToTree(mixed);
+    choices.path("items").forEach(row->((ObjectNode)row).remove("comment"));
+    var refused=post(pathDecision,choices,Set.of("ouf.semantic.approve","ouf.semantic.publish","ouf.semantic.reject"),409);
+    assertThat(refused.path("code").asText()).isEqualTo("SEM_REVIEW_BATCH_UNITARY_DECISION_REQUIRED");
+    assertThat(refused.path("detail").asText()).contains("stesso esito","invia");
+    assertThat(read(batch)).containsEntry("state","UNDER_REVIEW").containsEntry("itemCount",2)
+        .doesNotContainKey("publicationSetId");
+    assertThat(db.sql("""
+        select count(*) from ouf_sem.review_batch_item i join ouf_sem.artifact_active_revision a using(revision_id)
+        where i.review_batch_id=:batch
+        """).param("batch",batch).query(Integer.class).single()).isZero();
+    assertThat(decide(batch,decision(batch,"APPROVED"))).containsKey("publicationSetId");
+  }
+
+  @Test void sixTermsOneDecisionAndPublishedDetails() throws Exception {
+    var root="urn:terms:"+key()+":";
+    var vector=fixture("term-details.json");
+    var domain=new CreateArtifact(root+"Spazio","CLASS",root,"Spazio","owner","authority","1.0.0",
+        Map.of("it","Spazio"),Map.of());
+    var setup=context();
+    var domainBatch=add(setup,validate(id(commands.create(tenant,actor,"HUMAN",key(),domain,"test").get("revisionId")),0));
+    submit(setup,domainBatch);
+    decide(domainBatch,decision(domainBatch,"APPROVED"));
+    var revisions=new ArrayList<UUID>();
+    var ctx=context();
+    UUID batch=null;
+    var terms=json.readTree(vector.get("terms").toString().replace("urn:fixture:",root));
+    for (var term : terms) {
+      String name=term.get("name").asText();
+      var body=new CreateArtifact(root+name,term.get("artifactType").asText(),root,name,"owner","authority","1.0.0",
+          Map.of("it",name),json.convertValue(term.get("definition"),new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){}));
+      var revision=id(commands.create(tenant,actor,"HUMAN",key(),body,"test").get("revisionId"));
+      revisions.add(revision);
+      var collected=add(ctx,validate(revision,0));
+      if(batch==null) batch=collected;
+      assertThat(collected).isEqualTo(batch);
+    }
+    submit(ctx,batch);
+    var submitted=batch;
+    var partial=decision(batch,"APPROVED","APPROVED","APPROVED","REJECTED","REJECTED","APPROVED");
+    assertThatThrownBy(()->decide(submitted,partial)).hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+    assertThat(reads.publishedTerms(revisions).terms()).isEmpty();
+    var approve=decision(batch,"APPROVED");
+    var result=decide(batch,approve);
+    assertThat(json.valueToTree(result).at("/counts/published").asInt()).isEqualTo(6);
+    assertThat(decide(batch,approve)).isEqualTo(result);
+    var published=reads.publishedTerms(revisions);
+    assertThat(published.missing()).isEmpty();
+    assertThat(published.terms()).hasSize(6);
+    for (int i=0;i<6;i++) {
+      var expected=terms.get(i).get("definition");
+      var actual=json.valueToTree(published.terms().get(i));
+      assertThat(actual.path("publicationSetId").asText()).isEqualTo(result.get("publicationSetId").toString());
+      for (String field : List.of("datatype","unit","vocabularyRef"))
+        assertThat(actual.path(field)).as(field).isEqualTo(expected.path(field));
+      if(expected.has("description")) assertThat(actual.at("/description/it")).isEqualTo(expected.at("/description/it"));
+    }
+    var number=json.convertValue(terms.get(0).get("definition"),new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){});
+    for (String name : List.of("Capienza","Disponibilita")) {
+      var copy=new CreateArtifact(root+name,"PROPERTY",root,name,"owner","authority","1.0.0",Map.of("it",name),number);
+      var principal=name.equals("Capienza") ? actor : actor+"-other";
+      var k=key();
+      var created=commands.create(tenant,principal,"HUMAN",k,copy,"test");
+      if (!actor.equals(principal)) {
+        var expected=vector.get("possibleDuplicates").deepCopy();
+        ((ObjectNode)expected.get(0)).put("semanticId",root+"Posti").put("revisionId",revisions.getFirst().toString());
+        assertThat(json.readTree(json.writeValueAsBytes(created.get("possibleDuplicates")))).isEqualTo(expected);
+        assertThat(commands.create(tenant,principal,"HUMAN",k,copy,"test")).isEqualTo(created);
+      }
+    }
+  }
+
+  @Test void vocabularyRevisionKeepsPublishedEntriesWithoutResubmittingThem() {
+    var ns="https://example.org/"+key()+"/";
+    var ctx=context();
+    var original=typed("VOCABULARY",ns,"Palette","1.0.0",Map.of());
+    var first=add(ctx,original);
+    var entry=typed("CONCEPT",ns,"Blue","1.0.0",Map.of("vocabularyRef",ns+"Palette"));
+    assertThat(add(ctx,entry)).isEqualTo(first);
+    submit(ctx,first);
+    decide(first,decision(first,"APPROVED"));
+
+    var revision=replacementDraft(original);
+    var next=add(ctx,validate(revision,0));
+    submit(ctx,next);
+    assertThat(rows(ths.card(next))).hasSize(1);
+    var result=decide(next,decision(next,"APPROVED"));
+    assertThat(json.valueToTree(result).at("/counts/published").asInt()).isOne();
+    assertThat(db.sql("""
+        select revision_id from ouf_sem.semantic_publication_member where publication_set_id=:set and semantic_id in (:ids)
+        """).param("set",result.get("publicationSetId")).param("ids",List.of(ns+"Palette",ns+"Blue"))
+        .query(UUID.class).list()).containsExactlyInAnyOrder(revision,entry.revisionId());
+  }
+
+  @Test void vocabularyAloneCannotBeApprovedAsABatch() {
+    var root="urn:terms:"+key()+":";
+    var command=new CreateArtifact(root+"Elenco","VOCABULARY",root,"Elenco","owner","authority","1.0.0",
+        Map.of("it","Elenco"),Map.of());
+    var ctx=context();
+    var item=validate(id(commands.create(tenant,actor,"HUMAN",key(),command,"test").get("revisionId")),0);
+    var batch=add(ctx,item);
+    submit(ctx,batch);
+    assertThatThrownBy(()->decide(batch,decision(batch,"APPROVED"))).hasMessage("SEM_REVIEW_BATCH_ENUM_INCOMPLETE");
+    assertThat(read(batch)).containsEntry("state","UNDER_REVIEW");
+  }
+
   @Test void collectionReceiptsOwnershipMoveRemoveAndSinglePath() {
     Item item=draft();String first=context(),second=context(),k=key();
     UUID original=command(k,"ADD",first,null,item);
@@ -184,6 +383,27 @@ class ReviewBatchRuntimeTest {
         Map.of("revision_id",edited.revisionId(),"row_version",1L,"semantic_version","1.1.0"),
         Map.of("revision_id",other.revisionId(),"row_version",0L,"semantic_version","1.0.0"));
   }
+  @Test void completeResubmissionRequiresFreshAuthorityEvenWithTheSameContentHash() throws Exception {
+    String ctx=context();
+    var one=draft();
+    var two=draft();
+    var batch=add(ctx,one);
+    add(ctx,two);
+    shortSubmit(batch,"100 milliseconds");
+    waitForExpiry(batch);
+    var expired=read(batch);
+    var body=Map.of("batchAction","RESUBMIT","reviewBatchId",batch,"reviewContextRef",ctx,
+        "expectedItems",List.of(one,two),"expectedBatchVersion",expired.get("version"),"requireComplete",true);
+    var successor=post("/api/semantic/v1/proposal-commands/review",body,Set.of("ouf.semantic.approval.request"),200);
+    var next=id(successor.get("reviewBatchId").asText());
+    assertThat(next).isNotEqualTo(batch);
+    assertThat(read(batch)).containsEntry("successorBatchId",next);
+    assertThat(ths.card(next)).containsEntry("status","OPEN").containsEntry("itemCount",2)
+        .containsEntry("target_content_hash",ths.card(batch).get("target_content_hash"));
+    assertThat(rows(ths.card(next)).getFirst().get("challengeId"))
+        .isNotEqualTo(rows(ths.card(batch)).getFirst().get("challengeId"));
+  }
+
   @Test void expiredBatchReturnsAllDraftsAndCanResubmitOnceWithoutRevalidation() throws Exception {
     String ctx=context();Item one=draft(),two=draft();
     Item stale=draft();UUID batch=add(ctx,one);add(ctx,two);add(ctx,stale);shortSubmit(batch,"100 milliseconds");
@@ -196,6 +416,12 @@ class ReviewBatchRuntimeTest {
     db.sql("update ouf_sem.artifact_revision set row_version=row_version+1 where revision_id=:r").param("r",stale.revisionId()).update();
     var collection=add(ctx,two);
     var unrelated=draft();add(ctx,unrelated);
+    var complete=Map.of("batchAction","RESUBMIT","reviewBatchId",batch,"reviewContextRef",ctx,
+        "expectedItems",List.of(one,two,stale),"expectedBatchVersion",read(batch).get("version"),"requireComplete",true);
+    var refused=post("/api/semantic/v1/proposal-commands/review",complete,Set.of("ouf.semantic.approval.request"),409);
+    assertThat(refused.at("/missingItems/0/revisionId").asText()).isEqualTo(stale.revisionId().toString());
+    assertThat(read(batch)).doesNotContainKey("successorBatchId");
+    assertThat(read(collection)).containsEntry("itemCount",2);
     String retryKey=key();
     var next=command(retryKey,"RESUBMIT",ctx,batch,null);
     assertThat(command(retryKey,"RESUBMIT",ctx,batch,null)).isEqualTo(next);
@@ -241,8 +467,8 @@ class ReviewBatchRuntimeTest {
     String ctx=context();Item first=draft();
     UUID batch=add(ctx,first);
     UUID another=db.sql("""
-        insert into ouf_sem.artifact_revision(revision_id,revision_no,artifact_id,lifecycle_status,semantic_version,created_by_subject)
-        select gen_random_uuid(),2,artifact_id,'DRAFT','2.0.0',created_by_subject from ouf_sem.artifact_revision where revision_id=:r
+        insert into ouf_sem.artifact_revision(revision_id,revision_no,artifact_id,lifecycle_status,semantic_version,label_json,created_by_subject)
+        select gen_random_uuid(),2,artifact_id,'DRAFT','2.0.0',label_json,created_by_subject from ouf_sem.artifact_revision where revision_id=:r
         returning revision_id
         """).param("r",first.revisionId()).query(UUID.class).single();
     var duplicate=validate(another,0);
@@ -269,10 +495,7 @@ class ReviewBatchRuntimeTest {
         Set.of("ouf.semantic.discovery"));
   }
   private UUID discovery(UUID request,String intent) {
-    db.sql("""
-        insert into ouf_sem.discovery_request(request_id,requested_artifact_type,intent,state,created_by_subject)
-        values(:r,'CLASS',:intent,'SUCCEEDED',:a)
-        """).param("r",request).param("intent",intent).param("a",SemanticDiscoveryDelegation.jobSubject(principal(),json)).update();
+    DiscoveryFixtures.completed(db,frameService,request,"CLASS",intent,SemanticDiscoveryDelegation.jobSubject(principal(),json));
     return request;
   }
   private UUID candidate(UUID request,String uri) {
@@ -416,9 +639,7 @@ class ReviewBatchRuntimeTest {
     }
     assertThat(actual).isEqualTo(expected);
   }
-  @Test void replacingAnActiveRevisionKeepsEveryOtherActiveArtifact() {
-    var original=draft();var first=context();UUID initial=add(first,original);submit(first,initial);
-    decide(initial,decision(initial,"APPROVED"));
+  private UUID replacementDraft(Item original) {
     var replacement=db.sql("""
         insert into ouf_sem.artifact_revision(revision_id,revision_no,artifact_id,lifecycle_status,semantic_version,created_by_subject,label_json)
         select gen_random_uuid(),2,artifact_id,'DRAFT','2.0.0',created_by_subject,label_json from ouf_sem.artifact_revision
@@ -426,6 +647,12 @@ class ReviewBatchRuntimeTest {
         """).param("r",original.revisionId()).query(UUID.class).single();
     db.sql("select ouf_sem.compute_impact(:old,:new,:a)").param("old",original.revisionId()).param("new",replacement)
         .param("a",actor).query().singleRow();
+    return replacement;
+  }
+  @Test void replacingAnActiveRevisionKeepsEveryOtherActiveArtifact() {
+    var original=draft();var first=context();UUID initial=add(first,original);submit(first,initial);
+    decide(initial,decision(initial,"APPROVED"));
+    var replacement=replacementDraft(original);
     String ctx=context();var batch=add(ctx,validate(replacement,0));add(ctx,draft());submit(ctx,batch);
     assertThat(json.valueToTree(ths.card(batch)).at("/items/0/replacesActiveRevision/revisionNo").asInt()).isOne();
     var result=decide(batch,decision(batch,"APPROVED"));
@@ -509,7 +736,16 @@ class ReviewBatchRuntimeTest {
         .contentType("application/json").content(" ".repeat(61440)+json.writeValueAsString(choices)))
         .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
     post(route,choices,Set.of("ouf.semantic.approve","ouf.semantic.reject"),403);
-    post(route,choices,Set.of("ouf.semantic.approve","ouf.semantic.publish"),403);
+    assertThat(post(route,choices,Set.of("ouf.semantic.approve"),403).path("detail").asText())
+        .contains("rifiutare","ouf.semantic.reject");
+    var denied=post(route,choices,Set.of("ouf.semantic.approve","ouf.semantic.publish"),403);
+    assertThat(denied.path("detail").asText()).contains("rifiutare","ouf.semantic.reject");
+    var reject=choices.deepCopy();
+    for(var row:reject.path("items")) {
+      ((ObjectNode)row).put("decision","REJECTED").remove("comment");
+    }
+    assertThat(post(route,reject,Set.of("ouf.semantic.approve"),403).path("detail").asText())
+        .contains("rifiutare","ouf.semantic.reject");
     assertThat(read(batch)).containsEntry("state","UNDER_REVIEW");
     var explicitNull=choices.deepCopy();
     ((ObjectNode)explicitNull.at("/items/0")).putNull("comment");
@@ -597,7 +833,7 @@ class ReviewBatchRuntimeTest {
     var initial=draft();
     UUID batch=add(ctx,initial);
     artifacts.patch(initial.revisionId(),"\"0\"",new PatchRevision(
-        null,null,version),actor,"HUMAN","test");
+        Map.of("it","Prova"),null,version),actor,"HUMAN","test");
     var refreshed=validate(initial.revisionId(),1);
     assertUnsupportedAdd(ctx,refreshed,"CLASS","SEMANTIC_VERSION_TOO_LONG");
     assertThat(db.sql("select validation_run_id from ouf_sem.review_batch_item where review_batch_id=:b and revision_id=:r")
@@ -686,8 +922,8 @@ class ReviewBatchRuntimeTest {
         select gen_random_uuid(),:prefix||g,'CLASS',:prefix,'Term'||g,'owner','authority','NATIVE' from generate_series(1,:n) g
         """).param("prefix",prefix).param("n",size).update();
     db.sql("""
-        insert into ouf_sem.artifact_revision(revision_id,artifact_id,revision_no,lifecycle_status,semantic_version,created_by_subject,definition_json)
-        select gen_random_uuid(),artifact_id,1,'DRAFT','1.0.0',:actor,jsonb_build_object('note',repeat('x',:bytes))
+        insert into ouf_sem.artifact_revision(revision_id,artifact_id,revision_no,lifecycle_status,semantic_version,created_by_subject,label_json,definition_json)
+        select gen_random_uuid(),artifact_id,1,'DRAFT','1.0.0',:actor,'{"it":"Termine"}',jsonb_build_object('note',repeat('x',:bytes))
         from ouf_sem.semantic_artifact where namespace=:prefix
         """).param("prefix",prefix).param("actor",actor).param("bytes",definitionBytes).update();
     db.sql("""
@@ -709,7 +945,7 @@ class ReviewBatchRuntimeTest {
     // Compute the available definition bytes in a valid signed-transport CLASS envelope.
     String ns="https://example.org/"+key()+"/",commandKey=key();
     var args=json.valueToTree(new CreateArtifact(ns+"100","CLASS",ns,"Term100","owner","authority",
-        "1.0.0",Map.of(),Map.of("note","")));
+        "1.0.0",Map.of("it","Termine"),Map.of("note","")));
     ((ObjectNode)args).put("commandKey",commandKey);
     var envelope=Map.of("Owner","semantic","CapabilityID","ouf.semantic.propose",
         "GatewayBindingRef","capability://ouf.semantic.propose","OperationClass","COMMAND",
@@ -819,6 +1055,41 @@ class ReviewBatchRuntimeTest {
     artifacts.patch(source.revisionId(),"\"1\"",new PatchRevision(
         Map.of("it","Source"),definition),actor,"HUMAN","test");
     assertThat(add(ctx,validate(source.revisionId(),2))).isEqualTo(batch);
+  }
+
+  @Test void maximumCollectionReadPlans() {
+    // As in the full class, a different large collection is already visible to ANALYZE.
+    seedCollection(context(),4096);
+    var other=new TransactionTemplate(transactions);
+    other.setPropagationBehavior(TransactionTemplate.PROPAGATION_REQUIRES_NEW);
+    var tx=new TransactionTemplate(transactions);
+    UUID batch=tx.execute(status->{
+      UUID id=seedCollection(context(),4096);
+      ReviewBatchPlans.compare(db,id,"before-analyze");
+      other.executeWithoutResult(ignored->ReviewBatchPlans.analyze(db));
+      ReviewBatchPlans.compare(db,id,"invisible-to-analyze");
+      ReviewBatchPlans.compareGeneric(db,id);
+      return id;
+    });
+    ReviewBatchPlans.compare(db,batch,"committed-stale");
+    ReviewBatchPlans.analyze(db);
+    ReviewBatchPlans.compare(db,batch,"committed-current");
+    tx.executeWithoutResult(status->{
+      db.sql("set local enable_hashjoin=off").update();
+      db.sql("set local enable_mergejoin=off").update();
+      ReviewBatchPlans.compare(db,batch,"nested-loops");
+    });
+  }
+
+  @Test void maximumCollectionAfterManySmallOnes() {
+    // Statistics learned from one-item collections estimate one row for every index led by review_batch_id.
+    for(int i=0;i<600;i++) seedCollection(context(),1);
+    ReviewBatchPlans.analyze(db);
+    new TransactionTemplate(transactions).executeWithoutResult(status->{
+      UUID id=seedCollection(context(),4096);
+      ReviewBatchPlans.compare(db,id,"small-collections");
+      ReviewBatchPlans.compareGeneric(db,id);
+    });
   }
 
   @Test @Transactional void databaseOrderAndOffPageVersionAtMaximumCollection() {
@@ -944,13 +1215,7 @@ class ReviewBatchRuntimeTest {
     UUID expired=add(ctx,historical);add(ctx,busy);add(ctx,available);shortSubmit(expired,"1 millisecond");
     waitForExpiry(expired);
     var initial=add(other,historical);submit(other,initial);decide(initial,decision(initial,"APPROVED"));
-    UUID replacement=db.sql("""
-        insert into ouf_sem.artifact_revision(revision_id,revision_no,artifact_id,lifecycle_status,semantic_version,created_by_subject)
-        select gen_random_uuid(),2,artifact_id,'DRAFT','2.0.0',created_by_subject from ouf_sem.artifact_revision
-        where revision_id=:r returning revision_id
-        """).param("r",historical.revisionId()).query(UUID.class).single();
-    db.sql("select ouf_sem.compute_impact(:old,:new,:a)").param("old",historical.revisionId()).param("new",replacement)
-        .param("a",actor).query().singleRow();
+    var replacement=replacementDraft(historical);
     var incoming=add(other,validate(replacement,0));add(other,busy);submit(other,incoming);
     var approval=decision(incoming,"APPROVED");
     var decisionLocked=new CountDownLatch(1);var successorReady=new CountDownLatch(1);var published=new CountDownLatch(1);
@@ -994,6 +1259,55 @@ class ReviewBatchRuntimeTest {
     assertThat(db.sql("select count(*) from ouf_sem.review_batch_item where review_batch_id=:id and live")
         .param("id",batch).query(Integer.class).single()).isZero();
   }
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+  void policyRevokedWhileWaitingForPublicationRollsBackTheWholeGroup(boolean expiry) throws Exception {
+    var ctx=context();
+    UUID batch=add(ctx,draft());
+    add(ctx,draft());
+    submit(ctx,batch);
+    var approval=decision(batch,"APPROVED");
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    var expire=TrustedActorResolverTest.expiringPublish(request,"reviewer");
+    var tx=new TransactionTemplate(transactions);
+    try(var pool=Executors.newSingleThreadExecutor()) {
+      var pending=tx.execute(status->{
+        db.sql("select ouf_sem.lock_publication()").query().singleRow();
+        int blocker=db.sql("select pg_backend_pid()").query(Integer.class).single();
+        var worker=pool.submit(()->{
+          org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+              new org.springframework.web.context.request.ServletRequestAttributes(request));
+          try {
+            var resolver=new it.comune.trieste.ouf.semantic.api.TrustedActorResolver();
+            resolver.require(resolver.human(request),"ouf.semantic.publish");
+            decide(batch,approval);
+            return "DECIDED";
+          } catch(GovernanceService.Forbidden denied) {return denied.getMessage();}
+          finally {org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();}
+        });
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+        while(!db.sql("select exists(select from pg_locks l where not l.granted and :pid=any(pg_blocking_pids(l.pid)))")
+            .param("pid",blocker).query(Boolean.class).single()) {
+          if(System.nanoTime()>=deadline) fail("Missing publication lock wait");
+          java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+        }
+        if(expiry)expire.run();
+        else request.getServletContext().setAttribute(it.comune.trieste.ouf.authorization.ServletAuthorization.RUNTIME,
+            it.comune.trieste.ouf.authorization.TestAuthorization.runtime("reviewer","HUMAN",Set.of("ouf.semantic.review")));
+        return worker;
+      });
+      assertThat(pending.get(5,TimeUnit.SECONDS)).isEqualTo(expiry
+          ?"SEM_CAPABILITY_REQUIRED:ouf.semantic.publish":"SEM_AUTHORITY_CHANGED");
+    }
+    assertThat(read(batch)).containsEntry("state","UNDER_REVIEW").doesNotContainKey("publicationSetId");
+    assertThat(db.sql("""
+        select count(*) from ouf_sem.review_batch_item i join ouf_sem.approval_challenge c using(challenge_id)
+        where i.review_batch_id=:id and c.status='OPEN' and i.outcome is null and i.publication_set_id is null
+          and not exists(select from ouf_sem.artifact_active_revision ar where ar.revision_id=i.revision_id)
+          and not exists(select from ouf_sem.approval_decision d where d.challenge_id=c.challenge_id)
+        """).param("id",batch).query(Integer.class).single()).isEqualTo(2);
+  }
+
   @Test void authorityExpiresWhileDecisionWaitsForPublicationLock() throws Exception {
     var ctx=context();UUID batch=add(ctx,draft());
     shortSubmit(batch,"5 seconds");

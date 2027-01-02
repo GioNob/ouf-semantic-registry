@@ -269,6 +269,17 @@
           "maxLength": 2048,
           "format": "uri"
         },
+        "publicationRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "semanticId": { "type": "string", "format": "uri" },
+            "semanticVersion": { "type": "string", "minLength": 1 },
+            "revisionId": { "type": "string", "format": "uuid" },
+            "publicationSetId": { "type": "string", "format": "uuid" }
+          },
+          "required": ["semanticId", "semanticVersion", "revisionId", "publicationSetId"]
+        },
         "definition": {
           "$ref": "#/$defs/definition"
         },
@@ -299,6 +310,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "catalogHash": { "$ref": "#/$defs/hash", "description": "Required for negotiated v2." },
         "candidates": {
           "type": "array",
           "items": {
@@ -347,7 +359,7 @@
               "type": "string",
               "format": "uuid",
               "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
-              "description": "Exact ACTIVE Semantic revisionId with publication proof and a valid inclusion proof in TableContext.catalogMembership."
+              "description": "Exact ACTIVE Semantic revisionId in the pinned publication set. Only legacy callers supply TableContext.catalogMembership."
             }
           },
           "required": [
@@ -577,14 +589,7 @@
         "Arguments",
         "TableContext"
       ],
-      "if": {
-        "properties": {
-          "Arguments": { "properties": { "candidate": { "required": ["termRef"] } } }
-        }
-      },
-      "then": {
-        "properties": { "TableContext": { "required": ["catalogMembership"] } }
-      }
+      "description": "For termRef the legacy path requires catalogMembership. The negotiated v2 path forbids it and checks the manifest publication set internally."
     },
     "assessResponse": {
       "type": "object",
@@ -961,10 +966,7 @@
         "origin",
         "assessRef",
         "targetOrdinal",
-        "bindingHash",
-        "receiptSemantics",
-        "runtimeAuthorityIssued",
-        "notReleaseAcceptance"
+        "bindingHash"
       ],
       "allOf": [
         {
@@ -1024,9 +1026,7 @@
                 "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
               }
             },
-            "required": [
-              "provenance"
-            ]
+            "required": ["provenance", "receiptSemantics", "runtimeAuthorityIssued", "notReleaseAcceptance"]
           }
         },
         {

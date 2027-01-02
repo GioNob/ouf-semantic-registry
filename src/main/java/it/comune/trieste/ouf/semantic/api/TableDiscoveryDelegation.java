@@ -32,6 +32,12 @@ final class TableDiscoveryDelegation {
 
   static <T> T read(ObjectMapper mapper, JsonNode node, Class<T> type) {
     if (node == null || !node.isObject()) throw invalid();
+    var summary = node.path("profileSummary");
+    var target = node.path("targetProfile");
+    if (summary.path("rowCount").isNull() || target.path("nonNullCount").isNull()
+        || target.path("invalidCount").isNull()) throw invalid();
+    for (var column : summary.path("columns"))
+      if (column.path("nonNullCount").isNull()) throw invalid();
     try { return mapper.treeToValue(node, type); }
     catch (com.fasterxml.jackson.core.JsonProcessingException e) { throw invalid(); }
   }
@@ -61,15 +67,20 @@ final class TableDiscoveryDelegation {
     String capability = "ouf.semantic.discovery.adopt";
     var bundle = owner.snapshot().bundle();
     var descriptors = bundle.capabilities().stream().filter(c -> capability.equals(c.capabilityId())).toList();
-    // Keep every adoption DENY and require an explicit resource ID on positive grants.
-    var grants = bundle.grants().stream().filter(g -> capability.equals(g.capabilityId())).filter(g -> {
-      var constraints = g.constraints();
-      return constraints != null && ("DENY".equals(constraints.effect()) || analysisId.equals(constraints.resourceId()));
-    }).toList();
-    var scopedPolicy = new PolicyBundle(bundle.bundleId(), bundle.version(), bundle.publishedAt(), descriptors, grants);
     var principal = owner.principal();
     var resource = new ResourceContext("semantic.proposalcommand", analysisId, principal.tenantId(), null,
         Map.of("module", "SEMANTIC"));
+    // Let the policy engine decide which DENYs apply, including unscoped ones.
+    var grants = bundle.grants().stream().filter(g -> capability.equals(g.capabilityId())).filter(g -> {
+      var constraints = g.constraints();
+      if (constraints == null) return false;
+      if ("DENY".equals(constraints.effect())) return true;
+      if (!resource.resourceType().equals(constraints.resourceType())) return false;
+      return constraints.resourceId() == null
+          ? resource.attributes().equals(constraints.resourceAttributes())
+          : constraints.resourceId().equals(analysisId);
+    }).toList();
+    var scopedPolicy = new PolicyBundle(bundle.bundleId(), bundle.version(), bundle.publishedAt(), descriptors, grants);
     var decision = AuthorizationPolicy.evaluate(scopedPolicy, principal, resource, capability, "COMMAND", Instant.now());
     if (!decision.allowed()) throw new SecurityException(decision.decisionCode());
   }

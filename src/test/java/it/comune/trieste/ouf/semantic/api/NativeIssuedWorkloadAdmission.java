@@ -9,7 +9,9 @@ public final class NativeIssuedWorkloadAdmission {
   public static boolean accepts(String token,String issuer,String audience) {
     try {
       var security=new SemanticIamSecurityConfiguration();
-      var jwt=security.jwtDecoder(issuer,audience).decode(token);
+      var decoder=security.jwtDecoder(issuer,audience,java.time.Clock.systemUTC(),java.time.Duration.ofMinutes(15));
+      decoder.check.poll();
+      var jwt=decoder.decode(token);
       var authentication=security.trustedJwtAuthenticationConverter(audience,"ouf_actor_type").convert(jwt);
       if(authentication==null || !(authentication.getPrincipal() instanceof TrustedPrincipal principal))return false;
       var p=principal.context();

@@ -1,0 +1,38 @@
+ouf:
+  semantic:
+    providers:
+      live:
+        gateway-auth:
+          enabled: true
+          token-endpoint: https://127.0.0.1:18090/fixture/oauth/token
+          client-id: fixture-semantic
+          client-secret-file: /fixture/client-secret
+          scope: fixture.gateway.invoke
+          request-timeout: 5s
+          refresh-skew: 10s
+          max-response-bytes: 32768
+      catalogs:
+        - id: public
+          name: Schema.gov.it
+          authority: HIGH
+          order: 1
+          profile: sparql-v1
+          gateway-base-url: https://127.0.0.1:18090
+          search-path: /semantic-providers/schema-gov/sparql
+          fetch-path: /semantic-providers/schema-gov/fetch
+          namespace-prefixes: [https://w3id.org/italia/onto/]
+          probe-term: latitudine
+          probe-resource: https://w3id.org/italia/onto/CLV/lat
+          max-search-words: 3
+          request-timeout: 5s
+          max-request-bytes: 65536
+          max-response-bytes: 8388608
+          max-candidates: 10
+          concurrency: 1
+          h-lazy:
+            graph: https://github.com/italia/daf-ontologie-vocabolari-controllati
+            metadata-prefixes:
+              - https://w3id.org/italia/onto/ADMS/
+              - https://w3id.org/italia/onto/NDC/
+              - https://w3id.org/italia/onto/dcatapit/
+              - "http://dati.gov.it/onto/dcatapit#"

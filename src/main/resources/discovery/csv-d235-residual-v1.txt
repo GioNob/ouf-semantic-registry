@@ -1,0 +1,6 @@
+numero
+valore
+quantità
+quantita
+number
+value
